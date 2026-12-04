@@ -4,6 +4,17 @@ const DEFAULT_AVATAR_CONFIG_JSON = '{"avatarsEnabled":true,"avatarCatalogUrl":"/
 export const DEFAULT_SESSION_CONTROL_JSON = '{"hostParticipantId":null,"presenterParticipantId":null,"presenterGrantedAt":null,"presenterGrantedBy":null,"presenterRevokedAt":null,"presenterRevokedBy":null,"lockedAt":null,"lockedBy":null,"endedAt":null,"endedBy":null,"removedParticipants":{}}' as const;
 export const DEFAULT_PERSONAL_STATE_JSON = '{}' as const;
 
+export async function installRoomPageSchema(client: PoolClient): Promise<void> {
+  await client.query(`
+    create table if not exists room_page_settings (
+      room_id text primary key references rooms(room_id) on delete cascade,
+      visibility text not null check (visibility in ('public', 'authenticated')),
+      description text not null default '',
+      revision integer not null default 1 check (revision > 0)
+    )
+  `);
+}
+
 // Keep the SQL text and execution order compatible with existing installations.
 export async function ensurePostgresStorageSchema(client: PoolClient, installRoomExtensions: (client: PoolClient) => Promise<void>): Promise<void> {
   await client.query(`

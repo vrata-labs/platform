@@ -182,6 +182,10 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
       return structuredClone(identity);
     },
     hasRoomBindings(roomId: string) { return authorities.has(roomId); },
+    roomLifecycle(roomId: string) {
+      const lifecycle = authorities.get(roomId)?.lifecycle;
+      return lifecycle && { lockedAt: lifecycle.lockedAt, endedAt: lifecycle.endedAt };
+    },
     deleteRoom(roomId: string) {
       identities.delete(roomId); authorities.delete(roomId); recoveries.delete(roomId); pendingByRoom.delete(roomId);
       administratorRosters.delete(roomId);

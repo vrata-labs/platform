@@ -10,6 +10,8 @@ import type {
   ManagedRoomStatus,
   RoomAvatarConfig,
   RoomFeatures,
+  RoomPageSettings,
+  RoomPageVisibility,
   RoomPersonalState,
   RoomRecord,
   RoomSessionControlState,
@@ -37,6 +39,18 @@ export function defaultRoomType(input?: RoomType): RoomType {
 
 export function defaultRoomVisibility(input?: RoomVisibility, roomType?: RoomType): RoomVisibility {
   return input === "private" || input === "unlisted" ? input : roomType === "personal" ? "private" : "public";
+}
+
+export function isPublicPageRoomEligible(roomType: string | null | undefined, visibility: string | null | undefined): boolean {
+  return roomType === "standard" && (visibility === "public" || visibility === "unlisted");
+}
+
+export function initialRoomPageSettings(room: RoomRecord, visibility: RoomPageVisibility): RoomPageSettings {
+  return {
+    visibility: isPublicPageRoomEligible(room.roomType, room.visibility) ? visibility : "authenticated",
+    description: "",
+    revision: 1
+  };
 }
 
 export function defaultGuestAllowed(input: boolean | undefined, roomType?: RoomType): boolean {

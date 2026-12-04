@@ -15,6 +15,7 @@ import {
   defaultRoomType,
   defaultRoomVisibility,
   defaultSessionControl,
+  initialRoomPageSettings,
   mapRoomRow,
   parseStoredTemplateVersion,
   stableJson,
@@ -56,6 +57,9 @@ import type {
   RoomNoteScope,
   RoomNoteVersionAction,
   RoomNoteVersionRecord,
+  RoomPageSettings,
+  RoomPageSource,
+  RoomPageVisibility,
   RoomPersonalState,
   RoomRecord,
   RoomSessionControlState,
@@ -69,7 +73,7 @@ import type {
 } from "./storage-contracts.js";
 
 import { initializePostgresStorage } from "./storage-postgres-init.js";
-import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON } from "./storage-postgres-schema.js";
+import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, installRoomPageSchema } from "./storage-postgres-schema.js";
 import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-template-policy.js";
 import { roomSupportsRemoteBrowserUrlPolicy } from "./room-browser-url-policy.js";
 import { transitionPostgresReferenceCatalog } from "./storage-template-catalog.js";
@@ -90,7 +94,7 @@ import {
 import {
   assertLegacyControlLease, captureLegacyRoomControl, reduceLegacyRoomControl, type LegacyRoomControlInput, type LegacyRoomControlOptions
 } from "./identity/legacy-room-control.js";
-import { sanitizeSessionControlState } from "./room-session-control.js";
+import { isRoomDisabled, sanitizeSessionControlState } from "./room-session-control.js";
 import { createRoomEffectFacade } from "./identity/effect-facade.js";
 import { createMemoryTelemetryStage, type MemoryTelemetrySink } from "./identity/memory-telemetry-stage.js";
 import { assertVirtualRoomDeadline, captureVirtualRoomGuard, runVirtualRoomEffect } from "./identity/virtual-effect-facade.js";
@@ -264,6 +268,7 @@ export class MemoryStorage implements Storage {
   private assets = new Map<string, AssetRecord>();
   private roomDocuments = new Map<string, RoomDocumentRecord>();
   private rooms = new Map(builtInRooms().map(room => [room.roomId, room]));
+  private roomPageSettings = new Map<string, RoomPageSettings>();
   private diagnostics = new Map<string, RuntimeDiagnosticRecord[]>();
   private xrTelemetry = new Map<string, XrTelemetryEventRecord[]>();
   private sceneBundles = new Map<string, SceneBundleRecord>();
@@ -583,6 +588,24 @@ export class MemoryStorage implements Storage {
     const room = this.rooms.get(roomId);
     return room ? structuredClone(room) : null;
   }
+  async readRoomPageSource(roomId: string): Promise<RoomPageSource | null> {
+    const room = this.rooms.get(roomId);
+    if (!room) return null;
+    const currentLifecycle = this.identityAdapter.roomLifecycle(roomId);
+    const lifecycle = currentLifecycle ?? room.sessionControl;
+    return {
+      name: room.name,
+      roomType: room.roomType ?? null,
+      roomVisibility: room.visibility ?? null,
+      managed: Boolean(room.managed) || this.integrationTenants.has(room.tenantId),
+      guestAllowed: room.guestAllowed === true,
+      disabled: isRoomDisabled(room),
+      identityBound: currentLifecycle !== undefined,
+      locked: Boolean(lifecycle?.lockedAt),
+      ended: Boolean(lifecycle?.endedAt),
+      settings: structuredClone(this.roomPageSettings.get(roomId) ?? null)
+    };
+  }
   async getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null> {
     const room = this.rooms.get(roomId);
     if (!room) return null;
@@ -625,6 +648,7 @@ export class MemoryStorage implements Storage {
     const room = bindRoomTemplateMetadata(roomWithoutTemplateMetadata, versionSnapshot);
     if (this.identityAdapter.hasRoomBindings(room.roomId) || (this.identityPolicy.current() >= 2 && this.rooms.has(room.roomId))) throw new Error(IDENTITY_LIFECYCLE_REQUIRES_V2);
     this.rooms.set(room.roomId, structuredClone(room));
+    this.roomPageSettings.delete(room.roomId);
     this.mediaIncarnations.set(room.roomId, crypto.randomUUID().replaceAll("-", ""));
     return structuredClone(room);
   }
@@ -636,11 +660,13 @@ export class MemoryStorage implements Storage {
     return incarnation;
   }
   async createRoom(input: Partial<RoomRecord>): Promise<RoomRecord> { return this.createRoomSync(input); }
-  async createAdministrativeRoom(input: Partial<RoomRecord>): Promise<RoomRecord> {
+  async createAdministrativeRoom(input: Partial<RoomRecord>, pageVisibility?: RoomPageVisibility): Promise<RoomRecord> {
     input = structuredClone(input);
     const floor = assertAdministrativeRoomSeed(this.identityPolicy.current(), input);
     if (input.roomId != null && this.rooms.has(input.roomId)) throw new Error("room_slug_conflict");
-    return this.createRoomSync(input, { allowUnownedPersonal: floor >= 2 });
+    const room = this.createRoomSync(input, { allowUnownedPersonal: floor >= 2 });
+    if (pageVisibility !== undefined) this.roomPageSettings.set(room.roomId, initialRoomPageSettings(room, pageVisibility));
+    return room;
   }
   async createLegacyPersonalRoom(input: Parameters<Storage["createLegacyPersonalRoom"]>[0]) {
     if (this.identityPolicy.current() !== 1) throw new IdentityBoundaryError(409, "identity_upgrade_required");
@@ -739,6 +765,7 @@ export class MemoryStorage implements Storage {
     if (room) this.pluginAdapter.assertRoomDeletable({ tenantId: room.tenantId, roomId }, pluginDeletion?.deletionId);
     if (room) documentStorageKeys?.push(...[...this.roomDocuments.values()].filter(document => document.roomId === roomId).map(document => document.storageKey));
     this.identityAdapter.deleteRoom(roomId);
+    this.roomPageSettings.delete(roomId);
     this.mediaIncarnations.delete(roomId);
     this.remoteBrowserPolicyRevisions.delete(roomId);
     // The room's notes, their versions and its documents go with it, as the Postgres foreign keys cascade:
@@ -1553,7 +1580,11 @@ export class PostgresStorage implements Storage {
 
   async init(): Promise<void> {
     await initializePostgresStorage(this.pool, {
-      installRoomExtensions: async (client) => { await installRoomIdentitySchema(client); await installRoomPluginSchema(client); },
+      installRoomExtensions: async (client) => {
+        await installRoomIdentitySchema(client);
+        await installRoomPluginSchema(client);
+        await installRoomPageSchema(client);
+      },
       seed: (client) => this.seed(client),
       validateStoredTemplateVersions: (client) => this.validateStoredTemplateVersions(client),
       synchronizeTemplateCatalog: (client) => this.synchronizeTemplateCatalog(client)
@@ -1815,6 +1846,27 @@ export class PostgresStorage implements Storage {
   async getRoom(roomId: string): Promise<RoomRecord | null> {
     return this.getRoomFrom(this.effectDatabase, roomId);
   }
+  async readRoomPageSource(roomId: string): Promise<RoomPageSource | null> {
+    const result = await this.effectDatabase.query<RoomPageSource>(`
+      select r.name, r.room_type as "roomType", r.visibility as "roomVisibility",
+             (ir.room_id is not null or it.tenant_id is not null) as managed,
+             r.guest_allowed is true as "guestAllowed",
+             (r.status is not distinct from 'disabled' or r.disabled_at is not null) as disabled,
+             a.room_id is not null as "identityBound",
+             nullif(coalesce(a.lifecycle, r.session_control)->>'lockedAt', '') is not null as locked,
+             nullif(coalesce(a.lifecycle, r.session_control)->>'endedAt', '') is not null as ended,
+             case when p.room_id is not null then
+               jsonb_build_object('visibility', p.visibility, 'description', p.description, 'revision', p.revision)
+             end as settings
+      from rooms r
+      left join room_page_settings p on p.room_id = r.room_id
+      left join integration_rooms ir on ir.room_id = r.room_id
+      left join integration_tenants it on it.tenant_id = r.tenant_id
+      left join room_identity_authority_v2 a on a.room_id = r.room_id and a.tenant_id = r.tenant_id
+      where r.room_id = $1
+    `, [roomId]);
+    return result.rows[0] ?? null;
+  }
   private async getRoomFrom(database: Pool | PoolClient, roomId: string): Promise<RoomRecord | null> {
     const row = await this.readRoomRow(roomId, database);
     return row ? mapRoomRow(row) : null;
@@ -1892,11 +1944,16 @@ export class PostgresStorage implements Storage {
     return room;
   }
   async createRoom(input: Partial<RoomRecord>): Promise<RoomRecord> { return this.insertRoom(input, this.pool); }
-  async createAdministrativeRoom(input: Partial<RoomRecord>): Promise<RoomRecord> {
+  async createAdministrativeRoom(input: Partial<RoomRecord>, pageVisibility?: RoomPageVisibility): Promise<RoomRecord> {
     input = structuredClone(input);
     return this.roomCreationTransaction("admin", async (client, minimumProtocol) => {
       const floor = assertAdministrativeRoomSeed(minimumProtocol, input);
-      return this.insertRoom(input, client, { allowUnownedPersonal: floor >= 2 });
+      const room = await this.insertRoom(input, client, { allowUnownedPersonal: floor >= 2 });
+      if (pageVisibility !== undefined) {
+        const settings = initialRoomPageSettings(room, pageVisibility);
+        await client.query("insert into room_page_settings (room_id, visibility) values ($1, $2)", [room.roomId, settings.visibility]);
+      }
+      return room;
     });
   }
   private async roomCreationTransaction<T>(version: "legacy" | "v2" | "admin", effect: (client: PoolClient, minimumProtocol: number) => Promise<T>): Promise<T> {

@@ -185,6 +185,28 @@ export interface RoomRecord {
   managed?: ManagedRoomState;
 }
 
+export type RoomPageVisibility = "public" | "authenticated";
+
+export interface RoomPageSettings {
+  visibility: RoomPageVisibility;
+  description: string;
+  revision: number;
+}
+
+/** Snapshot of just the stored fields needed by the page policy. Room visibility is deliberately not defaulted. */
+export interface RoomPageSource {
+  name: string;
+  roomType: string | null;
+  roomVisibility: string | null;
+  managed: boolean;
+  guestAllowed: boolean;
+  disabled: boolean;
+  identityBound: boolean;
+  locked: boolean;
+  ended: boolean;
+  settings: RoomPageSettings | null;
+}
+
 export type ManagedRoomKind = "reference" | "demo-instance" | "custom";
 
 export type ManagedRoomStatus = "active" | "paused" | "closed";
@@ -567,10 +589,11 @@ export interface Storage extends IntegrationStore {
   listAssets(): Promise<AssetRecord[]>;
   listRooms(): Promise<RoomRecord[]>;
   getRoom(roomId: string): Promise<RoomRecord | null>;
+  readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
   getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null>;
   createRoom(input: Partial<RoomRecord>): Promise<RoomRecord>;
   /** Administrative metadata receipt, not a grant; floor 2 rejects raw owner/host/presenter seeds. */
-  createAdministrativeRoom(input: Partial<RoomRecord>): Promise<RoomRecord>;
+  createAdministrativeRoom(input: Partial<RoomRecord>, pageVisibility?: RoomPageVisibility): Promise<RoomRecord>;
   createLegacyPersonalRoom(input: Partial<RoomRecord> & { roomId: string; tenantId: string; ownerParticipantId: string }):
     Promise<{ room: RoomRecord; created: boolean }>;
   createPersonalOwnedRoom(input: Omit<Partial<RoomRecord>, "ownerParticipantId" | "roomType" | "sessionControl"> & { displayName: string }):

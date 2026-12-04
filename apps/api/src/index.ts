@@ -140,6 +140,7 @@ import {
 import { defaultManifest } from "./default-room-manifest.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
 import { PREJOIN_SETTINGS_ROUTE, readPrejoinSettings } from "./room-prejoin-settings.js";
+import { ROOM_PAGE_ROUTE, serveRoomPage } from "./room-pages.js";
 import { loadSceneMediaSurfaces } from "./scene-media-surfaces.js";
 import { legacySceneMediaSurfaces } from "./legacy-scene-media-surfaces.js";
 import { normalizeRoomAvatarOverrides } from "./room-input.js";
@@ -2294,6 +2295,10 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `localhost:${apiPort}`}`);
+  const pageMatch = ROOM_PAGE_ROUTE.exec(url.pathname);
+  if (pageMatch && (method === "GET" || method === "HEAD")) {
+    return serveRoomPage(response, storagePromise, pageMatch[1]!);
+  }
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
   if (method !== "OPTIONS") assertVirtualDataPath(url.pathname);
   const storage = await storagePromise;
@@ -2933,7 +2938,11 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   if (method === "POST" && url.pathname === "/api/rooms") {
     const actor = await requireControlPlanePermission(request, response, { permission: "room.create", action: "room.create", objectType: "room" });
     if (!actor) return;
-    const rawPayload = normalizeRoomAvatarOverrides((await parseBody<RoomPayloadInput>(request)) ?? {});
+    const { pageVisibility, ...roomPayload } = (await parseBody<RoomPayloadInput>(request)) ?? {};
+    if (pageVisibility !== undefined && pageVisibility !== "public" && pageVisibility !== "authenticated") {
+      return json(response, 400, { error: "invalid_page_visibility" });
+    }
+    const rawPayload = normalizeRoomAvatarOverrides(roomPayload);
     if (rawPayload.remoteBrowserUrlPolicy !== undefined) return json(response, 400, { error: "room_remote_browser_url_policy_requires_patch" });
     if (await isManagedTenant(storage, rawPayload.tenantId)) return writeManagedResourceDenied(request, response, "tenant", String(rawPayload.tenantId));
     const allowUnownedPersonal = await legacyIdentityBoundary.minimum() >= 2;
@@ -2965,7 +2974,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     }
     let room: RoomRecord;
     try {
-      room = await storage.createAdministrativeRoom(payload);
+      room = await storage.createAdministrativeRoom(payload, pageVisibility);
     } catch (error) {
       if (error instanceof IdentityBoundaryError) throw error;
       if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);

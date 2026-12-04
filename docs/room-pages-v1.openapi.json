@@ -1,0 +1,135 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Vrata Room Pages API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/v1/rooms/{roomId}/page": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "getRoomPage",
+        "summary": "Read the visible card of a persisted room",
+        "responses": {
+          "200": {
+            "description": "Visible room card",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    { "$ref": "#/components/schemas/LegacyCard" },
+                    { "$ref": "#/components/schemas/PublishedCard" }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Missing or non-visible room card",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RoomNotFound" }
+              }
+            }
+          },
+          "503": {
+            "description": "Room card could not be read",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RoomPageUnavailable" }
+              }
+            }
+          }
+        }
+      },
+      "head": {
+        "operationId": "headRoomPage",
+        "summary": "Read the room card status and headers without a body",
+        "responses": {
+          "200": { "$ref": "#/components/responses/VisibleCardHead" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    }
+  },
+  "components": {
+    "headers": {
+      "NoStore": { "required": true, "schema": { "type": "string", "const": "no-store" } },
+      "NoIndex": { "required": true, "schema": { "type": "string", "const": "noindex" } }
+    },
+    "responses": {
+      "VisibleCardHead": {
+        "description": "Visible room card, without a body",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+        }
+      },
+      "HiddenCardHead": {
+        "description": "Missing or non-visible room card, without a body",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+        }
+      },
+      "UnavailableCardHead": {
+        "description": "Room card could not be read, without a body",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+        }
+      }
+    },
+    "schemas": {
+      "LegacyCard": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "joinUrl"],
+        "properties": {
+          "name": { "type": "string" },
+          "joinUrl": { "$ref": "#/components/schemas/JoinUrl" }
+        }
+      },
+      "PublishedCard": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "description", "status", "joinUrl", "images"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "status": { "enum": ["ready", "restricted", "unavailable", "ended"] },
+          "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] },
+          "images": { "type": "array", "maxItems": 0, "items": { "type": "object" } }
+        }
+      },
+      "JoinUrl": { "type": "string", "pattern": "^/rooms/[^/?#]+$", "example": "/rooms/demo-room" },
+      "RoomNotFound": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": { "error": { "const": "room_not_found" } }
+      },
+      "RoomPageUnavailable": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": { "error": { "const": "room_page_unavailable" } }
+      }
+    }
+  }
+}
