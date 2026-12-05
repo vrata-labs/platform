@@ -8,6 +8,12 @@
 - Do not stop after local tests when a change affects runtime behavior, deployment behavior, room manifests, scene bundles, or staging infrastructure. If commit/push/deploy is blocked by a higher-priority instruction or missing credentials, state that blocker explicitly and ask one short question.
 - In final reports after code changes, include the commit SHA, CI/Docker/Staging run IDs or URLs, local verification results, staging verification results, and any rollback/retry notes.
 
+## Согласование прав в пространствах портала
+
+- `psilon2000` (`psilon2000@mail.ru`) может согласовывать назначение администраторов и владельцев любому пространству портала на всех контурах, включая production.
+- Запись даёт право согласования для реализации: менять назначения нужно через штатный API с проверкой аккаунта, ревизии и ключа идемпотентности, а не прямой правкой БД. Поручение не разрешает незапрошенную смену прав или отзыв других участников.
+- Если текущий API не поддерживает такое назначение, сначала реализовать операторский механизм по этому согласованию, затем применить его к указанному пространству.
+
 ## Выкладка платформы в production через Portal
 
 - Production сайта `app.vrataspace.ru` использует встроенную платформу из релиза `vrata-labs/portal`. `Staging Deploy` в `vrata-labs/platform` проверяет standalone-стенд и не обновляет сайт.
