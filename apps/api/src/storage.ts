@@ -74,6 +74,7 @@ import type {
 
 import { initializePostgresStorage } from "./storage-postgres-init.js";
 import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, installRoomPageSchema } from "./storage-postgres-schema.js";
+import { createMemoryRoomPageSessions, createPostgresRoomPageSessions } from "./storage-room-page-sessions.js";
 import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-template-policy.js";
 import { roomSupportsRemoteBrowserUrlPolicy } from "./room-browser-url-policy.js";
 import { transitionPostgresReferenceCatalog } from "./storage-template-catalog.js";
@@ -277,6 +278,7 @@ export class MemoryStorage implements Storage {
   private roomNotes = new Map<string, RoomNoteRecord>();
   private roomNoteVersions = new Map<string, RoomNoteVersionRecord[]>();
   private readonly identityAdapter: ReturnType<typeof createMemoryRoomIdentities>;
+  readonly roomPageSessions: ReturnType<typeof createMemoryRoomPageSessions>;
   /** Durable per-record media generation: replaced on create, dropped on delete, kept by updates. */
   private readonly mediaIncarnations = new Map<string, string>();
   private readonly remoteBrowserPolicyRevisions = new Map<string, string>();
@@ -296,6 +298,8 @@ export class MemoryStorage implements Storage {
       roomId => this.mediaIncarnation(roomId));
     this.roomIdentities = this.identityAdapter.storage;
     this.roomAdministrators = this.identityAdapter.administrators;
+    this.roomPageSessions = createMemoryRoomPageSessions(roomId => this.roomPageSource(roomId),
+      proof => this.identityAdapter.roomPageAuthority(proof), identityNow);
     this.pluginAdapter = createMemoryRoomPlugins(roomId => this.rooms.get(roomId), {
       minimum: () => this.identityPolicy.current(), now: identityNow,
       check: (actor, author) => {
@@ -589,11 +593,15 @@ export class MemoryStorage implements Storage {
     return room ? structuredClone(room) : null;
   }
   async readRoomPageSource(roomId: string): Promise<RoomPageSource | null> {
+    return this.roomPageSource(roomId);
+  }
+  private roomPageSource(roomId: string): RoomPageSource | null {
     const room = this.rooms.get(roomId);
     if (!room) return null;
     const currentLifecycle = this.identityAdapter.roomLifecycle(roomId);
     const lifecycle = currentLifecycle ?? room.sessionControl;
     return {
+      tenantId: room.tenantId,
       name: room.name,
       roomType: room.roomType ?? null,
       roomVisibility: room.visibility ?? null,
@@ -766,6 +774,7 @@ export class MemoryStorage implements Storage {
     if (room) documentStorageKeys?.push(...[...this.roomDocuments.values()].filter(document => document.roomId === roomId).map(document => document.storageKey));
     this.identityAdapter.deleteRoom(roomId);
     this.roomPageSettings.delete(roomId);
+    this.roomPageSessions.deleteRoom(roomId);
     this.mediaIncarnations.delete(roomId);
     this.remoteBrowserPolicyRevisions.delete(roomId);
     // The room's notes, their versions and its documents go with it, as the Postgres foreign keys cascade:
@@ -1283,6 +1292,7 @@ export class PostgresStorage implements Storage {
   readonly roomPlugins: Storage["roomPlugins"];
   readonly roomPluginAccess: Storage["roomPluginAccess"];
   readonly roomIdentities: Storage["roomIdentities"];
+  readonly roomPageSessions: Storage["roomPageSessions"];
   readonly roomAdministrators: Storage["roomAdministrators"];
   readonly managedRoomAdministrators: NonNullable<Storage["managedRoomAdministrators"]>;
   readonly identityProtocol: Storage["identityProtocol"];
@@ -1295,6 +1305,7 @@ export class PostgresStorage implements Storage {
     this.integrationOperations = new PostgresIntegrationOperations(pool);
     this.managedRooms = new PostgresManagedRooms(pool, roomId => this.getRoom(roomId));
     this.roomIdentities = createPostgresRoomIdentities(pool, identityNow);
+    this.roomPageSessions = createPostgresRoomPageSessions(pool, (client, roomId) => this.readRoomPageSourceFrom(client, roomId), identityNow);
     this.roomAdministrators = createPostgresRoomAdministrators(pool, identityNow);
     this.managedRoomAdministrators = createPostgresManagedRoomAdministrators(pool, {
       getRoom: (client, roomId) => this.getRoomFrom(client, roomId),
@@ -1847,8 +1858,11 @@ export class PostgresStorage implements Storage {
     return this.getRoomFrom(this.effectDatabase, roomId);
   }
   async readRoomPageSource(roomId: string): Promise<RoomPageSource | null> {
-    const result = await this.effectDatabase.query<RoomPageSource>(`
-      select r.name, r.room_type as "roomType", r.visibility as "roomVisibility",
+    return this.readRoomPageSourceFrom(this.effectDatabase, roomId);
+  }
+  private async readRoomPageSourceFrom(database: Pool | PoolClient, roomId: string): Promise<RoomPageSource | null> {
+    const result = await database.query<RoomPageSource>(`
+      select r.tenant_id as "tenantId", r.name, r.room_type as "roomType", r.visibility as "roomVisibility",
              (ir.room_id is not null or it.tenant_id is not null) as managed,
              r.guest_allowed is true as "guestAllowed",
              (r.status is not distinct from 'disabled' or r.disabled_at is not null) as disabled,

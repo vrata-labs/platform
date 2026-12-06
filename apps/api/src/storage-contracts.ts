@@ -195,6 +195,7 @@ export interface RoomPageSettings {
 
 /** Snapshot of just the stored fields needed by the page policy. Room visibility is deliberately not defaulted. */
 export interface RoomPageSource {
+  tenantId: string;
   name: string;
   roomType: string | null;
   roomVisibility: string | null;
@@ -590,6 +591,7 @@ export interface Storage extends IntegrationStore {
   listRooms(): Promise<RoomRecord[]>;
   getRoom(roomId: string): Promise<RoomRecord | null>;
   readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
+  readonly roomPageSessions: import("./storage-room-page-sessions.js").RoomPageSessions;
   getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null>;
   createRoom(input: Partial<RoomRecord>): Promise<RoomRecord>;
   /** Administrative metadata receipt, not a grant; floor 2 rejects raw owner/host/presenter seeds. */

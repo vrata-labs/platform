@@ -12,6 +12,7 @@
       "get": {
         "operationId": "getRoomPage",
         "summary": "Read the visible card of a persisted room",
+        "security": [{}, { "RoomPageToken": [] }],
         "responses": {
           "200": {
             "description": "Visible room card",
@@ -59,6 +60,91 @@
       "head": {
         "operationId": "headRoomPage",
         "summary": "Read the room card status and headers without a body",
+        "security": [{}, { "RoomPageToken": [] }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/VisibleCardHead" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page-session": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "exchangeRoomPageSession",
+        "summary": "Exchange an existing standalone room identity credential for a page token",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["identityCredential"],
+                "properties": { "identityCredential": { "type": "string", "maxLength": 4096 } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Page session, valid at most ten minutes and no longer than the original credential",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageSession" } } }
+          },
+          "400": { "$ref": "#/components/responses/InvalidPageSessionRequest" },
+          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "delete": {
+        "operationId": "revokeRoomPageSession",
+        "summary": "End this page session without affecting VR; repeated logout is a no-op",
+        "security": [{ "RoomPageToken": [] }, {}],
+        "responses": {
+          "204": {
+            "description": "No remaining session for this token in this room",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } }
+          },
+          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "getRoomPageAdmin",
+        "summary": "Read management access for the current owner or assigned administrator",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Room name and confirmed management role",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "role"],
+                  "properties": { "name": { "type": "string" }, "role": { "enum": ["owner", "administrator"] } }
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headRoomPageAdmin",
+        "summary": "Check management access without returning a body",
+        "security": [{ "RoomPageToken": [] }],
         "responses": {
           "200": { "$ref": "#/components/responses/VisibleCardHead" },
           "404": { "$ref": "#/components/responses/HiddenCardHead" },
@@ -68,27 +154,62 @@
     }
   },
   "components": {
+    "securitySchemes": {
+      "RoomPageToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Opaque room page token. Not a VR session or operator credential."
+      }
+    },
     "headers": {
       "NoStore": { "required": true, "schema": { "type": "string", "const": "no-store" } },
       "NoIndex": { "required": true, "schema": { "type": "string", "const": "noindex" } }
     },
     "responses": {
+      "InvalidPageSessionRequest": {
+        "description": "Missing credential or invalid JSON exchange request",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": {
+          "application/json": {
+            "schema": { "type": "object", "required": ["error"], "properties": { "error": { "const": "invalid_page_session_request" } } }
+          }
+        }
+      },
+      "PageOriginForbidden": {
+        "description": "Browser write not from the configured application origin",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": {
+          "application/json": {
+            "schema": { "type": "object", "required": ["error"], "properties": { "error": { "const": "page_origin_forbidden" } } }
+          }
+        }
+      },
+      "PageAccessDenied": {
+        "description": "Missing room or current access not proven",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomNotFound" } } }
+      },
+      "PageUnavailable": {
+        "description": "Page storage could not process the request",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomPageUnavailable" } } }
+      },
       "VisibleCardHead": {
-        "description": "Visible room card, without a body",
+        "description": "Accessible room page resource, without a body",
         "headers": {
           "Cache-Control": { "$ref": "#/components/headers/NoStore" },
           "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
         }
       },
       "HiddenCardHead": {
-        "description": "Missing or non-visible room card, without a body",
+        "description": "Missing or inaccessible room page resource, without a body",
         "headers": {
           "Cache-Control": { "$ref": "#/components/headers/NoStore" },
           "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
         }
       },
       "UnavailableCardHead": {
-        "description": "Room card could not be read, without a body",
+        "description": "Room page resource could not be read, without a body",
         "headers": {
           "Cache-Control": { "$ref": "#/components/headers/NoStore" },
           "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
@@ -96,6 +217,15 @@
       }
     },
     "schemas": {
+      "PageSession": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "expiresAt"],
+        "properties": {
+          "token": { "type": "string", "pattern": "^rp1\\.[A-Za-z0-9_-]{43}$" },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        }
+      },
       "LegacyCard": {
         "type": "object",
         "additionalProperties": false,

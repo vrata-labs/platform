@@ -37,7 +37,7 @@ const INSIDERS: readonly Caller[] = ["guest", "member", "host"];
  */
 type Policy = "public" | "room" | "restricted" | "host" | "closed" | "telemetry";
 
-interface Fixture { roomId: string; hostId: string; memberId: string; guestId: string; documentId: string }
+interface Fixture { roomId: string; hostId: string; memberId: string; guestId: string; documentId: string; hostIdentityCredential: string }
 /** `skip`: callers that do not run a probe, because the probe would change the room's own data for them. */
 interface Probe { method: string; path: (f: Fixture) => string; body?: (f: Fixture) => unknown; policy: Policy; skip?: readonly Caller[] }
 interface Route { pattern: string; probes: Probe[] }
@@ -75,9 +75,13 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites$`, probes: [{ method: "POST", path: room("/invites"), body: () => ({ role: "guest" }), policy: "closed" }, { method: "GET", path: room("/invites"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites\/([^/]+)\/revoke$`, probes: [{ method: "POST", path: room(`/invites/${randomUUID()}/revoke`), body: () => ({}), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/manifest$`, probes: [{ method: "GET", path: room("/manifest"), policy: "public" }] },
-  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/page$`, probes: ["GET", "HEAD"].map(method => ({
-    method, path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed"
-  })) },
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|admin)$`, probes: [
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
+    { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "closed",
+      body: f => ({ identityCredential: f.hostIdentityCredential }) },
+    { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "telemetry" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/export$`, probes: [{ method: "GET", path: room("/notes/export"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/(shared|private)$`, probes: [
     { method: "GET", path: room("/notes/shared"), policy: "room" },
@@ -171,7 +175,8 @@ test("managed room entry points refuse every caller outside the room, its role o
       assert.equal(issued.status, 201, JSON.stringify(issued.body));
       const entry = await call("POST", "/api/room-grants/exchange", { body: { roomId, code: new URL(issued.body!.entryUrl).hash.slice("#grant=".length), displayName: "Caller" } });
       assert.equal(entry.status, 200, JSON.stringify(entry.body));
-      return { grantId: issued.body!.grantId as string, participantId: entry.body!.participantId as string, token: entry.body!.sessionToken as string };
+      return { grantId: issued.body!.grantId as string, participantId: entry.body!.participantId as string,
+        token: entry.body!.sessionToken as string, identityCredential: entry.body!.identityCredential as string };
     };
 
     const tenantA = await tenant(), tenantB = await tenant();
@@ -199,12 +204,14 @@ test("managed room entry points refuse every caller outside the room, its role o
     const secrets = [SHARED_SECRET, PRIVATE_SECRET, host.participantId, member.participantId, guest.participantId,
       "Board meeting of A", document.filename];
 
+    assert.match(host.identityCredential, /^ri2\./);
     const fixture: Fixture = { roomId: roomA, hostId: host.participantId, memberId: member.participantId, guestId: guest.participantId,
-      documentId: document.documentId };
+      documentId: document.documentId, hostIdentityCredential: host.identityCredential };
     const failures: string[] = [];
     const seen: string[] = [];
-    const missingPage = (method: string) => call(method, `/api/v1/rooms/${randomUUID()}/page`);
-    const missingPages = { GET: await missingPage("GET"), HEAD: await missingPage("HEAD") };
+    const missing = { ...fixture, roomId: randomUUID() };
+    const grantUses = async () => (await pool.query("select grant_id, used_count from integration_grants order by grant_id")).rows;
+    const usesBefore = await grantUses();
     // Insiders change the room only through host and room routes the matrix accepts; destructive host probes carry a
     // stale revision, so nothing an insider does here changes the room either.
     for (const route of ROUTES) {
@@ -214,7 +221,8 @@ test("managed room entry points refuse every caller outside the room, its role o
           const path = probe.path(fixture);
           const result = await call(probe.method, path, { headers: callers[caller], ...(probe.body ? { body: probe.body(fixture) } : {}) });
           if (path.startsWith("/api/v1/rooms/")) {
-            assert.deepEqual(result, missingPages[probe.method as keyof typeof missingPages], `managed page differs from a missing room: ${caller}`);
+            const missingResult = await call(probe.method, probe.path(missing), { headers: callers[caller], body: probe.body?.(missing) });
+            assert.deepEqual(result, missingResult, `managed page route differs from a missing room: ${caller}`);
           }
           const line = `${probe.method} ${path.replace(roomA, "{A}")} ${caller} → ${result.status} ${result.body?.reason ?? result.body?.error?.code ?? result.body?.error ?? ""}`;
           seen.push(line);
@@ -230,6 +238,7 @@ test("managed room entry points refuse every caller outside the room, its role o
     }
     if (process.env.VRATA_MATRIX_PRINT === "1") console.log(seen.join("\n"));
     assert.deepEqual(failures, [], seen.join("\n"));
+    assert.deepEqual(await grantUses(), usesBefore);
 
     // Body-scoped entries: a foreign session never mints room-state or media for room A.
     for (const caller of OUTSIDERS) {
@@ -250,8 +259,9 @@ test("managed room entry points refuse every caller outside the room, its role o
     const managed = (await storage.getRoom(roomA))!.managed!;
     assert.ok(await storage.closeManagedRoom(roomA, managed.revision, null, null));
     const closedPage = `/api/v1/rooms/${roomA}/page`;
-    assert.deepEqual(await call("GET", closedPage), missingPages.GET);
-    assert.deepEqual(await call("HEAD", closedPage), missingPages.HEAD);
+    for (const method of ["GET", "HEAD"]) {
+      assert.deepEqual(await call(method, closedPage), await call(method, `/api/v1/rooms/${missing.roomId}/page`));
+    }
   } finally {
     await api?.stop();
     await pool.end();

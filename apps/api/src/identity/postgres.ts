@@ -1,9 +1,16 @@
 import type { Pool, PoolClient } from "pg";
-import { IdentityStorageError, type IdentityPersistence, type IdentitySelection, type IdentityTransaction, type RoomIdentityPending, type RoomIdentityRecord, type RoomIdentityRecovery, type RoomIdentityScope } from "./contracts.js";
+import { IdentityStorageError, type IdentityPersistence, type IdentitySelection, type IdentityTransaction, type RoomIdentityPending, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityRecovery, type RoomIdentityScope } from "./contracts.js";
 import { createRoomIdentityStorage, emptyIdentityAuthority, revokeIdentityInTransaction } from "./store.js";
 import { defaultSessionControl } from "../storage-room-records.js";
 import { mapRoomInviteRow, mapWaitingRoomRequestRow } from "../storage-row-mappers.js";
 import { assertMemoryEffect, type RoomEffectGuard, type RoomEffectActor } from "./effect-write-guard.js";
+import { resolveRoomPageAuthority } from "../room-page-authority.js";
+
+/** Caller holds the parent room fence. */
+export async function loadPostgresRoomPageAuthority(client: PoolClient, proof: RoomIdentityProof) {
+  return resolveRoomPageAuthority(await load(client, proof,
+    { identityIds: [proof.identityId], roomAdministrators: true }, false, new Date().toISOString()), proof);
+}
 
 const iso = (date: Date | string) => new Date(date).toISOString();
 const nullableIso = (date: Date | string | null) => date === null ? null : iso(date);

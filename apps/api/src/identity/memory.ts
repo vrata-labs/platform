@@ -8,6 +8,8 @@ import { assertMemoryEffect, type RoomEffectGuard } from "./effect-write-guard.j
 import { assertActorSession, fail } from "./authority.js";
 import { assertPersonalOwnerResponse } from "./personal-owner-response.js";
 import type { RoomIdentityCredential } from "@vrata/shared-types/identity-credential";
+import { resolveRoomPageAuthority } from "../room-page-authority.js";
+import type { RoomIdentityProof } from "./contracts.js";
 import {
   assertRoomAdministratorOwner, assertRoomAdministratorPin, assignRoomAdministrator, checkRosterRevision, revokeRoomAdministrator,
   roomAdministratorItem, roomAdministratorTarget,
@@ -137,6 +139,9 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
   return {
     storage: createRoomIdentityStorage(persistence, now),
     administrators,
+    roomPageAuthority(proof: RoomIdentityProof) {
+      return resolveRoomPageAuthority(snapshot(proof, { identityIds: [proof.identityId], roomAdministrators: true }), proof);
+    },
     assertPersonalOwnerResponse(proof: RoomIdentityCredential) {
       return assertPersonalOwnerResponse(snapshot(proof, { identityIds: [proof.identityId] }), proof, now());
     },

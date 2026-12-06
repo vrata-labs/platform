@@ -140,7 +140,7 @@ import {
 import { defaultManifest } from "./default-room-manifest.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
 import { PREJOIN_SETTINGS_ROUTE, readPrejoinSettings } from "./room-prejoin-settings.js";
-import { ROOM_PAGE_ROUTE, serveRoomPage } from "./room-pages.js";
+import { ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
 import { loadSceneMediaSurfaces } from "./scene-media-surfaces.js";
 import { legacySceneMediaSurfaces } from "./legacy-scene-media-surfaces.js";
 import { normalizeRoomAvatarOverrides } from "./room-input.js";
@@ -2296,9 +2296,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   }
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `localhost:${apiPort}`}`);
   const pageMatch = ROOM_PAGE_ROUTE.exec(url.pathname);
-  if (pageMatch && (method === "GET" || method === "HEAD")) {
-    return serveRoomPage(response, storagePromise, pageMatch[1]!);
-  }
+  if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, pageMatch, getStateTokenSecret)) return;
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
   if (method !== "OPTIONS") assertVirtualDataPath(url.pathname);
   const storage = await storagePromise;

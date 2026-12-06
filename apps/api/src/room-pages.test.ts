@@ -1,19 +1,25 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 
 import { Pool } from "pg";
+import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
+import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
-import { PostgresStorage } from "./storage.js";
+import { MemoryStorage, PostgresStorage } from "./storage.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
 
 const postgresUrl = process.env.VRATA_TEST_POSTGRES_URL;
 const previousApi = process.env.VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY;
 const adminToken = "room-page-test-admin";
+const secret = "room-page-fixture-state-secret-0123456789";
+const origin = "https://spaces.example.test";
 const env = {
   CONTROL_PLANE_ADMIN_TOKEN: adminToken,
+  STATE_TOKEN_SECRET: secret,
+  RUNTIME_BASE_URL: origin,
   POSTGRES_URL: "",
   VRATA_PORTAL_MANAGED: "false",
   VRATA_ADHOC_ROOMS: "true",
@@ -56,9 +62,9 @@ async function postgresFixture(t: TestContext) {
   connectionUrl.searchParams.set("options", `-c search_path=${schema},public`);
   const admin = new Pool({ connectionString: postgresUrl, connectionTimeoutMillis: 10_000 });
   const pool = new Pool({ connectionString: connectionUrl.toString(), connectionTimeoutMillis: 10_000 });
-  let api: ApiProcess | undefined;
+  const replicas: ApiProcess[] = [];
   t.after(async () => {
-    await api?.stop();
+    await Promise.all(replicas.map(api => api.stop()));
     await pool.end();
     try { await admin.query(`drop schema if exists "${schema}" cascade`); }
     finally { await admin.end(); }
@@ -66,11 +72,177 @@ async function postgresFixture(t: TestContext) {
   await admin.query(`create schema "${schema}"`);
   const storage = new PostgresStorage(pool);
   const start = async () => {
-    api = await startApiProcess({ ...env, POSTGRES_URL: connectionUrl.toString() });
+    const api = await startApiProcess({ ...env, POSTGRES_URL: connectionUrl.toString() });
+    replicas.push(api);
     return api;
   };
   return { pool, storage, start };
 }
+
+function apiRequest(api: ApiProcess, path: string, method: string, body?: unknown, token?: string, headers?: Record<string, string>) {
+  return fetch(`${api.baseUrl}${path}`, {
+    method,
+    headers: {
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000)
+  });
+}
+
+test("standalone page sessions verify scope, viewer and manager rights and never enter a meeting", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 240_000
+}, async t => {
+  const { pool, storage, start } = await postgresFixture(t);
+  const api = await start();
+  const codec = createRoomIdentityCodec(secret);
+  const paths = (id: string) => `/api/v1/rooms/${id}`;
+  const exchange = (id: string, identityCredential: string, headers?: Record<string, string>) =>
+    apiRequest(api, `${paths(id)}/page-session`, "POST", { identityCredential }, undefined, headers);
+  const read = (id: string, resource: "page" | "admin", token?: string, method = "GET") =>
+    apiRequest(api, `${paths(id)}/${resource}`, method, undefined, token);
+  const signOut = (id: string, token: string, headers?: Record<string, string>, replica = api) =>
+    apiRequest(replica, `${paths(id)}/page-session`, "DELETE", undefined, token, headers);
+  const issue = async (id: string, proof: string, headers?: Record<string, string>) => {
+    const response = await exchange(id, proof, headers);
+    assert.equal(response.status, 201);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const issued = await response.json() as { token: string; expiresAt: string };
+    assert.deepEqual(Object.keys(issued).sort(), ["expiresAt", "token"]);
+    assert.match(issued.token, /^rp1\./);
+    return issued;
+  };
+  await create(api, "other-closed-card", { pageVisibility: "authenticated", visibility: "unlisted" });
+  assert.equal((await exchange("other-closed-card", "ri2.missing")).status, 404, "identity v1 only has anonymous cards");
+  await storage.identityProtocol.raise(2);
+  const { room, identity: owner } = await storage.createPersonalOwnedRoom({
+    tenantId, templateId: "personal-workspace-basic", name: "Team workspace", displayName: "Owner"
+  });
+  const { roomId } = room;
+  const ownerProof = codec.sign(owner);
+  const ownerStateToken = createRoomSessionV2Codec(secret).sign(owner);
+  const roomPath = `/api/rooms/${roomId}`;
+  // Personal-room bootstrap predates page settings; use the stored authenticated policy for this fixture.
+  await pool.query("insert into room_page_settings (room_id, visibility, description) values ($1,'authenticated','Members only')", [roomId]);
+  const inviteResponse = await apiRequest(api, `${roomPath}/invites`, "POST", { role: "member" }, ownerStateToken);
+  assert.equal(inviteResponse.status, 201);
+  const { inviteLink } = await inviteResponse.json() as { inviteLink: string };
+  const inviteToken = new URL(inviteLink).searchParams.get("invite")!;
+  const viewer = await storage.roomIdentities.admit({
+    tenantId, roomId, displayName: "Invited viewer",
+    inviteTokenHash: createHmac("sha256", secret).update(inviteToken).digest("base64url")
+  });
+  const guest = await storage.roomIdentities.create({ tenantId, roomId,
+    displayName: "Anonymous guest", baseRole: "guest", provenance: { kind: "guest" } });
+  const ownerActor = { actorType: "room-session", proof: owner, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 } as const;
+  const assign = (expectedRevision: number) => storage.roomAdministrators.execute(ownerActor, {
+    type: "assign", participantId: viewer.participantId, expectedRevision
+  });
+  const originalAuthority = await storage.roomIdentities.authority(room);
+  assert.ok(originalAuthority);
+  await storage.roomIdentities.transition(room, ownerActor, originalAuthority.revision, { type: "transfer-host", targetParticipantId: viewer.participantId });
+  const runtime = async (resource: string, method = "GET", body?: unknown) => {
+    const response = await apiRequest(api, `${roomPath}/${resource}`, method, body, ownerStateToken);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  await runtime(`presence/${owner.participantId}`, "PUT", { displayName: "Owner", mode: "desktop" });
+  const runtimeBefore = await Promise.all([runtime("session-control"), runtime("presence")]);
+  // No view or exchange may mutate admission, invitation or authority rows.
+  const database = async () => (await pool.query(`select
+    (select jsonb_agg(i order by i.identity_id) from room_identities_v2 i where i.room_id=$1) as identities,
+    (select jsonb_agg(i order by i.invite_id) from room_invites i where i.room_id=$1) as invites,
+    (select to_jsonb(a) from room_identity_authority_v2 a where a.room_id=$1) as authority,
+    (select r.session_control from rooms r where r.room_id=$1) as "sessionControl"`, [roomId])).rows[0];
+  const before = await database();
+
+  const viewerProof = codec.sign(viewer);
+  for (const [id, proof] of [
+    [roomId, codec.sign(guest)], [roomId, ownerStateToken], [roomId, owner.participantId],
+    [roomId, codec.sign(owner, { nowSeconds: 100, lifetimeSeconds: 1 })],
+    [roomId, codec.sign({ ...owner, tenantId: "different-tenant" })], ["other-closed-card", ownerProof]
+  ] as const) assert.equal((await exchange(id, proof)).status, 404);
+  assert.equal((await exchange(roomId, ownerProof, { origin: "https://foreign.example.test", "x-forwarded-host": "foreign.example.test" })).status, 403);
+  assert.equal((await exchange(roomId, ownerProof, { origin, "sec-fetch-site": "cross-site" })).status, 403);
+  const shortCredential = codec.sign(owner, { lifetimeSeconds: 30 });
+  const shortProof = codec.verify(shortCredential, room)!;
+  const [short, ownerSession, viewerSession] = await Promise.all([
+    issue(roomId, shortCredential),
+    issue(roomId, ownerProof, { origin, "sec-fetch-site": "same-origin" }),
+    issue(roomId, viewerProof)
+  ]);
+  assert.equal(Date.parse(short.expiresAt), shortProof.expiresAtSeconds * 1000);
+  assert.deepEqual(await page(api, roomId), denied);
+  assert.equal((await read(roomId, "page", viewerSession.token, "HEAD")).status, 200);
+  const card = await read(roomId, "page", viewerSession.token);
+  assert.equal(card.status, 200);
+  assert.deepEqual(await card.json(), {
+    name: "Team workspace", description: "Members only", status: "restricted", joinUrl: `/rooms/${roomId}`, images: []
+  });
+  assert.deepEqual(await (await read(roomId, "admin", ownerSession.token)).json(), { name: "Team workspace", role: "owner" });
+  assert.equal((await read(roomId, "admin", viewerSession.token)).status, 404, "meeting host is not a room manager");
+  assert.equal((await read(roomId, "admin", ownerStateToken)).status, 404);
+  assert.equal((await apiRequest(api, `${paths(roomId)}/admin`, "GET", undefined, undefined, { "x-vrata-admin-token": adminToken })).status, 404);
+  assert.equal((await read("other-closed-card", "page", ownerSession.token)).status, 404);
+  assert.equal((await signOut("other-closed-card", ownerSession.token)).status, 204);
+  assert.equal((await signOut(roomId, ownerSession.token, { origin: "https://foreign.example.test" })).status, 403);
+  assert.equal((await apiRequest(api, `${roomPath}/presence`, "GET", undefined, ownerSession.token)).ok, false);
+  assert.equal((await exchange(roomId, ownerSession.token)).status, 404);
+
+  // Logout on another API replica takes effect on the original without logging the owner out of VR.
+  const replica = await start();
+  assert.equal((await apiRequest(replica, `${paths(roomId)}/admin`, "GET", undefined, ownerSession.token)).status, 200);
+  assert.equal((await signOut(roomId, ownerSession.token, undefined, replica)).status, 204);
+  assert.equal((await signOut(roomId, ownerSession.token)).status, 204);
+  assert.equal((await read(roomId, "admin", ownerSession.token)).status, 404);
+  await pool.query("update room_page_sessions set expires_at_seconds=1 where token_hash=$1",
+    [createHash("sha256").update(short.token).digest("hex")]);
+  assert.equal((await read(roomId, "admin", short.token)).status, 404);
+  assert.equal((await read(roomId, "page", short.token, "HEAD")).status, 404);
+  assert.deepEqual(await database(), before);
+  assert.deepEqual(await Promise.all([runtime("session-control"), runtime("presence")]), runtimeBefore);
+
+  const assigned = await assign(0);
+  assert.equal(assigned.type, "assign");
+  const administrator = await issue(roomId, viewerProof);
+  assert.deepEqual(await (await read(roomId, "admin", administrator.token)).json(), { name: "Team workspace", role: "administrator" });
+  assert.equal((await read(roomId, "admin", viewerSession.token)).status, 404, "a viewer session cannot gain management");
+  await storage.roomAdministrators.execute(ownerActor, { type: "revoke", assignmentId: assigned.assignment.assignmentId, expectedRevision: 1 });
+  assert.equal((await read(roomId, "admin", administrator.token)).status, 404);
+  assert.equal((await read(roomId, "page", administrator.token)).status, 404);
+  const reassigned = await assign(2);
+  assert.equal(reassigned.type, "assign");
+  assert.notEqual(reassigned.assignment.assignmentId, assigned.assignment.assignmentId);
+  assert.equal((await read(roomId, "admin", administrator.token)).status, 404, "a new assignment cannot revive an earlier page session");
+  const newSession = await issue(roomId, viewerProof);
+  assert.equal((await read(roomId, "admin", newSession.token)).status, 200);
+  await storage.roomIdentities.revoke(room, viewer.identityId, viewer.authEpoch);
+  assert.equal((await read(roomId, "page", viewerSession.token)).status, 404);
+  assert.equal((await read(roomId, "admin", newSession.token)).status, 404);
+});
+
+test("memory page sessions expire independently of VR and cannot survive room deletion", async () => {
+  let now = Date.now();
+  const storage = new MemoryStorage(() => now);
+  await storage.identityProtocol.raise(2);
+  const { room, identity } = await storage.createPersonalOwnedRoom({ tenantId, displayName: "Owner" });
+  const codec = createRoomIdentityCodec(secret);
+  const proof = codec.verify(codec.sign(identity), room)!;
+  const deadline = await storage.roomPageSessions.issue(proof, "first");
+  assert.ok(deadline);
+  const read = (hash: string) => storage.roomPageSessions.read(room.roomId, hash, (_room, role) => assert.equal(role, "owner"));
+  assert.equal(await read("first"), true);
+  const authority = await storage.roomIdentities.authority(room);
+  assert.ok(authority);
+  await storage.roomIdentities.transition(room, operator, authority.revision, { type: "end" });
+  assert.equal(await read("first"), true, "ending a meeting does not erase the owner's access to the page");
+  now = deadline * 1000;
+  assert.equal(await read("first"), false);
+  assert.ok(await storage.roomPageSessions.issue(proof, "second"));
+  assert.equal(await storage.deleteRoom(room.roomId), true);
+  assert.equal(await read("second"), false);
+});
 
 test("room pages in memory expose only the allowed projection without entering the room", { timeout: 120_000 }, async t => {
   const api = await startApiProcess(env);
