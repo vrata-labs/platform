@@ -222,6 +222,7 @@ export interface RuntimeSpaceRecord {
   name: string;
   templateId: string;
   roomLink: string;
+  aboutUrl?: string;
 }
 
 export interface RuntimeSpaceOption extends RuntimeSpaceRecord {
@@ -242,6 +243,7 @@ export interface RuntimePersonalRoomResponse {
     ownerParticipantId?: string | null;
   };
   roomLink: string;
+  aboutUrl?: string;
 }
 
 export function resolveJoinMode(userAgent: string): "desktop" | "mobile" {
@@ -332,7 +334,8 @@ export async function fetchRuntimeSpaces(apiBaseUrl: string, roomId: string, sea
 }
 
 export async function openPersonalRoom(apiBaseUrl: string, input: { participantId: string; displayName: string }
-  | { identityProtocolVersion: 2; displayName: string; roomId?: string; identityCredential?: string }): Promise<RuntimePersonalRoomResponse> {
+  | { identityProtocolVersion: 2; displayName: string; roomId?: string; identityCredential?: string;
+      pageVisibility?: "authenticated" }): Promise<RuntimePersonalRoomResponse> {
   const response = await fetch(new URL("/api/personal-room", apiBaseUrl), {
     method: "POST",
     headers: {

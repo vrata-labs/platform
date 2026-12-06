@@ -100,7 +100,8 @@
             "description": "Visible room card",
             "headers": {
               "Cache-Control": { "$ref": "#/components/headers/NoStore" },
-              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "X-Vrata-Page-Login": { "$ref": "#/components/headers/PageLoginMode" }
             },
             "content": {
               "application/json": {
@@ -117,7 +118,8 @@
             "description": "Missing or non-visible room card",
             "headers": {
               "Cache-Control": { "$ref": "#/components/headers/NoStore" },
-              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "X-Vrata-Page-Login": { "$ref": "#/components/headers/PageLoginMode" }
             },
             "content": {
               "application/json": {
@@ -156,7 +158,7 @@
       ],
       "post": {
         "operationId": "exchangeRoomPageSession",
-        "summary": "Exchange a standalone room identity credential or managed room page code for a page token",
+        "summary": "Exchange a room identity credential or portal page code, or recover the standalone identity without VR admission",
         "requestBody": {
           "required": true,
           "content": {
@@ -166,8 +168,14 @@
                   {
                     "type": "object",
                     "required": ["identityCredential"],
-                    "not": { "required": ["code"] },
+                    "not": { "anyOf": [{ "required": ["code"] }, { "required": ["recoveryCredential"] }] },
                     "properties": { "identityCredential": { "type": "string", "maxLength": 4096 } }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["recoveryCredential"],
+                    "properties": { "recoveryCredential": { "type": "string", "pattern": "^rr2\\.[0-9a-f-]{36}\\.[A-Za-z0-9_-]{43}$" } }
                   },
                   {
                     "type": "object",
@@ -185,6 +193,15 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "Standalone identity recovered; no VR or page session is issued",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["identityCredential"],
+              "properties": { "identityCredential": { "type": "string" } }
+            } } }
+          },
           "201": {
             "description": "Page session valid for at most ten minutes; a standalone session also ends with the original identity credential",
             "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
@@ -204,6 +221,31 @@
           "204": {
             "description": "No remaining session for this token in this room",
             "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } }
+          },
+          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page-entry": {
+      "post": {
+        "operationId": "getPortalPageEntry",
+        "summary": "Resolve the configured portal admission route for the current managed room page session",
+        "security": [{ "RoomPageToken": [] }],
+        "parameters": [
+          { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "lang", "in": "query", "schema": { "enum": ["ru", "en"], "default": "en" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Validated HTTPS portal URL. The portal must apply its usual admission policy.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["entryUrl"],
+              "properties": { "entryUrl": { "type": "string", "format": "uri" } }
+            } } }
           },
           "403": { "$ref": "#/components/responses/PageOriginForbidden" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
@@ -297,7 +339,11 @@
     },
     "headers": {
       "NoStore": { "required": true, "schema": { "type": "string", "const": "no-store" } },
-      "NoIndex": { "required": true, "schema": { "type": "string", "const": "noindex" } }
+      "NoIndex": { "required": true, "schema": { "type": "string", "const": "noindex" } },
+      "PageLoginMode": {
+        "description": "Installation-wide page sign-in method; does not indicate whether a room exists.",
+        "schema": { "enum": ["local", "portal", "unavailable"] }
+      }
     },
     "responses": {
       "IntegrationError": {
@@ -419,7 +465,8 @@
         "required": ["name", "joinUrl"],
         "properties": {
           "name": { "type": "string" },
-          "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] }
+          "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] },
+          "portalEntryAvailable": { "const": true, "description": "The configured managed entry action is available." }
         }
       },
       "PublishedCard": {
@@ -431,6 +478,7 @@
           "description": { "type": "string" },
           "status": { "enum": ["ready", "restricted", "unavailable", "ended"] },
           "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] },
+          "portalEntryAvailable": { "const": true, "description": "The configured managed entry action is available." },
           "images": { "type": "array", "maxItems": 0, "items": { "type": "object" } }
         }
       },

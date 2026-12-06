@@ -75,11 +75,12 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites$`, probes: [{ method: "POST", path: room("/invites"), body: () => ({ role: "guest" }), policy: "closed" }, { method: "GET", path: room("/invites"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites\/([^/]+)\/revoke$`, probes: [{ method: "POST", path: room(`/invites/${randomUUID()}/revoke`), body: () => ({}), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/manifest$`, probes: [{ method: "GET", path: room("/manifest"), policy: "public" }] },
-  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|admin)$`, probes: [
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|page-entry|admin)$`, probes: [
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin`, policy: "closed" },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page-login`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/page-entry`, policy: "closed" },
     { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "closed",
       body: f => ({ identityCredential: f.hostIdentityCredential }) },
     { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "telemetry" }] },
@@ -151,7 +152,7 @@ test("managed room entry points refuse every caller outside the room, its role o
     api = await startApiProcess({
       POSTGRES_URL: connectionUrl.toString(), CONTROL_PLANE_ADMIN_TOKEN: adminToken, STATE_TOKEN_SECRET: "matrix-state-secret-0123456789abcdef",
       VRATA_INTERNAL_SERVICE_TOKEN: internalToken, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]),
-      RUNTIME_BASE_URL: "https://app.example.test", LIVEKIT_URL: ""
+      RUNTIME_BASE_URL: "https://app.example.test", VRATA_PORTAL_PAGE_ENTRY_URL: "https://portal.example.test/meeting/enter", LIVEKIT_URL: ""
     });
     const call = async (method: string, path: string, input: { body?: unknown; headers?: Record<string, string>; integration?: boolean } = {}) => {
       const headers: Record<string, string> = { "content-type": "application/json", ...input.headers };

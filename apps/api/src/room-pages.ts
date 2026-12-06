@@ -5,14 +5,16 @@ import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential
 import { isHostControlsEnabled, isPortalManagedDeployment } from "./feature-flags.js";
 import { json } from "./http-responses.js";
 import { validId } from "./identity/authority.js";
+import { IdentityStorageError } from "./identity/contracts.js";
+import { createRoomIdentityService } from "./identity/service.js";
 import { isPageReturnTarget, PAGE_VERIFIER_PATTERN, pageSecret, pageSecretHash, pageVerifierChallenge, PORTAL_PAGE_CODE_PATTERN,
-  portalPageLoginConfig, portalPageRuntimeOrigin, ROOM_PAGES_EXTENSION, roomPageReturnUrl } from "./portal-page-login.js";
+  portalPageEntryUrl, portalPageLoginConfig, portalPageRuntimeOrigin, ROOM_PAGES_EXTENSION, roomPageReturnUrl } from "./portal-page-login.js";
 import { parseBody } from "./request-body.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
 import type { RoomPageSource, Storage } from "./storage-contracts.js";
 import { isPublicPageRoomEligible } from "./storage-room-records.js";
 
-export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|admin)$/;
+export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|page-entry|admin)$/;
 const ROOM_NOT_FOUND = { error: "room_not_found" };
 const PAGE_UNAVAILABLE = { error: "room_page_unavailable" };
 
@@ -59,19 +61,23 @@ function entryStatus(room: RoomPageSource): "ready" | "restricted" | "unavailabl
 function sendCard(response: ServerResponse, roomId: string, room: RoomPageSource, verified: boolean): boolean {
   const joinUrl = `/rooms/${encodeURIComponent(roomId)}`;
   const publicEligible = isPublicPageRoomEligible(room.roomType, room.roomVisibility);
+  if (room.managed && !verified) return false;
+  const status = entryStatus(room);
+  const canEnter = status === "ready" || status === "restricted";
+  const portalEntry = room.managed && canEnter && portalPageEntryUrl() ? { portalEntryAvailable: true } : {};
   if (!room.settings) {
     const legacyVisible = publicEligible && room.roomVisibility === "public" && room.guestAllowed && !room.disabled;
-    if (room.managed ? !verified : !legacyVisible) return false;
-    json(response, 200, { name: room.name, joinUrl: room.managed ? null : joinUrl });
+    if (!room.managed && !legacyVisible) return false;
+    json(response, 200, { name: room.name, joinUrl: room.managed ? null : joinUrl, ...portalEntry });
     return true;
   }
-  if (!verified && (room.managed || !publicEligible || room.settings.visibility !== "public")) return false;
-  const status = entryStatus(room);
+  if (!verified && (!publicEligible || room.settings.visibility !== "public")) return false;
   json(response, 200, {
     name: room.name,
     description: room.settings.description,
     status,
-    joinUrl: !room.managed && (status === "ready" || status === "restricted") ? joinUrl : null,
+    joinUrl: !room.managed && canEnter ? joinUrl : null,
+    ...portalEntry,
     images: []
   });
   return true;
@@ -98,7 +104,7 @@ async function exchangePageSession(request: IncomingMessage, response: ServerRes
     return json(response, 400, { error: "invalid_page_session_request" });
   }
   const body = await parseBody<{ identityCredential?: unknown; code?: unknown; verifier?: unknown;
-    returnTarget?: unknown }>(request).catch(() => null);
+    returnTarget?: unknown; recoveryCredential?: unknown }>(request).catch(() => null);
   if (body && typeof body === "object" && "code" in body) {
     const { code, verifier, returnTarget } = body;
     if (typeof code !== "string" || !PORTAL_PAGE_CODE_PATTERN.test(code) || typeof verifier !== "string"
@@ -111,6 +117,22 @@ async function exchangePageSession(request: IncomingMessage, response: ServerRes
     const expiresAt = await storage.managedRoomPageSessions.exchange({ roomId, origin, returnTarget, codeHash: pageSecretHash(code),
       challenge: pageVerifierChallenge(verifier), tokenHash: pageSecretHash(token) });
     return expiresAt ? json(response, 201, { token, expiresAt: expiresAt.toISOString() }) : json(response, 404, ROOM_NOT_FOUND);
+  }
+  if (body && typeof body === "object" && "recoveryCredential" in body) {
+    if (Object.keys(body).length !== 1 || typeof body.recoveryCredential !== "string"
+      || !/^rr2\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}$/.test(body.recoveryCredential)) {
+      return json(response, 400, { error: "invalid_page_session_request" });
+    }
+    const room = await storage.readRoomPageSource(roomId);
+    if (!room || room.managed || await storage.identityProtocol.minimum() < 2) return json(response, 404, ROOM_NOT_FOUND);
+    const service = createRoomIdentityService(storage.roomIdentities, getSecret(), Date.now, { identityLifetimeSeconds: 86_400 });
+    try {
+      const restored = await service.redeemRecovery(body.recoveryCredential, { tenantId: room.tenantId, roomId });
+      return json(response, 200, { identityCredential: restored.credential });
+    } catch (error) {
+      if (error instanceof IdentityStorageError) return json(response, 404, ROOM_NOT_FOUND);
+      throw error;
+    }
   }
   if (typeof body?.identityCredential !== "string" || body.identityCredential.length > 4096) {
     return json(response, 400, { error: "invalid_page_session_request" });
@@ -128,10 +150,11 @@ async function exchangePageSession(request: IncomingMessage, response: ServerRes
 export async function serveRoomPageRoute(request: IncomingMessage, response: ServerResponse, storage: Promise<Storage>,
   url: URL, route: RegExpExecArray, getSecret: () => string): Promise<boolean> {
   const [, encodedRoomId, operation] = route;
-  const write = operation === "page-session";
-  if (write ? request.method !== "POST" && request.method !== "DELETE" : request.method !== "GET" && request.method !== "HEAD") {
-    return false;
-  }
+  const sessionOperation = operation === "page-session";
+  const entryOperation = operation === "page-entry";
+  const write = sessionOperation || entryOperation;
+  const allowedMethods = sessionOperation ? ["POST", "DELETE"] : entryOperation ? ["POST"] : ["GET", "HEAD"];
+  if (!allowedMethods.includes(request.method ?? "")) return false;
   const roomId = decodeRoomId(encodedRoomId!);
   response.setHeader("x-robots-tag", "noindex");
   if (write && !browserOriginAllowed(request, true)) {
@@ -155,13 +178,29 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
         if (portal && origin) await portal.read(id, credential.hash, origin, release);
       }
     };
-    if (roomId && write && request.method === "DELETE") {
+    if (operation === "page") {
+      const login = isPortalManagedDeployment() ? (portalPageLoginConfig() ? "portal" : "unavailable")
+        : await store.identityProtocol.minimum() >= 2 ? "local" : "unavailable";
+      response.setHeader("x-vrata-page-login", login);
+    }
+    if (roomId && sessionOperation && request.method === "DELETE") {
       if (credential?.portal) await portal?.revoke(roomId, credential.hash);
       else if (credential) await store.roomPageSessions.revoke(roomId, credential.hash);
       response.writeHead(204, { "cache-control": "no-store" });
       response.end();
-    } else if (roomId && write) {
+    } else if (roomId && sessionOperation) {
       await exchangePageSession(request, response, store, roomId, getSecret);
+    } else if (roomId && entryOperation) {
+      const destination = portal && portalPageEntryUrl();
+      if (destination) {
+        await readPage(roomId, room => {
+          if (!room.managed || room.disabled || room.ended) return;
+          const lang = url.searchParams.get("lang") === "ru" ? "ru" : "en";
+          // The portal resolves the account or guest itself and applies its ordinary admission policy.
+          destination.search = new URLSearchParams({ version: ROOM_PAGES_EXTENSION, roomId, lang }).toString();
+          json(response, 200, { entryUrl: destination.href });
+        });
+      }
     } else if (roomId && operation === "page") {
       const room = await store.readRoomPageSource(roomId);
       if (room && !room.managed && sendCard(response, roomId, room, false)) return true;

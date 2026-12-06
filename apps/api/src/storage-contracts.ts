@@ -599,7 +599,8 @@ export interface Storage extends IntegrationStore {
   createAdministrativeRoom(input: Partial<RoomRecord>, pageVisibility?: RoomPageVisibility): Promise<RoomRecord>;
   createLegacyPersonalRoom(input: Partial<RoomRecord> & { roomId: string; tenantId: string; ownerParticipantId: string }):
     Promise<{ room: RoomRecord; created: boolean }>;
-  createPersonalOwnedRoom(input: Omit<Partial<RoomRecord>, "ownerParticipantId" | "roomType" | "sessionControl"> & { displayName: string }):
+  createPersonalOwnedRoom(input: Omit<Partial<RoomRecord>, "ownerParticipantId" | "roomType" | "sessionControl"> & { displayName: string },
+    pageVisibility?: "authenticated"):
     Promise<{ room: RoomRecord; identity: import("./identity/contracts.js").RoomIdentityRecord }>;
   updateRoom(roomId: string, input: Partial<RoomRecord>, expectedTemplateBinding?: ExpectedRoomTemplateBinding): Promise<RoomRecord | null>;
   /** `documentStorageKeys`, when given, receives the object keys of the room's documents (deleted ones included) read in

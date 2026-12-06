@@ -73,6 +73,8 @@ For a reference room the server chooses the template version, snapshot and scene
 
 `GET /integration/v1/extensions` advertises `room-pages-v1` when PostgreSQL, identity v2 and the HTTPS runtime origin are available. An empty list, an unknown version or `404` from an earlier platform means the portal should retain its existing entry and administration paths. Discovery does not grant issuance scope. Room, grant and administration operations keep their existing contracts.
 
+The optional `VRATA_PORTAL_PAGE_ENTRY_URL` is the portal's HTTPS server route for the visitor card's Enter action (no userinfo, query or fragment in configuration). It receives `version=room-pages-v1`, `roomId` and `lang=ru|en`. The room ID is a lookup hint: the portal resolves the space in its own records, checks the visitor and current guest/account policy, and uses the existing grant flow. Platform page credentials are never forwarded to this endpoint. Leave the setting empty until the portal supplies the route.
+
 The portal verifies the account and room access on its server. To issue a code, send a fresh service assertion with scope `issueRoomPageCode`, a signed `sub: "acct_<ULID>"` from the account session, and this signed `roomPage` claim (there is no request body):
 
 ```json

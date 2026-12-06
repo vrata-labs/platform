@@ -41,6 +41,13 @@ export function portalPageLoginConfig(env: NodeJS.ProcessEnv = process.env): { l
   return { login, origin };
 }
 
+export function portalPageEntryUrl(env: NodeJS.ProcessEnv = process.env): URL | null {
+  if (!env.VRATA_PORTAL_PAGE_ENTRY_URL?.trim()) return null;
+  const entry = httpsUrl(env.VRATA_PORTAL_PAGE_ENTRY_URL);
+  if (!entry) throw new Error("invalid_portal_page_entry_config:VRATA_PORTAL_PAGE_ENTRY_URL");
+  return entry;
+}
+
 export function roomPageReturnUrl(origin: string, roomId: string, target: Exclude<PageReturnTarget, "embedded">): URL {
   return new URL(`/rooms/${encodeURIComponent(roomId)}/${target}`, origin);
 }

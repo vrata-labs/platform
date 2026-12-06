@@ -688,13 +688,16 @@ export class MemoryStorage implements Storage {
     if (this.rooms.has(input.roomId)) throw new Error("room_slug_conflict");
     return { room: this.createRoomSync({ ...input, roomType: "personal" }), created: true };
   }
-  async createPersonalOwnedRoom(input: Parameters<Storage["createPersonalOwnedRoom"]>[0]) {
+  async createPersonalOwnedRoom(input: Parameters<Storage["createPersonalOwnedRoom"]>[0], pageVisibility?: "authenticated") {
     if (this.identityPolicy.current() < 2 || typeof input.displayName !== "string" || input.displayName.length > 80) throw new Error("identity_upgrade_required");
     const participantId = crypto.randomUUID();
     const room = this.createRoomSync({ ...input, roomId: crypto.randomUUID(), roomType: "personal",
       ownerParticipantId: participantId, visibility: "private", guestAllowed: false, sessionControl: { hostParticipantId: participantId } });
-    try { return { room, identity: this.identityAdapter.bootstrapOwner(room, participantId, input.displayName) }; }
-    catch (error) { this.rooms.delete(room.roomId); this.mediaIncarnations.delete(room.roomId); throw error; }
+    try {
+      const identity = this.identityAdapter.bootstrapOwner(room, participantId, input.displayName);
+      if (pageVisibility) this.roomPageSettings.set(room.roomId, initialRoomPageSettings(room, pageVisibility));
+      return { room, identity };
+    } catch (error) { this.rooms.delete(room.roomId); this.mediaIncarnations.delete(room.roomId); throw error; }
   }
   async updateRoom(roomId: string, input: Partial<RoomRecord>, expectedTemplateBinding?: ExpectedRoomTemplateBinding): Promise<RoomRecord | null> {
     const existing = this.rooms.get(roomId);
@@ -1966,12 +1969,13 @@ export class PostgresStorage implements Storage {
     return this.roomCreationTransaction("admin", async (client, minimumProtocol) => {
       const floor = assertAdministrativeRoomSeed(minimumProtocol, input);
       const room = await this.insertRoom(input, client, { allowUnownedPersonal: floor >= 2 });
-      if (pageVisibility !== undefined) {
-        const settings = initialRoomPageSettings(room, pageVisibility);
-        await client.query("insert into room_page_settings (room_id, visibility) values ($1, $2)", [room.roomId, settings.visibility]);
-      }
+      if (pageVisibility) await this.insertRoomPageSettings(client, room, pageVisibility);
       return room;
     });
+  }
+  private async insertRoomPageSettings(client: PoolClient, room: RoomRecord, visibility: RoomPageVisibility): Promise<void> {
+    const settings = initialRoomPageSettings(room, visibility);
+    await client.query("insert into room_page_settings (room_id, visibility) values ($1, $2)", [room.roomId, settings.visibility]);
   }
   private async roomCreationTransaction<T>(version: "legacy" | "v2" | "admin", effect: (client: PoolClient, minimumProtocol: number) => Promise<T>): Promise<T> {
     return roomFenceTransaction(this.pool, {}, async client => {
@@ -2004,7 +2008,7 @@ export class PostgresStorage implements Storage {
       }
     });
   }
-  async createPersonalOwnedRoom(input: Parameters<Storage["createPersonalOwnedRoom"]>[0]) {
+  async createPersonalOwnedRoom(input: Parameters<Storage["createPersonalOwnedRoom"]>[0], pageVisibility?: "authenticated") {
     if (typeof input.displayName !== "string" || input.displayName.length > 80) throw new Error("invalid_identity_input");
     const participantId = crypto.randomUUID();
     return this.roomCreationTransaction("v2", async client => {
@@ -2023,6 +2027,7 @@ export class PostgresStorage implements Storage {
       await client.query(`insert into room_identity_authority_v2
         (tenant_id,room_id,revision,host_identity_id,owner_identity_id,presenter_identity_id,lifecycle)
         values ($1,$2,1,$3,$3,null,$4::jsonb)`, [room.tenantId, room.roomId, identity.identityId, JSON.stringify(lifecycle)]);
+      if (pageVisibility) await this.insertRoomPageSettings(client, room, pageVisibility);
       return { room, identity };
     });
   }

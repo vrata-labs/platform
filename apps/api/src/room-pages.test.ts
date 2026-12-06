@@ -182,7 +182,8 @@ test("portal page codes for a verified viewer are scoped to one room, recipient 
   assert.match(code, /^pc1\./);
   assert.equal((await apiRequest(api, "/api/room-grants/exchange", "POST", { roomId, code, displayName: "Host" })).status, 400);
 
-  const replica = await start(portalEnv);
+  const entryRoute = "https://portal.example.test/meeting/enter";
+  const replica = await start({ ...portalEnv, VRATA_PORTAL_PAGE_ENTRY_URL: entryRoute });
   const browser = { origin, "sec-fetch-site": "same-origin" };
   const exchangeBody = { code, verifier, returnTarget: "about" };
   const exchange = (server: ApiProcess, body = exchangeBody, path = pagePath, headers = browser) =>
@@ -196,7 +197,16 @@ test("portal page codes for a verified viewer are scoped to one room, recipient 
   assert.deepEqual(results.map(response => response.status).sort(), [201, 404]);
   const { token } = await results.find(response => response.status === 201)!.json();
   assert.match(token, /^rp1p\./);
-  assert.deepEqual(await (await apiRequest(replica, `${pagePath}/page`, "GET", undefined, token)).json(), { name: "Portal meeting", joinUrl: null });
+  assert.deepEqual(await (await apiRequest(api, `${pagePath}/page`, "GET", undefined, token)).json(), { name: "Portal meeting", joinUrl: null });
+  assert.deepEqual(await (await apiRequest(replica, `${pagePath}/page`, "GET", undefined, token)).json(),
+    { name: "Portal meeting", joinUrl: null, portalEntryAvailable: true });
+  assert.equal((await apiRequest(api, `${pagePath}/page-entry`, "POST", undefined, token, browser)).status, 404);
+  assert.equal((await apiRequest(replica, `${pagePath}/page-entry`, "POST")).status, 404);
+  assert.equal((await apiRequest(replica, `/api/v1/rooms/${missingRoomId}/page-entry`, "POST", undefined, token, browser)).status, 404);
+  const entry = await apiRequest(replica, `${pagePath}/page-entry?lang=ru`, "POST", undefined, token, browser);
+  assert.equal(entry.status, 200);
+  assert.equal(entry.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await entry.json(), { entryUrl: `${entryRoute}?version=room-pages-v1&roomId=${roomId}&lang=ru` });
   assert.equal((await apiRequest(api, `${pagePath}/admin`, "GET", undefined, token)).status, 404);
   const runtimeRead = await apiRequest(api, `/api/rooms/${roomId}`, "GET", undefined, token);
   assert.ok([403, 404, 409].includes(runtimeRead.status));
@@ -211,6 +221,7 @@ test("portal page codes for a verified viewer are scoped to one room, recipient 
   assert.equal((await storage.getManagedRoomGrant(grantId))!.usedCount, 1);
   assert.equal((await apiRequest(api, `${pagePath}/page-session`, "DELETE", undefined, token)).status, 204);
   assert.equal((await apiRequest(replica, `${pagePath}/page`, "GET", undefined, token)).status, 404);
+  assert.equal((await apiRequest(replica, `${pagePath}/page-entry`, "POST", undefined, token, browser)).status, 404);
   assert.equal((await apiRequest(replica, `/api/rooms/${roomId}`, "GET", undefined, session.sessionToken)).status, 200);
 });
 
@@ -579,7 +590,9 @@ test("memory standard ownership and administrator assignments grant page roles o
 test("room pages in memory expose only the allowed projection without entering the room", { timeout: 120_000 }, async t => {
   const api = await startApiProcess(env);
   t.after(() => api.stop());
-  await create(api, "legacy-public");
+  const legacy = await create(api, "legacy-public");
+  assert.equal(legacy.roomLink, `${origin}/rooms/legacy-public`);
+  assert.equal(legacy.aboutUrl, `${legacy.roomLink}/about`);
   await create(api, "legacy-unlisted", { visibility: "unlisted" });
   await create(api, "legacy-private", { visibility: "private" });
   await create(api, "legacy-guest-closed", { visibility: "public", guestAllowed: false });

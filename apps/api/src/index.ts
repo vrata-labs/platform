@@ -141,7 +141,7 @@ import { defaultManifest } from "./default-room-manifest.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
 import { PREJOIN_SETTINGS_ROUTE, readPrejoinSettings } from "./room-prejoin-settings.js";
 import { ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
-import { portalPageLoginConfig } from "./portal-page-login.js";
+import { portalPageEntryUrl, portalPageLoginConfig } from "./portal-page-login.js";
 import { loadSceneMediaSurfaces } from "./scene-media-surfaces.js";
 import { legacySceneMediaSurfaces } from "./legacy-scene-media-surfaces.js";
 import { normalizeRoomAvatarOverrides } from "./room-input.js";
@@ -293,6 +293,7 @@ interface RuntimeSpaceRecord {
   name: string;
   templateId: string;
   roomLink: string;
+  aboutUrl?: string;
 }
 
 interface SceneBundleManifestMetadata {
@@ -453,6 +454,7 @@ export function validateProductionApiEnv(env: NodeJS.ProcessEnv = process.env): 
   if (isPortalManagedDeployment(env)) {
     loadDemoPolicies(env);
     portalPageLoginConfig(env);
+    portalPageEntryUrl(env);
   }
   loadReturnTargets(env);
 }
@@ -478,6 +480,11 @@ function createRoomLink(roomId: string, request?: IncomingMessage): string {
       : `https://${host}`)
     : `${proto}://${host}`;
   return new URL(`/rooms/${roomId}`, publicUrl).toString();
+}
+
+function roomLinks(roomId: string, request?: IncomingMessage): { roomLink: string; aboutUrl: string } {
+  const roomLink = createRoomLink(roomId, request);
+  return { roomLink, aboutUrl: new URL(`/rooms/${encodeURIComponent(roomId)}/about`, roomLink).href };
 }
 
 function createInviteLink(roomId: string, inviteToken: string, request?: IncomingMessage): string {
@@ -1356,7 +1363,7 @@ function captureLegacyMediaRelease(response: ServerResponse, storage: Storage, r
 
 async function releaseLegacyPersonalRoom(request: IncomingMessage, response: ServerResponse, storage: Storage,
   room: RoomRecord, participantId: string, created: boolean): Promise<void> {
-  const prepared = { created, room: roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request),
+  const prepared = { created, room: roomResponseRecord(request, room), ...roomLinks(room.roomId, request),
     manifest: await buildManifest(room.roomId, request, room) };
   await runLegacyRoomEffect(storage, room, {}, async scoped => {
     const current = await scoped.getRoom(room.roomId);
@@ -2275,7 +2282,7 @@ async function listRuntimeSpaces(storage: Awaited<typeof storagePromise>, roomId
       tenantId: room.tenantId,
       name: room.name,
       templateId: room.templateId,
-      roomLink: createRoomLink(room.roomId, request)
+      ...roomLinks(room.roomId, request)
     }));
 
   return rooms.sort((left, right) => {
@@ -2299,6 +2306,16 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `localhost:${apiPort}`}`);
+  if ((method === "GET" || method === "HEAD") && /^\/rooms\/[^/]+\/about$/.test(url.pathname)) {
+    response.setHeader("x-robots-tag", "noindex");
+    response.setHeader("referrer-policy", "no-referrer");
+    response.setHeader("x-frame-options", "DENY");
+    response.setHeader("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    if (!await serveStatic(response, join(runtimeStaticRoot, "room-about.html"))) {
+      json(response, 503, { error: "room_pages_build_missing" });
+    }
+    return;
+  }
   const pageMatch = ROOM_PAGE_ROUTE.exec(url.pathname);
   if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, url, pageMatch, getStateTokenSecret)) return;
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
@@ -2693,7 +2710,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     const listed = await storage.listRooms();
     const hidden = canListPrivate ? new Set<string>() : await managedTenantIds(storage, listed.map((room) => room.tenantId));
     const rooms = listed.filter((room) => canListPrivate || (!hidden.has(room.tenantId) && !isRoomDisabled(room) && (!isRoomAccessPolicyEnabled() || sanitizeRoomVisibility(room.visibility) === "public")));
-    json(response, 200, { items: rooms.map((room) => ({ ...roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request) })) });
+    json(response, 200, { items: rooms.map((room) => ({ ...roomResponseRecord(request, room), ...roomLinks(room.roomId, request) })) });
     return;
   }
 
@@ -2995,7 +3012,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       return json(response, reason === "room_slug_conflict" ? 409 : 400, { error: reason });
     }
     incrementCounter(metrics.roomsCreatedTotal, `control-plane:${sanitizeRoomVisibility(room.visibility)}`);
-    json(response, 201, { ...room, roomLink: createRoomLink(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) });
+    json(response, 201, { ...room, ...roomLinks(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) });
     return;
   }
 
@@ -3005,9 +3022,12 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       const personalBearer = getBearerToken(request);
       if (personalBearer && !personalBearer.startsWith("rs2.")) throw new IdentityBoundaryError(409, "identity_upgrade_required");
       const payload = (await parseBody<{ identityProtocolVersion?: unknown; participantId?: unknown; displayName?: unknown;
-        tenantId?: unknown; roomId?: unknown; identityCredential?: unknown }>(request)) ?? {};
+        tenantId?: unknown; roomId?: unknown; identityCredential?: unknown; pageVisibility?: unknown }>(request)) ?? {};
       if (payload.identityProtocolVersion !== 2) throw new IdentityBoundaryError(409, "identity_upgrade_required");
       if (personalBearer) return json(response, 426, { error: "identity_required", reason: "identity_upgrade_required" });
+      if (payload.pageVisibility !== undefined && payload.pageVisibility !== "authenticated") {
+        return json(response, 400, { error: "invalid_page_visibility" });
+      }
       const tenantId = typeof payload.tenantId === "string" && payload.tenantId.trim() ? payload.tenantId.trim() : "demo-tenant";
       if (!(await storage.listTenants()).some(item => item.tenantId === tenantId)) return json(response, 400, { error: "invalid_tenant" });
       // Personal rooms of a portal-managed tenant come only from the integration API (ownerSubject), on every floor.
@@ -3025,10 +3045,10 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
         const proof = codec.verify(payload.identityCredential, scope);
         if (!proof) throw new IdentityBoundaryError(409, "identity_recovery_required");
         try {
-          const roomLink = createRoomLink(existing.roomId, request);
+          const links = roomLinks(existing.roomId, request);
           await storage.releasePersonalRoomOwnerResponse(proof, (room, identity) => {
             const identityCredential = codec.sign(identity, { nowSeconds: Math.floor(Date.now() / 1000), lifetimeSeconds: 86_400 });
-            json(response, 200, { created: false, room: roomResponseRecord(request, room), roomLink,
+            json(response, 200, { created: false, room: roomResponseRecord(request, room), ...links,
               identityProtocolVersion: 2, participantId: identity.participantId, identityCredential });
           });
           return;
@@ -3057,14 +3077,15 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
         ? "personal-room-basic" : "personal-workspace-basic";
       let owned: Awaited<ReturnType<typeof storage.createPersonalOwnedRoom>>;
       try {
-        owned = await storage.createPersonalOwnedRoom({ tenantId, templateId, displayName, name: personalRoomName(displayName) });
+        owned = await storage.createPersonalOwnedRoom({ tenantId, templateId, displayName, name: personalRoomName(displayName) },
+          payload.pageVisibility);
       } catch (error) {
         if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
         throw error;
       }
       const { room, identity } = owned;
       const identityCredential = createRoomIdentityCodec(getStateTokenSecret()).sign(identity, { lifetimeSeconds: 86_400 });
-      return json(response, 201, { created: true, room: roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request),
+      return json(response, 201, { created: true, room: roomResponseRecord(request, room), ...roomLinks(room.roomId, request),
         identityProtocolVersion: 2, participantId: identity.participantId, identityCredential });
     }
     const payload = (await parseBody<{ participantId?: unknown; displayName?: unknown; tenantId?: unknown }>(request)) ?? {};
@@ -3586,7 +3607,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       if (assetValidationError) return json(response, 400, { error: assetValidationError });
     }
     if (Object.keys(payload).length === 0) {
-      json(response, 200, { ...roomResponseRecord(request, existingRoom), roomLink: createRoomLink(existingRoom.roomId, request), manifest: await buildManifest(existingRoom.roomId, request, existingRoom) });
+      json(response, 200, { ...roomResponseRecord(request, existingRoom), ...roomLinks(existingRoom.roomId, request), manifest: await buildManifest(existingRoom.roomId, request, existingRoom) });
       return;
     }
     let updated: RoomRecord | null;
@@ -3604,7 +3625,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       throw error;
     }
     if (!updated) return json(response, 404, { error: "room_not_found" });
-    json(response, 200, { ...roomResponseRecord(request, updated), roomLink: createRoomLink(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
+    json(response, 200, { ...roomResponseRecord(request, updated), ...roomLinks(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
     return;
   }
 
@@ -3625,7 +3646,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       metrics.roomsDisabledTotal += 1;
       presenceByRoom.delete(roomId);
     }
-    json(response, 200, { ...updated, roomLink: createRoomLink(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
+    json(response, 200, { ...updated, ...roomLinks(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
     return;
   }
 
@@ -4176,7 +4197,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       return json(response, failure.status, { error: failure.code });
     }
     if (!room) return json(response, 404, { error: "room_not_found" });
-    json(response, 200, { ...roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request), sceneBundle: bundle, currentVersion: getCurrentSceneBundleVersion(bundle) });
+    json(response, 200, { ...roomResponseRecord(request, room), ...roomLinks(room.roomId, request), sceneBundle: bundle, currentVersion: getCurrentSceneBundleVersion(bundle) });
     return;
   }
 
@@ -4462,7 +4483,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (!room) return json(response, 404, { error: "room_not_found" });
     if (isRoomDisabled(room) && !canManageDisabledRoom(request)) return json(response, 403, { error: "room_access_denied", reason: "room_disabled" });
     if (!(await canReadRoomDetails(request, room, { managedPrivate: true }))) return json(response, 404, { error: "room_not_found" });
-    const metadata = { ...roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) };
+    const metadata = { ...roomResponseRecord(request, room), ...roomLinks(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) };
     const readActor = resolveControlPlaneActor(request);
     const owner = readActor.ok && readActor.actor.actorType === "admin-token"
       ? await adminRoomOwnership(storage, room, await legacyIdentityBoundary.minimum()) : {};

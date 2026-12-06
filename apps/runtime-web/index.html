@@ -197,6 +197,13 @@
             </select>
             <button id="open-personal-room" type="button" data-i18n="departure.personalRoom" disabled>Open my room</button>
             <div id="space-select-status" class="space-select-status">Loading spaces...</div>
+            <details id="share-space" hidden>
+              <summary data-i18n="about.share">Share space</summary>
+              <label for="share-space-url" data-i18n="about.share">Share space</label>
+              <input id="share-space-url" type="url" readonly />
+              <button id="copy-space-url" type="button" data-i18n="about.copy">Copy link</button>
+              <p id="share-space-status" role="status"></p>
+            </details>
           </div>
           <details id="room-recovery-panel" class="room-recovery-panel">
             <summary data-i18n="people.recovery">Recover room access</summary>

@@ -427,6 +427,9 @@ const sceneLoadingStatus = createSceneLoadingStatus(
 );
 const sceneAttributionsListEl = mustElement<HTMLUListElement>("#scene-attributions-list");
 const spaceSelect = mustElement<HTMLSelectElement>("#space-select");
+const shareSpace = mustElement<HTMLDetailsElement>("#share-space");
+const shareSpaceUrl = mustElement<HTMLInputElement>("#share-space-url");
+const shareSpaceStatus = mustElement<HTMLElement>("#share-space-status");
 const openPersonalRoomButton = mustElement<HTMLButtonElement>("#open-personal-room");
 const roomRecoveryCredential = mustElement<HTMLInputElement>("#room-recovery-credential");
 const roomRecoverySubmit = mustElement<HTMLButtonElement>("#room-recovery-submit");
@@ -5656,7 +5659,7 @@ function renderSpaceSelector(state: "loading" | "ready" | "empty" | "unavailable
 
   for (const space of spaces) {
     const option = document.createElement("option");
-    option.value = space.roomLink;
+    option.value = space.aboutUrl ?? space.roomLink;
     option.textContent = space.label;
     option.selected = space.roomId === selectedRoomId;
     spaceSelect.appendChild(option);
@@ -5667,6 +5670,7 @@ function renderSpaceSelector(state: "loading" | "ready" | "empty" | "unavailable
 }
 
 async function loadAvailableSpaces(currentRoomId: string): Promise<void> {
+  shareSpace.hidden = true;
   renderSpaceSelector("loading", [], currentRoomId);
   try {
     const search = failSpaces ? "?fail=1" : "";
@@ -5674,6 +5678,8 @@ async function loadAvailableSpaces(currentRoomId: string): Promise<void> {
     availableSpaces = spaces;
     const currentSpace = resolveCurrentSpace(spaces, currentRoomId);
     if (currentSpace?.name.trim()) roomTitleEl.textContent = currentSpace.name;
+    shareSpaceUrl.value = currentSpace?.aboutUrl ?? "";
+    shareSpace.hidden = !shareSpaceUrl.value;
     if (!currentSpace && spaces.length > 0) {
       renderSpaceSelector("ready", spaces, spaces[0].roomId);
       spaceSelectStatusEl.textContent = "Current space not listed";
@@ -7772,10 +7778,20 @@ speakerSelect.addEventListener("change", () => {
   });
 });
 
+mustElement("#copy-space-url").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(shareSpaceUrl.value);
+    shareSpaceStatus.textContent = t("about.copied");
+  } catch {
+    shareSpaceUrl.select();
+    shareSpaceStatus.textContent = t("about.copyManually");
+  }
+});
+
 spaceSelect.addEventListener("change", () => {
   const targetRoomLink = spaceSelect.value;
   spaceSelect.value = displayedSpaceLink;
-  const targetSpace = availableSpaces.find((space) => space.roomLink === targetRoomLink);
+  const targetSpace = availableSpaces.find((space) => (space.aboutUrl ?? space.roomLink) === targetRoomLink);
   if (!targetRoomLink || !targetSpace || targetSpace.roomId === roomId) {
     return;
   }
@@ -7836,7 +7852,8 @@ async function requestPersonalRoom(): ReturnType<typeof openPersonalRoom> {
     sessionStorage.removeItem("vrata.identity.v2.storage-check");
   }
   const result = await openPersonalRoom(apiBaseUrl, { identityProtocolVersion: 2, displayName,
-    ...(existingRoomId && credential ? { roomId: existingRoomId, identityCredential: credential } : {}) });
+    ...(existingRoomId && credential ? { roomId: existingRoomId, identityCredential: credential }
+      : { pageVisibility: "authenticated" }) });
   if (result.identityProtocolVersion !== 2 || !result.identityCredential || !result.participantId) {
     throw new Error("invalid_personal_room_identity_admission");
   }

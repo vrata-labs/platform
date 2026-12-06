@@ -29,6 +29,7 @@ export interface RoomCreateInput {
   roomType?: "standard" | "personal";
   ownerParticipantId?: string | null;
   visibility?: "public" | "unlisted" | "private";
+  pageVisibility?: "public" | "authenticated";
   sceneBundleUrl?: string;
   assetIds?: string[];
   guestAllowed?: boolean;
@@ -109,6 +110,7 @@ export interface RoomRecord {
     accentColor: string;
   };
   roomLink: string;
+  aboutUrl?: string;
 }
 
 export interface RoomManifestRecord {
@@ -653,7 +655,6 @@ export interface ControlPlanePageState {
   selectedRoomDiagnostics: RuntimeDiagnosticRecord[];
   selectedRoomInvites: RoomInviteRecord[];
   selectedWaitingRoomRequests: WaitingRoomRequestRecord[];
-  roomLink?: string;
   publishStatus: "idle" | "publishing" | "published" | "failed";
   statusMessage?: string;
 }

@@ -190,7 +190,7 @@ for (const failure of ["invites", "manifest"] as const) test(`successful room cr
     expect(failedOnce).toBe(true); expect(createdPosts).toBe(1);
     const room = await h.storage.getRoom(slug); expect(Boolean(room)).toBe(true); expect(room!.ownerParticipantId).toBe(null);
     const link = await page.locator("#room-link").getAttribute("href");
-    expect(Boolean(link && new URL(link).pathname === `/rooms/${slug}`)).toBe(true);
+    expect(Boolean(link && new URL(link).pathname === `/rooms/${slug}/about`)).toBe(true);
     await page.locator("#create-invite").click();
     await expect(page.locator("#publish-status")).toContainText("invite-created");
     const invites = await h.storage.listRoomInvites(slug);

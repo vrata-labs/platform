@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Space · Vrata</title>
+    <link rel="stylesheet" href="/src/room-about.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <span class="brand">Vrata</span>
+        <div class="language">
+          <label for="about-language" data-i18n="language.label">Language</label>
+          <select id="about-language">
+            <option value="ru">Русский</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+      </header>
+      <article>
+        <h1 id="about-title">Space</h1>
+        <p id="about-status" role="status">Loading the space page…</p>
+        <p id="about-description" hidden></p>
+        <div class="actions">
+          <a id="about-join" class="primary" data-i18n="about.join" hidden>Enter space</a>
+          <button id="about-portal-entry" class="primary" type="button" data-i18n="about.join" hidden>Enter space</button>
+          <button id="about-portal-login" class="primary" type="button" data-i18n="about.portalLogin" hidden>Sign in via the portal</button>
+          <button id="about-local-login" type="button" data-i18n="about.localLogin" hidden>Sign in with saved access</button>
+          <a id="about-admin" data-i18n="about.admin" hidden>Manage space</a>
+        </div>
+        <form id="about-recovery" method="post" hidden>
+          <label for="about-recovery-code" data-i18n="people.recoveryCode">Administrator recovery code</label>
+          <div class="actions">
+            <input id="about-recovery-code" type="password" autocomplete="off" spellcheck="false" maxlength="84" required />
+            <button type="submit" data-i18n="people.recoverySubmit">Restore access</button>
+          </div>
+        </form>
+        <p id="about-action-status" role="status"></p>
+        <section id="about-gallery" aria-labelledby="about-gallery-title" hidden>
+          <h2 id="about-gallery-title" data-i18n="about.gallery">Screenshots</h2>
+          <p data-i18n="about.emptyGallery">No screenshots yet.</p>
+          <div id="about-images" class="images"></div>
+        </section>
+        <noscript>This page requires JavaScript. Для просмотра страницы нужен JavaScript.</noscript>
+      </article>
+    </main>
+    <script type="module" src="/src/room-about.ts"></script>
+  </body>
+</html>
