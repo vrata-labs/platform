@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 
 import sharp from "sharp";
+import { readBoundedUpload } from "./request-body.js";
 
 export const MAX_PAGE_IMAGES = 6;
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -51,7 +52,9 @@ export async function receivePageImage(request: IncomingMessage): Promise<Normal
   if (uploads >= MAX_PARALLEL_UPLOADS) throw new PageImageUploadError(503, "room_page_image_busy");
   uploads++;
   try {
-    const bytes = await readUpload(request);
+    const bytes = await readBoundedUpload(request, MAX_UPLOAD_BYTES, UPLOAD_TIMEOUT_MS, status =>
+      new PageImageUploadError(status, status === 413 ? "room_page_image_too_large"
+        : status === 408 ? "room_page_image_timeout" : "incomplete_room_page_image"));
     let output: Buffer;
     try {
       const source = sharp(bytes, { limitInputPixels: MAX_PIXELS, failOn: "warning" });
@@ -67,36 +70,4 @@ export async function receivePageImage(request: IncomingMessage): Promise<Normal
   } finally {
     uploads--;
   }
-}
-
-function readUpload(request: IncomingMessage): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    const timer = setTimeout(() => fail(new PageImageUploadError(408, "room_page_image_timeout")), UPLOAD_TIMEOUT_MS);
-    function stop() {
-      clearTimeout(timer);
-      request.off("data", data).off("end", end);
-    }
-    function fail(error: Error) {
-      stop();
-      request.pause();
-      reject(error);
-    }
-    function data(chunk: Buffer) {
-      size += chunk.length;
-      if (size > MAX_UPLOAD_BYTES) fail(new PageImageUploadError(413, "room_page_image_too_large"));
-      else chunks.push(chunk);
-    }
-    function end() {
-      stop();
-      request.off("error", close).off("close", close);
-      resolve(Buffer.concat(chunks, size));
-    }
-    function close() {
-      request.off("error", close).off("close", close);
-      fail(new PageImageUploadError(400, "incomplete_room_page_image"));
-    }
-    request.on("data", data).once("end", end).once("error", close).once("close", close);
-  });
 }

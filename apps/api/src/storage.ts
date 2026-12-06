@@ -84,6 +84,7 @@ import type { PageControlStorage } from "./room-page-controls.js";
 import { createMemoryPagePresence, presenceRequested, prunePostgresPagePresence, readPostgresPagePresence,
   readPostgresPageParticipants, ROOM_PRESENCE_TTL_MS, unknownPagePresence, writePostgresPagePresence, type RoomPresenceMark } from "./room-page-presence.js";
 import type { StoredPageImage } from "./room-page-images.js";
+import { createMemoryRoomSceneLibrary, postgresRoomSceneLibrary } from "./storage-room-scene-library.js";
 import { canReadRoomCard, canReadRoomPageImages, readRoomPageImage, type GalleryChange } from "./storage-room-page-settings.js";
 import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-template-policy.js";
 import { roomSupportsRemoteBrowserUrlPolicy } from "./room-browser-url-policy.js";
@@ -289,6 +290,9 @@ export class MemoryStorage implements Storage {
   private rooms = new Map(builtInRooms().map(room => [room.roomId, room]));
   private roomPageSettings = new Map<string, RoomPageSettings>();
   private roomPageImages = new Map<string, (StoredPageImage & { bytes: Buffer })[]>();
+  private roomSceneLibrary = createMemoryRoomSceneLibrary();
+  listRoomSceneVersions = this.roomSceneLibrary.listRoomSceneVersions;
+  saveRoomSceneVersion = this.roomSceneLibrary.saveRoomSceneVersion;
   private readonly roomPagePresence: ReturnType<typeof createMemoryPagePresence>;
   private readonly roomMonitorChanges = new Map<string, RoomMonitorChange>();
   readonly roomReadKeys: ReturnType<typeof createMemoryRoomReadKeys>;
@@ -745,6 +749,7 @@ export class MemoryStorage implements Storage {
     this.rooms.set(room.roomId, structuredClone(room));
     this.roomPageSettings.delete(room.roomId);
     this.roomPageImages.delete(room.roomId);
+    this.roomSceneLibrary.deleteRoom(room.roomId);
     this.roomPagePresence.deleteRoom(room.roomId);
     this.roomMonitorChanges.delete(room.roomId);
     this.roomReadKeys.deleteRoom(room.roomId);
@@ -876,6 +881,7 @@ export class MemoryStorage implements Storage {
     this.identityAdapter.deleteRoom(roomId);
     this.roomPageSettings.delete(roomId);
     this.roomPageImages.delete(roomId);
+    this.roomSceneLibrary.deleteRoom(roomId);
     this.roomPagePresence.deleteRoom(roomId);
     this.roomMonitorChanges.delete(roomId);
     this.roomReadKeys.deleteRoom(roomId);
@@ -1427,10 +1433,11 @@ export class PostgresStorage implements Storage {
     const source = (client: PoolClient, roomId: string) => this.readRoomPageSourceFrom(client, roomId);
     const observePage = (client: PoolClient, roomId: string, room: RoomPageSource, observation: PageObservation) =>
       this.observeRoomPage(client, roomId, room, pagePresenceFields(room, observation), observation === "monitor");
-    const pageStorage = (client: PoolClient) => Object.assign(new PostgresStorage(pool, identityNow, client, true), {
-      roomIdentities: createPostgresRoomIdentities(pool, identityNow, client),
-      roomAdministrators: createPostgresRoomAdministrators(pool, identityNow, client)
-    });
+    const pageStorage = (client: PoolClient) => Object.assign(new PostgresStorage(pool, identityNow, client, true),
+      postgresRoomSceneLibrary(client), {
+        roomIdentities: createPostgresRoomIdentities(pool, identityNow, client),
+        roomAdministrators: createPostgresRoomAdministrators(pool, identityNow, client)
+      });
     this.roomPageSessions = createPostgresRoomPageSessions(pool, source, identityNow, observePage, pageStorage);
     this.managedRoomPageSessions = createPostgresManagedRoomPageSessions(pool, source, identityNow, observePage, (client, roomId, tenantId) => {
       const managed: PageControlStorage["managed"] = {

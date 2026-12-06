@@ -3,6 +3,7 @@ import { currentLocale, LOCALE_STORAGE_KEY, onLocaleChange, resolveRuntimeLocale
 import { beginPortalPageLogin } from "./portal-page-session.js";
 import { mountRoomPageAdmin, RoomPageAdminError } from "./room-page-admin.js";
 import { createRoomPageTab, roomIdFromPagePath, tabValue } from "./room-page-tab.js";
+import { RoomSceneError, type RoomSceneLibraryClient } from "./room-page-scene-library.js";
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const roomId = roomIdFromPagePath();
@@ -34,6 +35,33 @@ setLocale(resolveRuntimeLocale({ stored: tabValue(LOCALE_STORAGE_KEY), query: ne
   cookie: document.cookie, languages: navigator.languages }));
 bindLanguageSwitch(language, () => sessionStorage);
 
+const uploadScene: RoomSceneLibraryClient["uploadScene"] = (file, version, progress, signal) =>
+  new Promise((resolve, reject) => {
+    const session = tab.session();
+    if (!session) return reject(new RoomSceneError(404));
+    if (signal.aborted) return reject(signal.reason);
+    const request = new XMLHttpRequest();
+    const abort = () => request.abort();
+    signal.addEventListener("abort", abort, { once: true });
+    request.addEventListener("loadend", () => signal.removeEventListener("abort", abort));
+    request.open("POST", `${tab.api}/admin/scene-versions?${new URLSearchParams({ version })}`);
+    request.responseType = "json";
+    request.timeout = 110_000;
+    request.setRequestHeader("authorization", `Bearer ${session.token}`);
+    request.setRequestHeader("content-type", "application/zip");
+    request.upload.onprogress = event => {
+      if (event.lengthComputable && event.total > 0) progress(event.loaded / event.total);
+    };
+    request.upload.onload = () => progress(1);
+    request.onload = () => {
+      if ((request.status === 200 || request.status === 201) && request.response) resolve(request.response);
+      else reject(new RoomSceneError(request.status, request.response?.error, request.response?.issues));
+    };
+    request.onerror = request.ontimeout = () => reject(new RoomSceneError(0));
+    request.onabort = () => reject(signal.reason);
+    request.send(file);
+  });
+
 const panel = mountRoomPageAdmin(element("room-page-admin"), {
   async read() {
     await restored;
@@ -58,6 +86,12 @@ const panel = mountRoomPageAdmin(element("room-page-admin"), {
     if (!response.ok) throw new RoomPageAdminError(response.status);
     return response.blob();
   },
+  async readScenes() {
+    const response = await tab.request(`${tab.api}/admin/scene-versions`);
+    if (!response.ok) throw new RoomSceneError(response.status);
+    return response.json();
+  },
+  uploadScene,
   async runControl(command) {
     const response = await tab.request(`${tab.api}/admin/controls`, "POST", command);
     if (!response.ok) throw new RoomPageAdminError(response.status);

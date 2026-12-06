@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg";
+import { MAX_ROOM_SCENE_ZIP_BYTES } from "@vrata/shared-types";
 
 import { MAX_PAGE_IMAGES, MAX_PAGE_IMAGE_BYTES } from "./room-page-images.js";
 
@@ -26,6 +27,18 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
       thumbnail bytea not null check (octet_length(thumbnail) between 1 and ${MAX_PAGE_IMAGE_BYTES}),
       primary key (room_id, image_id),
       unique (room_id, checksum)
+    );
+    create table if not exists room_scene_versions (
+      room_id text not null references rooms(room_id) on delete cascade,
+      tenant_id text not null,
+      version text not null check (version ~ '^[a-zA-Z0-9._-]{1,64}$'),
+      archive_sha256 text not null check (archive_sha256 ~ '^[a-f0-9]{64}$'),
+      size_bytes integer not null check (size_bytes between 1 and ${MAX_ROOM_SCENE_ZIP_BYTES}),
+      warnings text[] not null,
+      archive bytea not null check (octet_length(archive) = size_bytes),
+      uploaded_at timestamptz not null default clock_timestamp(),
+      primary key (room_id, tenant_id, version),
+      unique (room_id, tenant_id, archive_sha256)
     );
     create table if not exists room_page_sessions (
       token_hash text primary key,

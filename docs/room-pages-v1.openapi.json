@@ -529,6 +529,62 @@
         }
       }
     },
+    "/api/v1/rooms/{roomId}/admin/scene-versions": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "listRoomSceneVersions",
+        "summary": "Read the current manager's room-scoped scene library",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Scene metadata and whether room policy permits uploads",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["uploadAllowed", "items"],
+              "properties": {
+                "uploadAllowed": { "type": "boolean" },
+                "items": { "type": "array", "maxItems": 8, "items": { "$ref": "#/components/schemas/RoomSceneVersion" } }
+              }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/RoomSceneError" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
+      },
+      "post": {
+        "operationId": "uploadRoomSceneVersion",
+        "summary": "Validate and store a private immutable version without changing the active scene",
+        "security": [{ "RoomPageToken": [] }],
+        "parameters": [
+          { "name": "version", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Raw ZIP (not multipart). Up to 50 MiB compressed and unpacked; root scene.json and a self-contained GLB.",
+          "content": {
+            "application/zip": { "schema": { "type": "string", "format": "binary" } },
+            "application/x-zip-compressed": { "schema": { "type": "string", "format": "binary" } }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/RoomSceneUploadReceipt" },
+          "201": { "$ref": "#/components/responses/RoomSceneUploadReceipt" },
+          "400": { "$ref": "#/components/responses/RoomSceneError" },
+          "401": { "$ref": "#/components/responses/RoomSceneError" },
+          "403": { "$ref": "#/components/responses/RoomSceneError" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "408": { "$ref": "#/components/responses/RoomSceneError" },
+          "409": { "$ref": "#/components/responses/RoomSceneError" },
+          "413": { "$ref": "#/components/responses/RoomSceneError" },
+          "415": { "$ref": "#/components/responses/RoomSceneError" },
+          "422": { "$ref": "#/components/responses/RoomSceneError" },
+          "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
+      }
+    },
     "/api/v1/rooms/{roomId}/admin/page": {
       "parameters": [
         { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -761,6 +817,22 @@
           }
         }
       },
+      "RoomSceneUploadReceipt": {
+        "description": "New library entry (201), or the existing entry for these exact ZIP bytes (200)",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomSceneVersion" } } }
+      },
+      "RoomSceneError": {
+        "description": "Scene library error; see the error code and any validation issue codes",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": {
+          "type": "object", "required": ["error"],
+          "properties": {
+            "error": { "type": "string" },
+            "issues": { "type": "array", "maxItems": 20, "items": { "type": "string" } }
+          }
+        } } }
+      },
       "PageAccessDenied": {
         "description": "Missing room or current access not proven",
         "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
@@ -883,6 +955,17 @@
       },
       "RoomPageFlag": { "enum": ["voice", "spatialAudio", "screenShare", "avatarsEnabled", "avatarFallbackCapsulesEnabled", "avatarSeatsEnabled", "guestAllowed"] },
       "RoomPageSessionAction": { "enum": ["lock", "unlock", "end", "grant-presenter", "revoke-presenter", "transfer-host", "remove", "transfer-owner"] },
+      "RoomSceneVersion": {
+        "type": "object", "additionalProperties": false,
+        "required": ["version", "archiveSha256", "sizeBytes", "status", "warnings"],
+        "properties": {
+          "version": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" },
+          "archiveSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 52428800 },
+          "status": { "enum": ["validated", "pending-approval"] },
+          "warnings": { "type": "array", "maxItems": 20, "items": { "type": "string" } }
+        }
+      },
       "RoomControlRequest": {
         "oneOf": [
           { "type": "object", "additionalProperties": false, "required": ["type", "field", "value", "expectedRevision"], "properties": {

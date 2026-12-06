@@ -10,6 +10,7 @@ import type { RoomAdministratorCommand } from "./identity/room-administrators.js
 import { allowsPrivateRoomGuest, isPrivateRoomGuestAccess, privateRoomGuestAccessApproved, type PrivateRoomGuestAccess } from "./private-room-guest-access.js";
 import { grantCodeHash, grantEntryUrl } from "./room-grants.js";
 import type { ManagedRosterCommand } from "./storage-managed-room-administrators.js";
+import type { RoomSceneLibraryStorage } from "./storage-room-scene-library.js";
 import type { ManagedRoomGrantInput, RoomInviteRecord, RoomPageSource, RoomRecord, Storage } from "./storage-contracts.js";
 
 type Manager = "owner" | "administrator";
@@ -65,7 +66,7 @@ export function parsePageControlCommand(input: unknown): PageControlCommand | nu
 
 type LocalInvite = Pick<RoomInviteRecord, "inviteId" | "roomId" | "role" | "tokenHash" | "waitingRoomEnabled" | "expiresAt" | "createdAt" | "createdBy">;
 export interface PageControlStorage extends Pick<Storage, "getRoom" | "roomAdministrators" | "roomIdentities"
-  | "listRoomInvites" | "revokeRoomInvite" | "listWaitingRoomRequests" | "updateWaitingRoomRequest"> {
+  | "listRoomInvites" | "revokeRoomInvite" | "listWaitingRoomRequests" | "updateWaitingRoomRequest">, RoomSceneLibraryStorage {
   pageParticipants(roomId: string): Promise<RoomPageControls["participants"]>;
   updatePageRoom(room: RoomRecord, patch: Partial<RoomRecord>): Promise<RoomRecord>;
   createPageInvite(input: LocalInvite): Promise<RoomInviteRecord | null>;

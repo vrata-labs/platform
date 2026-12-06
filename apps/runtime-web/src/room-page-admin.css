@@ -31,3 +31,7 @@
 .room-page-controls legend { font-weight: 600; }
 .room-page-controls button { margin: .25rem .4rem .25rem 0; }
 .room-page-controls input:not([type="checkbox"]) { display: block; width: min(100%, 30rem); }
+.room-page-scene-library { margin-block-start: 1.5rem; overflow-wrap: anywhere; }
+.room-page-scene-library li { margin-block: .5rem; }
+.room-page-scene-library progress { display: block; max-width: 100%; margin-top: .5rem; }
+.room-page-scene-library progress[hidden] { display: none; }

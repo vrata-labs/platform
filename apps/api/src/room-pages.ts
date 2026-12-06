@@ -17,12 +17,13 @@ import type { RoomPageAuthority } from "./room-page-authority.js";
 import { applyPageControls, parsePageControlCommand, readPageControls, type PageControlCommand, type PageControlEffect,
   type PageControlsContext } from "./room-page-controls.js";
 import { PageImageUploadError, parsePageImageEdits, receivePageImage, validPageImageId, type RoomPageImage } from "./room-page-images.js";
+import { serveRoomSceneLibrary } from "./room-page-scene-library.js";
 import { canUseRoomReadKeys, entryStatus, roomMonitor, type ExternalRead, type PageObservation } from "./room-monitor.js";
 import type { RoomPageSettingsPatch, RoomPageSource, Storage } from "./storage-contracts.js";
 import { MAX_READ_KEY_LIFETIME_SECONDS, type ReadKeyCommand } from "./storage-room-read-keys.js";
 import { canEditRoomPage, canPublishRoomPage, canReadRoomCard, currentPageSettings, MAX_PAGE_DESCRIPTION_LENGTH } from "./storage-room-page-settings.js";
 
-export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?)$/;
+export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?|admin\/scene-versions)$/;
 const ROOM_NOT_FOUND = { error: "room_not_found" };
 const PAGE_UNAVAILABLE = { error: "room_page_unavailable" };
 const READ_KEY_PREFIX = /^Bearer[ \t]+rk1\./i;
@@ -244,9 +245,11 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
   const uploadOperation = operation === "admin/page/images";
   const keysOperation = operation?.startsWith("admin/read-keys");
   const controlOperation = operation === "admin/controls";
-  const write = sessionOperation || entryOperation || settingsOperation || uploadOperation || controlOperation || (keysOperation && request.method !== "GET");
+  const sceneLibrary = operation === "admin/scene-versions";
+  const write = sessionOperation || entryOperation || settingsOperation || uploadOperation || controlOperation
+    || ((keysOperation || sceneLibrary) && request.method !== "GET");
   const allowedMethods = sessionOperation ? ["POST", "DELETE"] : entryOperation || uploadOperation || controlOperation ? ["POST"]
-    : settingsOperation ? ["PATCH"] : keysOperation ? (keyId ? ["DELETE"] : ["GET", "POST"]) : ["GET", "HEAD"];
+    : settingsOperation ? ["PATCH"] : keysOperation || sceneLibrary ? (keyId ? ["DELETE"] : ["GET", "POST"]) : ["GET", "HEAD"];
   if (!allowedMethods.includes(request.method ?? "")) return false;
   const roomId = decodeRoomId(encodedRoomId!);
   response.setHeader("x-robots-tag", "noindex");
@@ -365,6 +368,8 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
         assertCurrent();
         json(response, 200, { name: room.name, role, capabilities, page, roomControls });
       });
+    } else if (roomId && sceneLibrary && credential) {
+      await serveRoomSceneLibrary(request, response, url, roomId, (mutation, effect) => withControls(roomId, mutation, effect), logEvent);
     } else if (roomId && controlOperation && credential) {
       const command = request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() === "application/json" && url.search === ""
         ? parsePageControlCommand(await parseBody<unknown>(request).catch(() => null)) : null;
@@ -427,9 +432,12 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
         json(response, 422, { error: result.kind === "gallery_full" ? "room_page_gallery_full" : "unknown_room_page_image" });
       }
     }
-    if (!response.headersSent) json(response, 404, ROOM_NOT_FOUND);
+    if (!response.headersSent && !response.destroyed) {
+      if (sceneLibrary && write && !request.complete) response.setHeader("connection", "close");
+      json(response, 404, ROOM_NOT_FOUND);
+    }
   } catch (error) {
-    const controlError = (controlOperation || operation === "admin") && (lifecycleV2Error(error)
+    const controlError = (controlOperation || sceneLibrary || operation === "admin") && (lifecycleV2Error(error)
       || (error instanceof RoomAdministratorNotFound ? { status: 404, error: error.code } : null)
       || (error instanceof Error && error.message === "waiting_decision_finalized" ? { status: 409, error: error.message } : null));
     if (controlError && !response.headersSent && !response.destroyed) {

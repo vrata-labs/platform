@@ -1,5 +1,7 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
+import { createHash } from "node:crypto";
 
+import { roomScenePackage } from "../../apps/api/src/testing/room-scene-package";
 import { completeGuestEntry } from "./guest-entry";
 import { startReferenceTemplateFixture } from "./reference-template-fixture";
 
@@ -234,6 +236,47 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await signIn(page, owner.identityCredential);
     await signIn(administrator, member.identityCredential);
 
+    const model = page.locator(".room-page-scene-library");
+    const modelPath = `${pageApi}/admin/scene-versions`;
+    const zip = model.getByLabel("Scene ZIP file");
+    const uploadModel = model.getByRole("button", { name: "Upload scene version" });
+    const manifestUrl = `${roomApi}/manifest`;
+    const manifestScene = async () => {
+      const response = await request.get(manifestUrl, { headers: ownerSession });
+      expect(response.status()).toBe(200);
+      return (await response.json()).sceneBundle;
+    };
+    const activeScene = await manifestScene();
+    await expect(model.getByText("No scene versions have been uploaded.")).toBeVisible();
+    await zip.setInputFiles({ name: "broken.zip", mimeType: "application/zip", buffer: Buffer.from("Not a ZIP") });
+    await uploadModel.click();
+    await expect(model.getByText("The scene ZIP did not pass validation.", { exact: false })).toBeVisible();
+    const archive = roomScenePackage();
+    const hash = createHash("sha256").update(archive).digest("hex");
+    const modelFile = { name: "fixture.zip", mimeType: "application/zip", buffer: archive };
+    const uploadRoute = `${modelPath}?version=v1`;
+    let fulfilValidation!: () => void;
+    const validationVisible = new Promise<void>(resolve => { fulfilValidation = resolve; });
+    await page.route(uploadRoute, async route => {
+      const response = await route.fetch();
+      await validationVisible;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await zip.setInputFiles(modelFile);
+    await uploadModel.click();
+    try {
+      await expect(model.getByRole("progressbar", { name: "Scene upload progress" })).toBeVisible();
+    } finally { fulfilValidation(); }
+    await expect(model.getByText("Scene version saved. The active scene is unchanged.")).toBeVisible();
+    const item = model.getByRole("listitem").filter({ hasText: hash });
+    await expect(item).toContainText("v1 — Validation passed");
+    await expect(item).toContainText(/bytes?/);
+    await zip.setInputFiles(modelFile);
+    await uploadModel.click();
+    await expect(zip).toHaveValue("");
+    await expect(model.getByRole("listitem")).toHaveCount(1);
+    expect(await manifestScene()).toEqual(activeScene);
+
     const controls = page.locator(".room-page-controls");
     const delegatedControls = administrator.locator(".room-page-controls");
     await expect(controls.getByRole("link", { name: "Go to room entry for live media, documents and surfaces" }))
@@ -281,6 +324,7 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await expect(oneTimeKey).toHaveValue("");
     await page.reload();
     await expect(monitoring.getByRole("heading", { name: "External read keys" })).toBeVisible();
+    await expect(item).toBeVisible();
     await expect(oneTimeKey).toBeHidden();
     await expect(oneTimeKey).toHaveValue("");
     page.once("dialog", dialog => { void dialog.accept(); });

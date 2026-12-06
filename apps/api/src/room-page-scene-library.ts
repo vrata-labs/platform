@@ -1,0 +1,98 @@
+import { createHash } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+
+import { inspectRoomSceneZip } from "@vrata/asset-pipeline";
+import { MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
+
+import { json } from "./http-responses.js";
+import { readBoundedUpload } from "./request-body.js";
+import type { PageControlEffect } from "./room-page-controls.js";
+import type { RoomPageSource, RoomRecord } from "./storage-contracts.js";
+import { canEditRoomPage } from "./storage-room-page-settings.js";
+import { existingSceneUpload, type StoredRoomSceneVersion } from "./storage-room-scene-library.js";
+
+const MAX_PARALLEL_UPLOADS = 2;
+const UPLOAD_TIMEOUT_MS = 90_000;
+let uploads = 0;
+
+function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | null) {
+  const custom = room?.managed?.kind === "custom";
+  return { custom, uploadAllowed: !!room && canEditRoomPage(roomId, page) && (!page.managed || custom) };
+}
+
+function publicVersion(item: StoredRoomSceneVersion, custom: boolean): RoomSceneVersion {
+  return { ...item, status: custom ? "pending-approval" : "validated" };
+}
+
+export async function serveRoomSceneLibrary(request: IncomingMessage, response: ServerResponse, url: URL, roomId: string,
+  authorize: <T>(write: boolean, effect: PageControlEffect<T>) => Promise<T | null>,
+  logEvent: (event: Record<string, unknown>) => void): Promise<void> {
+  const access = await authorize(false, async (storage, page, _actor, assertCurrent) => {
+    const policy = libraryPolicy(roomId, page, await storage.getRoom(roomId));
+    const items = await storage.listRoomSceneVersions(roomId, page.tenantId);
+    assertCurrent();
+    if (request.method === "GET") {
+      const result: RoomSceneLibrary = {
+        uploadAllowed: policy.uploadAllowed, items: items.map(item => publicVersion(item, policy.custom))
+      };
+      json(response, 200, result);
+      return null;
+    }
+    return { ...policy, items, tenantId: page.tenantId };
+  });
+  if (!access) return;
+  const reject = (status: number, error: string) => {
+    if (!request.complete) response.setHeader("connection", "close");
+    json(response, status, { error });
+  };
+  if (!access.uploadAllowed) return reject(403, "room_scene_upload_forbidden");
+  const version = url.searchParams.get("version");
+  if (url.searchParams.size !== 1 || !version || !ROOM_SCENE_VERSION_PATTERN.test(version)) {
+    return reject(400, "invalid_room_scene_version");
+  }
+  if (!["application/zip", "application/x-zip-compressed"].includes(request.headers["content-type"] ?? "")) {
+    return reject(415, "expected_room_scene_zip");
+  }
+  if (Number(request.headers["content-length"]) > MAX_ROOM_SCENE_ZIP_BYTES) return reject(413, "room_scene_zip_too_large");
+  if (uploads >= MAX_PARALLEL_UPLOADS) return reject(503, "room_scene_upload_busy");
+  uploads++;
+  try {
+    const archive = await readBoundedUpload(request, MAX_ROOM_SCENE_ZIP_BYTES, UPLOAD_TIMEOUT_MS, status =>
+      new RoomSceneUploadError(status));
+    const item = { version, archiveSha256: createHash("sha256").update(archive).digest("hex"), sizeBytes: archive.length };
+    // Repeats, conflicts and full libraries never require decompression. The
+    // decision is recalculated under the write lock against the current library.
+    const previous = existingSceneUpload(access.items, item);
+    const issues = previous ? [] : await inspectRoomSceneZip(archive, access.custom);
+    const errors = issues.filter(entry => entry.severity === "error");
+    if (errors.length > 0) {
+      return json(response, 422, { error: "room_scene_validation_failed", issues: [...new Set(errors.map(entry => entry.code))].slice(0, 20) });
+    }
+    const warnings = [...new Set(issues.map(entry => entry.code))].slice(0, 20);
+    const result = await authorize(true, async (storage, page, actor, assertCurrent) => {
+      const policy = libraryPolicy(roomId, page, await storage.getRoom(roomId));
+      assertCurrent();
+      if (!policy.uploadAllowed || page.tenantId !== access.tenantId || policy.custom !== access.custom) return null;
+      const outcome = previous
+        ? existingSceneUpload(await storage.listRoomSceneVersions(roomId, page.tenantId), item) ?? { kind: "conflict" } as const
+        : await storage.saveRoomSceneVersion(roomId, page.tenantId, { ...item, warnings }, archive, assertCurrent);
+      return { outcome, actorId: "proof" in actor ? actor.proof.identityId : actor.accountSubject };
+    });
+    if (!result) return;
+    const { outcome, actorId } = result;
+    logEvent({ service: "api", event: "room_scene_version_upload", roomId, actorId, version, result: outcome.kind });
+    if (outcome.kind === "conflict") return reject(409, "room_scene_version_conflict");
+    if (outcome.kind === "quota") return reject(409, "room_scene_library_full");
+    json(response, outcome.kind === "created" ? 201 : 200, publicVersion(outcome.version, access.custom));
+  } catch (error) {
+    if (!(error instanceof RoomSceneUploadError)) throw error;
+    if (!response.destroyed) reject(error.status, error.status === 413 ? "room_scene_zip_too_large"
+      : error.status === 408 ? "room_scene_upload_timeout" : "incomplete_room_scene_upload");
+  } finally {
+    uploads--;
+  }
+}
+
+class RoomSceneUploadError extends Error {
+  constructor(readonly status: 400 | 408 | 413) { super("room_scene_upload_failed"); }
+}

@@ -5,7 +5,7 @@ import { isSceneAudioWav, isSceneEffects, SCENE_AUDIO_MAX_BYTES, type SceneAudio
 import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
-import { inflateRawSync } from "node:zlib";
+import { crc32, inflateRawSync } from "node:zlib";
 import type { RoomTemplateSceneContract } from "@vrata/shared-types";
 import { validateTemplateScenePair } from "./template-scene-validator.js";
 
@@ -144,6 +144,8 @@ async function listFiles(root: string, current = root): Promise<Array<{ path: st
 
 interface ZipEntry {
   name: string;
+  flags: number;
+  checksum: number;
   compressionMethod: number;
   compressedSize: number;
   uncompressedSize: number;
@@ -161,13 +163,20 @@ function findEndOfCentralDirectory(buffer: Buffer): number {
   return -1;
 }
 
-function parseZipEntries(buffer: Buffer): ZipEntry[] {
+function parseZipEntries(buffer: Buffer, maxEntries?: number): ZipEntry[] {
   const eocdOffset = findEndOfCentralDirectory(buffer);
   if (eocdOffset < 0) {
     throw new Error("invalid_zip_archive");
   }
   const entryCount = buffer.readUInt16LE(eocdOffset + 10);
   let centralDirectoryOffset = buffer.readUInt32LE(eocdOffset + 16);
+  if (maxEntries !== undefined && (entryCount > maxEntries
+    || buffer.readUInt32LE(eocdOffset + 4) !== 0 || buffer.readUInt16LE(eocdOffset + 8) !== entryCount
+    || centralDirectoryOffset + buffer.readUInt32LE(eocdOffset + 12) !== eocdOffset
+    || eocdOffset + 22 + buffer.readUInt16LE(eocdOffset + 20) !== buffer.length)) {
+    throw new Error("invalid_zip_directory");
+  }
+  const directoryStart = centralDirectoryOffset;
   const entries: ZipEntry[] = [];
   for (let index = 0; index < entryCount; index += 1) {
     if (buffer.readUInt32LE(centralDirectoryOffset) !== 0x02014b50) {
@@ -180,23 +189,34 @@ function parseZipEntries(buffer: Buffer): ZipEntry[] {
     const extraLength = buffer.readUInt16LE(centralDirectoryOffset + 30);
     const commentLength = buffer.readUInt16LE(centralDirectoryOffset + 32);
     const localHeaderOffset = buffer.readUInt32LE(centralDirectoryOffset + 42);
+    const flags = buffer.readUInt16LE(centralDirectoryOffset + 8);
+    const checksum = buffer.readUInt32LE(centralDirectoryOffset + 16);
     const name = buffer.subarray(centralDirectoryOffset + 46, centralDirectoryOffset + 46 + fileNameLength).toString("utf8");
     if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
       throw new Error("unsupported_zip64_archive");
     }
-    entries.push({ name, compressionMethod, compressedSize, uncompressedSize, localHeaderOffset });
+    if (maxEntries !== undefined && (localHeaderOffset + 30 > directoryStart || (flags & ~0x080e) !== 0
+      || buffer.readUInt16LE(centralDirectoryOffset + 34) !== 0)) throw new Error("invalid_zip_entry");
+    entries.push({ name, flags, checksum, compressionMethod, compressedSize, uncompressedSize, localHeaderOffset });
     centralDirectoryOffset += 46 + fileNameLength + extraLength + commentLength;
   }
+  if (maxEntries !== undefined && centralDirectoryOffset !== eocdOffset) throw new Error("invalid_zip_directory");
   return entries;
 }
 
-function readZipEntry(buffer: Buffer, entry: ZipEntry, maxOutputLength?: number): Buffer {
+function readZipEntry(buffer: Buffer, entry: ZipEntry, maxOutputLength?: number, strict = false): Buffer {
   if (buffer.readUInt32LE(entry.localHeaderOffset) !== 0x04034b50) {
     throw new Error("invalid_zip_local_header");
   }
   const fileNameLength = buffer.readUInt16LE(entry.localHeaderOffset + 26);
   const extraLength = buffer.readUInt16LE(entry.localHeaderOffset + 28);
   const dataStart = entry.localHeaderOffset + 30 + fileNameLength + extraLength;
+  if (strict && (buffer.readUInt16LE(entry.localHeaderOffset + 6) !== entry.flags
+    || buffer.readUInt16LE(entry.localHeaderOffset + 8) !== entry.compressionMethod
+    || buffer.toString("utf8", entry.localHeaderOffset + 30, entry.localHeaderOffset + 30 + fileNameLength) !== entry.name
+    || dataStart + entry.compressedSize > buffer.readUInt32LE(findEndOfCentralDirectory(buffer) + 16))) {
+    throw new Error("invalid_zip_local_header");
+  }
   const compressedData = buffer.subarray(dataStart, dataStart + entry.compressedSize);
   if (entry.compressionMethod === 0) {
     return compressedData;
@@ -207,7 +227,7 @@ function readZipEntry(buffer: Buffer, entry: ZipEntry, maxOutputLength?: number)
   throw new Error(`unsupported_zip_compression:${entry.compressionMethod}`);
 }
 
-function parseGlbJson(buffer: Buffer): unknown {
+function parseGlbJson(buffer: Buffer, validateChunks = false): unknown {
   if (buffer.byteLength < 20
     || buffer.readUInt32LE(0) !== 0x46546c67
     || buffer.readUInt32LE(4) !== 2
@@ -215,21 +235,27 @@ function parseGlbJson(buffer: Buffer): unknown {
     throw new Error("invalid_glb_header");
   }
   let offset = 12;
+  let result: unknown;
   while (offset + 8 <= buffer.byteLength) {
     const chunkLength = buffer.readUInt32LE(offset);
     const chunkType = buffer.readUInt32LE(offset + 4);
     const chunkStart = offset + 8;
     const chunkEnd = chunkStart + chunkLength;
-    if (chunkEnd > buffer.byteLength) throw new Error("invalid_glb_chunk");
+    if (chunkEnd > buffer.byteLength || (validateChunks && chunkLength % 4 !== 0)) throw new Error("invalid_glb_chunk");
     if (chunkType === 0x4e4f534a) {
-      return JSON.parse(buffer.subarray(chunkStart, chunkEnd).toString("utf8").replace(/[\0 ]+$/, ""));
+      if (validateChunks && offset !== 12) throw new Error("invalid_glb_json_chunk");
+      result = JSON.parse(buffer.subarray(chunkStart, chunkEnd).toString("utf8").replace(/[\0 ]+$/, ""));
+      if (!validateChunks) return result;
     }
     offset = chunkEnd;
   }
+  if (validateChunks && offset !== buffer.byteLength) throw new Error("invalid_glb_chunk");
+  if (result !== undefined) return result;
   throw new Error("missing_glb_json_chunk");
 }
 
-async function validateBakedPbrAsset(path: string, repositoryPath: string): Promise<SceneBundleValidationIssue[]> {
+async function validateBakedPbrAsset(repositoryPath: string, readAsset: () => Promise<Buffer>,
+  hasAsset: (path: string) => boolean | Promise<boolean>): Promise<SceneBundleValidationIssue[]> {
   const issues: SceneBundleValidationIssue[] = [];
   const extension = extname(repositoryPath).toLowerCase();
   if (extension === ".fbx") {
@@ -238,7 +264,7 @@ async function validateBakedPbrAsset(path: string, repositoryPath: string): Prom
 
   let gltf: unknown;
   try {
-    const bytes = await readFile(path);
+    const bytes = await readAsset();
     gltf = extension === ".glb" ? parseGlbJson(bytes) : JSON.parse(bytes.toString("utf8"));
   } catch (error) {
     const message = error instanceof Error ? error.message : "invalid glTF asset";
@@ -367,7 +393,7 @@ async function validateBakedPbrAsset(path: string, repositoryPath: string): Prom
     });
   }
   for (const uri of externalLightmapUris) {
-    if (!await exists(resolve(dirname(path), uri))) {
+    if (!await hasAsset(uri)) {
       issues.push(issue("error", `${repositoryPath}:${uri}`, "missing_baked_lightmap_image", "The baked emissive texture references a missing image."));
     }
   }
@@ -789,6 +815,78 @@ function validateManifestShape(input: unknown, issues: SceneBundleValidationIssu
   return { glbPath: normalizedGlbPath, preview, materialMapPaths };
 }
 
+function roomScenePath(path: string): boolean {
+  return path.length <= 240 && path.split("/").length <= 8 && normalizeSceneBundleRelativePath(path) !== null
+    && path.split("/").every(part => /^[a-z0-9._-]+$/i.test(part));
+}
+
+function readRoomSceneZip(zip: Buffer, custom: boolean): Map<string, Buffer> {
+  const entries = parseZipEntries(zip, custom ? 6 : 64);
+  const declaredBytes = entries.reduce((sum, entry) => sum + entry.uncompressedSize, 0);
+  if (zip.length > defaultMaxBundleBytes || declaredBytes > defaultMaxBundleBytes) throw new Error("scene_bundle_too_large");
+  const names = new Set<string>();
+  const files = new Map<string, Buffer>();
+  for (const entry of entries) {
+    const directory = entry.name.endsWith("/");
+    const path = directory ? entry.name.slice(0, -1) : entry.name;
+    if (!roomScenePath(path) || names.has(path)) throw new Error("invalid_scene_bundle_path");
+    names.add(path);
+    if (directory) {
+      if (custom || entry.uncompressedSize !== 0) throw new Error("invalid_zip_directory_entry");
+      continue;
+    }
+    const limit = path === "scene.json" ? 1024 * 1024 : defaultMaxMainAssetBytes;
+    if (entry.uncompressedSize < 1 || entry.uncompressedSize > limit) throw new Error("scene_asset_too_large");
+    const bytes = readZipEntry(zip, entry, entry.uncompressedSize, true);
+    if (bytes.length !== entry.uncompressedSize || crc32(bytes) !== entry.checksum) throw new Error("invalid_zip_entry_checksum");
+    files.set(path, bytes);
+  }
+  return files;
+}
+
+/** Untrusted room uploads reuse the scene manifest and baked GLB checks without extracting to disk. */
+export async function inspectRoomSceneZip(zip: Buffer, custom: boolean): Promise<SceneBundleValidationIssue[]> {
+  const issues: SceneBundleValidationIssue[] = [];
+  try {
+    const files = readRoomSceneZip(zip, custom);
+    const manifestBytes = files.get("scene.json");
+    if (!manifestBytes) throw new Error("missing_scene_json");
+    const manifest: unknown = JSON.parse(manifestBytes.toString("utf8"));
+    const { glbPath, preview, materialMapPaths } = validateManifestShape(manifest, issues);
+    if (issues.some(entry => entry.severity === "error") || !isRecord(manifest)) return issues;
+    if (!glbPath || extname(glbPath) !== ".glb") throw new Error("room_scene_requires_glb");
+    if (custom && (glbPath !== "scene.glb" || preview || materialMapPaths.length > 0)) {
+      throw new Error("private_scene_must_be_self_contained");
+    }
+    const images = preview ? [preview, ...materialMapPaths] : materialMapPaths;
+    const audio = sceneAudioFiles(manifest);
+    const expected = new Set(["scene.json", glbPath, ...images, ...audio.keys()]);
+    if (files.size !== expected.size || [...expected].some(path => !files.has(path))) throw new Error("unexpected_or_missing_scene_file");
+    if (images.some(path => !supportedPreviewExtensions.has(extname(path).toLowerCase()))) throw new Error("unsupported_scene_image");
+    for (const [path, hash] of audio) {
+      const bytes = files.get(path)!;
+      if (bytes.length > SCENE_AUDIO_MAX_BYTES || !validSceneAudio(bytes, hash)) throw new Error("invalid_scene_audio");
+    }
+    const model = files.get(glbPath)!;
+    const gltf = parseGlbJson(model, true);
+    if (!isRecord(gltf) || !isRecord(gltf.asset) || gltf.asset.version !== "2.0") throw new Error("invalid_scene_bundle_glb");
+    // The browser must not fetch buffers or textures outside the archive.
+    if (![gltf.buffers, gltf.images].every(list => list === undefined ||
+        Array.isArray(list) && list.every(entry => isRecord(entry) && entry.uri === undefined))) {
+      throw new Error("room_scene_requires_embedded_glb_resources");
+    }
+    if (manifest.renderProfile === "baked-pbr-v1") {
+      issues.push(...await validateBakedPbrAsset(glbPath, async () => model,
+        path => roomScenePath(path) && files.has(join(dirname(glbPath), path))));
+    }
+  } catch (error) {
+    const code = error instanceof Error && /^(?:[a-z][a-z0-9_]{2,80})$/.test(error.message)
+      ? error.message : "invalid_scene_bundle_zip";
+    issues.push(issue("error", "scene.json", code, "Invalid room scene package."));
+  }
+  return issues;
+}
+
 export async function validateSceneBundlePath(inputPath: string, options: SceneBundleValidationOptions = {}): Promise<SceneBundleValidationResult> {
   const issues: SceneBundleValidationIssue[] = [];
   const resolvedInputPath = resolve(inputPath);
@@ -940,7 +1038,8 @@ export async function validateSceneBundlePath(inputPath: string, options: SceneB
   if (isRecord(manifest) && manifest.renderProfile === "baked-pbr-v1" && references.glbPath) {
     const assetPath = join(bundleRoot, references.glbPath);
     if (await exists(assetPath)) {
-      issues.push(...await validateBakedPbrAsset(assetPath, references.glbPath));
+      issues.push(...await validateBakedPbrAsset(references.glbPath, () => readFile(assetPath),
+        uri => exists(resolve(dirname(assetPath), uri))));
     }
   }
 
