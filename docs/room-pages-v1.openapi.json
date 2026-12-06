@@ -152,6 +152,41 @@
         }
       }
     },
+    "/api/v1/rooms/{roomId}/presence-summary": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "getRoomPagePresence",
+        "summary": "Read the presence fields enabled on a visible card",
+        "security": [{}, { "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Presence on the card, or an empty object when both fields are disabled",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+            },
+            "content": { "application/json": { "schema": { "oneOf": [
+              { "$ref": "#/components/schemas/PagePresence" },
+              { "type": "object", "maxProperties": 0 }
+            ] } } }
+          },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headRoomPagePresence",
+        "summary": "Check visibility without reading presence",
+        "security": [{}, { "RoomPageToken": [] }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/VisibleCardHead" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
     "/api/v1/rooms/{roomId}/page-session": {
       "parameters": [
         { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -661,6 +696,7 @@
           "status": { "enum": ["ready", "restricted", "unavailable", "ended"] },
           "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] },
           "portalEntryAvailable": { "const": true, "description": "The configured managed entry action is available." },
+          "presence": { "$ref": "#/components/schemas/PagePresence" },
           "images": { "type": "array", "maxItems": 6, "items": {
             "type": "object", "additionalProperties": false, "required": ["alt", "url"],
             "properties": {
@@ -669,6 +705,33 @@
             }
           } }
         }
+      },
+      "PagePresence": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["state", "pollAfterMs"],
+            "properties": {
+              "state": { "const": "unknown" },
+              "pollAfterMs": { "type": "integer", "minimum": 1 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["state", "measuredAt", "freshForMs", "pollAfterMs"],
+            "anyOf": [{ "required": ["count"] }, { "required": ["names"] }],
+            "properties": {
+              "state": { "const": "fresh" },
+              "measuredAt": { "type": "string", "format": "date-time" },
+              "freshForMs": { "type": "integer", "minimum": 0, "description": "Maximum usable age, measured from measuredAt" },
+              "pollAfterMs": { "type": "integer", "minimum": 1 },
+              "count": { "type": "integer", "minimum": 0 },
+              "names": { "type": "array", "maxItems": 200, "items": { "type": "string", "minLength": 1, "maxLength": 80 } }
+            }
+          }
+        ]
       },
       "JoinUrl": { "type": "string", "pattern": "^/rooms/[^/?#]+$", "example": "/rooms/demo-room" },
       "RoomNotFound": {

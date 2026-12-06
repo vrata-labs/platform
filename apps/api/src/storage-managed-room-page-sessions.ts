@@ -6,6 +6,7 @@ import type { RoomPageAuthority } from "./room-page-authority.js";
 import type { NormalizedPageImage } from "./room-page-images.js";
 import type { RoomPageSettingsPatch, RoomPageSource } from "./storage-contracts.js";
 import { activeAssignmentId } from "./storage-managed-room-administrators.js";
+import type { PostgresPagePresenceLoader } from "./storage-room-page-sessions.js";
 import { canReadRoomPageImages, prepareRoomPageSettings, readRoomPageImage, saveRoomPageSettings,
   type PageSettingsResult } from "./storage-room-page-settings.js";
 
@@ -22,7 +23,8 @@ const MAX_CREDENTIALS_PER_ACCOUNT = 16;
 export interface ManagedRoomPageSessions {
   issue(input: IssueInput): Promise<Date | null>;
   exchange(input: Recipient & { roomId: string; codeHash: string; challenge: string; tokenHash: string }): Promise<Date | null>;
-  read(roomId: string, tokenHash: string, origin: string, release: (room: RoomPageSource, role: Role) => void): Promise<void>;
+  read(roomId: string, tokenHash: string, origin: string, release: (room: RoomPageSource, role: Role) => void,
+    withPresence?: boolean): Promise<void>;
   readImage(roomId: string, tokenHash: string, origin: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
   updateSettings(roomId: string, tokenHash: string, origin: string, patch: RoomPageSettingsPatch, upload?: NormalizedPageImage): Promise<PageSettingsResult | null>;
   revoke(roomId: string, tokenHash: string): Promise<void>;
@@ -73,9 +75,10 @@ async function readCredential(client: PoolClient, roomId: string, hash: string):
 }
 
 export function createPostgresManagedRoomPageSessions(pool: Pool,
-  source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>, now: () => number): ManagedRoomPageSessions {
+  source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>, now: () => number,
+  addPresence: PostgresPagePresenceLoader): ManagedRoomPageSessions {
   function authorized<T>(roomId: string, tokenHash: string, origin: string, write: boolean,
-    effect: (client: PoolClient, room: RoomPageSource, session: Credential) => T | Promise<T>): Promise<T | null> {
+    effect: (client: PoolClient, room: RoomPageSource, session: Credential, checkAlive: () => void) => T | Promise<T>): Promise<T | null> {
     return roomFenceTransaction(pool, {}, async (client, checkAlive) => {
       if (!await lockRoom(client, roomId, write)) return null;
       const session = await readCredential(client, roomId, tokenHash);
@@ -89,7 +92,7 @@ export function createPostgresManagedRoomPageSessions(pool: Pool,
       if (!room?.managed || session.expiresAt.getTime() <= at) return null;
       const endedAccess = authority.cutoff.getTime() <= at;
       return await effect(client,
-        { ...room, disabled: room.disabled || authority.paused, ended: room.ended || endedAccess, managedPageReadOnly: endedAccess }, session);
+        { ...room, disabled: room.disabled || authority.paused, ended: room.ended || endedAccess, managedPageReadOnly: endedAccess }, session, checkAlive);
     });
   }
   return {
@@ -128,8 +131,12 @@ export function createPostgresManagedRoomPageSessions(pool: Pool,
         return expiresAt;
       });
     },
-    async read(roomId, tokenHash, origin, release) {
-      await authorized(roomId, tokenHash, origin, false, (_client, room, session) => release(room, session.role));
+    async read(roomId, tokenHash, origin, release, withPresence) {
+      await authorized(roomId, tokenHash, origin, false, async (client, room, session, checkAlive) => {
+        const current = withPresence ? await addPresence(client, roomId, room) : room;
+        checkAlive();
+        if (session.expiresAt.getTime() > now()) release(current, session.role);
+      });
     },
     async readImage(roomId, tokenHash, origin, imageId, release) {
       await authorized(roomId, tokenHash, origin, false, async (client, room, session) => {

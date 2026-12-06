@@ -348,6 +348,11 @@ const XR_SESSION_OPTIONS: XRSessionInit = {
   optionalFeatures: ["local-floor", "bounded-floor", "layers"]
 };
 let participantId = getParticipantId();
+// Duplicated tabs may share both the participant id and its session.
+function newPresenceConnection(): string {
+  return globalThis.crypto?.randomUUID?.() ?? fallbackUuid();
+}
+let presenceConnection = newPresenceConnection();
 const roomIdentityTab = createRoomIdentityTab(sessionStorage, roomId);
 const roomReturnTab = createRoomReturnTab(sessionStorage, roomId);
 // Read before anything else touches the address: the one-time portal grant code leaves the URL here.
@@ -2026,7 +2031,8 @@ async function leaveSpace(destination?: string): Promise<void> {
       // the presence back, but nothing renews it, so it lapses with the API presence TTL (15 s).
       const deadline = Date.now() + 4000;
       while (apiPresenceSyncInFlight && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
-      await Promise.race([removePresence(apiBaseUrl, roomId, participantId, token).catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 1500))]);
+      await Promise.race([removePresence(apiBaseUrl, roomId, participantId, token, presenceConnection).catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 1500))]);
     } else if (step === "stop_session") {
       stopRoomSession("left_space", "left_space");
       debugState.media.audioJoined = false;
@@ -2063,6 +2069,9 @@ const sessionControlPoller = createSessionControlPoller({ intervalMs: SESSION_CO
   refresh: () => refreshSessionControl() });
 window.addEventListener("pagehide", event => {
   roomPageSuspended = true;
+  if (event.isTrusted && !sessionControlBlocked && roomStateAccessToken) {
+    void removePresence(apiBaseUrl, roomId, participantId, roomStateAccessToken, presenceConnection).catch(() => undefined);
+  }
   hostBindings?.invalidate();
   if (event.isTrusted && roomEntered) {
     // The cached page can be painted before pageshow checks this tab's current admission.
@@ -2086,6 +2095,7 @@ window.addEventListener("pageshow", event => {
   }
   roomPageSuspended = false;
   if (event.persisted && !sessionControlBlocked && !runtimeSessionGate.reason) {
+    presenceConnection = newPresenceConnection();
     openPersonalRoomButton.disabled = !runtimeFlags.personalRoomsEnabled;
     if (roomStateRefreshOnRestore && roomStateConnected
       && roomStateRefreshOnRestore.socket.readyState === WebSocket.OPEN) replaceRoomStateSocket(roomStateRefreshOnRestore);
@@ -7099,7 +7109,7 @@ async function syncPresence(mode: PresenceState["mode"], audioActive: boolean): 
     apiPresenceSyncInFlight = true;
     lastApiPresenceSyncAtMs = nowMs;
     try {
-      await upsertPresence(apiBaseUrl, roomId, presencePayload, roomStateAccessToken);
+      await upsertPresence(apiBaseUrl, roomId, presencePayload, roomStateAccessToken, presenceConnection);
       sentFallbackPresence = true;
     } catch (error) {
       console.error(error);
@@ -8433,7 +8443,6 @@ window.addEventListener("beforeunload", () => {
   disposeRoomMirror();
   activeSceneEffects?.dispose();
   sceneSwitches.bind(undefined);
-  if (!sessionControlBlocked) void removePresence(apiBaseUrl, roomId, participantId, roomStateAccessToken).catch(() => undefined);
   detachVideoTrack();
   for (const surfaceId of Array.from(mediaSurfaceViews.keys())) {
     closeMediaSurfaceRuntimes(surfaceId);

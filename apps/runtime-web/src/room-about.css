@@ -16,7 +16,8 @@ article { border: 1px solid #53677e; background: #182534; padding: clamp(1rem, 5
 h1 { margin: 0; font-size: clamp(1.7rem, 6vw, 2.5rem); overflow-wrap: anywhere; }
 h2 { font-size: 1.15rem; }
 p { color: #ccdaea; }
-#about-description { white-space: pre-wrap; overflow-wrap: anywhere; }
+#about-description { white-space: pre-wrap; }
+#about-description, #about-presence-names { overflow-wrap: anywhere; }
 button, select, input, .actions a {
   min-height: 2.75rem;
   border: 1px solid #70859e;

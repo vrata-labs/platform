@@ -75,9 +75,11 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites$`, probes: [{ method: "POST", path: room("/invites"), body: () => ({ role: "guest" }), policy: "closed" }, { method: "GET", path: room("/invites"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites\/([^/]+)\/revoke$`, probes: [{ method: "POST", path: room(`/invites/${randomUUID()}/revoke`), body: () => ({}), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/manifest$`, probes: [{ method: "GET", path: room("/manifest"), policy: "public" }] },
-  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+))$`, probes: [
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+))$`, probes: [
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/presence-summary`, policy: "closed" },
+    { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/presence-summary`, policy: "closed" },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin`, policy: "closed" },
     { method: "PATCH", path: f => `/api/v1/rooms/${f.roomId}/admin/page`, policy: "closed",
       body: () => ({ description: "Updated page", expectedRevision: 0 }) },
@@ -274,9 +276,10 @@ test("managed room entry points refuse every caller outside the room, its role o
       item.participantId === host.participantId && item.displayName === "Host"), true);
     const managed = (await storage.getRoom(roomA))!.managed!;
     assert.ok(await storage.closeManagedRoom(roomA, managed.revision, null, null));
-    const closedPage = `/api/v1/rooms/${roomA}/page`;
-    for (const method of ["GET", "HEAD"]) {
-      assert.deepEqual(await call(method, closedPage), await call(method, `/api/v1/rooms/${missing.roomId}/page`));
+    for (const resource of ["page", "presence-summary"]) {
+      for (const method of ["GET", "HEAD"]) {
+        assert.deepEqual(await call(method, `/api/v1/rooms/${roomA}/${resource}`), await call(method, `/api/v1/rooms/${missing.roomId}/${resource}`));
+      }
     }
   } finally {
     await api?.stop();

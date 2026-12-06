@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 
 import { completeGuestEntry } from "./guest-entry";
 import { startReferenceTemplateFixture } from "./reference-template-fixture";
@@ -14,7 +14,7 @@ test.beforeAll(async () => {
   test.skip(!process.env.VRATA_TEST_POSTGRES_URL, "Requires an isolated PostgreSQL fixture");
   fixture = await startReferenceTemplateFixture(process.env.VRATA_TEST_POSTGRES_URL!, {
     identityProtocol: 2,
-    extraEnv: origin => ({ RUNTIME_BASE_URL: origin, FEATURE_AVATARS: "false" })
+    extraEnv: origin => ({ RUNTIME_BASE_URL: origin, FEATURE_AVATARS: "false", PRESENCE_TTL_MS: "6000" })
   });
 });
 test.afterAll(async () => {
@@ -278,6 +278,52 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await expect(anonymousCard.locator("#about-description strong")).toHaveCount(0);
     await expect(anonymousCard.locator("#about-images figcaption")).toHaveText(["green preview", "red preview"]);
     await expect(anonymousCard.getByRole("img", { name: "green preview" })).toHaveJSProperty("naturalWidth", 20);
+    await expect(anonymousCard.getByRole("heading", { name: "In the space" })).toBeHidden();
+
+    await page.getByLabel("Show participant count").check();
+    await page.getByLabel("Show participant names").check();
+    await save.click();
+    await expect(page.getByText("Settings saved.")).toBeVisible();
+    const guest = await other.newPage();
+    const heartbeat = guest.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname.startsWith(`/api/rooms/${roomId}/presence/`) && url.searchParams.has("connection")
+        && response.request().method() === "PUT" && response.ok();
+    });
+    await guest.goto(`${roomLink}?onboard=1&lang=en`);
+    const guestName = "Visitor <present>";
+    await completeGuestEntry(guest, guestName);
+    await heartbeat;
+    await anonymousCard.bringToFront();
+    const names = anonymousCard.locator("#about-presence-names");
+    const count = anonymousCard.getByText("People present: 1");
+    await expect(count).toBeVisible({ timeout: 15_000 });
+    await expect(names.getByRole("listitem")).toHaveText(guestName);
+    await expect(names.locator("present")).toHaveCount(0);
+
+    // Let the last successful measurement expire while its refresh is in flight.
+    let resumeRefresh!: () => void;
+    const pending = new Promise<void>(resolve => { resumeRefresh = resolve; });
+    const stallRefresh = async (route: Route) => { await pending; await route.continue(); };
+    await anonymousCard.route(`${pageApi}/page`, stallRefresh, { times: 1 });
+    try {
+      await expect(anonymousCard.getByText("No fresh presence data.")).toBeVisible({ timeout: 10_000 });
+      await expect(names.getByRole("listitem")).toHaveCount(0);
+    } finally { resumeRefresh(); }
+    await expect(names.getByRole("listitem")).toHaveText(guestName, { timeout: 15_000 });
+
+    await page.getByLabel("Show participant names").uncheck();
+    await save.click();
+    await expect(page.getByText("Settings saved.")).toBeVisible();
+    await anonymousCard.bringToFront();
+    await expect.poll(async () => await count.isVisible() && await names.getByRole("listitem").count() === 0,
+      { timeout: 15_000 }).toBe(true);
+    const leave = guest.waitForResponse(response => response.request().method() === "DELETE"
+      && new URL(response.url()).pathname.startsWith(`/api/rooms/${roomId}/presence/`) && response.ok());
+    await guest.locator("#leave-space").click();
+    await leave;
+    await anonymousCard.bringToFront();
+    await expect(anonymousCard.getByText("People present: 0")).toBeVisible({ timeout: 15_000 });
 
     const adminSave = administrator.getByRole("button", { name: "Save settings" });
     await administrator.getByLabel("Audience").selectOption("authenticated");

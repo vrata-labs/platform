@@ -215,6 +215,7 @@ export interface RoomPageSource {
   managedPageReadOnly?: boolean;
   settings: RoomPageSettings | null;
   images: import("./room-page-images.js").StoredPageImage[];
+  presence?: import("./room-page-presence.js").RoomPresenceSummary;
 }
 
 export type ManagedRoomKind = "reference" | "demo-instance" | "custom";
@@ -601,6 +602,9 @@ export interface Storage extends IntegrationStore {
   listRooms(options?: { hideAuthenticatedPages: true; currentRoomId?: string }): Promise<RoomRecord[]>;
   getRoom(roomId: string): Promise<RoomRecord | null>;
   readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
+  readPublicRoomPage(roomId: string, withPresence: boolean, release: (room: RoomPageSource) => void): Promise<void>;
+  recordRoomPagePresence(roomId: string, mark: import("./room-page-presence.js").RoomPresenceMark, left: boolean): Promise<void>;
+  pruneRoomPagePresence(): Promise<void>;
   readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
   readonly roomPageSessions: import("./storage-room-page-sessions.js").RoomPageSessions;
   getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null>;
@@ -668,7 +672,7 @@ export type RoomEffectDatabase = Pick<Storage, "upsertRoomNote" | "deleteRoomNot
   | "createRoomDocument" | "markRoomDocumentDeleted" | "updateRoomDocumentSurface" | "applyDocumentSurfaceGuard" | "markSurfaceChanges" | "getRoomDocument"
   | "getPersonalRoomState" | "updatePersonalRoomState" | "setRoomSceneBundleUrl"
   | "listRoomInvites" | "revokeRoomInvite" | "listWaitingRoomRequests" | "updateWaitingRoomRequest" | "getRoom"
-  | "addDiagnostic" | "addXrTelemetry">;
+  | "addDiagnostic" | "addXrTelemetry" | "recordRoomPagePresence">;
 
 export type RoomIdentityEffectStorage = RoomEffectDatabase & { releaseResponse(send: () => void): void };
 export interface LegacyRoomEffectOptions { roomWrite?: boolean; lockTimeoutMs?: number; idleTimeoutMs?: number }

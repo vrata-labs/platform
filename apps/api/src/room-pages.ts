@@ -13,9 +13,9 @@ import { parseBody } from "./request-body.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
 import { PageImageUploadError, parsePageImageEdits, receivePageImage, validPageImageId, type RoomPageImage } from "./room-page-images.js";
 import type { RoomPageSettingsPatch, RoomPageSource, Storage } from "./storage-contracts.js";
-import { canEditRoomPage, canPublishRoomPage, canReadRoomPageImages, currentPageSettings, legacyPublicCard, MAX_PAGE_DESCRIPTION_LENGTH } from "./storage-room-page-settings.js";
+import { canEditRoomPage, canPublishRoomPage, canReadRoomCard, currentPageSettings, MAX_PAGE_DESCRIPTION_LENGTH } from "./storage-room-page-settings.js";
 
-export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+))$/;
+export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+))$/;
 const ROOM_NOT_FOUND = { error: "room_not_found" };
 const PAGE_UNAVAILABLE = { error: "room_page_unavailable" };
 
@@ -64,27 +64,24 @@ function pageImages(roomId: string, images: RoomPageImage[]) {
   return images.map(({ id, alt }) => ({ id, alt, url: `${path}${id}` }));
 }
 
-function sendCard(response: ServerResponse, roomId: string, room: RoomPageSource, verified: boolean): boolean {
+function sendCard(response: ServerResponse, roomId: string, room: RoomPageSource): void {
   const joinUrl = `/rooms/${encodeURIComponent(roomId)}`;
-  if (room.managed && !verified) return false;
   const status = entryStatus(room);
   const canEnter = status === "ready" || status === "restricted";
   const portalEntry = room.managed && canEnter && portalPageEntryUrl() ? { portalEntryAvailable: true } : {};
   if (!room.settings) {
-    if (!room.managed && !legacyPublicCard(room)) return false;
     json(response, 200, { name: room.name, joinUrl: room.managed ? null : joinUrl, ...portalEntry });
-    return true;
+    return;
   }
-  if (!canReadRoomPageImages(room, verified)) return false;
   json(response, 200, {
     name: room.name,
     description: room.settings.description,
     status,
     joinUrl: !room.managed && canEnter ? joinUrl : null,
     ...portalEntry,
-    images: pageImages(roomId, room.images).map(({ alt, url }) => ({ alt, url }))
+    images: pageImages(roomId, room.images).map(({ alt, url }) => ({ alt, url })),
+    ...(room.presence ? { presence: room.presence } : {})
   });
-  return true;
 }
 
 async function readSettingsPatch(request: IncomingMessage): Promise<RoomPageSettingsPatch | null> {
@@ -212,13 +209,13 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
     }
     const store = await storage;
     const portal = credential?.portal && isPortalManagedDeployment() ? store.managedRoomPageSessions : undefined;
-    const readPage = async (id: string, release: (room: RoomPageSource, role: RoomPageAuthority["role"]) => void) => {
+    const readPage = async (id: string, release: (room: RoomPageSource, role: RoomPageAuthority["role"]) => void, withPresence = false) => {
       if (!credential) return;
       if (!credential.portal) {
-        await store.roomPageSessions.read(id, credential.hash, release);
+        await store.roomPageSessions.read(id, credential.hash, release, withPresence);
       } else {
         const origin = portal && portalPageRuntimeOrigin();
-        if (portal && origin) await portal.read(id, credential.hash, origin, release);
+        if (portal && origin) await portal.read(id, credential.hash, origin, release, withPresence);
       }
     };
     if (operation === "page" || operation === "admin") {
@@ -244,12 +241,15 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
           json(response, 200, { entryUrl: destination.href });
         });
       }
-    } else if (roomId && operation === "page") {
-      const room = await store.readRoomPageSource(roomId);
-      if (room && !room.managed && sendCard(response, roomId, room, false)) return true;
-      if (room && (credential?.portal ? room.managed : room.settings && !room.managed)) {
-        await readPage(roomId, current => sendCard(response, roomId, current, true));
-      }
+    } else if (roomId && (operation === "page" || operation === "presence-summary")) {
+      const send = (room: RoomPageSource, verified: boolean) => {
+        if (!canReadRoomCard(room, verified)) return;
+        if (operation === "page") sendCard(response, roomId, room);
+        else json(response, 200, room.presence ?? {});
+      };
+      const withPresence = request.method === "GET";
+      await store.readPublicRoomPage(roomId, withPresence, room => send(room, false));
+      if (!response.headersSent) await readPage(roomId, room => send(room, true), withPresence);
     } else if (roomId && validPageImageId(imageId)) {
       const release = (bytes: Buffer) => {
         response.writeHead(200, {

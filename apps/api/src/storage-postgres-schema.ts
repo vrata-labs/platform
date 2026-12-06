@@ -58,6 +58,18 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
     create index if not exists managed_room_page_credentials_room_expiry on managed_room_page_credentials (room_id, expires_at);
     create index if not exists managed_room_page_credentials_subject
       on managed_room_page_credentials (room_id, subject, issued_at desc, credential_hash);
+    create table if not exists room_page_presence (
+      room_id text not null references rooms(room_id) on delete cascade,
+      participant_id text not null,
+      connection_id text not null,
+      identity_id text,
+      auth_epoch integer,
+      display_name text check (char_length(display_name) <= 80),
+      expires_at timestamptz not null,
+      departed boolean not null,
+      primary key (room_id, participant_id, connection_id)
+    );
+    create index if not exists room_page_presence_expiry on room_page_presence (expires_at);
   `);
 }
 

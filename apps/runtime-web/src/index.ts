@@ -1047,9 +1047,12 @@ export async function upsertPresence(
   apiBaseUrl: string,
   roomId: string,
   presence: PresenceState,
-  sessionToken: string
+  sessionToken: string,
+  connectionId: string
 ): Promise<void> {
-  const response = await fetch(new URL(`/api/rooms/${roomId}/presence/${presence.participantId}`, apiBaseUrl), {
+  const url = new URL(`/api/rooms/${roomId}/presence/${presence.participantId}`, apiBaseUrl);
+  url.searchParams.set("connection", connectionId);
+  const response = await fetch(url, {
     method: "PUT",
     headers: {
       "content-type": "application/json",
@@ -1063,8 +1066,12 @@ export async function upsertPresence(
   }
 }
 
-export async function removePresence(apiBaseUrl: string, roomId: string, participantId: string, sessionToken: string): Promise<void> {
-  await fetch(new URL(`/api/rooms/${roomId}/presence/${participantId}`, apiBaseUrl), {
+export async function removePresence(
+  apiBaseUrl: string, roomId: string, participantId: string, sessionToken: string, connectionId: string
+): Promise<void> {
+  const url = new URL(`/api/rooms/${roomId}/presence/${participantId}`, apiBaseUrl);
+  url.searchParams.set("connection", connectionId);
+  await fetch(url, {
     method: "DELETE",
     // The page usually goes away right after (leaving, closing the tab): the removal must outlive it.
     keepalive: true,

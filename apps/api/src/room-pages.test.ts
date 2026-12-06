@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 import { Pool } from "pg";
@@ -11,6 +12,7 @@ import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
 import { ROOM_ADMINISTRATOR_SCOPES, ROOM_PAGE_SCOPES } from "./integration-auth.js";
 import { pageVerifierChallenge, ROOM_PAGES_EXTENSION } from "./portal-page-login.js";
+import { createMemoryPagePresence, publicDisplayName, ROOM_PRESENCE_TTL_MS, type RoomPresenceMark } from "./room-page-presence.js";
 import { MemoryStorage, PostgresStorage } from "./storage.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
 import { createIntegrationTestKey, integrationKeysEnv, signIntegrationAssertion } from "./testing/integration-assertions.js";
@@ -613,6 +615,166 @@ test("standalone page sessions verify scope, viewer and manager rights and never
   await storage.roomIdentities.revoke(room, viewer.identityId, viewer.authEpoch);
   assert.equal((await read(roomId, "page", viewerSession.token)).status, 404);
   assert.equal((await read(roomId, "admin", newSession.token)).status, 404);
+});
+
+test("memory presence uses the configured TTL and does not recreate a departed tab", () => {
+  let now = 100_000;
+  const presence = createMemoryPagePresence(() => now);
+  const room = "meeting";
+  const flags = { showCount: true, showNames: true };
+  const isCurrent = () => true;
+  const read = () => presence.read(room, flags, isCurrent);
+  const mark: RoomPresenceMark = { participantId: "participant-1", identityId: "identity-1", authEpoch: 1,
+    connectionId: "tab:1234567890123456", displayName: "Same name", sessionDeadlineMs: now + 4 * ROOM_PRESENCE_TTL_MS };
+  const second = { ...mark, connectionId: "tab:2345678901234567" };
+  presence.write(room, mark, false);
+  assert.equal(read().state, "unknown");
+  now += ROOM_PRESENCE_TTL_MS;
+  assert.equal(read().state, "fresh");
+  presence.write(room, mark, false);
+  presence.write(room, second, false);
+  presence.write(room, { ...second, sessionDeadlineMs: now + Math.ceil(ROOM_PRESENCE_TTL_MS / 2) }, false);
+  presence.write(room, mark, true);
+  presence.write(room, mark, false);
+  const sample = read();
+  assert.equal(sample.state, "fresh");
+  assert.equal(sample.count, 1);
+  assert.deepEqual(sample.names, ["Same name"]);
+  now += ROOM_PRESENCE_TTL_MS - 1;
+  const beforeExpiry = read();
+  assert.equal(beforeExpiry.state, "fresh");
+  assert.equal(beforeExpiry.freshForMs, 1);
+  now++;
+  presence.prune();
+  const empty = read();
+  assert.equal(empty.state, "fresh");
+  assert.equal(empty.count, 0);
+  assert.deepEqual(empty.names, []);
+  assert.equal(publicDisplayName(" participant-1 ", mark.participantId), null);
+  assert.equal(publicDisplayName("identity-1", mark.participantId, mark.identityId!), null);
+  assert.equal(publicDisplayName(`\u0000${"Ж".repeat(90)}`, mark.participantId), "Ж".repeat(80));
+});
+
+test("presence summary projects only published fields, shares leases across replicas and ignores revoked identities", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
+}, async t => {
+  const { storage, pool, start } = await postgresFixture(t);
+  const ttl = 3_000;
+  const config = { PRESENCE_TTL_MS: String(ttl) };
+  const api = await start(config);
+  const replica = await start(config);
+  await storage.identityProtocol.raise(2);
+  const roomId = "presence-card";
+  await create(api, roomId, { pageVisibility: "public", visibility: "public" });
+  const scope = { tenantId, roomId };
+  const path = `/api/v1/rooms/${roomId}`;
+  const runtimePath = `/api/rooms/${roomId}/presence`;
+  const tokenCodec = createRoomSessionV2Codec(secret);
+  const participant = () => storage.roomIdentities.create({
+    ...scope, displayName: "<Same name>", baseRole: "guest", provenance: { kind: "guest" }
+  });
+  const [first, second] = [await participant(), await participant()];
+  const token = tokenCodec.sign(first);
+  const heartbeat = (server: ApiProcess, identity = first, connection = "0123456789abcdef", method = "PUT", session = tokenCodec.sign(identity)) =>
+    apiRequest(server, `${runtimePath}/${identity.participantId}?connection=${connection}`, method,
+      method === "PUT" ? { displayName: "Untrusted payload name", role: "host", rootTransform: { x: 42, y: 1, z: 2 } } : undefined,
+      session);
+  const summary = async (server = replica) => {
+    const response = await apiRequest(server, `${path}/presence-summary`, "GET");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("x-robots-tag"), "noindex");
+    return response.json();
+  };
+  const flags = (count: boolean, names: boolean) => pool.query(
+    "update room_page_settings set show_count=$2, show_names=$3 where room_id=$1", [roomId, count, names]);
+  const project = async (fields: object, server = replica) => {
+    const { state, measuredAt, freshForMs, pollAfterMs, ...view } = await summary(server);
+    assert.equal(state, "fresh");
+    assert.ok(Date.parse(measuredAt));
+    assert.ok(freshForMs > 0 && freshForMs <= ttl);
+    assert.ok(pollAfterMs > 0 && pollAfterMs < ttl);
+    assert.deepEqual(view, fields);
+  };
+  await flags(true, true);
+  await delay(ttl);
+  await project({ count: 0, names: [] });
+  const anotherTab = "1234567890abcdef";
+  for (const response of [
+    await heartbeat(api, first, undefined, "PUT", token),
+    await heartbeat(replica, first, anotherTab, "PUT", token),
+    await heartbeat(api, second)
+  ]) assert.equal(response.status, 200);
+  const leases = () => pool.query("select * from room_page_presence where room_id=$1 order by participant_id, connection_id", [roomId]);
+  const saved = (await leases()).rows;
+  assert.equal(saved.length, 3);
+  for (const [count, names, expected] of [
+    [true, true, { count: 2, names: ["<Same name>", "<Same name>"] }],
+    [true, false, { count: 2 }],
+    [false, true, { names: ["<Same name>", "<Same name>"] }]
+  ] as const) {
+    await flags(count, names);
+    await project(expected);
+    const { presence } = (await page(api, roomId)).body as { presence: Record<string, unknown> };
+    const { state, measuredAt, freshForMs, pollAfterMs, ...fields } = presence;
+    assert.deepEqual(fields, expected);
+  }
+  await flags(false, false);
+  assert.deepEqual(await summary(), {});
+  assert.ok(!("presence" in ((await page(api, roomId)).body as object)));
+  assert.deepEqual((await leases()).rows, saved, "viewing must not renew or create any mark");
+  await flags(true, true);
+  assert.equal((await heartbeat(replica, first, undefined, "DELETE", token)).status, 200);
+  assert.equal((await heartbeat(api, first, undefined, "PUT", token)).status, 200, "a late update must not restore a departed tab");
+  await project({ count: 2, names: ["<Same name>", "<Same name>"] });
+  assert.equal((await heartbeat(api, first, anotherTab, "DELETE", token)).status, 200);
+  await project({ count: 1, names: ["<Same name>"] }, api);
+  await storage.roomIdentities.revoke(scope, second.identityId, second.authEpoch);
+  await project({ count: 0, names: [] });
+
+  const disconnected = await participant();
+  assert.equal((await heartbeat(api, disconnected)).status, 200);
+  await project({ count: 1, names: ["<Same name>"] });
+  await pool.query("update room_page_presence set expires_at=statement_timestamp() where room_id=$1 and participant_id=$2",
+    [roomId, disconnected.participantId]);
+  await project({ count: 0, names: [] });
+  await storage.pruneRoomPagePresence();
+  assert.equal((await leases()).rows.some(row => row.participant_id === disconnected.participantId), false);
+
+  await pool.query(`alter table room_page_presence rename to unavailable_page_presence;
+    create view room_page_presence as select null::text as room_id`);
+  try {
+    assert.deepEqual(await summary(), { state: "unknown", pollAfterMs: ttl / 2 });
+    const visible = await page(api, roomId);
+    assert.equal(visible.status, 200);
+    assert.deepEqual((visible.body as { presence: object }).presence, { state: "unknown", pollAfterMs: ttl / 2 });
+  } finally {
+    await pool.query("drop view room_page_presence; alter table unavailable_page_presence rename to room_page_presence");
+  }
+  await pool.query("update room_page_settings set visibility='authenticated' where room_id=$1", [roomId]);
+  for (const method of ["GET", "HEAD"]) {
+    const hidden = await apiRequest(api, `${path}/presence-summary`, method);
+    const missing = await apiRequest(api, "/api/v1/rooms/absent-card/presence-summary", method);
+    assert.equal(hidden.status, 404);
+    assert.equal(missing.status, hidden.status);
+    assert.equal(await missing.text(), await hidden.text());
+  }
+  const viewer = await storage.roomIdentities.create({
+    ...scope, displayName: "Viewer", baseRole: "member", provenance: { kind: "invite", role: "member", inviteId: randomUUID() }
+  });
+  const session = await apiRequest(api, `${path}/page-session`, "POST", { identityCredential: createRoomIdentityCodec(secret).sign(viewer) });
+  assert.equal(session.status, 201);
+  const privateSummary = await apiRequest(replica, `${path}/presence-summary`, "GET", undefined, (await session.json()).token);
+  assert.equal(privateSummary.status, 200);
+  assert.equal((await privateSummary.json()).count, 0, "a page session authorizes reading without contributing to presence");
+
+  assert.equal((await heartbeat(api, disconnected)).status, 200);
+  assert.equal(await storage.deleteRoom(roomId), true);
+  assert.equal((await leases()).rowCount, 0);
+  await create(api, roomId, { pageVisibility: "public", visibility: "public" });
+  await flags(true, true);
+  assert.equal((await heartbeat(api, disconnected)).ok, false);
+  await project({ count: 0, names: [] });
 });
 
 test("memory page sessions expire independently of VR and cannot survive room deletion", async () => {

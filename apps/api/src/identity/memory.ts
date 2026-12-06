@@ -5,7 +5,7 @@ import type { RoomInviteRecord, RoomRecord, WaitingRoomRequestRecord } from "../
 import { createRoomIdentityStorage, emptyIdentityAuthority } from "./store.js";
 import { admissionWindows, assertAdmissionLimitInput, type AdmissionLimitInput } from "./admission-limits.js";
 import { assertMemoryEffect, type RoomEffectGuard } from "./effect-write-guard.js";
-import { assertActorSession, fail, isRuntimeOwner, supportsStandardRoomOwner } from "./authority.js";
+import { assertActorSession, fail, identityIsActive, isRuntimeOwner, supportsStandardRoomOwner } from "./authority.js";
 import { assertPersonalOwnerResponse } from "./personal-owner-response.js";
 import type { RoomIdentityCredential } from "@vrata/shared-types/identity-credential";
 import { resolveRoomPageAuthority } from "../room-page-authority.js";
@@ -153,6 +153,13 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
         roomAdministrators: guard.roomAdministratorAssignmentId !== undefined });
       if (!state || state.minimumProtocol < 2) throw new IdentityStorageError("room_not_found");
       return assertMemoryEffect(state, guard, now());
+    },
+    isCurrentPresenceIdentity(proof: RoomIdentityProof): boolean {
+      const state = snapshot(proof, { identityIds: [proof.identityId] });
+      if (!state || state.minimumProtocol < 2) return false;
+      const identity = state.identities.get(proof.identityId);
+      return !!identity && identity.participantId === proof.participantId && identity.authEpoch === proof.authEpoch
+        && identityIsActive(state, identity);
     },
     authorizeInvite(roomId: string, actor: RoomIdentityActor, create: (atMs: number) => RoomInviteRecord): RoomInviteRecord {
       const room = getRoom(roomId);

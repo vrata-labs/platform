@@ -4,6 +4,8 @@ import { beginPortalPageLogin } from "./portal-page-session.js";
 import { createRoomPageTab, roomIdFromPagePath, tabValue } from "./room-page-tab.js";
 
 type EntryStatus = "ready" | "restricted" | "unavailable" | "ended";
+type Presence = { state: "unknown"; pollAfterMs: number }
+  | { state: "fresh"; measuredAt: string; freshForMs: number; pollAfterMs: number; count?: number; names?: string[] };
 type RoomCard = {
   name: string;
   description?: string;
@@ -11,12 +13,16 @@ type RoomCard = {
   joinUrl: string | null;
   portalEntryAvailable?: true;
   images?: { url: string; alt: string }[];
+  presence?: Presence;
 };
 
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const title = element("about-title");
 const status = element("about-status");
 const description = element("about-description");
+const presenceSection = element("about-presence");
+const presenceStatus = element("about-presence-status");
+const presenceNames = element("about-presence-names");
 const join = element<HTMLAnchorElement>("about-join");
 const admin = element<HTMLAnchorElement>("about-admin");
 const portalEntry = element<HTMLButtonElement>("about-portal-entry");
@@ -47,6 +53,26 @@ type GalleryImage = { figure: HTMLElement; image: HTMLImageElement; caption: HTM
 const galleryImages = new Map<string, GalleryImage>();
 let loadGeneration = 0;
 let loading = false;
+let presenceDeadline = 0;
+let presenceExpiry: number | undefined;
+let nextCheck: number | undefined;
+
+function renderPresence(): void {
+  const sample = card?.presence;
+  const fresh = sample?.state === "fresh" && performance.now() < presenceDeadline ? sample : null;
+  const names = fresh?.names ?? [];
+  presenceSection.hidden = !sample;
+  presenceStatus.textContent = !fresh ? t("about.presenceUnknown")
+    : fresh.count !== undefined ? t("about.presenceCount", { count: fresh.count })
+    : names.length === 0 ? t("about.presenceNoNames") : "";
+  presenceStatus.hidden = !presenceStatus.textContent;
+  presenceNames.replaceChildren(...names.map(name => {
+    const item = document.createElement("li");
+    item.textContent = name;
+    return item;
+  }));
+  presenceNames.hidden = names.length === 0;
+}
 
 function render(): void {
   translateStaticText(document);
@@ -56,6 +82,7 @@ function render(): void {
   status.hidden = !pageMessage;
   description.textContent = card?.description ?? "";
   description.hidden = !card?.description;
+  renderPresence();
   gallery.hidden = !card?.images;
   galleryEmpty.hidden = galleryImages.size > 0;
   // Only the canonical prejoin path is accepted here; never carry over the
@@ -114,6 +141,7 @@ async function loadImage(url: string, entry: GalleryImage): Promise<void> {
 
 async function loadCard(): Promise<void> {
   const generation = ++loadGeneration;
+  const startedAt = performance.now();
   loading = true;
   try {
     const response = await request(`${api}/page`);
@@ -121,6 +149,11 @@ async function loadCard(): Promise<void> {
     if (generation !== loadGeneration) return;
     login = response.headers.get("x-vrata-page-login");
     card = current;
+    window.clearTimeout(presenceExpiry);
+    if (card?.presence?.state === "fresh") {
+      presenceDeadline = startedAt + card.presence.freshForMs;
+      presenceExpiry = window.setTimeout(renderPresence, Math.max(0, Math.ceil(presenceDeadline - performance.now())));
+    }
     showImages(card?.images);
     if (card) {
       pageMessage = card.status ? pageStatusKeys[card.status] : null;
@@ -149,7 +182,11 @@ async function loadCard(): Promise<void> {
     showImages(undefined);
     render();
   } finally {
-    if (generation === loadGeneration) loading = false;
+    if (generation === loadGeneration) {
+      loading = false;
+      window.clearTimeout(nextCheck);
+      nextCheck = window.setTimeout(recheck, card?.presence?.pollAfterMs ?? 10_000);
+    }
   }
 }
 
@@ -212,17 +249,18 @@ render();
 void start();
 
 function recheck(): void {
+  renderPresence();
   if (roomId && !loading && !document.hidden) void loadCard();
 }
-const check = window.setInterval(recheck, 10_000);
 document.addEventListener("visibilitychange", recheck);
-window.addEventListener("pagehide", event => {
+window.addEventListener("pagehide", () => {
   loadGeneration++;
   loading = false;
   card = null;
   canManage = false;
   showImages(undefined);
   render();
-  if (!event.persisted) window.clearInterval(check);
+  window.clearTimeout(presenceExpiry);
+  window.clearTimeout(nextCheck);
 });
 window.addEventListener("pageshow", event => { if (event.persisted) recheck(); });

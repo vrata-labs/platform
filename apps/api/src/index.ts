@@ -167,6 +167,7 @@ import {
 } from "./personal-room-rules.js";
 
 import { createRoomPresence, type PresenceRecord } from "./room-presence.js";
+import { publicDisplayName, type RoomPresenceMark } from "./room-page-presence.js";
 
 import { validateRoomAssetIds, validateAssetInput } from "./room-asset-validation.js";
 
@@ -909,6 +910,18 @@ async function resolveRoomTenantId(roomId: string): Promise<string> {
 class InvalidSessionTokenInput extends Error {}
 
 type VerifiedSessionPayload = RoomSessionTokenPayload & { roomAdministratorAssignmentId?: string; roomAdministratorAdmission?: boolean };
+
+function roomPresenceMark(url: URL, session: VerifiedSessionPayload): RoomPresenceMark {
+  const connection = url.searchParams.get("connection");
+  return {
+    participantId: session.participantId,
+    connectionId: connection && /^[a-z0-9-]{16,64}$/i.test(connection) ? `tab:${connection}` : `session:${session.sessionId}`,
+    identityId: session.identityId ?? null,
+    authEpoch: session.authEpoch ?? null,
+    displayName: publicDisplayName(session.displayName, session.participantId, session.identityId),
+    sessionDeadlineMs: session.exp * 1_000
+  };
+}
 
 async function verifyRoomSessionRequest(
   request: IncomingMessage,
@@ -4328,7 +4341,11 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
         role: current?.role ?? effectiveRole,
         permissions: current?.permissions ?? getRoomPermissions(effectiveRole)
       });
-      json(response, 200, { ok: true });
+    };
+    const mark = roomPresenceMark(url, session.payload);
+    const persist = async (scoped: RoomIdentityEffectStorage, current: RoomEffectActor | null) => {
+      await scoped.recordRoomPagePresence(roomId, mark, false);
+      scoped.releaseResponse(() => { publish(current); });
     };
     if (session.payload.identityProtocolVersion === 2) {
       if (!room) return json(response, 404, { error: "room_not_found" });
@@ -4336,17 +4353,15 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       if (!actorResult.ok) return json(response, 403, { error: "forbidden" });
       // Publish before this callback resolves: remove/end must be ordered after
       // the map write, not between a returned authority snapshot and the write.
-      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async (scoped, current) => { scoped.releaseResponse(() => { publish(current); }); });
+      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", persist);
+    } else if (room) {
+      await runLegacyRoomEffect(storage, room, {}, scoped => persist(scoped, null));
     } else {
-      if (!room) {
-        // The original session deadline is checked inside the fence; the virtual map write is its sync release.
-        await runLegacyVirtualRoomEffect(storage, roomId, { expiresAtSeconds: session.payload.exp },
-          async scoped => { scoped.releaseResponse(() => { publish(null, virtualPresence.upsertPresence); }); });
-        return;
-      }
-      await runLegacyRoomEffect(storage, room, {}, async scoped => { scoped.releaseResponse(() => { publish(null); }); });
+      // The original deadline is checked inside the fence; virtual rooms never contribute to a page.
+      await runLegacyVirtualRoomEffect(storage, roomId, { expiresAtSeconds: session.payload.exp },
+        async scoped => { scoped.releaseResponse(() => { publish(null, virtualPresence.upsertPresence); }); });
     }
-    return;
+    return json(response, 200, { ok: true });
   }
 
   if (method === "DELETE" && presenceItemMatch) {
@@ -4356,19 +4371,23 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (!session.ok) return writeSessionTokenError(response, session);
     const room = await storage.getRoom(roomId);
     // Map removal happens only in the release of the fence matching the room's namespace.
-    const remove = (target = deletePresence) => { target(roomId, participantId); json(response, 200, { ok: true }); };
+    const mark = roomPresenceMark(url, session.payload);
+    const leave = async (scoped: RoomIdentityEffectStorage) => {
+      await scoped.recordRoomPagePresence(roomId, mark, true);
+      scoped.releaseResponse(() => { deletePresence(roomId, participantId); });
+    };
     if (session.payload.identityProtocolVersion === 2) {
       if (!room) return json(response, 404, { error: "room_not_found" });
       const actorResult = resolveControlPlaneActor(request);
       if (!actorResult.ok) return json(response, 403, { error: "forbidden" });
-      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => { scoped.releaseResponse(() => { remove(); }); });
+      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", leave);
     } else if (room) {
-      await runLegacyRoomEffect(storage, room, {}, async scoped => { scoped.releaseResponse(() => { remove(); }); });
+      await runLegacyRoomEffect(storage, room, {}, leave);
     } else {
       await runLegacyVirtualRoomEffect(storage, roomId, { expiresAtSeconds: session.payload.exp },
-        async scoped => { scoped.releaseResponse(() => { remove(virtualPresence.deletePresence); }); });
+        async scoped => { scoped.releaseResponse(() => { virtualPresence.deletePresence(roomId, participantId); }); });
     }
-    return;
+    return json(response, 200, { ok: true });
   }
 
   const diagnosticsMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/diagnostics$/);
@@ -4896,7 +4915,10 @@ export function startApiServer(port = apiPort) {
       json(response, 500, roomDeletionFailure ? { error: "internal_error" } : { error: "internal_error", message: error instanceof Error ? error.message : "unknown" });
     });
   });
-  server.once("close", () => { mediaScreenService.stop(); void managedRoomEnforcer.stop(); });
+  const presenceCleanup = setInterval(() => {
+    void storagePromise.then(storage => storage.pruneRoomPagePresence()).catch(() => undefined);
+  }, 15_000).unref();
+  server.once("close", () => { clearInterval(presenceCleanup); mediaScreenService.stop(); void managedRoomEnforcer.stop(); });
   return server.listen(port, () => {
     mediaScreenService.start();
     if (isPortalManagedDeployment()) managedRoomEnforcer.start();

@@ -23,6 +23,11 @@ export function legacyPublicCard(room: RoomPageSource): boolean {
   return !room.managed && room.roomType === "standard" && room.roomVisibility === "public" && room.guestAllowed && !room.disabled;
 }
 
+export function canReadRoomCard(room: RoomPageSource, verified: boolean): boolean {
+  if (room.managed && !verified) return false;
+  return room.settings ? canReadRoomPageImages(room, verified) : room.managed || legacyPublicCard(room);
+}
+
 export function canEditRoomPage(roomId: string, room: RoomPageSource): boolean {
   if (room.managedPageReadOnly) return false;
   return room.roomType === "personal" || (room.managed ? room.roomType === "standard"
