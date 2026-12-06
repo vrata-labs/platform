@@ -53,3 +53,11 @@ curl -i -X DELETE -H "Authorization: Bearer $PAGE_TOKEN" https://space.example/a
 - Если поле отсутствует, настройки карточки не создаются. Доступна только минимальная карточка для старого способа создания публичной комнаты, если она доступна в анонимном списке и prejoin.
 
 Пример тела: `{"roomId":"meeting-page","tenantId":"demo-tenant","templateId":"meeting-room-basic","name":"Meeting","visibility":"unlisted","pageVisibility":"public"}`. Некорректное значение, в том числе `null`, возвращает `400` с `{"error":"invalid_page_visibility"}`. Настройка сохраняется вместе с комнатой; формат успешного ответа и прежнее поле `roomLink` сохраняются.
+
+## Первый владелец обычной комнаты
+
+В операторской консоли откройте сохранённую комнату и выберите **Create member invite** в разделе **Space owner**. После входа по приглашению подтвердите идентификатор участника в этой комнате и нажмите **Assign first owner**. Идентификатор возвращается при допуске; при использовании очереди он также виден оператору в списке запросов. Анонимный гость не подходит. Подтверждённое лицо сохраняет своё доказательство identity v2 для обмена на сеанс страницы.
+
+- Операторский `GET /api/rooms/{roomId}` возвращает `ownerAssignmentRevision`, пока слот обычной комнаты свободен, и `currentOwnerParticipantId` после закрепления. Демо и комнаты портала не поддерживают эту операцию.
+- `POST /api/rooms/{roomId}/owner/assign-first` принимает `{"participantId":"…","expectedRevision":0}` и штатный заголовок `X-Vrata-Admin-Token`. Ответ `201` содержит `ownerParticipantId`, новую `revision` и `changed: true`; повтор для того же владельца с актуальной ревизией возвращает `200` и `changed: false`. Занятый слот или устаревшая ревизия дают `409 authority_conflict`, недопустимая цель или тип комнаты — `403`, отсутствующая комната — `404`.
+- Владелец использует существующий комнатный API `GET/POST /api/rooms/{roomId}/administrators` и `POST /api/rooms/{roomId}/administrators/{assignmentId}/revoke` с комнатным сеансом identity v2. Для назначения нужны `participantId` и ревизия состава `expectedRevision`, для отзыва — только `expectedRevision`. Состав не меняет политику входа, роли в VR или доступ к личному кабинету. Для чтения `/api/v1/rooms/{roomId}/admin` каждому управляющему нужен собственный сеанс страницы.

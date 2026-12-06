@@ -145,6 +145,8 @@ export interface RoomIdentityStorage {
   resolve(proof: RoomIdentityProof): Promise<Omit<RoomIdentityView, "slots"> | null>;
   resolveView(proof: RoomIdentityProof): Promise<RoomIdentityView | null>;
   claimHost(proof: RoomIdentityMutationProof, expectedRevision: number): Promise<RoomIdentityAuthority>;
+  assignFirstOwner(scope: RoomIdentityScope, actor: RoomIdentityActor, participantId: string, expectedRevision: number):
+    Promise<{ revision: number; changed: boolean }>;
   transferHost(proof: RoomIdentityMutationProof, toIdentityId: string, expectedRevision: number): Promise<RoomIdentityAuthority>;
   revoke(scope: RoomIdentityScope, identityId: string, expectedAuthEpoch: number): Promise<RoomIdentityRecord>;
   transition(scope: RoomIdentityScope, actor: RoomIdentityActor, expectedRevision: number, command: RoomIdentityCommand): Promise<RoomIdentityAuthority>;
@@ -155,7 +157,7 @@ export interface RoomIdentityStorage {
   redeemRecovery(scope: RoomIdentityScope, recoveryId: string, secretHash: string): Promise<RoomIdentityRecord>;
 }
 
-export interface IdentitySelection { identityIds?: string[]; participantId?: string; participantIds?: readonly string[]; accountSubject?: string; managedAdministratorAssignmentId?: string; recoveryId?: string; inviteTokenHash?: string; pendingId?: string; admissionCount?: boolean; screenPublishers?: boolean; authoritySlots?: boolean; roomAdministrators?: boolean; roomAdministratorRevision?: boolean; administratorTargets?: boolean; checkManagedAccess?: boolean }
+export interface IdentitySelection { identityIds?: string[]; participantId?: string; participantIds?: readonly string[]; accountSubject?: string; managedAdministratorAssignmentId?: string; recoveryId?: string; inviteTokenHash?: string; pendingId?: string; admissionCount?: boolean; screenPublishers?: boolean; authoritySlots?: boolean; roomAdministrators?: boolean; pageAdministrators?: boolean; roomAdministratorRevision?: boolean; administratorTargets?: boolean; checkManagedAccess?: boolean }
 export interface IdentityManagedAccessWindow {
   status: string;
   cutoffMs: number;
@@ -163,6 +165,7 @@ export interface IdentityManagedAccessWindow {
 }
 export interface IdentityTransaction {
   room: IdentityRoomBinding;
+  roomManaged: boolean;
   /** Volatile row/object observation token, not a credential or durable room incarnation. */
   roomObservationVersion?: string;
   /** Durable room generation: new on every insert of the room record, unchanged by updates. */

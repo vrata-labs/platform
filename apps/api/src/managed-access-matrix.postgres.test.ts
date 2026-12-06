@@ -92,6 +92,8 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/(shared|private)\/restore$`, probes: [{ method: "POST", path: room("/notes/shared/restore"), body: () => ({ version: 1 }), policy: "restricted", skip: INSIDERS }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/(shared|private)\/versions$`, probes: [{ method: "GET", path: room("/notes/shared/versions"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/owner\/transfer$`, probes: [{ method: "POST", path: room("/owner/transfer"), body: f => ({ participantId: f.memberId }), policy: "closed" }] },
+  { pattern: String.raw`^\/api\/rooms\/([^/]+)\/owner\/assign-first$`, probes: [
+    { method: "POST", path: room("/owner/assign-first"), body: f => ({ participantId: f.memberId, expectedRevision: 0 }), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/participants\/([^/]+)\/remove$`, probes: [{ method: "POST", path: f => `/api/rooms/${f.roomId}/participants/${f.guestId}/remove`, body: () => ({ expectedRevision: 9999 }), policy: "host" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/personal-state$`, probes: [{ method: "GET", path: room("/personal-state"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/presence\/([^/]+)$`, probes: [
@@ -184,6 +186,13 @@ test("managed room entry points refuse every caller outside the room, its role o
     const host = await enter(tenantA, roomA, { role: "host", subject: `acct_${ulid()}` });
     const member = await enter(tenantA, roomA, { role: "member", subject: `acct_${ulid()}` });
     const guest = await enter(tenantA, roomA, { role: "guest" });
+    const operator = { "x-vrata-admin-token": adminToken };
+    const managedMetadata = await call("GET", `/api/rooms/${roomA}`, { headers: operator });
+    assert.equal(managedMetadata.status, 200);
+    assert.equal(managedMetadata.body!.ownerAssignmentRevision, undefined);
+    assert.equal((await call("POST", `/api/rooms/${roomA}/owner/assign-first`, {
+      headers: operator, body: { participantId: member.participantId, expectedRevision: 1 }
+    })).status, 403);
     const revoked = await enter(tenantA, roomA, { role: "member", subject: `acct_${ulid()}` });
     assert.equal((await call("POST", `/integration/v1/tenants/${tenantA}/rooms/${roomA}/grants/${revoked.grantId}/revoke`, { integration: true, body: {} })).status, 200);
     const otherRoom = await enter(tenantA, roomA2, { role: "host", subject: `acct_${ulid()}` });

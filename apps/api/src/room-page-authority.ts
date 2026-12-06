@@ -1,4 +1,4 @@
-import { activeIdentity } from "./identity/authority.js";
+import { activeIdentity, supportsStandardRoomOwner } from "./identity/authority.js";
 import { IdentityStorageError, type IdentityTransaction, type RoomIdentityProof } from "./identity/contracts.js";
 
 export type RoomPageAuthority =
@@ -10,7 +10,10 @@ export function resolveRoomPageAuthority(state: IdentityTransaction | null, proo
   if (!state || state.minimumProtocol < 2) return null;
   try {
     const identity = activeIdentity(state, proof);
-    if (state.authority.ownerIdentityId === identity.identityId) return { role: "owner", assignmentId: null };
+    if (state.authority.ownerIdentityId === identity.identityId
+      && (state.room.roomType === "personal" || supportsStandardRoomOwner(state.room, state.roomManaged))) {
+      return { role: "owner", assignmentId: null };
+    }
     const assignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
     if (assignmentId) return { role: "administrator", assignmentId };
     switch (identity.provenance.kind) {

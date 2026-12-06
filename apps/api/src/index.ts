@@ -63,7 +63,7 @@ import { effectiveRoomMediaPolicy, roomAllowsDocument } from "./room-media-polic
 import { isRemoteBrowserUrlPolicy, readRemoteBrowserRoomPolicy } from "./room-browser-url-policy.js";
 import { createLegacyIdentityBoundary, IdentityBoundaryError, legacyBoundaryApplies, legacyBoundaryAllowsAdministrator } from "./identity/legacy-boundary.js";
 import { assertVirtualRoomId, InvalidVirtualRoomId } from "./identity/virtual-effect-facade.js";
-import { validCounter, validId } from "./identity/authority.js";
+import { supportsStandardRoomOwner, validCounter, validId } from "./identity/authority.js";
 import { createRoomIdentityService } from "./identity/service.js";
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { admitV2RoomSession, type V2AdmissionRequest } from "./identity/http-admission.js";
@@ -81,7 +81,7 @@ import { assertParticipantViewDeadline, readParticipantSessionViewV2 } from "./i
 import { identityFenceUnavailable, uncertainRoomCommit } from "./identity/fence-transaction.js";
 import { createFencedAudit, type FencedAudit, type FencedAuditResult } from "./fenced-audit.js";
 import { identityAdmissionOriginHash as hashAdmissionOrigin } from "./identity/admission-origin.js";
-import { adminCurrentOwnerParticipantId, currentRoomOwner } from "./identity/admin-room-projection.js";
+import { adminRoomOwnership, currentRoomOwner } from "./identity/admin-room-projection.js";
 import {
   classifyLegacyBearer, confirmLegacyAdmission, evaluateLegacyAdmission, normalizeLegacyParticipant,
   type LegacyAdmissionConfirmation, type LegacyAdmissionContext, type LegacyAdmissionDecision,
@@ -3992,7 +3992,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   const administratorsMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/administrators(?:\/([^/]+)\/revoke)?$/);
   if (administratorsMatch && (method === "POST" || (method === "GET" && !administratorsMatch[2]))) {
     const session = v2SessionsByRequest.get(request);
-    if (!session?.isOwner || session.room.roomType !== "personal" || session.room.managed) {
+    if (!session || session.room.managed || (!session.isOwner && !supportsStandardRoomOwner(session.room, false))) {
       return json(response, 403, { error: "identity_forbidden" });
     }
     let command: RoomAdministratorCommand = { type: "list" };
@@ -4021,6 +4021,31 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       return json(response, 200, { assignmentId, revokedAt: result.revokedAt, revision: result.revision });
     } catch (error) {
       if (error instanceof RoomAdministratorNotFound) return json(response, 404, { error: error.code });
+      const failure = lifecycleV2Error(error);
+      if (failure) return json(response, failure.status, { error: failure.error });
+      if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
+      throw error;
+    }
+  }
+
+  const firstOwnerMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/owner\/assign-first$/);
+  if (method === "POST" && firstOwnerMatch) {
+    const roomId = decodeURIComponent(firstOwnerMatch[1]);
+    const actor = await requireControlPlanePermission(request, response, {
+      permission: "room.update", action: "room.owner.assign-first", objectType: "room", objectId: roomId
+    });
+    if (actor?.actorType !== "admin-token") return;
+    const payload = await parseBody<{ participantId?: unknown; expectedRevision?: unknown }>(request).catch(() => null);
+    if (!validId(payload?.participantId) || !validCounter(payload.expectedRevision)) {
+      return json(response, 400, { error: "invalid_identity_input" });
+    }
+    const room = await storage.getRoom(roomId);
+    if (!room) return json(response, 404, { error: "room_not_found" });
+    try {
+      const result = await storage.roomIdentities.assignFirstOwner(room, roomIdentityActorFromHttp(actor, room), payload.participantId, payload.expectedRevision);
+      if (result.changed) logEvent({ service: "api", event: "room_first_owner_assigned", roomId, revision: result.revision });
+      return json(response, result.changed ? 201 : 200, { ownerParticipantId: payload.participantId, ...result });
+    } catch (error) {
       const failure = lifecycleV2Error(error);
       if (failure) return json(response, failure.status, { error: failure.error });
       if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
@@ -4435,8 +4460,8 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (!(await canReadRoomDetails(request, room, { managedPrivate: true }))) return json(response, 404, { error: "room_not_found" });
     const metadata = { ...roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) };
     const readActor = resolveControlPlaneActor(request);
-    const owner: { currentOwnerParticipantId?: string | null } = readActor.ok && readActor.actor.actorType === "admin-token"
-      ? { currentOwnerParticipantId: await adminCurrentOwnerParticipantId(storage, room, await legacyIdentityBoundary.minimum()) } : {};
+    const owner = readActor.ok && readActor.actor.actorType === "admin-token"
+      ? await adminRoomOwnership(storage, room, await legacyIdentityBoundary.minimum()) : {};
     await releaseRoomRead(request, storage, room.roomId, room, () => { json(response, 200, { ...metadata, ...owner }); });
     return;
   }

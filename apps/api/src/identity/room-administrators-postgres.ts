@@ -2,7 +2,7 @@ import type { Pool } from "pg";
 import { isRoomAdministratorAssignmentId } from "@vrata/shared-types";
 import { assertActorSession, fail } from "./authority.js";
 import { roomFenceTransaction } from "./fence-transaction.js";
-import { loadPostgresPersonalOwner } from "./postgres.js";
+import { loadPostgresRoomOwner } from "./postgres.js";
 import {
   assertRoomAdministratorOwner, assignRoomAdministrator, checkRosterRevision, revokeRoomAdministrator,
   roomAdministratorItem, roomAdministratorTarget,
@@ -33,9 +33,8 @@ export function createPostgresRoomAdministrators(pool: Pool, now: () => number):
           ? "select 1 from rooms where tenant_id=$1 and room_id=$2 for share"
           : "select 1 from rooms where tenant_id=$1 and room_id=$2 for update", scope);
         if (!held.rowCount) fail("room_not_found");
-        const state = await loadPostgresPersonalOwner(client, owner.proof, command.type === "assign" ? command.participantId : undefined);
-        const managed = await client.query("select 1 from integration_rooms where room_id=$1", [roomId]);
-        assertRoomAdministratorOwner(state, owner, Boolean(managed.rowCount), now());
+        const state = await loadPostgresRoomOwner(client, owner.proof, command.type === "assign" ? command.participantId : undefined);
+        assertRoomAdministratorOwner(state, owner, now());
         const { rows: [{ revision }] } = await client.query<{ revision: number }>(`select coalesce(max(revision),0) as revision
           from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2`, scope);
         if (command.type === "list") {

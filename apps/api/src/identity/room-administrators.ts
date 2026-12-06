@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { activeIdentity, assertActorSession, assertRoomActive, fail, validCounter, validId } from "./authority.js";
+import { activeIdentity, assertActorSession, assertRoomActive, fail, supportsStandardRoomOwner, validCounter, validId } from "./authority.js";
 import type { IdentityTransaction, RoomIdentityActor, RoomIdentityRecord } from "./contracts.js";
 
 export type RoomAdministratorOwner = Extract<RoomIdentityActor, { actorType: "room-session" }>;
@@ -45,9 +45,10 @@ export function assertRoomAdministratorPin(assignmentId: string | undefined, cur
   return true;
 }
 
-export function assertRoomAdministratorOwner(state: IdentityTransaction | null, owner: RoomAdministratorOwner, managed: boolean, now: number): asserts state is IdentityTransaction {
+export function assertRoomAdministratorOwner(state: IdentityTransaction | null, owner: RoomAdministratorOwner, now: number): asserts state is IdentityTransaction {
   if (!state) fail("room_not_found");
-  if (state.minimumProtocol < 2 || state.room.roomType !== "personal" || managed) fail("identity_forbidden");
+  if (state.minimumProtocol < 2 || state.roomManaged
+    || (state.room.roomType !== "personal" && !supportsStandardRoomOwner(state.room, false))) fail("identity_forbidden");
   assertRoomActive(state);
   assertActorSession(owner, now);
   if (activeIdentity(state, owner.proof).identityId !== state.authority.ownerIdentityId) fail("identity_forbidden");

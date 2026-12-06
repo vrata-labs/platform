@@ -10,6 +10,21 @@ export function portalGuest(identity: RoomIdentityRecord): boolean {
 }
 export const validCounter = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 2_147_483_647;
 
+export function supportsStandardRoomOwner(room: { roomId: string; roomType?: string | null }, managed: boolean): boolean {
+  return room.roomType === "standard" && !managed && room.roomId !== "demo-room" && room.roomId !== "avatar-fitting-room";
+}
+
+/** Standard room ownership authorizes pages, not the personal workspace or meeting APIs. */
+export function isRuntimeOwner(state: IdentityTransaction, identityId: string): boolean {
+  return state.room.roomType === "personal" && state.authority.ownerIdentityId === identityId;
+}
+
+export function hostSlotIsPristine(state: IdentityTransaction): boolean {
+  const { hostIdentityId, ownerIdentityId, revision } = state.authority;
+  // An owner-only bootstrap can be the sole authority change before the first host invite.
+  return hostIdentityId === null && (revision === 0 || (revision === 1 && ownerIdentityId !== null && state.room.roomType === "standard"));
+}
+
 export function markIdentityRevoked(state: IdentityTransaction, target: RoomIdentityRecord, at: string): void {
   if (!validCounter(target.authEpoch) || target.authEpoch === 2_147_483_647) fail("identity_not_active");
   target.authEpoch++;

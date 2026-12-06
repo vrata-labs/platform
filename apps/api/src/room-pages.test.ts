@@ -91,6 +91,102 @@ function apiRequest(api: ApiProcess, path: string, method: string, body?: unknow
   });
 }
 
+test("operator assigns a standard room owner once; room pages use the same administrator generations", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 240_000
+}, async t => {
+  const { storage, start } = await postgresFixture(t);
+  const api = await start();
+  await storage.identityProtocol.raise(2);
+  const roomId = "standard-owner-room";
+  await create(api, roomId, { pageVisibility: "authenticated" });
+  const replica = await start();
+  const adminHeaders = { "x-vrata-admin-token": adminToken };
+  const path = `/api/rooms/${roomId}`;
+  const stateTokens = createRoomSessionV2Codec(secret);
+  const identities = createRoomIdentityCodec(secret);
+  const invited = async (role: "member" | "host", displayName: string, id = roomId) => {
+    const response = await apiRequest(api, `/api/rooms/${id}/invites`, "POST", { role }, undefined, adminHeaders);
+    assert.equal(response.status, 201);
+    const { inviteLink } = await response.json() as { inviteLink: string };
+    const inviteTokenHash = createHmac("sha256", secret).update(new URL(inviteLink).searchParams.get("invite")!).digest("base64url");
+    return storage.roomIdentities.admit({ tenantId, roomId: id, displayName, inviteTokenHash });
+  };
+  const guest = await storage.roomIdentities.admit({ tenantId, roomId, displayName: "First guest" });
+  const candidates = await Promise.all([invited("member", "One"), invited("member", "Two")]);
+  const ownerRequest = (id: string, participantId: string, expectedRevision: number, at = api, token?: string) =>
+    apiRequest(at, `/api/rooms/${id}/owner/assign-first`, "POST", { participantId, expectedRevision }, token, token ? undefined : adminHeaders);
+  const exchange = (identity: Parameters<typeof identities.sign>[0]) =>
+    apiRequest(api, `/api/v1/rooms/${roomId}/page-session`, "POST", { identityCredential: identities.sign(identity) });
+  const pageSession = async (identity: Parameters<typeof identities.sign>[0]) => {
+    const response = await exchange(identity);
+    assert.equal(response.status, 201);
+    return (await response.json() as { token: string }).token;
+  };
+  const adminPage = (token: string) => apiRequest(replica, `/api/v1/rooms/${roomId}/admin`, "GET", undefined, token);
+  const roster = `${path}/administrators`;
+
+  const metadata = await apiRequest(api, path, "GET", undefined, undefined, adminHeaders);
+  assert.equal((await metadata.json()).ownerAssignmentRevision, 0);
+  assert.equal((await ownerRequest(roomId, guest.participantId, 0)).status, 403);
+  assert.equal((await exchange(guest)).status, 404);
+  const viewerBeforeClaim = await pageSession(candidates[0]!);
+  await create(api, "other-owner-room");
+  const foreign = await invited("member", "Other room", "other-owner-room");
+  assert.equal((await ownerRequest(roomId, foreign.participantId, 0)).status, 403);
+  const demoVisitor = await invited("member", "Demo visitor", "demo-room");
+  assert.equal((await ownerRequest("demo-room", demoVisitor.participantId, 0)).status, 403);
+  const personal = await storage.createPersonalOwnedRoom({ tenantId, templateId: "personal-workspace-basic", name: "Workspace", displayName: "Owner" });
+  assert.equal((await ownerRequest(personal.room.roomId, personal.identity.participantId, 1)).status, 403);
+  const managedTenant = "pt_01JABCDEFGHJKMNPQRSTVWXYZ1";
+  await storage.upsertIntegrationTenant({ tenantId: managedTenant, managedBy: "page-test-portal", displayName: "Portal tenant" });
+  await storage.createAdministrativeRoom({ roomId: "managed-owner-room", name: "Managed", tenantId: managedTenant, templateId: "meeting-room-basic" });
+  assert.equal((await ownerRequest("managed-owner-room", foreign.participantId, 0)).status, 403);
+
+  const claims = await Promise.all(candidates.map((person, i) => ownerRequest(roomId, person.participantId, 0, i === 0 ? api : replica)));
+  assert.deepEqual(claims.map(result => result.status).sort(), [201, 409]);
+  const winnerIndex = claims.findIndex(result => result.status === 201);
+  const owner = candidates[winnerIndex]!, delegate = candidates[1 - winnerIndex]!;
+  const ownerToken = stateTokens.sign(owner);
+  assert.deepEqual(await claims[winnerIndex]!.json(), { ownerParticipantId: owner.participantId, revision: 1, changed: true });
+  assert.deepEqual(await (await ownerRequest(roomId, owner.participantId, 1)).json(),
+    { ownerParticipantId: owner.participantId, revision: 1, changed: false });
+  assert.equal((await ownerRequest(roomId, owner.participantId, 0)).status, 409);
+  assert.equal((await ownerRequest(roomId, delegate.participantId, 1)).status, 409);
+  assert.equal((await adminPage(viewerBeforeClaim)).status, 404);
+  assert.deepEqual(await (await adminPage(await pageSession(owner))).json(), { name: roomId, role: "owner" });
+
+  const host = await invited("host", "Meeting host");
+  assert.equal((await storage.roomIdentities.resolve(host))?.role, "host", "owner assignment preserves initial host admission");
+  assert.equal((await ownerRequest(roomId, host.participantId, 2, api, stateTokens.sign(host))).status, 403);
+  assert.equal((await adminPage(await pageSession(host))).status, 404);
+  for (const identity of [guest, host]) {
+    assert.equal((await apiRequest(api, roster, "GET", undefined, stateTokens.sign(identity))).status, 403);
+  }
+  assert.equal((await apiRequest(api, `${path}/owner/transfer`, "POST", { participantId: delegate.participantId, expectedRevision: 2 }, ownerToken)).status, 400);
+  assert.equal((await apiRequest(api, `${path}/invites`, "POST", { role: "guest" }, ownerToken)).status, 403);
+  assert.equal((await storage.roomIdentities.resolve(owner))?.isOwner, false, "owner has no personal-workspace privileges");
+
+  const assign = (revision: number) => apiRequest(api, roster, "POST", { participantId: delegate.participantId, expectedRevision: revision }, ownerToken);
+  const assigned = await assign(0);
+  assert.equal(assigned.status, 201);
+  const first = await assigned.json() as { revision: number; assignment: { assignmentId: string } };
+  assert.equal(first.revision, 1);
+  const delegatedSession = await pageSession(delegate);
+  assert.deepEqual(await (await adminPage(delegatedSession)).json(), { name: roomId, role: "administrator" });
+  const delegateToken = stateTokens.sign(delegate);
+  assert.equal((await apiRequest(api, roster, "GET", undefined, delegateToken)).status, 403);
+  assert.equal((await apiRequest(api, `${path}/invites`, "POST", { role: "guest" }, delegateToken)).status, 403);
+  const revoked = await apiRequest(api, `${roster}/${first.assignment.assignmentId}/revoke`, "POST", { expectedRevision: 1 }, ownerToken);
+  assert.equal(revoked.status, 200);
+  assert.equal((await adminPage(delegatedSession)).status, 404);
+  const again = await assign(2);
+  assert.equal(again.status, 201);
+  assert.notEqual((await again.json()).assignment.assignmentId, first.assignment.assignmentId);
+  assert.equal((await adminPage(delegatedSession)).status, 404);
+  assert.equal((await adminPage(await pageSession(delegate))).status, 200);
+  assert.equal((await storage.roomIdentities.authority({ tenantId, roomId }))?.ownerIdentityId, owner.identityId);
+});
+
 test("standalone page sessions verify scope, viewer and manager rights and never enter a meeting", {
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 240_000
 }, async t => {
@@ -242,6 +338,29 @@ test("memory page sessions expire independently of VR and cannot survive room de
   assert.ok(await storage.roomPageSessions.issue(proof, "second"));
   assert.equal(await storage.deleteRoom(room.roomId), true);
   assert.equal(await read("second"), false);
+});
+
+test("memory standard ownership and administrator assignments grant page roles only", async () => {
+  const storage = new MemoryStorage();
+  await storage.identityProtocol.raise(2);
+  const room = await storage.createAdministrativeRoom({ tenantId, templateId: "meeting-room-basic", name: "Standard owner" });
+  const identity = (displayName: string) => storage.roomIdentities.create({
+    tenantId, roomId: room.roomId, displayName, baseRole: "member", provenance: { kind: "invite", inviteId: randomUUID(), role: "member" }
+  });
+  const [owner, administrator] = await Promise.all([identity("Owner"), identity("Administrator")]);
+  assert.deepEqual(await storage.roomIdentities.assignFirstOwner(room, operator, owner.participantId, 0), { revision: 1, changed: true });
+  const codec = createRoomIdentityCodec(secret);
+  const credential = (record: typeof owner) => codec.verify(codec.sign(record), room)!;
+  const assignment = await storage.roomAdministrators.execute({
+    actorType: "room-session", proof: owner, expiresAtSeconds: credential(owner).expiresAtSeconds
+  }, { type: "assign", participantId: administrator.participantId, expectedRevision: 0 });
+  assert.equal(assignment.type, "assign");
+  assert.ok(await storage.roomPageSessions.issue(credential(owner), "owner"));
+  assert.ok(await storage.roomPageSessions.issue(credential(administrator), "administrator"));
+  assert.equal(await storage.roomPageSessions.read(room.roomId, "owner", (_room, role) => assert.equal(role, "owner")), true);
+  assert.equal(await storage.roomPageSessions.read(room.roomId, "administrator", (_room, role) => assert.equal(role, "administrator")), true);
+  assert.equal((await storage.roomIdentities.resolve(owner))?.isOwner, false);
+  assert.equal((await storage.roomIdentities.resolve(administrator))?.roomAdministratorAssignmentId, undefined);
 });
 
 test("room pages in memory expose only the allowed projection without entering the room", { timeout: 120_000 }, async t => {

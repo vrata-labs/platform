@@ -114,13 +114,48 @@
         }
       }
     },
+    "/api/rooms/{roomId}/owner/assign-first": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "assignFirstStandardRoomOwner",
+        "summary": "Assign the first owner of a standalone standard room from its verified v2 identities",
+        "security": [{ "ControlPlaneAdminToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["participantId", "expectedRevision"],
+                "properties": {
+                  "participantId": { "type": "string", "minLength": 1, "maxLength": 200 },
+                  "expectedRevision": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/FirstOwnerResult" },
+          "201": { "$ref": "#/components/responses/FirstOwnerResult" },
+          "400": { "$ref": "#/components/responses/FirstOwnerError", "description": "Invalid participant ID or revision" },
+          "401": { "$ref": "#/components/responses/FirstOwnerError", "description": "An operator credential is required" },
+          "403": { "$ref": "#/components/responses/FirstOwnerError", "description": "Room, participant or caller is not eligible" },
+          "404": { "$ref": "#/components/responses/FirstOwnerError", "description": "Room not found" },
+          "409": { "$ref": "#/components/responses/FirstOwnerError", "description": "Owner slot is occupied or authority revision has changed" },
+          "503": { "$ref": "#/components/responses/FirstOwnerError", "description": "Identity authority is unavailable" }
+        }
+      }
+    },
     "/api/v1/rooms/{roomId}/admin": {
       "parameters": [
         { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
       ],
       "get": {
         "operationId": "getRoomPageAdmin",
-        "summary": "Read management access for the current owner or assigned administrator",
+        "summary": "Read management access for the current owner or assigned administrator, including standalone standard rooms",
         "security": [{ "RoomPageToken": [] }],
         "responses": {
           "200": {
@@ -155,6 +190,7 @@
   },
   "components": {
     "securitySchemes": {
+      "ControlPlaneAdminToken": { "type": "apiKey", "in": "header", "name": "X-Vrata-Admin-Token" },
       "RoomPageToken": {
         "type": "http",
         "scheme": "bearer",
@@ -166,6 +202,30 @@
       "NoIndex": { "required": true, "schema": { "type": "string", "const": "noindex" } }
     },
     "responses": {
+      "FirstOwnerResult": {
+        "description": "Current owner and revision; changed is false for a repeat at the current revision",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["ownerParticipantId", "revision", "changed"],
+              "properties": {
+                "ownerParticipantId": { "type": "string" },
+                "revision": { "type": "integer" },
+                "changed": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      },
+      "FirstOwnerError": {
+        "description": "The owner was not assigned",
+        "content": {
+          "application/json": {
+            "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } }
+          }
+        }
+      },
       "InvalidPageSessionRequest": {
         "description": "Missing credential or invalid JSON exchange request",
         "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },

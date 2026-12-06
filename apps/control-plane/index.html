@@ -64,6 +64,15 @@
           <button id="enable-room" type="button">Enable selected room</button>
           <button id="delete-room" type="button">Delete selected room</button>
         </form>
+        <form id="standard-owner-form" class="subpanel" hidden>
+          <h2>Space owner</h2>
+          <p>Send a member invite to the intended owner. After they join, confirm their participant ID in this room.</p>
+          <button id="create-owner-invite" type="button">Create member invite</button>
+          <label>Confirmed participant ID
+            <input id="standard-owner-input" autocomplete="off" maxlength="200" required />
+          </label>
+          <button type="submit">Assign first owner</button>
+        </form>
         <section class="subpanel">
           <h2>Invites</h2>
           <label>Invite TTL seconds <input id="invite-ttl-input" type="number" min="1" value="3600" /></label>

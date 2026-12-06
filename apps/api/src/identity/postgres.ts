@@ -5,18 +5,19 @@ import { defaultSessionControl } from "../storage-room-records.js";
 import { mapRoomInviteRow, mapWaitingRoomRequestRow } from "../storage-row-mappers.js";
 import { assertMemoryEffect, type RoomEffectGuard, type RoomEffectActor } from "./effect-write-guard.js";
 import { resolveRoomPageAuthority } from "../room-page-authority.js";
+import { supportsStandardRoomOwner } from "./authority.js";
 
 /** Caller holds the parent room fence. */
 export async function loadPostgresRoomPageAuthority(client: PoolClient, proof: RoomIdentityProof) {
   return resolveRoomPageAuthority(await load(client, proof,
-    { identityIds: [proof.identityId], roomAdministrators: true }, false, new Date().toISOString()), proof);
+    { identityIds: [proof.identityId], pageAdministrators: true }, false, new Date().toISOString()), proof);
 }
 
 const iso = (date: Date | string) => new Date(date).toISOString();
 const nullableIso = (date: Date | string | null) => date === null ? null : iso(date);
 
 /** Caller holds the parent-room share lock. No second pool client is acquired. */
-export function loadPostgresPersonalOwner(client: PoolClient, proof: RoomIdentityScope & { identityId: string }, participantId?: string): Promise<IdentityTransaction | null> {
+export function loadPostgresRoomOwner(client: PoolClient, proof: RoomIdentityScope & { identityId: string }, participantId?: string): Promise<IdentityTransaction | null> {
   return load(client, proof, { identityIds: [proof.identityId], participantId }, false, new Date().toISOString());
 }
 
@@ -69,6 +70,8 @@ export async function assertPostgresEffect(client: PoolClient, guard: RoomEffect
 async function load(client: PoolClient, scope: RoomIdentityScope, selection: IdentitySelection, lock: boolean, currentAt: string): Promise<IdentityTransaction | null> {
   const binding = await client.query(`select r.tenant_id, r.room_id, room_type, owner_participant_id, visibility, guest_allowed, r.status, disabled_at, session_control,
     r.xmin::text as media_observation_version, media_incarnation,
+    (exists (select 1 from integration_rooms m where m.room_id=r.room_id)
+      or (r.room_type='standard' and exists (select 1 from integration_tenants t where t.tenant_id=r.tenant_id))) as managed,
     exists (select 1 from integration_rooms m where m.room_id=r.room_id and m.tenant_id=r.tenant_id and m.kind='custom'
       and m.owner_subject is not null) as managed_custom
     from rooms r where r.tenant_id = $1 and r.room_id = $2 ${lock ? "for update of r" : ""}`, [scope.tenantId, scope.roomId]);
@@ -104,6 +107,8 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     secretHash: raw.secret_hash, issuedBy: raw.issued_by, createdAt: iso(raw.created_at), expiresAt: iso(raw.expires_at), consumedAt: nullableIso(raw.consumed_at)
   } : null;
   const personalV2 = protocol.minimum_protocol >= 2 && room.room_type === "personal";
+  const standardPageRoster = selection.pageAdministrators && protocol.minimum_protocol >= 2
+    && supportsStandardRoomOwner({ roomId: scope.roomId, roomType: room.room_type }, room.managed);
   const managedCustom = personalV2 && room.managed_custom;
   const loadAssignments = managedCustom ? loadManagedRoomAdministratorAssignments : loadPostgresRoomAdministratorAssignments;
   const selectedAdministrators = (selection.screenPublishers || selection.administratorTargets) && personalV2
@@ -134,7 +139,8 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
         from integration_rooms where room_id=$1 and tenant_id=$2 for share`, [scope.roomId, scope.tenantId])).rows[0]
     : undefined;
   if (checkManagedAccess && !managedAccess) throw new IdentityStorageError("room_blocked");
-  const roomAdministratorAssignments = selectedAdministrators ?? ((selection.roomAdministrators && personalV2 || assignmentOnly) && identities.size
+  const roomAdministratorAssignments = selectedAdministrators ?? (((selection.roomAdministrators || selection.pageAdministrators) && personalV2
+    || standardPageRoster || assignmentOnly) && identities.size
     ? await loadAssignments(client, scope, [...identities.keys()]) : undefined);
   const roomAdministratorRevision = selection.roomAdministratorRevision && personalV2
     ? (managedCustom
@@ -154,6 +160,7 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     roomObservationVersion: `pg:${room.media_observation_version}`,
     mediaIncarnation: room.media_incarnation,
     minimumProtocol: protocol.minimum_protocol,
+    roomManaged: room.managed,
     room: { tenantId: room.tenant_id, roomId: room.room_id, roomType: room.room_type, ownerParticipantId: room.owner_participant_id,
       visibility: room.visibility, guestAllowed: room.guest_allowed,
       status: room.status, disabledAt: nullableIso(room.disabled_at), sessionControl: room.session_control },

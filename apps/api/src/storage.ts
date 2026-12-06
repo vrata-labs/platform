@@ -79,7 +79,7 @@ import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-temp
 import { roomSupportsRemoteBrowserUrlPolicy } from "./room-browser-url-policy.js";
 import { transitionPostgresReferenceCatalog } from "./storage-template-catalog.js";
 import { createMemoryRoomIdentities } from "./identity/memory.js";
-import { createPostgresRoomIdentities, assertPostgresEffect, loadPostgresPersonalOwner, loadPostgresRoomAdministratorAssignments } from "./identity/postgres.js";
+import { createPostgresRoomIdentities, assertPostgresEffect, loadPostgresRoomOwner, loadPostgresRoomAdministratorAssignments } from "./identity/postgres.js";
 import { assertPersonalOwnerResponse } from "./identity/personal-owner-response.js";
 import type { RoomIdentityCredential } from "@vrata/shared-types/identity-credential";
 import { createMemoryAdmissionBudget, createPostgresAdmissionBudget } from "./identity/admission-budget.js";
@@ -1323,7 +1323,7 @@ export class PostgresStorage implements Storage {
       const held = await client.query("select 1 from rooms where tenant_id=$1 and room_id=$2 for share", [proof.tenantId, proof.roomId]);
       if (!held.rowCount) throw new IdentityStorageError("room_not_found");
       const room = await this.getRoomFrom(client, proof.roomId);
-      const state = await loadPostgresPersonalOwner(client, proof);
+      const state = await loadPostgresRoomOwner(client, proof);
       checkAlive();
       const identity = assertPersonalOwnerResponse(state, proof, this.identityNow());
       if (!room) throw new IdentityStorageError("room_not_found");
@@ -2206,7 +2206,8 @@ export class PostgresStorage implements Storage {
           currentAssignmentId = (await loadPostgresRoomAdministratorAssignments(client, proof, [proof.identityId])).get(proof.identityId);
         }
         authorized = active && (input.actor.roomAdministratorAssignmentId !== undefined
-          || [authority?.host_identity_id, authority?.owner_identity_id].includes(proof.identityId));
+          || authority?.host_identity_id === proof.identityId
+          || (room.room_type === "personal" && authority?.owner_identity_id === proof.identityId));
       }
       // All waits and authority reads precede the one mutation-time clock sample.
       const at = this.identityNow();

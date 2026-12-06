@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { getRoomPermissions, isRoomAdministratorAssignmentId } from "@vrata/shared-types";
 import type { RoomSessionControlState } from "../storage-contracts.js";
-import { activeIdentity, assertIdentityProofDeadline, assertRoomActive, bumpAuthority, checkRevision, fail, identityIsActive, identityLifecycle, identityWasRemoved, markIdentityRevoked, portalGuest, validAccountSubject, validCounter, validId } from "./authority.js";
+import { activeIdentity, assertIdentityProofDeadline, assertRoomActive, bumpAuthority, checkRevision, fail, hostSlotIsPristine, identityIsActive, identityLifecycle, identityWasRemoved, isRuntimeOwner, markIdentityRevoked, portalGuest, supportsStandardRoomOwner, validAccountSubject, validCounter, validId } from "./authority.js";
 import { transitionIdentityAuthority } from "./transition.js";
 import { roomIdentityCapacityAvailable, waitingRequestCapacityAvailable } from "./admission-limits.js";
 import { projectScreenSourceAuthority } from "./media-source-authority.js";
@@ -79,6 +79,7 @@ function validateAdmission(provenance: IdentityProvenance, baseRole: "guest" | "
 }
 
 function recoveryTargetIsCurrent(state: IdentityTransaction, target: { targetParticipantId: string; targetIdentityId: string | null; targetRole: "host" | "owner" }): boolean {
+  if (target.targetRole === "owner" && state.room.roomType !== "personal") return false;
   const slot = target.targetRole === "owner" ? state.authority.ownerIdentityId : state.authority.hostIdentityId;
   if (target.targetIdentityId) {
     const identity = state.identities.get(target.targetIdentityId);
@@ -86,8 +87,8 @@ function recoveryTargetIsCurrent(state: IdentityTransaction, target: { targetPar
   }
   if (slot !== null) return false;
   return target.targetRole === "owner"
-    ? state.room.roomType === "personal" && state.room.ownerParticipantId === target.targetParticipantId
-    : state.authority.revision === 0 && state.room.sessionControl?.hostParticipantId === target.targetParticipantId;
+    ? state.room.ownerParticipantId === target.targetParticipantId
+    : hostSlotIsPristine(state) && state.room.sessionControl?.hostParticipantId === target.targetParticipantId;
 }
 
 export function createRoomIdentityStorage(persistence: IdentityPersistence, now = Date.now): RoomIdentityStorage {
@@ -117,7 +118,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
           fail("identity_forbidden");
         }
         const canClaimInitialHost = invitation?.role === "host" && state.room.roomType !== "personal"
-          && !state.room.sessionControl?.hostParticipantId && state.authority.hostIdentityId === null && state.authority.revision === 0;
+          && !state.room.sessionControl?.hostParticipantId && hostSlotIsPristine(state);
         if (state.authority.lifecycle.lockedAt && !canClaimInitialHost) fail("room_blocked");
         if (!roomIdentityCapacityAvailable(state.identityCount)) fail("identity_capacity_reached");
         const role = invitation?.role ?? "guest";
@@ -200,7 +201,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         };
         state.identities.set(record.identityId, record);
         if (role === "host" && state.room.roomType !== "personal" && !state.room.sessionControl?.hostParticipantId
-          && state.authority.hostIdentityId === null && state.authority.revision === 0) {
+          && hostSlotIsPristine(state)) {
           state.authority.hostIdentityId = record.identityId;
           bumpAuthority(state);
         }
@@ -215,7 +216,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
       return persistence.transact(input, {}, state => {
         assertRoomActive(state);
         if (state.authority.lifecycle.lockedAt && !((provenance.kind === "invite" || provenance.kind === "waiting-room")
-          && provenance.role === "host" && state.authority.hostIdentityId === null && state.authority.revision === 0)) fail("room_blocked");
+          && provenance.role === "host" && hostSlotIsPristine(state))) fail("room_blocked");
         const record: RoomIdentityRecord = {
           tenantId: input.tenantId, roomId: input.roomId, identityId: randomUUID(), participantId: randomUUID(),
           authEpoch: 1, displayName: input.displayName, baseRole: input.baseRole, provenance,
@@ -262,7 +263,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         const authority = state.authority;
         // Like a host invite: a grant makes only the first host of the room. After any authority change the host moves by
         // transfer or by the portal's explicit command, so an old unused host grant cannot take the room back.
-        const firstHost = input.role === "host" && authority.hostIdentityId === null && authority.revision === 0;
+        const firstHost = input.role === "host" && hostSlotIsPristine(state);
         if (firstHost) authority.hostIdentityId = identity.identityId;
         // Only a new generation presents: a returning one keeps what the host decided about it.
         const presenter = input.role === "presenter" && !resumed && authority.presenterIdentityId === null;
@@ -320,7 +321,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         const role = state.authority.hostIdentityId === identity.identityId ? "host"
           : state.authority.presenterIdentityId === identity.identityId ? "presenter" : identity.baseRole;
         const roomAdministratorAssignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
-        return { identity, authority: state.authority, role, permissions: getRoomPermissions(role), isOwner: state.authority.ownerIdentityId === identity.identityId,
+        return { identity, authority: state.authority, role, permissions: getRoomPermissions(role), isOwner: isRuntimeOwner(state, identity.identityId),
           ...(state.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: state.roomAdministratorRevision }),
           ...(roomAdministratorAssignmentId ? { roomAdministratorAssignmentId } : {}) };
       } catch (error) {
@@ -350,10 +351,30 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         // Admission can initialise the first host, not reclaim a vacancy using
         // a historical invite after transfer/revocation. Later assignment is an
         // explicit administrator/authority transition, never a refresh side effect.
-        if (state.authority.hostIdentityId !== null || state.authority.revision !== 0) fail("authority_conflict");
+        if (!hostSlotIsPristine(state)) fail("authority_conflict");
         state.authority.hostIdentityId = identity.identityId;
         bumpAuthority(state);
         return structuredClone(state.authority);
+      });
+    },
+    async assignFirstOwner(scope, actor, participantId, expectedRevision) {
+      assertIdentityScope(scope);
+      if (actor.actorType !== "admin-token" || actor.role !== "admin" || !validId(actor.actorId)) fail("identity_forbidden");
+      if (!validId(participantId) || !validCounter(expectedRevision)) fail("invalid_identity_input");
+      return persistence.transact(scope, { participantId }, state => {
+        if (state.minimumProtocol < 2 || !supportsStandardRoomOwner(state.room, state.roomManaged)) fail("identity_forbidden");
+        checkRevision(state, expectedRevision);
+        const identity = [...state.identities.values()].find(record => record.participantId === participantId);
+        if (!identity || !identityIsActive(state, identity)) fail("identity_not_active");
+        if (identity.baseRole === "guest" || !["invite", "waiting-room", "administrator-recovery"].includes(identity.provenance.kind)) {
+          fail("identity_forbidden");
+        }
+        const authority = state.authority;
+        if (authority.ownerIdentityId === identity.identityId) return { revision: authority.revision, changed: false };
+        if (authority.ownerIdentityId !== null || state.room.ownerParticipantId != null) fail("authority_conflict");
+        authority.ownerIdentityId = identity.identityId;
+        bumpAuthority(state);
+        return { revision: authority.revision, changed: true };
       });
     },
     async transferHost(input, toIdentityId, expectedRevision) {
