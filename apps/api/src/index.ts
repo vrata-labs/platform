@@ -141,6 +141,7 @@ import { defaultManifest } from "./default-room-manifest.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
 import { PREJOIN_SETTINGS_ROUTE, readPrejoinSettings } from "./room-prejoin-settings.js";
 import { ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
+import { portalPageLoginConfig } from "./portal-page-login.js";
 import { loadSceneMediaSurfaces } from "./scene-media-surfaces.js";
 import { legacySceneMediaSurfaces } from "./legacy-scene-media-surfaces.js";
 import { normalizeRoomAvatarOverrides } from "./room-input.js";
@@ -449,7 +450,10 @@ export function validateProductionApiEnv(env: NodeJS.ProcessEnv = process.env): 
   if (isPortalManagedDeployment(env) && loadIntegrationKeyring(env).size === 0) {
     throw new Error("invalid_portal_managed_config:integration_keys_required");
   }
-  if (isPortalManagedDeployment(env)) loadDemoPolicies(env);
+  if (isPortalManagedDeployment(env)) {
+    loadDemoPolicies(env);
+    portalPageLoginConfig(env);
+  }
   loadReturnTargets(env);
 }
 
@@ -2296,7 +2300,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   }
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `localhost:${apiPort}`}`);
   const pageMatch = ROOM_PAGE_ROUTE.exec(url.pathname);
-  if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, pageMatch, getStateTokenSecret)) return;
+  if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, url, pageMatch, getStateTokenSecret)) return;
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
   if (method !== "OPTIONS") assertVirtualDataPath(url.pathname);
   const storage = await storagePromise;

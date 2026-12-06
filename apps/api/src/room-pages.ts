@@ -1,19 +1,20 @@
-import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 
-import { isHostControlsEnabled } from "./feature-flags.js";
+import { isHostControlsEnabled, isPortalManagedDeployment } from "./feature-flags.js";
 import { json } from "./http-responses.js";
 import { validId } from "./identity/authority.js";
+import { isPageReturnTarget, PAGE_VERIFIER_PATTERN, pageSecret, pageSecretHash, pageVerifierChallenge, PORTAL_PAGE_CODE_PATTERN,
+  portalPageLoginConfig, portalPageRuntimeOrigin, ROOM_PAGES_EXTENSION, roomPageReturnUrl } from "./portal-page-login.js";
 import { parseBody } from "./request-body.js";
+import type { RoomPageAuthority } from "./room-page-authority.js";
 import type { RoomPageSource, Storage } from "./storage-contracts.js";
 import { isPublicPageRoomEligible } from "./storage-room-records.js";
 
-export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|admin)$/;
+export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|admin)$/;
 const ROOM_NOT_FOUND = { error: "room_not_found" };
 const PAGE_UNAVAILABLE = { error: "room_page_unavailable" };
-const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
 
 function decodeRoomId(encoded: string): string | null {
   try {
@@ -41,16 +42,17 @@ function browserOriginAllowed(request: IncomingMessage, write: boolean): boolean
   }
 }
 
-function pageTokenHash(request: IncomingMessage): string | undefined {
-  const match = /^Bearer (rp1\.[A-Za-z0-9_-]{43})$/i.exec(request.headers.authorization ?? "");
-  return match && browserOriginAllowed(request, false) ? hashToken(match[1]!) : undefined;
+function pageCredential(request: IncomingMessage) {
+  const match = /^Bearer ((rp1|rp1p)\.[A-Za-z0-9_-]{43})$/i.exec(request.headers.authorization ?? "");
+  if (!match || !browserOriginAllowed(request, false)) return null;
+  return { hash: pageSecretHash(match[1]!), portal: match[2]!.toLowerCase() === "rp1p" };
 }
 
 function entryStatus(room: RoomPageSource): "ready" | "restricted" | "unavailable" | "ended" {
   if (room.disabled) return "unavailable";
-  const sessionControlApplies = room.identityBound || isHostControlsEnabled();
+  const sessionControlApplies = room.managed || room.identityBound || isHostControlsEnabled();
   if (sessionControlApplies && room.ended) return "ended";
-  if (!room.guestAllowed || (sessionControlApplies && room.locked)) return "restricted";
+  if (room.managed || !room.guestAllowed || (sessionControlApplies && room.locked)) return "restricted";
   return "ready";
 }
 
@@ -58,20 +60,36 @@ function sendCard(response: ServerResponse, roomId: string, room: RoomPageSource
   const joinUrl = `/rooms/${encodeURIComponent(roomId)}`;
   const publicEligible = isPublicPageRoomEligible(room.roomType, room.roomVisibility);
   if (!room.settings) {
-    if (!publicEligible || room.roomVisibility !== "public" || !room.guestAllowed || room.disabled) return false;
-    json(response, 200, { name: room.name, joinUrl });
+    const legacyVisible = publicEligible && room.roomVisibility === "public" && room.guestAllowed && !room.disabled;
+    if (room.managed ? !verified : !legacyVisible) return false;
+    json(response, 200, { name: room.name, joinUrl: room.managed ? null : joinUrl });
     return true;
   }
-  if (!verified && (!publicEligible || room.settings.visibility !== "public")) return false;
+  if (!verified && (room.managed || !publicEligible || room.settings.visibility !== "public")) return false;
   const status = entryStatus(room);
   json(response, 200, {
     name: room.name,
     description: room.settings.description,
     status,
-    joinUrl: status === "ready" || status === "restricted" ? joinUrl : null,
+    joinUrl: !room.managed && (status === "ready" || status === "restricted") ? joinUrl : null,
     images: []
   });
   return true;
+}
+
+function startPortalPageLogin(url: URL, response: ServerResponse, roomId: string): void {
+  const config = isPortalManagedDeployment() ? portalPageLoginConfig() : null;
+  if (!config) return json(response, 404, ROOM_NOT_FOUND);
+  const target = url.searchParams.get("returnTarget");
+  const challenge = url.searchParams.get("challenge");
+  if ((target !== "about" && target !== "admin") || !challenge || !PAGE_VERIFIER_PATTERN.test(challenge)
+    || url.searchParams.size !== 2) return json(response, 400, { error: "invalid_page_session_request" });
+  // Deliberately independent of room existence or the current user's access.
+  const { login, origin } = config;
+  login.search = new URLSearchParams({ version: ROOM_PAGES_EXTENSION, roomId, returnTarget: target, challenge,
+    returnUrl: roomPageReturnUrl(origin, roomId, target).href }).toString();
+  response.writeHead(303, { location: login.href, "cache-control": "no-store", "referrer-policy": "no-referrer" });
+  response.end();
 }
 
 async function exchangePageSession(request: IncomingMessage, response: ServerResponse, storage: Storage, roomId: string,
@@ -79,7 +97,21 @@ async function exchangePageSession(request: IncomingMessage, response: ServerRes
   if (request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
     return json(response, 400, { error: "invalid_page_session_request" });
   }
-  const body = await parseBody<{ identityCredential?: unknown }>(request).catch(() => null);
+  const body = await parseBody<{ identityCredential?: unknown; code?: unknown; verifier?: unknown;
+    returnTarget?: unknown }>(request).catch(() => null);
+  if (body && typeof body === "object" && "code" in body) {
+    const { code, verifier, returnTarget } = body;
+    if (typeof code !== "string" || !PORTAL_PAGE_CODE_PATTERN.test(code) || typeof verifier !== "string"
+      || !PAGE_VERIFIER_PATTERN.test(verifier) || !isPageReturnTarget(returnTarget) || Object.keys(body).length !== 3) {
+      return json(response, 400, { error: "invalid_page_session_request" });
+    }
+    const origin = isPortalManagedDeployment() && portalPageRuntimeOrigin();
+    if (!origin || !storage.managedRoomPageSessions || await storage.identityProtocol.minimum() < 2) return json(response, 404, ROOM_NOT_FOUND);
+    const token = pageSecret("rp1p");
+    const expiresAt = await storage.managedRoomPageSessions.exchange({ roomId, origin, returnTarget, codeHash: pageSecretHash(code),
+      challenge: pageVerifierChallenge(verifier), tokenHash: pageSecretHash(token) });
+    return expiresAt ? json(response, 201, { token, expiresAt: expiresAt.toISOString() }) : json(response, 404, ROOM_NOT_FOUND);
+  }
   if (typeof body?.identityCredential !== "string" || body.identityCredential.length > 4096) {
     return json(response, 400, { error: "invalid_page_session_request" });
   }
@@ -87,14 +119,14 @@ async function exchangePageSession(request: IncomingMessage, response: ServerRes
   if (!room || room.managed || await storage.identityProtocol.minimum() < 2) return json(response, 404, ROOM_NOT_FOUND);
   const proof = createRoomIdentityCodec(getSecret()).verify(body.identityCredential, { tenantId: room.tenantId, roomId });
   if (!proof) return json(response, 404, ROOM_NOT_FOUND);
-  const token = `rp1.${randomBytes(32).toString("base64url")}`;
-  const expiresAt = await storage.roomPageSessions.issue(proof, hashToken(token));
+  const token = pageSecret("rp1");
+  const expiresAt = await storage.roomPageSessions.issue(proof, pageSecretHash(token));
   if (!expiresAt || expiresAt * 1000 <= Date.now()) return json(response, 404, ROOM_NOT_FOUND);
   json(response, 201, { token, expiresAt: new Date(expiresAt * 1000).toISOString() });
 }
 
 export async function serveRoomPageRoute(request: IncomingMessage, response: ServerResponse, storage: Promise<Storage>,
-  route: RegExpExecArray, getSecret: () => string): Promise<boolean> {
+  url: URL, route: RegExpExecArray, getSecret: () => string): Promise<boolean> {
   const [, encodedRoomId, operation] = route;
   const write = operation === "page-session";
   if (write ? request.method !== "POST" && request.method !== "DELETE" : request.method !== "GET" && request.method !== "HEAD") {
@@ -106,11 +138,26 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
     json(response, 403, { error: "page_origin_forbidden" });
     return true;
   }
-  const tokenHash = pageTokenHash(request);
+  const credential = pageCredential(request);
   try {
+    if (roomId && operation === "page-login") {
+      startPortalPageLogin(url, response, roomId);
+      return true;
+    }
     const store = await storage;
+    const portal = credential?.portal && isPortalManagedDeployment() ? store.managedRoomPageSessions : undefined;
+    const readPage = async (id: string, release: (room: RoomPageSource, role: RoomPageAuthority["role"]) => void) => {
+      if (!credential) return;
+      if (!credential.portal) {
+        await store.roomPageSessions.read(id, credential.hash, release);
+      } else {
+        const origin = portal && portalPageRuntimeOrigin();
+        if (portal && origin) await portal.read(id, credential.hash, origin, release);
+      }
+    };
     if (roomId && write && request.method === "DELETE") {
-      if (tokenHash) await store.roomPageSessions.revoke(roomId, tokenHash);
+      if (credential?.portal) await portal?.revoke(roomId, credential.hash);
+      else if (credential) await store.roomPageSessions.revoke(roomId, credential.hash);
       response.writeHead(204, { "cache-control": "no-store" });
       response.end();
     } else if (roomId && write) {
@@ -118,11 +165,11 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
     } else if (roomId && operation === "page") {
       const room = await store.readRoomPageSource(roomId);
       if (room && !room.managed && sendCard(response, roomId, room, false)) return true;
-      if (tokenHash && room?.settings && !room.managed) {
-        await store.roomPageSessions.read(roomId, tokenHash, current => sendCard(response, roomId, current, true));
+      if (room && (credential?.portal ? room.managed : room.settings && !room.managed)) {
+        await readPage(roomId, current => sendCard(response, roomId, current, true));
       }
-    } else if (roomId && tokenHash && operation === "admin") {
-      await store.roomPageSessions.read(roomId, tokenHash, (room, role) => {
+    } else if (roomId && operation === "admin") {
+      await readPage(roomId, (room, role) => {
         if (role !== "viewer") json(response, 200, { name: room.name, role });
       });
     }

@@ -75,6 +75,7 @@ import type {
 import { initializePostgresStorage } from "./storage-postgres-init.js";
 import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, installRoomPageSchema } from "./storage-postgres-schema.js";
 import { createMemoryRoomPageSessions, createPostgresRoomPageSessions } from "./storage-room-page-sessions.js";
+import { createPostgresManagedRoomPageSessions } from "./storage-managed-room-page-sessions.js";
 import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-template-policy.js";
 import { roomSupportsRemoteBrowserUrlPolicy } from "./room-browser-url-policy.js";
 import { transitionPostgresReferenceCatalog } from "./storage-template-catalog.js";
@@ -1295,6 +1296,7 @@ export class PostgresStorage implements Storage {
   readonly roomPageSessions: Storage["roomPageSessions"];
   readonly roomAdministrators: Storage["roomAdministrators"];
   readonly managedRoomAdministrators: NonNullable<Storage["managedRoomAdministrators"]>;
+  readonly managedRoomPageSessions: NonNullable<Storage["managedRoomPageSessions"]>;
   readonly identityProtocol: Storage["identityProtocol"];
   readonly reserveIdentityAdmission: Storage["reserveIdentityAdmission"];
   private readonly integrationOperations: PostgresIntegrationOperations;
@@ -1306,6 +1308,7 @@ export class PostgresStorage implements Storage {
     this.managedRooms = new PostgresManagedRooms(pool, roomId => this.getRoom(roomId));
     this.roomIdentities = createPostgresRoomIdentities(pool, identityNow);
     this.roomPageSessions = createPostgresRoomPageSessions(pool, (client, roomId) => this.readRoomPageSourceFrom(client, roomId), identityNow);
+    this.managedRoomPageSessions = createPostgresManagedRoomPageSessions(pool, (client, roomId) => this.readRoomPageSourceFrom(client, roomId), identityNow);
     this.roomAdministrators = createPostgresRoomAdministrators(pool, identityNow);
     this.managedRoomAdministrators = createPostgresManagedRoomAdministrators(pool, {
       getRoom: (client, roomId) => this.getRoomFrom(client, roomId),

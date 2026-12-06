@@ -10,6 +10,8 @@ The integration API lets a trusted portal service create and manage rooms on beh
 | `VRATA_ADHOC_ROOMS` | `true`, or `false` when `VRATA_PORTAL_MANAGED=true` | Whether an unknown room id may behave like a room. Production preflight rejects `true` on a portal-managed deployment. |
 | `VRATA_INTEGRATION_KEYS` | empty | JSON array of portal **public** keys. A managed API refuses to start in production without at least one valid key. |
 | `VRATA_ROOM_ADMINISTRATOR_SCOPES` | empty | Optional JSON object from existing key IDs to arrays of `room-administrator-v1` scopes, for example `{"portal-prod-1":["listRoomAdministrators"]}`. Keep the existing public key ring on its baseline scopes so an earlier API can still read it. |
+| `VRATA_ROOM_PAGE_SCOPES` | empty | Optional scope for page-code issuance, e.g. `{"portal-prod-1":["issueRoomPageCode"]}`. Configured separately from the baseline key ring for rollback compatibility. |
+| `VRATA_PORTAL_PAGE_LOGIN_URL` | empty | Portal HTTPS login endpoint for standalone room pages. No user info, query or fragment. Requires an HTTPS `RUNTIME_BASE_URL`. Embedded exchange needs `RUNTIME_BASE_URL` but does not require this login endpoint. |
 | `VRATA_DEMO_POLICIES` | empty | JSON array of portal demo policies (contract `demo-policy`). Empty means no `demo-instance` rooms. The API refuses to start with an invalid policy. |
 | `VRATA_RETURN_TARGETS` | empty | JSON object from a `returnContext` kind (`catalog-entry`, `space`, `workspace`, `order`, `preview`) to `{"ru": …, "en": …}` https templates, plus `fallback` `{"ru": …, "en": …}` for other grants. `{id}` stands for the `returnContext` id and may appear once, in the path only; `fallback` has no `{id}`. Empty means the runtime offers no way back. The API refuses to start with an invalid value. |
 | `RUNTIME_BASE_URL` | — | Public https origin of the runtime; grant entry URLs are built from it. |
@@ -58,12 +60,40 @@ A rejected assertion answers `401 unauthenticated` with `details.reason`; a miss
 | `GET /integration/v1/tenants/{tenantId}/usage?day=YYYY-MM-DD` | `getUsage` | `200 {tenantId, day, participantSeconds, updatedAt?}` for one UTC day. |
 | `GET /integration/v1/operations/{operationId}` | `getOperation` | Operation record of this principal. |
 | `GET /integration/v1/operations?idempotencyKey=...` | `findOperation` | Operation recorded for the key. |
+| `GET /integration/v1/extensions` | `getRoom` | Discovery: `200 {contract, extensions}`. |
+| `POST /integration/v1/tenants/{tenantId}/rooms/{roomId}/page-codes` | `issueRoomPageCode` | `201` One-time page code or callback URL. See Room pages. |
 
 Request and resource schemas are the portal contract `platform-integration-v1` (room-create-request, room, room-access-update, grant-issue-request, grant, grant-exchange, usage, demo-policy, operation, error). Errors use the envelope `{"error": {"code", "message", "requestId", "retryable", "retryAfterSeconds?", "details?"}}`.
 
 A tenant belongs to the principal that created it: another principal, or a tenant created by an operator, answers `403 tenant_mismatch`. A room is visible only inside its tenant.
 
 For a reference room the server chooses the template version, snapshot and scene: the request names `template.templateId` and must name the version that is current in the catalog, otherwise `422 template_not_allowed`. `personal-room-basic` needs `ownerSubject` and private visibility; the platform uses the subject as the owner participant id. Room ids are server-generated UUIDs.
+
+### Room pages
+
+`GET /integration/v1/extensions` advertises `room-pages-v1` when PostgreSQL, identity v2 and the HTTPS runtime origin are available. An empty list, an unknown version or `404` from an earlier platform means the portal should retain its existing entry and administration paths. Discovery does not grant issuance scope. Room, grant and administration operations keep their existing contracts.
+
+The portal verifies the account and room access on its server. To issue a code, send a fresh service assertion with scope `issueRoomPageCode`, a signed `sub: "acct_<ULID>"` from the account session, and this signed `roomPage` claim (there is no request body):
+
+```json
+{
+  "version": "room-pages-v1",
+  "tenantId": "pt_AAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "roomId": "62d3da08-5d04-44f0-8426-3fad596ef72a",
+  "audience": "manager",
+  "assignmentId": "81bff814-ea65-462e-9247-ff051c4d2cf0",
+  "returnTarget": "admin",
+  "challenge": "<base64url of SHA-256 of the verifier>"
+}
+```
+
+- `tenantId` and `roomId` must match the path. The signing issuer must manage both. `audience: "manager"` requires the stored owner (omit `assignmentId`) or the exact active assignment of the administrator of a custom room. `audience: "viewer"` asserts that the portal has allowed this account to view this particular shared reference room; omit `assignmentId`. A viewer can choose `about` or `embedded`. A private personal or custom delivery is limited to its owner or appointed administrator; a demo without managers, an unpublished delivery, or a permanently closed room cannot issue a code.
+- `returnTarget` is `about`, `admin`, or `embedded`. The client starting the flow generates a 32-byte random verifier encoded as unpadded base64url and supplies the unpadded base64url SHA-256 of that encoded verifier. The code is valid for two minutes and bound to the deploying origin, room, account, target and verifier. Neither the issuance request nor the resulting page token can grant entry to VR.
+- Standalone browser: navigate to [`GET …/page-login`](room-pages-api.md#сеанс-страниц-портала). The portal login endpoint preserves the challenge and target across its own login, checks the return URL against its configured runtime origin and the exact room path, and confirms the account can view or manage the room before signing. `201 {returnUrl, expiresAt}` contains the generated `#pageCode=…` on the allowed page. Redirect only to that platform-generated URL in the initiating tab.
+- Embedded portal: choose `embedded`, generate and hold the verifier on the server. `201 {code, expiresAt}` has no redirect URL. Exchange it from the portal server using `POST /api/v1/rooms/{roomId}/page-session`; hold the returned page token on that server. The browser does not need the integration assertion, signing key or operator token.
+- Issuance has no `Idempotency-Key` and no stored response containing the secret. An assertion can be used once. If the reply is lost, obtain a fresh assertion and request a new short-lived code. Do not log codes, verifiers or page tokens.
+
+Issuance uses the integration error envelope: `400 invalid_request` (malformed or mismatched claim), `400 unsupported_extension` (unknown version), `401 unauthenticated` (invalid assertion, replay or missing signed account), `403 forbidden_scope` or `tenant_mismatch`, `404 room_not_found` (missing or unavailable room, audience or assignment), `503 dependency_unavailable` (configuration or storage unavailable). Exchange and subsequent reads recheck the room and current authority; reappointment never revives a code or token bound to the previous assignment.
 
 ### Idempotency and crash recovery
 

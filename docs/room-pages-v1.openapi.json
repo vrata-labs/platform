@@ -5,6 +5,88 @@
     "version": "1.0.0"
   },
   "paths": {
+    "/integration/v1/extensions": {
+      "get": {
+        "operationId": "getIntegrationExtensions",
+        "summary": "Discover extensions on the internal integration API (scope getRoom)",
+        "security": [{ "IntegrationAssertion": [] }],
+        "responses": {
+          "200": {
+            "description": "Supported extensions",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["contract", "extensions"],
+              "properties": {
+                "contract": { "const": "platform-integration-v1" },
+                "extensions": { "type": "array", "items": { "type": "string" }, "example": ["room-pages-v1"] }
+              }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/IntegrationError" },
+          "403": { "$ref": "#/components/responses/IntegrationError" },
+          "503": { "$ref": "#/components/responses/IntegrationError" }
+        }
+      }
+    },
+    "/integration/v1/tenants/{tenantId}/rooms/{roomId}/page-codes": {
+      "post": {
+        "operationId": "issueRoomPageCode",
+        "summary": "Issue a one-time managed room page code (internal scope issueRoomPageCode)",
+        "description": "The signed assertion contains sub and roomPage (version, tenantId, roomId, audience, returnTarget, challenge and optional assignmentId). No request body or idempotency key.",
+        "security": [{ "IntegrationAssertion": [] }],
+        "parameters": [
+          { "name": "tenantId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "201": {
+            "description": "Two-minute code in a fixed page's fragment, or the bare code for an embedded server exchange",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["expiresAt"],
+              "properties": {
+                "expiresAt": { "type": "string", "format": "date-time" },
+                "code": { "$ref": "#/components/schemas/PortalPageCode" },
+                "returnUrl": { "type": "string", "format": "uri" }
+              },
+              "oneOf": [{ "required": ["code"] }, { "required": ["returnUrl"] }]
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/IntegrationError" },
+          "401": { "$ref": "#/components/responses/IntegrationError" },
+          "403": { "$ref": "#/components/responses/IntegrationError" },
+          "404": { "$ref": "#/components/responses/IntegrationError" },
+          "503": { "$ref": "#/components/responses/IntegrationError" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page-login": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "returnTarget", "in": "query", "required": true, "schema": { "enum": ["about", "admin"] } },
+        { "name": "challenge", "in": "query", "required": true, "schema": { "$ref": "#/components/schemas/PageVerifier" } }
+      ],
+      "get": {
+        "operationId": "startPortalPageLogin",
+        "summary": "Redirect to the configured portal login without checking whether the room exists",
+        "responses": {
+          "303": { "$ref": "#/components/responses/PortalLoginRedirect" },
+          "400": { "$ref": "#/components/responses/InvalidPageSessionRequest" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headPortalPageLogin",
+        "responses": {
+          "303": { "$ref": "#/components/responses/PortalLoginRedirect" },
+          "400": { "description": "Invalid challenge or return target" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
     "/api/v1/rooms/{roomId}/page": {
       "parameters": [
         { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -74,22 +156,37 @@
       ],
       "post": {
         "operationId": "exchangeRoomPageSession",
-        "summary": "Exchange an existing standalone room identity credential for a page token",
+        "summary": "Exchange a standalone room identity credential or managed room page code for a page token",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "required": ["identityCredential"],
-                "properties": { "identityCredential": { "type": "string", "maxLength": 4096 } }
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": ["identityCredential"],
+                    "not": { "required": ["code"] },
+                    "properties": { "identityCredential": { "type": "string", "maxLength": 4096 } }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["code", "verifier", "returnTarget"],
+                    "properties": {
+                      "code": { "$ref": "#/components/schemas/PortalPageCode" },
+                      "verifier": { "$ref": "#/components/schemas/PageVerifier" },
+                      "returnTarget": { "enum": ["about", "admin", "embedded"] }
+                    }
+                  }
+                ]
               }
             }
           }
         },
         "responses": {
           "201": {
-            "description": "Page session, valid at most ten minutes and no longer than the original credential",
+            "description": "Page session valid for at most ten minutes; a standalone session also ends with the original identity credential",
             "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageSession" } } }
           },
@@ -190,6 +287,7 @@
   },
   "components": {
     "securitySchemes": {
+      "IntegrationAssertion": { "type": "http", "scheme": "bearer", "bearerFormat": "EdDSA JWS" },
       "ControlPlaneAdminToken": { "type": "apiKey", "in": "header", "name": "X-Vrata-Admin-Token" },
       "RoomPageToken": {
         "type": "http",
@@ -202,6 +300,33 @@
       "NoIndex": { "required": true, "schema": { "type": "string", "const": "noindex" } }
     },
     "responses": {
+      "IntegrationError": {
+        "description": "Integration request rejected or unavailable; see integration-api.md for codes by route",
+        "content": { "application/json": { "schema": {
+          "type": "object",
+          "required": ["error"],
+          "properties": { "error": {
+            "type": "object",
+            "required": ["code", "message", "requestId", "retryable"],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "requestId": { "type": "string" },
+              "retryable": { "type": "boolean" },
+              "retryAfterSeconds": { "type": "integer" },
+              "details": { "type": "object" }
+            }
+          } }
+        } } }
+      },
+      "PortalLoginRedirect": {
+        "description": "Portal login on the configured HTTPS host",
+        "headers": {
+          "Location": { "required": true, "schema": { "type": "string", "format": "uri" } },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "Referrer-Policy": { "schema": { "const": "no-referrer" } }
+        }
+      },
       "FirstOwnerResult": {
         "description": "Current owner and revision; changed is false for a repeat at the current revision",
         "content": {
@@ -277,12 +402,14 @@
       }
     },
     "schemas": {
+      "PortalPageCode": { "type": "string", "pattern": "^pc1\\.[A-Za-z0-9_-]{43}$" },
+      "PageVerifier": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
       "PageSession": {
         "type": "object",
         "additionalProperties": false,
         "required": ["token", "expiresAt"],
         "properties": {
-          "token": { "type": "string", "pattern": "^rp1\\.[A-Za-z0-9_-]{43}$" },
+          "token": { "type": "string", "pattern": "^rp1p?\\.[A-Za-z0-9_-]{43}$" },
           "expiresAt": { "type": "string", "format": "date-time" }
         }
       },
@@ -292,7 +419,7 @@
         "required": ["name", "joinUrl"],
         "properties": {
           "name": { "type": "string" },
-          "joinUrl": { "$ref": "#/components/schemas/JoinUrl" }
+          "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] }
         }
       },
       "PublishedCard": {

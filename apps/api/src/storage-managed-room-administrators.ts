@@ -98,7 +98,7 @@ async function lockRoomForWrite(client: PoolClient, scope: AdministrationScope) 
     [scope.tenantId, scope.roomId])).rowCount === 1;
 }
 
-async function activeAssignmentId(client: PoolClient, scope: AdministrationScope): Promise<string | null> {
+export async function activeAssignmentId(client: PoolClient, scope: Pick<AdministrationScope, "roomId" | "accountSubject">): Promise<string | null> {
   const { rows: [active] } = await client.query<{ assignment_id: string }>(`select assignment_id from integration_room_administrators
     where room_id=$1 and subject=$2 and revoked_at is null`, [scope.roomId, scope.accountSubject]);
   return active?.assignment_id ?? null;

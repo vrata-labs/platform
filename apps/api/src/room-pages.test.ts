@@ -8,8 +8,11 @@ import { Pool } from "pg";
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
+import { ROOM_ADMINISTRATOR_SCOPES, ROOM_PAGE_SCOPES } from "./integration-auth.js";
+import { pageVerifierChallenge, ROOM_PAGES_EXTENSION } from "./portal-page-login.js";
 import { MemoryStorage, PostgresStorage } from "./storage.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
+import { createIntegrationTestKey, integrationKeysEnv, signIntegrationAssertion } from "./testing/integration-assertions.js";
 
 const postgresUrl = process.env.VRATA_TEST_POSTGRES_URL;
 const previousApi = process.env.VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY;
@@ -71,8 +74,8 @@ async function postgresFixture(t: TestContext) {
   });
   await admin.query(`create schema "${schema}"`);
   const storage = new PostgresStorage(pool);
-  const start = async () => {
-    const api = await startApiProcess({ ...env, POSTGRES_URL: connectionUrl.toString() });
+  const start = async (overrides: NodeJS.ProcessEnv = {}) => {
+    const api = await startApiProcess({ ...env, POSTGRES_URL: connectionUrl.toString(), ...overrides });
     replicas.push(api);
     return api;
   };
@@ -90,6 +93,216 @@ function apiRequest(api: ApiProcess, path: string, method: string, body?: unknow
     signal: AbortSignal.timeout(10_000)
   });
 }
+
+test("portal page codes for a verified viewer are scoped to one room, recipient and use and leave first VR entry available", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
+}, async t => {
+  const { storage, pool, start } = await postgresFixture(t);
+  const key = createIntegrationTestKey();
+  const legacy = createIntegrationTestKey("legacy");
+  const otherIssuer = createIntegrationTestKey("other-issuer", "portal:prod");
+  const portalEnv = {
+    VRATA_PORTAL_MANAGED: "true",
+    VRATA_INTEGRATION_KEYS: integrationKeysEnv([key, legacy, otherIssuer]),
+    VRATA_ROOM_PAGE_SCOPES: JSON.stringify({ [key.kid]: ROOM_PAGE_SCOPES, [otherIssuer.kid]: ROOM_PAGE_SCOPES }),
+    VRATA_PORTAL_PAGE_LOGIN_URL: "https://portal.example.test/login/space"
+  };
+  const api = await start(portalEnv);
+  await storage.transitionReferenceTemplateCatalog("active");
+  await storage.identityProtocol.raise(2);
+  const tenant = `pt_${"A".repeat(26)}`;
+  const otherTenant = `pt_${"B".repeat(26)}`;
+  const account = `acct_${"A".repeat(26)}`;
+  const tenantPath = `/integration/v1/tenants/${tenant}`;
+  const call = (path: string, method: string, body?: unknown, token = signIntegrationAssertion(legacy)) =>
+    apiRequest(api, path, method, body, token, { "idempotency-key": randomUUID().replaceAll("-", "") });
+  for (const id of [tenant, otherTenant]) {
+    assert.equal((await call(`/integration/v1/tenants/${id}`, "PUT", { displayName: "Example" })).status, 200);
+  }
+  const created = await call(`${tenantPath}/rooms`, "POST", {
+    kind: "reference", template: { templateId: "meeting-room-basic", version: "2.0.0" },
+    name: "Portal meeting", visibility: "unlisted", accessUntil: new Date(Date.now() + 3_600_000).toISOString()
+  });
+  assert.equal(created.status, 201, api.logs());
+  const { roomId, contract } = await created.json();
+  assert.equal(contract, "platform-integration-v1");
+  const roomPath = `${tenantPath}/rooms/${roomId}`;
+  const pagePath = `/api/v1/rooms/${roomId}`;
+  assert.equal((await call(roomPath, "GET")).status, 200);
+  const features = await call("/integration/v1/extensions", "GET");
+  assert.deepEqual(await features.json(), { contract, extensions: [ROOM_PAGES_EXTENSION] });
+  assert.deepEqual(await page(api, roomId), denied);
+  assert.deepEqual(await page(api, roomId, "HEAD"), hiddenHead);
+
+  const verifier = Buffer.alloc(32, 1).toString("base64url");
+  const challenge = pageVerifierChallenge(verifier);
+  const missingRoomId = randomUUID();
+  const returnQuery = new URLSearchParams({ challenge, returnTarget: "about" });
+  for (const id of [roomId, missingRoomId]) {
+    const startLogin = await fetch(`${api.baseUrl}/api/v1/rooms/${id}/page-login?${returnQuery}`, { redirect: "manual" });
+    assert.equal(startLogin.status, 303);
+    assert.equal(startLogin.headers.get("cache-control"), "no-store");
+    const login = new URL(startLogin.headers.get("location")!);
+    assert.equal(`${login.origin}${login.pathname}`, portalEnv.VRATA_PORTAL_PAGE_LOGIN_URL);
+    assert.deepEqual(Object.fromEntries(login.searchParams), {
+      version: ROOM_PAGES_EXTENSION, roomId: id, returnTarget: "about", challenge, returnUrl: `${origin}/rooms/${id}/about`
+    });
+  }
+  const badReturn = await fetch(`${api.baseUrl}${pagePath}/page-login?${returnQuery}&returnUrl=https://other.example.test`, { redirect: "manual" });
+  assert.equal(badReturn.status, 400);
+  assert.equal(badReturn.headers.get("location"), null);
+
+  const pageClaim = { version: ROOM_PAGES_EXTENSION, tenantId: tenant, roomId, challenge, returnTarget: "about", audience: "viewer" };
+  const issue = (claims: Record<string, unknown>, path = roomPath, signer = key) =>
+    call(`${path}/page-codes`, "POST", undefined, signIntegrationAssertion(signer, { sub: account, roomPage: pageClaim, ...claims }));
+  assert.equal((await issue({}, roomPath, legacy)).status, 403, "legacy grant scopes do not allow page codes");
+  assert.equal((await issue({ sub: undefined })).status, 401);
+  assert.equal((await issue({ aud: "another-service" })).status, 401);
+  assert.equal((await issue({}, roomPath, otherIssuer)).status, 403);
+  assert.equal((await issue({ roomPage: { ...pageClaim, audience: "manager" } })).status, 404);
+  const unsupported = await issue({ roomPage: { ...pageClaim, version: "room-pages-v2" } });
+  assert.equal(unsupported.status, 400);
+  assert.equal((await unsupported.json()).error.code, "unsupported_extension");
+  assert.equal((await issue({}, `/integration/v1/tenants/${otherTenant}/rooms/${roomId}`)).status, 400);
+  assert.equal((await issue({ roomPage: { ...pageClaim, tenantId: otherTenant } },
+    `/integration/v1/tenants/${otherTenant}/rooms/${roomId}`)).status, 404);
+  assert.equal((await issue({}, `${tenantPath}/rooms/${missingRoomId}`)).status, 400);
+
+  const grant = await call(`${roomPath}/grants`, "POST", { role: "host", purpose: "visit", subject: account });
+  assert.equal(grant.status, 201);
+  const { entryUrl, grantId } = await grant.json();
+  const vrCode = new URL(entryUrl).hash.slice("#grant=".length);
+  const issued = await issue({});
+  assert.equal(issued.status, 201, api.logs());
+  assert.equal(issued.headers.get("cache-control"), "no-store");
+  const returned = new URL((await issued.json()).returnUrl);
+  assert.equal(`${returned.origin}${returned.pathname}`, `${origin}/rooms/${roomId}/about`);
+  assert.equal(returned.search, "");
+  const code = new URLSearchParams(returned.hash.slice(1)).get("pageCode")!;
+  assert.match(code, /^pc1\./);
+  assert.equal((await apiRequest(api, "/api/room-grants/exchange", "POST", { roomId, code, displayName: "Host" })).status, 400);
+
+  const replica = await start(portalEnv);
+  const browser = { origin, "sec-fetch-site": "same-origin" };
+  const exchangeBody = { code, verifier, returnTarget: "about" };
+  const exchange = (server: ApiProcess, body = exchangeBody, path = pagePath, headers = browser) =>
+    apiRequest(server, `${path}/page-session`, "POST", body, undefined, headers);
+  assert.equal((await exchange(api, { ...exchangeBody, verifier: "b".repeat(43) })).status, 404);
+  assert.equal((await exchange(api, { ...exchangeBody, returnTarget: "admin" })).status, 404);
+  assert.equal((await exchange(api, exchangeBody, `/api/v1/rooms/${missingRoomId}`)).status, 404);
+  assert.equal((await exchange(api, exchangeBody, pagePath, { ...browser, origin: "https://other.example.test" })).status, 403);
+  assert.equal((await exchange(api, { ...exchangeBody, code: vrCode })).status, 400);
+  const results = await Promise.all([exchange(api), exchange(replica)]);
+  assert.deepEqual(results.map(response => response.status).sort(), [201, 404]);
+  const { token } = await results.find(response => response.status === 201)!.json();
+  assert.match(token, /^rp1p\./);
+  assert.deepEqual(await (await apiRequest(replica, `${pagePath}/page`, "GET", undefined, token)).json(), { name: "Portal meeting", joinUrl: null });
+  assert.equal((await apiRequest(api, `${pagePath}/admin`, "GET", undefined, token)).status, 404);
+  const runtimeRead = await apiRequest(api, `/api/rooms/${roomId}`, "GET", undefined, token);
+  assert.ok([403, 404, 409].includes(runtimeRead.status));
+  assert.equal((await runtimeRead.json()).name, undefined);
+  assert.equal((await apiRequest(api, `/api/v1/rooms/${missingRoomId}/page`, "GET", undefined, token)).status, 404);
+  assert.equal((await storage.getManagedRoomGrant(grantId))!.usedCount, 0);
+  assert.equal((await pool.query("select 1 from room_identity_authority_v2 where room_id=$1", [roomId])).rowCount, 0);
+  const firstEntry = await apiRequest(api, "/api/room-grants/exchange", "POST", { roomId, code: vrCode, displayName: "Host" });
+  assert.equal(firstEntry.status, 200, api.logs());
+  const session = await firstEntry.json();
+  assert.equal(session.role, "host");
+  assert.equal((await storage.getManagedRoomGrant(grantId))!.usedCount, 1);
+  assert.equal((await apiRequest(api, `${pagePath}/page-session`, "DELETE", undefined, token)).status, 204);
+  assert.equal((await apiRequest(replica, `${pagePath}/page`, "GET", undefined, token)).status, 404);
+  assert.equal((await apiRequest(replica, `/api/rooms/${roomId}`, "GET", undefined, session.sessionToken)).status, 200);
+});
+
+test("portal page management rechecks the owner and exact administrator assignment at issuance, exchange and reads", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set"
+}, async t => {
+  const { storage, pool, start } = await postgresFixture(t);
+  const key = createIntegrationTestKey();
+  const api = await start({
+    VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]),
+    VRATA_ROOM_ADMINISTRATOR_SCOPES: JSON.stringify({ [key.kid]: ROOM_ADMINISTRATOR_SCOPES }),
+    VRATA_ROOM_PAGE_SCOPES: JSON.stringify({ [key.kid]: ROOM_PAGE_SCOPES })
+  });
+  await storage.identityProtocol.raise(2);
+  const tenant = `pt_${"A".repeat(26)}`;
+  const owner = `acct_${"A".repeat(26)}`;
+  const administrator = `acct_${"B".repeat(26)}`;
+  const roomId = randomUUID();
+  const roomPath = `/integration/v1/tenants/${tenant}/rooms/${roomId}`;
+  const pagePath = `/api/v1/rooms/${roomId}`;
+  await storage.upsertIntegrationTenant({ tenantId: tenant, managedBy: key.issuer, displayName: "Example" });
+  const scene = await storage.registerPrivateSceneVersion({
+    tenantId: tenant, bundleId: "office", version: "v1", bundleVersionId: randomUUID(), archiveSha256: "a".repeat(64),
+    contentHash: `sha256:${"b".repeat(64)}`, sizeBytes: 2, files: [], state: "candidate",
+    createdAt: new Date().toISOString(), validation: { issues: [] }
+  });
+  assert.ok(scene);
+  await storage.createManagedRoom({ roomId, tenantId: tenant, name: "Custom room", roomType: "personal" }, {
+    managedBy: key.issuer, kind: "custom", customVersion: scene, ownerSubject: owner,
+    accessUntil: new Date(Date.now() + 3_600_000).toISOString(), graceSeconds: 0, operationId: randomUUID()
+  });
+  const verifier = Buffer.alloc(32, 2).toString("base64url");
+  const call = (suffix: string, sub: string, body?: unknown, roomPage?: Record<string, unknown>) =>
+    apiRequest(api, `${roomPath}/${suffix}`, "POST", body, signIntegrationAssertion(key, { sub, roomPage }),
+      { "idempotency-key": randomUUID().replaceAll("-", "") });
+  const issue = (sub: string, claim: Record<string, unknown> = {}) => call("page-codes", sub, undefined, {
+    version: ROOM_PAGES_EXTENSION, tenantId: tenant, roomId, returnTarget: "embedded", challenge: pageVerifierChallenge(verifier),
+    audience: "manager", ...claim
+  });
+  const issuedCode = async (sub: string, claim?: Record<string, unknown>): Promise<string> => {
+    const result = await issue(sub, claim);
+    assert.equal(result.status, 201, api.logs());
+    const payload = await result.json();
+    assert.equal(payload.returnUrl, undefined);
+    return payload.code;
+  };
+  const exchange = (code: string) => apiRequest(api, `${pagePath}/page-session`, "POST", { code, verifier, returnTarget: "embedded" });
+  const exchangedToken = async (code: string) => {
+    const result = await exchange(code);
+    assert.equal(result.status, 201, api.logs());
+    return (await result.json()).token as string;
+  };
+  const readAdmin = (token: string) => apiRequest(api, `${pagePath}/admin`, "GET", undefined, token);
+  const assign = async (expectedRevision: number): Promise<string> => {
+    const result = await call("administrators", owner, { subject: administrator, expectedRevision });
+    assert.equal(result.status, 201);
+    return (await result.json()).assignment.assignmentId;
+  };
+  assert.equal((await issue(owner)).status, 404, "an unpublished custom room must not issue access");
+  assert.equal(await storage.publishPrivateScene(roomId, scene.bundleVersionId, null, randomUUID()), true);
+  assert.equal((await issue(administrator, { audience: "viewer" })).status, 404);
+  assert.equal((await issue(administrator)).status, 404);
+  assert.equal((await issue(owner, { returnTarget: "admin" })).status, 503, "standalone login needs its configured portal URL");
+  const ownerToken = await exchangedToken(await issuedCode(owner));
+  assert.deepEqual(await (await readAdmin(ownerToken)).json(), { name: "Custom room", role: "owner" });
+
+  const assignmentId = await assign(0);
+  assert.equal((await issue(administrator)).status, 404, "delegated requests must name the observed assignment");
+  const administratorToken = await exchangedToken(await issuedCode(administrator, { assignmentId }));
+  assert.deepEqual(await (await readAdmin(administratorToken)).json(), { name: "Custom room", role: "administrator" });
+  const pending = await issuedCode(administrator, { assignmentId });
+  const revoked = await call(`administrators/${assignmentId}/revoke`, owner, { expectedRevision: 1 });
+  assert.equal(revoked.status, 200);
+  assert.equal((await exchange(pending)).status, 404);
+  assert.equal((await readAdmin(administratorToken)).status, 404);
+  assert.equal((await apiRequest(api, `${pagePath}/page`, "GET", undefined, administratorToken)).status, 404);
+
+  const replacement = await assign(2);
+  assert.notEqual(replacement, assignmentId);
+  assert.equal((await exchange(pending)).status, 404);
+  assert.equal((await readAdmin(administratorToken)).status, 404);
+  assert.equal((await issue(administrator, { assignmentId })).status, 404);
+  const expired = await issuedCode(administrator, { assignmentId: replacement });
+  await pool.query("update managed_room_page_credentials set expires_at=now()-interval '1 second' where credential_hash=$1",
+    [createHash("sha256").update(expired).digest("hex")]);
+  assert.equal((await exchange(expired)).status, 404);
+  assert.equal((await readAdmin(ownerToken)).status, 200);
+  const closed = await call("close", owner, { expectedRevision: 0 });
+  assert.equal(closed.status, 200, api.logs());
+  assert.equal((await readAdmin(ownerToken)).status, 404);
+  assert.equal((await issue(owner)).status, 404);
+});
 
 test("operator assigns a standard room owner once; room pages use the same administrator generations", {
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 240_000
@@ -443,7 +656,8 @@ test("room page settings and live room lifecycle use one PostgreSQL snapshot; fa
   assert.equal((await storage.readRoomPageSource("pg-protected"))?.settings, null);
   assert.deepEqual(await page(api, "pg-protected"), legacyPage("pg-protected"));
 
-  await pool.query("alter table room_page_settings rename to temporarily_unavailable_page_settings");
+  // Keep the fixture table on search_path so the probe cannot fall back to a public schema's table.
+  await pool.query("alter table room_page_settings rename column description to unavailable_description");
   assert.deepEqual(await page(api, "pg-public"), { status: 503, body: { error: "room_page_unavailable" } });
 });
 

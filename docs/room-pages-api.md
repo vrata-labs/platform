@@ -20,7 +20,7 @@
 - `unavailable`: комната временно отключена.
 - `ended`: встреча закончилась.
 
-`joinUrl` ведёт на обычный вход на том же сайте. Он не содержит параметров приглашения, фрагмента с грантом или других секретов и не меняет правила допуска. Для `unavailable` и `ended` он равен `null`. Галерея пока всегда пуста, адреса файлов не выдаются. Данных о присутствии в ответе нет.
+`joinUrl` ведёт на обычный вход на том же сайте. Он не содержит параметров приглашения, фрагмента с грантом или других секретов и не меняет правила допуска. Для `unavailable`, `ended` и комнат портала он равен `null`: для входа в комнату портала действует отдельный порядок выдачи гранта. Галерея пока всегда пуста, адреса файлов не выдаются. Данных о присутствии в ответе нет.
 
 ## Сеанс страниц на самостоятельной установке
 
@@ -41,6 +41,21 @@ curl -i -H 'Content-Type: application/json' \
 curl -i -H "Authorization: Bearer $PAGE_TOKEN" https://space.example/api/v1/rooms/meeting-page/page
 curl -i -H "Authorization: Bearer $PAGE_TOKEN" https://space.example/api/v1/rooms/meeting-page/admin
 curl -i -X DELETE -H "Authorization: Bearer $PAGE_TOKEN" https://space.example/api/v1/rooms/meeting-page/page-session
+```
+
+## Сеанс страниц портала
+
+- Браузер создаёт случайный `verifier` из 32 байт в base64url без `=`, сохраняет его в этой вкладке для конкретной комнаты и страницы, вычисляет `challenge` как SHA-256 от строки `verifier` в base64url без `=`. Переходит на `GET /page-login?returnTarget=about&challenge=…` или передаёт `returnTarget=admin`. `303 Location` ведёт на настроенный HTTPS-вход портала; параметры `version`, `roomId`, `returnTarget`, `challenge` и `returnUrl` описывают возврат. Ответ не зависит от существования комнаты. `404` означает, что переход недоступен, `400` — неверные параметры. Передавать свой URL возврата в этот запрос нельзя.
+- После входа портал [выпускает одноразовый код](integration-api.md#room-pages). Портал возвращает браузер в ту же вкладку на `/rooms/{roomId}/about` или `/rooms/{roomId}/admin`. Клиент страницы сразу извлекает `pageCode` из фрагмента и удаляет его из адресной строки через `history.replaceState`, до остальных запросов. Код не сохраняется во вкладке; для обмена нужен исходный `verifier`. В кабинете с `returnTarget: "embedded"` портал выполняет выдачу и обмен сам, без браузерного перехода.
+- `POST /page-session` с `Content-Type: application/json` и телом `{"code":"pc1.…","verifier":"…","returnTarget":"about"}` отдаёт `201 {token, expiresAt}`. Токен `rp1p.…` действует до десяти минут. Ошибки: `400 invalid_page_session_request` для некорректного запроса, `403 page_origin_forbidden` для чужого origin, `404 room_not_found` для недействительного, просроченного, повторного или адресованного другой комнате, странице или клиенту кода, и `503 room_page_unavailable` при недоступности хранилища. Разрешение назначения повторно проверяется при обмене и каждом чтении.
+- `GET /page` с токеном открывает подтверждённому зрителю карточку; без настроек она содержит только `name` и `joinUrl: null`. `GET /admin` разрешён только владельцу и действующему назначенному администратору. `DELETE /page-session` завершает сеанс страниц. Код страницы и её токен не подходят для выдачи токенов VR или обмена грантов.
+
+Пример серверного обмена в кабинете (переменные `PAGE_CODE` и `PAGE_VERIFIER` получены на сервере):
+
+```sh
+curl -i -H 'Content-Type: application/json' \
+  --data "{\"code\":\"$PAGE_CODE\",\"verifier\":\"$PAGE_VERIFIER\",\"returnTarget\":\"embedded\"}" \
+  "https://space.example/api/v1/rooms/$ROOM_ID/page-session"
 ```
 
 ## Выбор аудитории при создании

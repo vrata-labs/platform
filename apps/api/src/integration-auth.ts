@@ -10,7 +10,8 @@ export const ROOM_ADMINISTRATOR_SCOPES = [
   "listRoomAdministrators", "assignRoomAdministrator", "revokeRoomAdministrator", "issueRoomAdministratorEntry",
   "getRoomAdministration", "updateRoomAdministrationSettings", "issueRoomAdministrationGuestInvite"
 ] as const;
-export const INTEGRATION_SCOPES = [...LEGACY_INTEGRATION_SCOPES, ...ROOM_ADMINISTRATOR_SCOPES] as const;
+export const ROOM_PAGE_SCOPES = ["issueRoomPageCode"] as const;
+export const INTEGRATION_SCOPES = [...LEGACY_INTEGRATION_SCOPES, ...ROOM_ADMINISTRATOR_SCOPES, ...ROOM_PAGE_SCOPES] as const;
 export type IntegrationScope = typeof INTEGRATION_SCOPES[number];
 export const SUBJECT_PATTERN = /^acct_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -38,6 +39,7 @@ export interface IntegrationPrincipal {
   scopes: ReadonlySet<IntegrationScope>;
   jti: string;
   replayUntilSeconds: number;
+  roomPage: unknown;
 }
 
 export type IntegrationAssertionResult =
@@ -86,27 +88,34 @@ export function parseIntegrationKeys(raw: string | undefined): Map<string, Integ
   return keyring;
 }
 
-let cachedKeyring: { raw: string | undefined; administratorScopes: string | undefined; keyring: IntegrationKeyring } | null = null;
+let cachedKeyring: { raw: string | undefined; administratorScopes: string | undefined; pageScopes: string | undefined; keyring: IntegrationKeyring } | null = null;
 
-export function loadIntegrationKeyring(env: NodeJS.ProcessEnv = process.env): IntegrationKeyring {
-  const raw = env.VRATA_INTEGRATION_KEYS;
-  const administratorScopes = env.VRATA_ROOM_ADMINISTRATOR_SCOPES;
-  if (cachedKeyring && cachedKeyring.raw === raw && cachedKeyring.administratorScopes === administratorScopes) return cachedKeyring.keyring;
-  const keyring = parseIntegrationKeys(raw);
-  if (administratorScopes?.trim()) {
+function addExtensionScopes(keyring: Map<string, IntegrationKey>, raw: string | undefined, allowed: readonly IntegrationScope[], error: string): void {
+  if (raw?.trim()) {
     let entries: unknown;
-    try { entries = JSON.parse(administratorScopes); }
-    catch { throw new Error("invalid_room_administrator_scopes:json"); }
-    if (!entries || typeof entries !== "object" || Array.isArray(entries)) throw new Error("invalid_room_administrator_scopes:not_object");
+    try { entries = JSON.parse(raw); }
+    catch { throw new Error(`${error}:json`); }
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) throw new Error(`${error}:not_object`);
     for (const [kid, scopes] of Object.entries(entries)) {
       const key = keyring.get(kid);
-      if (!key || !Array.isArray(scopes) || !scopes.every(scope => (ROOM_ADMINISTRATOR_SCOPES as readonly unknown[]).includes(scope))) {
-        throw new Error("invalid_room_administrator_scopes:key_or_scope");
+      if (!key || !Array.isArray(scopes) || !scopes.every(scope => allowed.includes(scope))) {
+        throw new Error(`${error}:key_or_scope`);
       }
       keyring.set(kid, { ...key, scopes: new Set([...key.scopes, ...scopes]) });
     }
   }
-  cachedKeyring = { raw, administratorScopes, keyring };
+}
+
+export function loadIntegrationKeyring(env: NodeJS.ProcessEnv = process.env): IntegrationKeyring {
+  const raw = env.VRATA_INTEGRATION_KEYS;
+  const administratorScopes = env.VRATA_ROOM_ADMINISTRATOR_SCOPES;
+  const pageScopes = env.VRATA_ROOM_PAGE_SCOPES;
+  if (cachedKeyring && cachedKeyring.raw === raw && cachedKeyring.administratorScopes === administratorScopes
+    && cachedKeyring.pageScopes === pageScopes) return cachedKeyring.keyring;
+  const keyring = parseIntegrationKeys(raw);
+  addExtensionScopes(keyring, administratorScopes, ROOM_ADMINISTRATOR_SCOPES, "invalid_room_administrator_scopes");
+  addExtensionScopes(keyring, pageScopes, ROOM_PAGE_SCOPES, "invalid_room_page_scopes");
+  cachedKeyring = { raw, administratorScopes, pageScopes, keyring };
   return keyring;
 }
 
@@ -154,5 +163,6 @@ export function verifyIntegrationAssertion(token: string | null, keyring: Integr
   if (!requested) return { ok: false, reason: "invalid_scope" };
   const scopes = new Set(requested.filter((scope): scope is IntegrationScope => isScope(scope) && key.scopes.has(scope)));
   const accountSubject = typeof claims.sub === "string" && SUBJECT_PATTERN.test(claims.sub) ? claims.sub : null;
-  return { ok: true, value: { principal: key.issuer, accountSubject, kid: key.kid, scopes, jti, replayUntilSeconds: exp + INTEGRATION_CLOCK_SKEW_SECONDS } };
+  return { ok: true, value: { principal: key.issuer, accountSubject, kid: key.kid, scopes, jti,
+    replayUntilSeconds: exp + INTEGRATION_CLOCK_SKEW_SECONDS, roomPage: claims.roomPage } };
 }
