@@ -73,7 +73,11 @@ import type {
 } from "./storage-contracts.js";
 
 import { initializePostgresStorage } from "./storage-postgres-init.js";
-import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, installRoomPageSchema } from "./storage-postgres-schema.js";
+import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, installManagedRoomReadKeyGuard, installRoomPageSchema } from "./storage-postgres-schema.js";
+import type { RoomMonitorChange } from "@vrata/shared-types";
+import type { PageObservation } from "./room-monitor.js";
+import { readPostgresRoomMonitor } from "./storage-room-monitor.js";
+import { createMemoryRoomReadKeys, createPostgresRoomReadKeys } from "./storage-room-read-keys.js";
 import { createMemoryRoomPageSessions, createPostgresRoomPageSessions } from "./storage-room-page-sessions.js";
 import { createPostgresManagedRoomPageSessions } from "./storage-managed-room-page-sessions.js";
 import { createMemoryPagePresence, presenceRequested, prunePostgresPagePresence, readPostgresPagePresence,
@@ -277,6 +281,8 @@ export class MemoryStorage implements Storage {
   private roomPageSettings = new Map<string, RoomPageSettings>();
   private roomPageImages = new Map<string, (StoredPageImage & { bytes: Buffer })[]>();
   private readonly roomPagePresence: ReturnType<typeof createMemoryPagePresence>;
+  private readonly roomMonitorChanges = new Map<string, RoomMonitorChange>();
+  readonly roomReadKeys: ReturnType<typeof createMemoryRoomReadKeys>;
   private diagnostics = new Map<string, RuntimeDiagnosticRecord[]>();
   private xrTelemetry = new Map<string, XrTelemetryEventRecord[]>();
   private sceneBundles = new Map<string, SceneBundleRecord>();
@@ -299,11 +305,14 @@ export class MemoryStorage implements Storage {
   readonly roomPluginAccess: Storage["roomPluginAccess"];
   constructor(private readonly identityNow = Date.now) {
     this.roomPagePresence = createMemoryPagePresence(identityNow);
+    this.roomReadKeys = createMemoryRoomReadKeys(roomId => this.roomPageSource(roomId), identityNow,
+      (roomId, room, presence, monitor) => this.observeRoomPage(roomId, room, presence, monitor),
+      (roomId, id) => this.roomPageImages.get(roomId)?.find(image => image.id === id)?.bytes);
     this.reserveIdentityAdmission = createMemoryAdmissionBudget(identityNow);
     this.identityAdapter = createMemoryRoomIdentities(roomId => this.rooms.get(roomId), identityNow,
       hash => [...this.roomInvites.values()].find(invite => invite.tokenHash === hash), () => this.identityPolicy.current(),
       id => this.roomInvites.get(id), id => this.waitingRoomRequests.get(id), request => { this.waitingRoomRequests.set(request.requestId, request); },
-      roomId => this.mediaIncarnation(roomId));
+      roomId => this.mediaIncarnation(roomId), roomId => this.roomReadKeys.deleteRoom(roomId));
     this.roomIdentities = this.identityAdapter.storage;
     this.roomAdministrators = this.identityAdapter.administrators;
     this.roomPageSessions = createMemoryRoomPageSessions(roomId => this.roomPageSource(roomId),
@@ -311,7 +320,9 @@ export class MemoryStorage implements Storage {
         if (gallery) this.savePageImages(roomId, gallery);
         this.roomPageSettings.set(roomId, settings);
       }, (roomId, imageId) => this.roomPageImages.get(roomId)?.find(image => image.id === imageId)?.bytes,
-      (roomId, room) => this.addRoomPagePresence(roomId, room));
+      (roomId, room, observation) => this.observeRoomPage(roomId, room, pagePresenceFields(room, observation), observation === "monitor"),
+      (roomId, command) => this.roomReadKeys.manage(roomId, command),
+      (roomId, change) => this.roomMonitorChanges.set(roomId, change));
     this.pluginAdapter = createMemoryRoomPlugins(roomId => this.rooms.get(roomId), {
       minimum: () => this.identityPolicy.current(), now: identityNow,
       check: (actor, author) => {
@@ -614,12 +625,11 @@ export class MemoryStorage implements Storage {
   async readPublicRoomPage(roomId: string, withPresence: boolean, release: (room: RoomPageSource) => void): Promise<void> {
     const room = this.roomPageSource(roomId);
     if (!room || !canReadRoomCard(room, false)) return;
-    release(withPresence ? this.addRoomPagePresence(roomId, room) : room);
+    release(this.observeRoomPage(roomId, room, pagePresenceFields(room, withPresence), false));
   }
-  private addRoomPagePresence(roomId: string, room: RoomPageSource): RoomPageSource {
-    if (!presenceRequested(room.settings)) return room;
+  private observeRoomPage(roomId: string, room: RoomPageSource, fields: PagePresenceFields, monitor: boolean): RoomPageSource {
     const record = this.rooms.get(roomId)!;
-    const presence = this.roomPagePresence.read(roomId, room.settings, mark => {
+    const presence = presenceRequested(fields) ? this.roomPagePresence.read(roomId, fields, mark => {
       if (room.disabled || room.ended) return false;
       if (mark.identityId !== null && mark.authEpoch !== null) {
         return this.identityAdapter.isCurrentPresenceIdentity({ roomId, tenantId: room.tenantId, identityId: mark.identityId,
@@ -627,8 +637,15 @@ export class MemoryStorage implements Storage {
       }
       return this.identityPolicy.current() === 1 && !room.identityBound
         && !Object.hasOwn(record.sessionControl?.removedParticipants ?? {}, mark.participantId);
-    });
-    return { ...room, presence };
+    }) : undefined;
+    if (!monitor) return presence ? { ...room, presence } : room;
+    const catalogVersions = record.sceneBundleUrl
+      ? [...this.sceneBundles.values()].filter(bundle => bundle.publicUrl === record.sceneBundleUrl) : [];
+    return { ...room, presence, monitor: {
+      sceneVersion: catalogVersions.length === 1 ? catalogVersions[0]!.version : null,
+      enabledPluginCount: this.pluginAdapter.countEnabled({ tenantId: room.tenantId, roomId }),
+      lastChange: this.roomMonitorChanges.get(roomId) ?? null
+    } };
   }
   async recordRoomPagePresence(roomId: string, mark: RoomPresenceMark, left: boolean): Promise<void> {
     this.roomPagePresence.write(roomId, mark, left);
@@ -713,6 +730,8 @@ export class MemoryStorage implements Storage {
     this.roomPageSettings.delete(room.roomId);
     this.roomPageImages.delete(room.roomId);
     this.roomPagePresence.deleteRoom(room.roomId);
+    this.roomMonitorChanges.delete(room.roomId);
+    this.roomReadKeys.deleteRoom(room.roomId);
     this.mediaIncarnations.set(room.roomId, crypto.randomUUID().replaceAll("-", ""));
     return structuredClone(room);
   }
@@ -835,6 +854,8 @@ export class MemoryStorage implements Storage {
     this.roomPageSettings.delete(roomId);
     this.roomPageImages.delete(roomId);
     this.roomPagePresence.deleteRoom(roomId);
+    this.roomMonitorChanges.delete(roomId);
+    this.roomReadKeys.deleteRoom(roomId);
     this.roomPageSessions.deleteRoom(roomId);
     this.mediaIncarnations.delete(roomId);
     this.remoteBrowserPolicyRevisions.delete(roomId);
@@ -1349,11 +1370,18 @@ function isUniqueViolation(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505";
 }
 
+type PagePresenceFields = Pick<RoomPageSettings, "showCount" | "showNames"> | null;
+function pagePresenceFields(room: RoomPageSource, observation: PageObservation): PagePresenceFields {
+  if (observation === "monitor") return { showCount: true, showNames: false };
+  return observation ? room.settings : null;
+}
+
 export class PostgresStorage implements Storage {
   readonly roomPlugins: Storage["roomPlugins"];
   readonly roomPluginAccess: Storage["roomPluginAccess"];
   readonly roomIdentities: Storage["roomIdentities"];
   readonly roomPageSessions: Storage["roomPageSessions"];
+  readonly roomReadKeys: Storage["roomReadKeys"];
   readonly roomAdministrators: Storage["roomAdministrators"];
   readonly managedRoomAdministrators: NonNullable<Storage["managedRoomAdministrators"]>;
   readonly managedRoomPageSessions: NonNullable<Storage["managedRoomPageSessions"]>;
@@ -1370,9 +1398,12 @@ export class PostgresStorage implements Storage {
     this.managedRooms = new PostgresManagedRooms(pool, roomId => this.getRoom(roomId));
     this.roomIdentities = createPostgresRoomIdentities(pool, identityNow);
     const source = (client: PoolClient, roomId: string) => this.readRoomPageSourceFrom(client, roomId);
-    const presence = (client: PoolClient, roomId: string, room: RoomPageSource) => this.addRoomPagePresence(client, roomId, room);
-    this.roomPageSessions = createPostgresRoomPageSessions(pool, source, identityNow, presence);
-    this.managedRoomPageSessions = createPostgresManagedRoomPageSessions(pool, source, identityNow, presence);
+    const observePage = (client: PoolClient, roomId: string, room: RoomPageSource, observation: PageObservation) =>
+      this.observeRoomPage(client, roomId, room, pagePresenceFields(room, observation), observation === "monitor");
+    this.roomPageSessions = createPostgresRoomPageSessions(pool, source, identityNow, observePage);
+    this.managedRoomPageSessions = createPostgresManagedRoomPageSessions(pool, source, identityNow, observePage);
+    this.roomReadKeys = createPostgresRoomReadKeys(pool, identityNow, source,
+      (client, roomId, room, presence, monitor) => this.observeRoomPage(client, roomId, room, presence, monitor));
     this.roomAdministrators = createPostgresRoomAdministrators(pool, identityNow);
     this.managedRoomAdministrators = createPostgresManagedRoomAdministrators(pool, {
       getRoom: (client, roomId) => this.getRoomFrom(client, roomId),
@@ -1663,6 +1694,7 @@ export class PostgresStorage implements Storage {
         await installRoomPluginSchema(client);
         await installRoomPageSchema(client);
       },
+      installManagedRoomExtensions: installManagedRoomReadKeyGuard,
       seed: (client) => this.seed(client),
       validateStoredTemplateVersions: (client) => this.validateStoredTemplateVersions(client),
       synchronizeTemplateCatalog: (client) => this.synchronizeTemplateCatalog(client)
@@ -1936,16 +1968,17 @@ export class PostgresStorage implements Storage {
       if (!locked.rowCount) return;
       const room = await this.readRoomPageSourceFrom(client, roomId);
       if (!room || !canReadRoomCard(room, false)) return;
-      const current = withPresence ? await this.addRoomPagePresence(client, roomId, room) : room;
+      const current = await this.observeRoomPage(client, roomId, room, pagePresenceFields(room, withPresence), false);
       checkAlive();
       release(current);
     });
   }
-  private async addRoomPagePresence(client: PoolClient, roomId: string, room: RoomPageSource): Promise<RoomPageSource> {
-    if (!presenceRequested(room.settings)) return room;
-    const presence = this.identityNow() - this.presenceStartedAt < ROOM_PRESENCE_TTL_MS
-      ? unknownPagePresence() : await readPostgresPagePresence(client, roomId, room.settings);
-    return { ...room, presence };
+  private async observeRoomPage(client: PoolClient, roomId: string, room: RoomPageSource, fields: PagePresenceFields,
+    monitor: boolean): Promise<RoomPageSource> {
+    const presence = !presenceRequested(fields) ? undefined : this.identityNow() - this.presenceStartedAt < ROOM_PRESENCE_TTL_MS
+      ? unknownPagePresence() : await readPostgresPagePresence(client, roomId, fields);
+    if (monitor) return { ...room, presence, monitor: await readPostgresRoomMonitor(client, roomId) };
+    return presence ? { ...room, presence } : room;
   }
   recordRoomPagePresence(roomId: string, mark: RoomPresenceMark, left: boolean): Promise<void> {
     return writePostgresPagePresence(this.effectDatabase, roomId, mark, left);

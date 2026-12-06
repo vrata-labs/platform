@@ -216,6 +216,7 @@ export interface RoomPageSource {
   settings: RoomPageSettings | null;
   images: import("./room-page-images.js").StoredPageImage[];
   presence?: import("./room-page-presence.js").RoomPresenceSummary;
+  monitor?: import("./room-monitor.js").RoomMonitorMetadata;
 }
 
 export type ManagedRoomKind = "reference" | "demo-instance" | "custom";
@@ -607,6 +608,7 @@ export interface Storage extends IntegrationStore {
   pruneRoomPagePresence(): Promise<void>;
   readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
   readonly roomPageSessions: import("./storage-room-page-sessions.js").RoomPageSessions;
+  readonly roomReadKeys: import("./storage-room-read-keys.js").RoomReadKeys;
   getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null>;
   createRoom(input: Partial<RoomRecord>): Promise<RoomRecord>;
   /** Administrative metadata receipt, not a grant; floor 2 rejects raw owner/host/presenter seeds. */

@@ -1,11 +1,15 @@
 import type { RoomIdentityCredential, RoomIdentityProof } from "@vrata/shared-types/identity-credential";
 import type { Pool, PoolClient } from "pg";
+import type { RoomMonitorChange } from "@vrata/shared-types";
 
 import { roomFenceTransaction } from "./identity/fence-transaction.js";
 import { loadPostgresRoomPageAuthority } from "./identity/postgres.js";
+import { canUseRoomReadKeys, type PageObservation } from "./room-monitor.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
 import type { NormalizedPageImage } from "./room-page-images.js";
 import type { RoomPageSettings, RoomPageSettingsPatch, RoomPageSource } from "./storage-contracts.js";
+import { monitorPageChange, saveMonitorChange } from "./storage-room-monitor.js";
+import { managePostgresRoomReadKeys, type AuthorizedReadKeyResult, type ReadKeyCommand, type ReadKeyResult } from "./storage-room-read-keys.js";
 import { canReadRoomPageImages, prepareRoomPageSettings, readRoomPageImage, saveRoomPageSettings,
   type GalleryChange, type PageSettingsResult } from "./storage-room-page-settings.js";
 
@@ -16,10 +20,11 @@ type ReleasePage = (room: RoomPageSource, role: RoomPageRole) => void;
 export interface RoomPageSessions {
   issue(proof: RoomIdentityCredential, tokenHash: string): Promise<number | null>;
   /** Delivers the response synchronously while the current authority and session are still protected. */
-  read(roomId: string, tokenHash: string, release: ReleasePage, withPresence?: boolean): Promise<boolean>;
+  read(roomId: string, tokenHash: string, release: ReleasePage, observe?: PageObservation): Promise<boolean>;
   readImage(roomId: string, tokenHash: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
   updateSettings(roomId: string, tokenHash: string, patch: RoomPageSettingsPatch, upload?: NormalizedPageImage): Promise<PageSettingsResult | null>;
   revoke(roomId: string, tokenHash: string): Promise<void>;
+  manageReadKeys(roomId: string, tokenHash: string, command: ReadKeyCommand): Promise<AuthorizedReadKeyResult | null>;
 }
 
 const SESSION_LIFETIME_SECONDS = 600;
@@ -41,7 +46,9 @@ export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPag
   authority: (proof: RoomIdentityProof) => RoomPageAuthority | null, now: () => number,
   save: (roomId: string, settings: RoomPageSettings, gallery?: GalleryChange) => void,
   image: (roomId: string, imageId: string) => Buffer | undefined,
-  addPresence?: (roomId: string, room: RoomPageSource) => RoomPageSource) {
+  observePage: (roomId: string, room: RoomPageSource, observation: PageObservation) => RoomPageSource,
+  manageKeys: (roomId: string, command: ReadKeyCommand) => ReadKeyResult,
+  recordChange: (roomId: string, change: RoomMonitorChange) => void) {
   const byRoom = new Map<string, Map<string, PageSession>>();
   function authorized(roomId: string, tokenHash: string) {
     const session = byRoom.get(roomId)?.get(tokenHash);
@@ -69,10 +76,11 @@ export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPag
       byRoom.set(proof.roomId, sessions);
       return session.expiresAtSeconds;
     },
-    async read(roomId, tokenHash, release, withPresence = false) {
+    async read(roomId, tokenHash, release, observation = false) {
       const access = authorized(roomId, tokenHash);
       if (!access) return false;
-      release(withPresence && addPresence ? addPresence(roomId, access.room) : access.room, access.session.role);
+      release(observePage(roomId, access.room, access.session.role === "viewer" && observation === "monitor" ? false : observation),
+        access.session.role);
       return true;
     },
     async readImage(roomId, tokenHash, imageId, release) {
@@ -87,7 +95,13 @@ export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPag
       if (!access || access.session.role === "viewer") return null;
       const result = prepareRoomPageSettings(roomId, access.room, patch, access.session.identityId, upload);
       if (result?.kind === "updated") save(roomId, result.settings, result.gallery);
+      if (result) recordChange(roomId, monitorPageChange(result, Boolean(upload), now()));
       return result;
+    },
+    async manageReadKeys(roomId, tokenHash, command) {
+      const access = authorized(roomId, tokenHash);
+      if (access?.session.role !== "owner" || !canUseRoomReadKeys(access.room)) return null;
+      return { ...manageKeys(roomId, command), actorId: access.session.identityId };
     },
     async revoke(roomId, tokenHash) { byRoom.get(roomId)?.delete(tokenHash); },
     deleteRoom(roomId: string) { byRoom.delete(roomId); }
@@ -95,7 +109,7 @@ export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPag
 }
 
 export function createPostgresRoomPageSessions(pool: Pool, source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>,
-  now: () => number, addPresence?: PostgresPagePresenceLoader): RoomPageSessions {
+  now: () => number, observePage: PostgresPageObserver): RoomPageSessions {
   function authorized<T>(roomId: string, tokenHash: string, write: boolean,
     effect: (client: PoolClient, room: RoomPageSource, session: PageSession, checkAlive: () => void) => T | Promise<T>): Promise<T | null> {
     return roomFenceTransaction(pool, {}, async (client, checkAlive) => {
@@ -136,9 +150,9 @@ export function createPostgresRoomPageSessions(pool: Pool, source: (client: Pool
         return session.expiresAtSeconds;
       });
     },
-    async read(roomId, tokenHash, release, withPresence) {
+    async read(roomId, tokenHash, release, observation = false) {
       return (await authorized(roomId, tokenHash, false, async (client, room, session, checkAlive) => {
-        const current = withPresence && addPresence ? await addPresence(client, roomId, room) : room;
+        const current = await observePage(client, roomId, room, session.role === "viewer" && observation === "monitor" ? false : observation);
         checkAlive();
         if (session.expiresAtSeconds * 1000 <= now()) return false;
         release(current, session.role);
@@ -156,7 +170,14 @@ export function createPostgresRoomPageSessions(pool: Pool, source: (client: Pool
       return authorized(roomId, tokenHash, true, async (client, room, session) => {
         const result = prepareRoomPageSettings(roomId, room, patch, session.identityId, upload);
         if (result?.kind === "updated") await saveRoomPageSettings(client, roomId, result.settings, result.gallery);
+        if (result) await saveMonitorChange(client, roomId, monitorPageChange(result, Boolean(upload), now()));
         return result;
+      });
+    },
+    manageReadKeys(roomId, tokenHash, command) {
+      return authorized(roomId, tokenHash, command.type !== "list", async (client, room, session) => {
+        if (session.role !== "owner" || !canUseRoomReadKeys(room)) return null;
+        return { ...await managePostgresRoomReadKeys(client, roomId, command, now()), actorId: session.identityId };
       });
     },
     async revoke(roomId, tokenHash) {
@@ -165,4 +186,4 @@ export function createPostgresRoomPageSessions(pool: Pool, source: (client: Pool
   };
 }
 
-export type PostgresPagePresenceLoader = (client: PoolClient, roomId: string, room: RoomPageSource) => Promise<RoomPageSource>;
+export type PostgresPageObserver = (client: PoolClient, roomId: string, room: RoomPageSource, observation: PageObservation) => Promise<RoomPageSource>;

@@ -21,7 +21,8 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
   getInviteById: (id: string) => RoomInviteRecord | undefined = () => undefined,
   getWaitingRequest: (id: string) => WaitingRoomRequestRecord | undefined = () => undefined,
   saveWaitingRequest: (request: WaitingRoomRequestRecord) => void = () => undefined,
-  getMediaIncarnation: (roomId: string) => string | undefined = () => undefined) {
+  getMediaIncarnation: (roomId: string) => string | undefined = () => undefined,
+  onRoomOwnerChangedOrEnded: (roomId: string) => void = () => undefined) {
   const identities = new Map<string, Map<string, RoomIdentityRecord>>();
   const authorities = new Map<string, RoomIdentityAuthority>();
   const recoveries = new Map<string, Map<string, RoomIdentityRecovery>>();
@@ -88,7 +89,10 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
       }
       for (const record of state.identities.values()) roomIdentities.set(record.identityId, structuredClone(record));
       identities.set(scope.roomId, roomIdentities);
+      const previous = authorities.get(scope.roomId);
       authorities.set(scope.roomId, structuredClone(state.authority));
+      if ((previous?.ownerIdentityId ?? null) !== state.authority.ownerIdentityId
+        || (!previous?.lifecycle.endedAt && state.authority.lifecycle.endedAt)) onRoomOwnerChangedOrEnded(scope.roomId);
       if (state.recovery) {
         const roomRecoveries = recoveries.get(scope.roomId) ?? new Map<string, RoomIdentityRecovery>();
         roomRecoveries.set(state.recovery.recoveryId, structuredClone(state.recovery));

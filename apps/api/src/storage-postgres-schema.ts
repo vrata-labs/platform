@@ -70,6 +70,44 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
       primary key (room_id, participant_id, connection_id)
     );
     create index if not exists room_page_presence_expiry on room_page_presence (expires_at);
+    create table if not exists room_read_keys (
+      token_hash text primary key,
+      room_id text not null references rooms(room_id) on delete cascade,
+      key_id uuid not null,
+      scopes text[] not null check (cardinality(scopes) between 1 and 4 and
+        scopes <@ array['page:read','count:read','names:read','monitor:read']),
+      expires_at timestamptz not null,
+      window_until timestamptz not null default 'epoch',
+      used integer not null default 0 check (used between 0 and 60),
+      unique (room_id, key_id)
+    );
+    create table if not exists room_monitor_changes (
+      room_id text primary key references rooms(room_id) on delete cascade,
+      operation text not null check (operation in ('page-settings','page-image')),
+      result text not null check (result in ('updated','unchanged','conflict','rejected')),
+      at timestamptz not null
+    );
+    create or replace function discard_room_read_keys() returns trigger language plpgsql as $page$
+    begin
+      delete from room_read_keys where room_id=old.room_id;
+      return null;
+    end; $page$;
+    drop trigger if exists discard_room_read_keys_on_authority_change on room_identity_authority_v2;
+    create trigger discard_room_read_keys_on_authority_change
+      after update on room_identity_authority_v2 for each row
+      when (old.owner_identity_id is distinct from new.owner_identity_id or
+        (old.lifecycle->>'endedAt' is null and new.lifecycle->>'endedAt' is not null))
+      execute function discard_room_read_keys();
+  `);
+}
+
+export async function installManagedRoomReadKeyGuard(client: PoolClient): Promise<void> {
+  await client.query(`
+    drop trigger if exists discard_room_read_keys_on_managed_change on integration_rooms;
+    create trigger discard_room_read_keys_on_managed_change
+      after update on integration_rooms for each row
+      when (old.owner_subject is distinct from new.owner_subject or (old.status <> 'closed' and new.status='closed'))
+      execute function discard_room_read_keys();
   `);
 }
 

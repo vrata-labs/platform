@@ -57,6 +57,25 @@ const panel = mountRoomPageAdmin(element("room-page-admin"), {
     const response = await tab.request(`${tab.api}/page/images/${encodeURIComponent(id)}`);
     if (!response.ok) throw new RoomPageAdminError(response.status);
     return response.blob();
+  },
+  async readMonitor() {
+    const response = await tab.request(`${tab.api}/monitor`);
+    if (!response.ok) throw new RoomPageAdminError(response.status);
+    return response.json();
+  },
+  async listReadKeys() {
+    const response = await tab.request(`${tab.api}/admin/read-keys`);
+    if (!response.ok) throw new RoomPageAdminError(response.status);
+    return response.json();
+  },
+  async issueReadKey(scopes, expiresInSeconds) {
+    const response = await tab.request(`${tab.api}/admin/read-keys`, "POST", { scopes, expiresInSeconds });
+    if (!response.ok) throw new RoomPageAdminError(response.status);
+    return response.json();
+  },
+  async revokeReadKey(id) {
+    const response = await tab.request(`${tab.api}/admin/read-keys/${encodeURIComponent(id)}`, "DELETE");
+    if (!response.ok) throw new RoomPageAdminError(response.status);
   }
 }, {
   locale: currentLocale(),

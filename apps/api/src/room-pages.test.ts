@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 
 import { Pool } from "pg";
 import sharp from "sharp";
+import type { IssuedRoomReadKey, RoomMonitor, RoomReadScope } from "@vrata/shared-types";
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
@@ -44,7 +45,8 @@ const publishedPage = (roomId: string, status = "ready", joinUrl: string | null 
 const settings = (visibility = "authenticated", revision = 0, description = "") =>
   ({ visibility, revision, description, showCount: false, showNames: false });
 const adminView = (name: string, role: string, pageSettings = settings(), allowedVisibilities = ["authenticated"]) =>
-  ({ name, role, capabilities: ["page:write"], page: { ...pageSettings, allowedVisibilities, images: [] } });
+  ({ name, role, capabilities: ["page:write", "monitor:read", ...(role === "owner" ? ["read-keys:write"] : [])],
+    page: { ...pageSettings, allowedVisibilities, images: [] } });
 type ImageReceipt = { revision: number; images: { id: string; alt: string; url: string }[] };
 
 function uploadImage(api: ApiProcess, roomPath: string, token: string, revision: number, bytes: Buffer, contentType = "image/png") {
@@ -342,11 +344,21 @@ test("portal page management rechecks the owner and exact administrator assignme
     [createHash("sha256").update(expired).digest("hex")]);
   assert.equal((await exchange(expired)).status, 404);
   assert.equal((await readAdmin(ownerToken)).status, 200);
+  const keyResponse = await apiRequest(api, `${pagePath}/admin/read-keys`, "POST",
+    { scopes: ["page:read", "monitor:read"], expiresInSeconds: 60 }, ownerToken);
+  assert.equal(keyResponse.status, 201);
+  const external = (await keyResponse.json() as IssuedRoomReadKey).token;
+  assert.equal((await apiRequest(api, `${pagePath}/page`, "GET", undefined, external)).status, 404);
+  const monitoring = await apiRequest(api, `${pagePath}/monitor`, "GET", undefined, external);
+  assert.equal(monitoring.status, 200);
+  assert.equal((await monitoring.json() as RoomMonitor).configuration.sceneVersion, scene.bundleVersionId);
   const closed = await call("close", owner, { expectedRevision: 0 });
   assert.equal(closed.status, 200, api.logs());
   assert.equal((await readAdmin(ownerToken)).status, 404);
   assert.equal((await apiRequest(api, image!.url, "HEAD", undefined, ownerToken)).status, 404);
   assert.equal((await issue(owner)).status, 404);
+  assert.equal((await apiRequest(api, `${pagePath}/monitor`, "GET", undefined, external)).status, 401);
+  assert.equal((await pool.query("select 1 from room_read_keys where room_id=$1", [roomId])).rowCount, 0);
 });
 
 test("operator assigns a standard room owner once; room pages use the same administrator generations", {
@@ -777,6 +789,164 @@ test("presence summary projects only published fields, shares leases across repl
   await project({ count: 0, names: [] });
 });
 
+test("room monitor and external keys use live room policy across PostgreSQL replicas", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
+}, async t => {
+  const { storage, pool, start } = await postgresFixture(t);
+  const ttl = 4000;
+  const api = await start({ PRESENCE_TTL_MS: String(ttl) });
+  const replica = await start({ PRESENCE_TTL_MS: String(ttl) });
+  await storage.identityProtocol.raise(2);
+  const roomId = "monitor-room";
+  await create(api, roomId, { pageVisibility: "public", visibility: "public", guestAllowed: false });
+  await create(api, "other-monitor-room", { pageVisibility: "public", visibility: "public" });
+  const scope = { tenantId, roomId };
+  const makeMember = (displayName: string) => storage.roomIdentities.create({
+    ...scope, displayName, baseRole: "member", provenance: { kind: "invite", role: "member", inviteId: randomUUID() }
+  });
+  const owner = await makeMember("Owner");
+  const member = await makeMember("Participant");
+  await storage.roomIdentities.assignFirstOwner(scope, operator, owner.participantId, 0);
+  const identities = createRoomIdentityCodec(secret);
+  const pageSession = async (target: Parameters<typeof identities.sign>[0]) => {
+    const response = await apiRequest(api, `/api/v1/rooms/${target.roomId}/page-session`, "POST", { identityCredential: identities.sign(target) });
+    assert.equal(response.status, 201);
+    return (await response.json()).token as string;
+  };
+  const ownerToken = await pageSession(owner);
+  const viewer = await pageSession(member);
+  const path = `/api/v1/rooms/${roomId}`;
+  const keys = `${path}/admin/read-keys`;
+  const writeKey = (scopes: RoomReadScope[], ownerSession = ownerToken) =>
+    apiRequest(api, keys, "POST", { scopes, expiresInSeconds: 86400 }, ownerSession);
+  const createKey = async (scopes: RoomReadScope[]) => {
+    const response = await writeKey(scopes);
+    assert.equal(response.status, 201);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return await response.json() as IssuedRoomReadKey;
+  };
+  const read = (suffix: string, token?: string, server = replica, method = "GET") =>
+    apiRequest(server, `${path}/${suffix}`, method, undefined, token);
+  const patch = (body: object, token = ownerToken) => apiRequest(api, `${path}/admin/page`, "PATCH", body, token);
+  const monitor = async (token: string) => {
+    const response = await read("monitor", token);
+    assert.equal(response.status, 200);
+    return await response.json() as RoomMonitor;
+  };
+  assert.equal((await read("monitor")).status, 401);
+  assert.equal((await read("monitor", viewer)).status, 404);
+  assert.equal((await writeKey(["monitor:read"], viewer)).status, 404);
+  assert.equal((await apiRequest(api, keys, "POST", { scopes: ["monitor:read"], expiresInSeconds: 1 }, ownerToken,
+    { origin: "https://other.example.test" })).status, 403);
+  assert.equal((await writeKey(["count:read", "count:read"])).status, 400);
+  const count = await createKey(["count:read"]);
+  const technical = await createKey(["monitor:read"]);
+  const combined = await createKey(["monitor:read", "page:read", "count:read", "names:read"]);
+  const namesOnly = await createKey(["names:read"]);
+  const metadata = (await pool.query("select token_hash, scopes from room_read_keys where key_id=$1", [count.id])).rows[0];
+  assert.deepEqual(metadata, { token_hash: createHash("sha256").update(count.token).digest("hex"), scopes: ["count:read"] });
+  const listed = await (await read("admin/read-keys", ownerToken)).json();
+  assert.equal(listed.items.length, 4);
+  assert.ok(listed.items.every((key: object) => !("token" in key) && !("token_hash" in key)));
+  assert.equal((await read("page", count.token)).status, 403);
+  assert.equal((await read("monitor", count.token)).status, 403);
+  assert.equal((await read("admin", count.token)).status, 404);
+  assert.equal((await apiRequest(api, "/metrics", "GET", undefined, count.token)).status, 404);
+  assert.equal((await patch({ expectedRevision: 1, description: "Not authorized" }, count.token)).status, 404);
+  assert.equal((await apiRequest(api, "/api/v1/rooms/other-monitor-room/presence-summary", "GET", undefined, count.token)).status, 401);
+  const attemptedAdmission = await apiRequest(api, "/api/tokens/state", "POST", { roomId, identityProtocolVersion: 2 }, count.token);
+  assert.ok(!attemptedAdmission.ok);
+  assert.equal((await read("monitor", technical.token, api, "HEAD")).status, 200);
+  assert.deepEqual(await (await read("presence-summary", count.token)).json(), {});
+  assert.equal((await patch({ expectedRevision: 1, showCount: true, showNames: true })).status, 200);
+  assert.equal((await patch({ expectedRevision: 1, showCount: false })).status, 409);
+
+  await delay(ttl);
+  const heartbeat = await apiRequest(api, `/api/rooms/${roomId}/presence/${member.participantId}?connection=0123456789abcdef`,
+    "PUT", { displayName: "Ignored" }, createRoomSessionV2Codec(secret).sign(member));
+  assert.equal(heartbeat.status, 200);
+  const presence = await (await read("presence-summary", count.token)).json();
+  assert.equal(presence.count, 1);
+  assert.equal(presence.names, undefined);
+  const spaced = await apiRequest(replica, `${path}/presence-summary`, "GET", undefined, undefined,
+    { authorization: `Bearer  ${count.token}` });
+  assert.equal(spaced.status, 200);
+  assert.equal((await spaced.json()).names, undefined);
+  const names = await (await read("presence-summary", namesOnly.token)).json();
+  assert.deepEqual(names.names, ["Participant"]);
+  assert.equal(names.count, undefined);
+  const visible = await (await read("page", combined.token)).json();
+  assert.equal(visible.name, roomId);
+  assert.deepEqual(visible.presence.names, ["Participant"]);
+  const total = await monitor(combined.token);
+  assert.equal(total.version, 1);
+  assert.equal(total.roomId, roomId);
+  assert.equal(total.admission.source, "stored-policy");
+  assert.deepEqual(total.configuration, { sceneVersion: null, enabledPluginCount: 0 });
+  assert.equal(total.presence.state === "fresh" && total.presence.count, 1);
+  assert.ok(!JSON.stringify(total).includes(member.participantId) && !JSON.stringify(total).includes("Participant"));
+  assert.equal(total.lastChange?.result, "conflict");
+  assert.deepEqual((await monitor(technical.token)).presence, { state: "not-requested" });
+
+  await pool.query(`alter table room_page_presence rename to unavailable_page_presence;
+    create view room_page_presence as select null::text as room_id`);
+  try {
+    const partial = await monitor(combined.token);
+    assert.deepEqual(partial.presence, { state: "unknown" });
+    assert.deepEqual(partial.admission, total.admission);
+    assert.deepEqual(partial.configuration, total.configuration);
+  } finally {
+    await pool.query("drop view room_page_presence; alter table unavailable_page_presence rename to room_page_presence");
+  }
+  await pool.query("alter table room_monitor_changes rename column result to unavailable_result");
+  try {
+    const unavailable = await read("monitor", technical.token);
+    assert.equal(unavailable.status, 503);
+    assert.equal(unavailable.headers.get("retry-after"), "5");
+    assert.deepEqual(await unavailable.json(), { error: "room_page_unavailable" });
+  } finally {
+    await pool.query("alter table room_monitor_changes rename column unavailable_result to result");
+  }
+  assert.equal((await patch({ expectedRevision: 2, showCount: false })).status, 200);
+  assert.deepEqual(await (await read("presence-summary", count.token)).json(), {});
+  assert.deepEqual((await monitor(combined.token)).presence, { state: "not-requested" });
+  assert.equal((await patch({ expectedRevision: 3, visibility: "authenticated", showCount: true })).status, 200);
+  assert.equal((await read("presence-summary", count.token)).status, 404);
+  assert.equal((await read("page", combined.token)).status, 404);
+  assert.deepEqual((await monitor(combined.token)).presence, { state: "not-requested" });
+  assert.notEqual((await monitor(ownerToken)).presence.state, "not-requested");
+
+  await pool.query("update room_read_keys set used=59 where key_id=$1", [technical.id]);
+  const lastPolls = await Promise.all([read("monitor", technical.token, api), read("monitor", technical.token, replica)]);
+  assert.deepEqual(lastPolls.map(item => item.status).sort(), [200, 429]);
+  assert.ok(Number(lastPolls.find(item => item.status === 429)?.headers.get("retry-after")) > 0);
+  await pool.query("update room_read_keys set expires_at=now() where key_id=$1", [technical.id]);
+  assert.equal((await read("monitor", technical.token)).status, 401);
+  assert.equal((await apiRequest(api, `${keys}/${combined.id}`, "DELETE", undefined, ownerToken)).status, 204);
+  assert.equal((await read("monitor", combined.token)).status, 401);
+  assert.ok(await storage.deleteRoom(roomId));
+  assert.equal((await read("presence-summary", count.token)).status, 401);
+  assert.equal((await pool.query("select 1 from room_read_keys where room_id=$1", [roomId])).rowCount, 0);
+
+  const personal = await storage.createPersonalOwnedRoom({ tenantId, displayName: "Original owner" });
+  const successor = await storage.roomIdentities.create({
+    tenantId, roomId: personal.room.roomId, displayName: "Successor", baseRole: "member",
+    provenance: { kind: "invite", role: "member", inviteId: randomUUID() }
+  });
+  const ownerSession = await pageSession(personal.identity);
+  const personalPath = `/api/v1/rooms/${personal.room.roomId}`;
+  const receipt = await apiRequest(api, `${personalPath}/admin/read-keys`, "POST", { scopes: ["monitor:read"], expiresInSeconds: 86400 }, ownerSession);
+  assert.equal(receipt.status, 201);
+  const originalKey = (await receipt.json() as IssuedRoomReadKey).token;
+  const authority = (await storage.roomIdentities.authority(personal.room))!;
+  await storage.roomIdentities.transition(personal.room, operator, authority.revision,
+    { type: "transfer-owner", targetParticipantId: successor.participantId });
+  assert.equal((await apiRequest(replica, `${personalPath}/monitor`, "GET", undefined, originalKey)).status, 401);
+  await storage.roomIdentities.transition(personal.room, operator, authority.revision + 1,
+    { type: "transfer-owner", targetParticipantId: personal.identity.participantId });
+  assert.equal((await apiRequest(replica, `${personalPath}/monitor`, "GET", undefined, originalKey)).status, 401);
+});
+
 test("memory page sessions expire independently of VR and cannot survive room deletion", async () => {
   let now = Date.now();
   const storage = new MemoryStorage(() => now);
@@ -790,7 +960,19 @@ test("memory page sessions expire independently of VR and cannot survive room de
   assert.equal(await read("first"), true);
   const authority = await storage.roomIdentities.authority(room);
   assert.ok(authority);
+  const issued = await storage.roomPageSessions.manageReadKeys(room.roomId, "first", {
+    type: "issue", scopes: ["monitor:read"], expiresInSeconds: 60
+  });
+  assert.ok(issued?.type === "issued");
+  const hash = createHash("sha256").update(issued.key.token).digest("hex");
+  let observed = false;
+  const monitor = () => storage.roomReadKeys.read(room.roomId, hash, { operation: "monitor", head: false }, (room, selection) => {
+    observed = selection.monitor && room.monitor?.enabledPluginCount === 0;
+  });
+  assert.equal(await monitor(), "ok");
+  assert.ok(observed);
   await storage.roomIdentities.transition(room, operator, authority.revision, { type: "end" });
+  assert.equal(await monitor(), "unauthorized");
   assert.equal(await read("first"), true, "ending a meeting does not erase the owner's access to the page");
   now = deadline * 1000;
   assert.equal(await read("first"), false);

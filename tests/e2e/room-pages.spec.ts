@@ -235,6 +235,40 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await signIn(page, owner.identityCredential);
     await signIn(administrator, member.identityCredential);
 
+    const monitoring = page.locator(".room-page-monitor");
+    const adminMonitoring = administrator.locator(".room-page-monitor");
+    await expect(monitoring.getByText("Entry policy")).toBeVisible();
+    await expect(monitoring.getByText("Last checked")).toBeVisible();
+    await expect(adminMonitoring.getByText("Entry policy")).toBeVisible();
+    await expect(adminMonitoring.getByRole("heading", { name: "External read keys" })).toBeHidden();
+    const refresh = monitoring.getByRole("button", { name: "Refresh monitoring" });
+    await page.route(`${pageApi}/monitor`, route => route.fulfill({ status: 503 }), { times: 1 });
+    await refresh.click();
+    await expect(monitoring.getByText("Couldn't load monitoring. Try again.")).toBeVisible();
+    await refresh.click();
+    await expect(monitoring.getByText("Last checked")).toBeVisible();
+
+    await monitoring.getByLabel("monitor:read", { exact: true }).check();
+    await monitoring.getByLabel("Valid for (days)").fill("1");
+    await monitoring.getByRole("button", { name: "Issue read key" }).click();
+    const oneTimeKey = monitoring.getByLabel("Copy this key now. It is shown only once.");
+    await expect(oneTimeKey).toHaveValue(/^rk1\./);
+    const collectorToken = await oneTimeKey.inputValue();
+    const collectorHeaders = { authorization: `Bearer ${collectorToken}` };
+    const observation = await request.get(`${pageApi}/monitor`, { headers: collectorHeaders });
+    expect(observation.status()).toBe(200);
+    expect((await observation.json()).presence).toEqual({ state: "not-requested" });
+    await monitoring.getByRole("button", { name: "Hide key" }).click();
+    await expect(oneTimeKey).toHaveValue("");
+    await page.reload();
+    await expect(monitoring.getByRole("heading", { name: "External read keys" })).toBeVisible();
+    await expect(oneTimeKey).toBeHidden();
+    await expect(oneTimeKey).toHaveValue("");
+    page.once("dialog", dialog => { void dialog.accept(); });
+    await monitoring.getByRole("button", { name: "Revoke read key", exact: false }).click();
+    await expect(monitoring.getByRole("button", { name: "Revoke read key", exact: false })).toHaveCount(0);
+    expect((await request.get(`${pageApi}/monitor`, { headers: collectorHeaders })).status()).toBe(401);
+
     const save = page.getByRole("button", { name: "Save settings" });
     const description = "Agenda <strong>draft</strong>";
     await page.getByLabel("Description").fill(description);
@@ -349,6 +383,7 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await administrator.bringToFront();
     await expect(administrator.getByText("You no longer have management access.")).toBeVisible({ timeout: 15_000 });
     await expect(adminSave).toBeHidden();
+    await expect(adminMonitoring).toBeHidden();
     await expect(administrator.getByLabel("Description")).toHaveValue("");
     expect(entryRequests).toEqual([]);
   } finally {

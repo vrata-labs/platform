@@ -75,11 +75,17 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites$`, probes: [{ method: "POST", path: room("/invites"), body: () => ({ role: "guest" }), policy: "closed" }, { method: "GET", path: room("/invites"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites\/([^/]+)\/revoke$`, probes: [{ method: "POST", path: room(`/invites/${randomUUID()}/revoke`), body: () => ({}), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/manifest$`, probes: [{ method: "GET", path: room("/manifest"), policy: "public" }] },
-  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+))$`, probes: [
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?)$`, probes: [
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/presence-summary`, policy: "closed" },
     { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/presence-summary`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/monitor`, policy: "closed" },
+    { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/monitor`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin/read-keys`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/read-keys`, policy: "closed",
+      body: () => ({ scopes: ["monitor:read"], expiresInSeconds: 86400 }) },
+    { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/admin/read-keys/675380ad-2340-4476-8cac-f3967dd88944`, policy: "closed" },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin`, policy: "closed" },
     { method: "PATCH", path: f => `/api/v1/rooms/${f.roomId}/admin/page`, policy: "closed",
       body: () => ({ description: "Updated page", expectedRevision: 0 }) },
@@ -134,9 +140,11 @@ function builtRoomRoutePatterns(): Set<string> {
 }
 
 
+const MATRIX_TIMEOUT_MS = 240_000;
+
 test("managed room entry points refuse every caller outside the room, its role or the managed rules", {
   skip: postgresUrl ? false : "VRATA_TEST_POSTGRES_URL is not set; skipping the managed access matrix",
-  timeout: 240_000
+  timeout: MATRIX_TIMEOUT_MS
 }, async () => {
   const registered = new Set(ROUTES.map(route => route.pattern));
   const built = builtRoomRoutePatterns();
@@ -159,6 +167,8 @@ test("managed room entry points refuse every caller outside the room, its role o
     api = await startApiProcess({
       POSTGRES_URL: connectionUrl.toString(), CONTROL_PLANE_ADMIN_TOKEN: adminToken, STATE_TOKEN_SECRET: "matrix-state-secret-0123456789abcdef",
       VRATA_INTERNAL_SERVICE_TOKEN: internalToken, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]),
+      // The final assertion checks that unauthorized callers did not remove the seeded presence, not its expiry.
+      PRESENCE_TTL_MS: String(MATRIX_TIMEOUT_MS),
       RUNTIME_BASE_URL: "https://app.example.test", VRATA_PORTAL_PAGE_ENTRY_URL: "https://portal.example.test/meeting/enter", LIVEKIT_URL: ""
     });
     const call = async (method: string, path: string, input: { body?: unknown; headers?: Record<string, string>; integration?: boolean } = {}) => {

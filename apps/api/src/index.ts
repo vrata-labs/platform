@@ -140,7 +140,7 @@ import {
 import { defaultManifest } from "./default-room-manifest.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
 import { PREJOIN_SETTINGS_ROUTE, readPrejoinSettings } from "./room-prejoin-settings.js";
-import { ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
+import { hasRoomReadCredential, ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
 import { portalPageEntryUrl, portalPageLoginConfig } from "./portal-page-login.js";
 import { loadSceneMediaSurfaces } from "./scene-media-surfaces.js";
 import { legacySceneMediaSurfaces } from "./legacy-scene-media-surfaces.js";
@@ -2314,7 +2314,9 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   const requestId = attachRequestId(request, response);
   metrics.requestsTotal += 1;
   const method = request.method ?? "GET";
+  const isRoomReadKey = hasRoomReadCredential(request);
   if (request.url?.startsWith("/c/")) {
+    if (isRoomReadKey) return json(response, 404, { error: "room_not_found" });
     try { await servePrivateAsset(request,response,await storagePromise,getStateTokenSecret()); }
     catch { response.writeHead(503,{"cache-control":"private, no-store"});response.end(); }
     return;
@@ -2333,6 +2335,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   }
   const pageMatch = ROOM_PAGE_ROUTE.exec(url.pathname);
   if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, url, pageMatch, getStateTokenSecret, logEvent)) return;
+  if (isRoomReadKey) return json(response, 404, { error: "room_not_found" });
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
   if (method !== "OPTIONS") assertVirtualDataPath(url.pathname);
   const storage = await storagePromise;

@@ -14,7 +14,7 @@ export function pageVerifierChallenge(verifier: string): string {
   return createHash("sha256").update(verifier).digest("base64url");
 }
 
-export function pageSecret(prefix: "pc1" | "rp1p" | "rp1"): string {
+export function pageSecret(prefix: "pc1" | "rp1p" | "rp1" | "rk1"): string {
   return `${prefix}.${randomBytes(32).toString("base64url")}`;
 }
 

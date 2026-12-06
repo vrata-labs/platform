@@ -77,6 +77,11 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
   return {
     storage: createRoomPluginStorage(repository),
     access: createRoomPluginAccess(repository, access?.now),
+    countEnabled(scope: RoomPluginScope): number {
+      const data = rooms.get(key(scope));
+      if (!data) return 0;
+      return [...data.bindings.values()].filter(binding => binding.enabled && data.packages.get(binding.packageId)?.state === "ready").length;
+    },
     assertDeletionIntent(scope: RoomPluginScope, deletionId: string) {
       const data = rooms.get(key(scope));
       if (getRoom(scope.roomId)?.tenantId !== scope.tenantId) throw new RoomPluginStorageError("room_not_found");
