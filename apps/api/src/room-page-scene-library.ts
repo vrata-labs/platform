@@ -7,7 +7,8 @@ import { MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLib
 import { json } from "./http-responses.js";
 import { readBoundedUpload } from "./request-body.js";
 import type { PageControlEffect } from "./room-page-controls.js";
-import { readSceneBinding } from "./room-page-scene-binding.js";
+import { privateSceneStatus, publishedPrivateScene, readSceneBinding } from "./room-page-scene-binding.js";
+import type { PrivateSceneVersion } from "./private-scene-release.js";
 import type { RoomPageSource, RoomRecord } from "./storage-contracts.js";
 import { canEditRoomPage } from "./storage-room-page-settings.js";
 import { existingSceneUpload, type StoredRoomSceneVersion } from "./storage-room-scene-library.js";
@@ -22,8 +23,8 @@ function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | 
   return { custom, uploadAllowed: !!room && canEditRoomPage(roomId, page) && (!page.managed || custom) };
 }
 
-function publicVersion(item: StoredRoomSceneVersion, custom: boolean): RoomSceneVersion {
-  return { ...item, status: custom ? "pending-approval" : "validated" };
+function publicVersion(item: StoredRoomSceneVersion, room: RoomRecord, active: PrivateSceneVersion | null): RoomSceneVersion {
+  return { ...item, status: privateSceneStatus(room, active, item) };
 }
 
 export async function serveRoomSceneLibrary(request: IncomingMessage, response: ServerResponse, url: URL, roomId: string,
@@ -35,9 +36,9 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
     const policy = libraryPolicy(roomId, page, room);
     const items = await storage.listRoomSceneVersions(roomId, page.tenantId);
     if (request.method === "GET") {
-      const { binding, catalog } = await readSceneBinding(storage, page, room);
+      const { binding, catalog, privateScene } = await readSceneBinding(storage, page, room, items);
       const result: RoomSceneLibrary = {
-        uploadAllowed: policy.uploadAllowed, items: items.map(item => publicVersion(item, policy.custom)), binding, catalog
+        uploadAllowed: policy.uploadAllowed, items: items.map(item => publicVersion(item, room, privateScene)), binding, catalog
       };
       assertCurrent();
       json(response, 200, result);
@@ -76,20 +77,22 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
     }
     const warnings = [...new Set(issues.map(entry => entry.code))].slice(0, 20);
     const result = await authorize(true, async (storage, page, actor, assertCurrent) => {
-      const policy = libraryPolicy(roomId, page, await storage.getRoom(roomId));
+      const room = await storage.getRoom(roomId);
+      const policy = libraryPolicy(roomId, page, room);
       assertCurrent();
-      if (!policy.uploadAllowed || page.tenantId !== access.tenantId || policy.custom !== access.custom) return null;
+      if (!room || !policy.uploadAllowed || page.tenantId !== access.tenantId || policy.custom !== access.custom) return null;
       const outcome = previous
         ? existingSceneUpload(await storage.listRoomSceneVersions(roomId, page.tenantId), item) ?? { kind: "conflict" } as const
         : await storage.saveRoomSceneVersion(roomId, page.tenantId, { ...item, warnings }, archive, assertCurrent);
-      return { outcome, actorId: "proof" in actor ? actor.proof.identityId : actor.accountSubject };
+      const version = "version" in outcome ? publicVersion(outcome.version, room, await publishedPrivateScene(storage, room)) : null;
+      return { outcome, version, actorId: "proof" in actor ? actor.proof.identityId : actor.accountSubject };
     });
     if (!result) return;
     const { outcome, actorId } = result;
     logEvent({ service: "api", event: "room_scene_version_upload", roomId, actorId, version, result: outcome.kind });
     if (outcome.kind === "conflict") return reject(409, "room_scene_version_conflict");
     if (outcome.kind === "quota") return reject(409, "room_scene_library_full");
-    json(response, outcome.kind === "created" ? 201 : 200, publicVersion(outcome.version, access.custom));
+    json(response, outcome.kind === "created" ? 201 : 200, result.version);
   } catch (error) {
     if (!(error instanceof RoomSceneUploadError)) throw error;
     if (!response.destroyed) reject(error.status, error.status === 413 ? "room_scene_zip_too_large"

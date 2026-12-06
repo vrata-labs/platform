@@ -97,7 +97,7 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
       const row = root.ownerDocument.createElement("li");
       const checksum = root.ownerDocument.createElement("code");
       checksum.textContent = item.archiveSha256;
-      const state = t(item.status === "validated" ? "roomScenes.validated" : "roomScenes.pending", {}, locale());
+      const state = t(sceneStatusLabels[item.status], {}, locale());
       const warnings = item.warnings.length ? ` (${item.warnings.join(", ")})` : "";
       row.append(`${item.version} — ${state}${warnings}, ${format.format(item.sizeBytes)}`, root.ownerDocument.createElement("br"), checksum);
       return row;
@@ -112,7 +112,7 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
     const activeVersion = JSON.stringify(library?.binding.active);
     const candidate = (label: string, value: RoomSceneChoice) => option(label, JSON.stringify(value));
     select.replaceChildren(option(t("roomScenes.selectPrompt", {}, locale()), ""),
-      ...(library?.items.filter(item => item.status === "validated").map(item =>
+      ...(library?.items.filter(item => item.status === "validated" || item.status === "approved").map(item =>
         candidate(t("roomScenes.roomVersion", { version: item.version }, locale()), { source: "library", archiveSha256: item.archiveSha256 })) ?? []),
       ...(library?.catalog.map(item => candidate(`${item.bundleId} / ${item.version}`, item)) ?? []));
     const options = Array.from(select.options);
@@ -125,7 +125,8 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
   function failed(error: unknown, fallback: MessageKey): void {
     const status = error instanceof RoomSceneError ? error.status : null;
     if (status === 401 || status === 404) return onDenied();
-    if (status === 413) notice = "roomScenes.tooLarge";
+    if (error instanceof RoomSceneError && error.code === "room_scene_approval_required") notice = "roomScenes.approvalRequired";
+    else if (status === 413) notice = "roomScenes.tooLarge";
     else if (status === 415 || status === 422) notice = "roomScenes.invalid";
     else if (error instanceof RoomSceneError && error.code === "room_scene_library_full") notice = "roomScenes.full";
     else if (status === 409) notice = "roomScenes.conflict";
@@ -181,7 +182,9 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
         }
       }, controller.signal);
       if (active !== controller) return;
-      if (!library.items.some(existing => existing.version === item.version)) library.items.unshift(item);
+      const index = library.items.findIndex(existing => existing.version === item.version);
+      if (index < 0) library.items.unshift(item);
+      else library.items[index] = item;
       notice = item.status === "pending-approval" ? "roomScenes.pending" : "roomScenes.saved";
       file.value = "";
     } catch (error) {
@@ -208,13 +211,23 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
       });
       if (attempt !== generation) return;
       library.binding = updated;
+      if (updated.active?.source === "library") {
+        const hash = updated.active.archiveSha256;
+        for (const item of library.items) {
+          if (item.status === "approved" && item.archiveSha256 === hash) item.status = "connected";
+          else if (item.status === "connected" && item.archiveSha256 !== hash) item.status = "pending-approval";
+        }
+      }
       notice = "roomScenes.applied";
     } catch (error) {
       if (attempt !== generation) return;
       if (error instanceof RoomSceneError && error.status === 409) {
         staleBinding = true;
         notice = "roomScenes.bindingConflict";
-      } else failed(error, "roomScenes.bindingError");
+      } else {
+        if (error instanceof RoomSceneError && error.code === "room_scene_approval_required") staleBinding = true;
+        failed(error, "roomScenes.bindingError");
+      }
     } finally {
       if (attempt === generation) {
         binding = false;
@@ -249,3 +262,10 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
     }
   };
 }
+
+const sceneStatusLabels: Record<RoomSceneVersion["status"], MessageKey> = {
+  validated: "roomScenes.validated",
+  "pending-approval": "roomScenes.pending",
+  approved: "roomScenes.approved",
+  connected: "roomScenes.connected"
+};

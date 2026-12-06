@@ -24,6 +24,7 @@ import { MemoryStorage, PostgresStorage } from "./storage.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
 import { createIntegrationTestKey, integrationKeysEnv, signIntegrationAssertion } from "./testing/integration-assertions.js";
 import { roomScenePackage } from "./testing/room-scene-package.js";
+import { startPrivateSceneStoreFixture } from "./testing/private-scene-store.js";
 
 const postgresUrl = process.env.VRATA_TEST_POSTGRES_URL;
 const previousApi = process.env.VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY;
@@ -271,13 +272,14 @@ test("portal page management rechecks the owner and exact administrator assignme
   const owner = `acct_${"A".repeat(26)}`;
   const administrator = `acct_${"B".repeat(26)}`;
   const roomId = randomUUID();
-  const api = await start({
+  const portalEnv = {
     VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]),
     VRATA_ROOM_ADMINISTRATOR_SCOPES: JSON.stringify({ [key.kid]: ROOM_ADMINISTRATOR_SCOPES }),
-    VRATA_ROOM_PAGE_SCOPES: JSON.stringify({ [key.kid]: ROOM_PAGE_SCOPES }),
-    VRATA_PRIVATE_SCENE_APPROVAL: JSON.stringify({ tenantId: tenant, ownerSubject: owner, bundleId: "office",
-      version: "v1", archiveSha256: "a".repeat(64), guestAccessRoomId: roomId })
-  });
+    VRATA_ROOM_PAGE_SCOPES: JSON.stringify({ [key.kid]: ROOM_PAGE_SCOPES })
+  };
+  const approval = { tenantId: tenant, ownerSubject: owner, bundleId: "office",
+    version: "v1", archiveSha256: "a".repeat(64), guestAccessRoomId: roomId };
+  const api = await start({ ...portalEnv, VRATA_PRIVATE_SCENE_APPROVAL: JSON.stringify(approval) });
   await storage.identityProtocol.raise(2);
   const roomPath = `/integration/v1/tenants/${tenant}/rooms/${roomId}`;
   const pagePath = `/api/v1/rooms/${roomId}`;
@@ -374,11 +376,16 @@ test("portal page management rechecks the owner and exact administrator assignme
   const library = await libraryResponse.json() as RoomSceneLibrary;
   assert.equal(library.uploadAllowed, true);
   assert.deepEqual(library.items, [privateVersion]);
-  assert.equal(library.binding.restriction, "managed");
-  assert.equal((await apiRequest(api, `${pagePath}/admin/scene-binding`, "PATCH", {
+  assert.equal(library.binding.restriction, null);
+  assert.deepEqual(library.catalog, []);
+  const bindCommand = {
     expectedRevision: library.binding.revision, expectedActive: library.binding.active,
     target: { source: "library", archiveSha256: privateVersion.archiveSha256 }
-  }, administratorToken)).status, 403);
+  };
+  const bind = (at: ApiProcess, token = ownerToken) => apiRequest(at, `${pagePath}/admin/scene-binding`, "PATCH", bindCommand, token);
+  const refused = await bind(api, administratorToken);
+  assert.equal(refused.status, 403);
+  assert.deepEqual(await refused.json(), { error: "room_scene_approval_required" });
   assert.equal((await pool.query("select version_id from integration_private_versions where tenant_id=$1", [tenant])).rowCount, 1);
   assert.equal((await pool.query("select version_id from integration_private_room_versions where room_id=$1", [roomId])).rows[0]?.version_id,
     scene.bundleVersionId);
@@ -413,6 +420,38 @@ test("portal page management rechecks the owner and exact administrator assignme
   const monitoring = await apiRequest(api, `${pagePath}/monitor`, "GET", undefined, external);
   assert.equal(monitoring.status, 200);
   assert.equal((await monitoring.json() as RoomMonitor).configuration.sceneVersion, scene.bundleVersionId);
+
+  const s3 = await startPrivateSceneStoreFixture();
+  t.after(() => s3.close());
+  const approvedEnv = { ...portalEnv, ...s3.env };
+  const release = { ...approval, roomId, version: privateVersion.version, archiveSha256: privateVersion.archiveSha256 };
+  const wrongDigest = await start({ ...approvedEnv, VRATA_PRIVATE_SCENE_APPROVAL: JSON.stringify({ ...release, archiveSha256: "d".repeat(64) }) });
+  assert.equal((await bind(wrongDigest)).status, 403);
+  const otherRoom = await start({ ...approvedEnv, VRATA_PRIVATE_SCENE_APPROVAL: JSON.stringify({ ...release, roomId: randomUUID() }) });
+  assert.equal((await bind(otherRoom)).status, 403);
+  const approved = await start({ ...approvedEnv, VRATA_PRIVATE_SCENE_APPROVAL: JSON.stringify(release) });
+  const readLibrary = async () => await (await apiRequest(approved, modelPath, "GET", undefined, ownerToken)).json() as RoomSceneLibrary;
+  assert.equal((await readLibrary()).items[0]?.status, "approved");
+  assert.equal((await bind(approved, administratorToken)).status, 404);
+  assert.equal(s3.files.size, 0);
+  // An unavailable or damaged private object must leave the published version intact.
+  const model = readRoomSceneFile(privateArchive, "scene.glb")!;
+  const modelKey = `/private-fixture/private-scenes/${tenant}/${createHash("sha256").update(model).digest("hex")}`;
+  s3.files.set(modelKey, Buffer.alloc(model.length));
+  assert.equal((await bind(approved)).status, 503);
+  assert.equal((await storage.getRoom(roomId))?.managed?.publishedVersionId, scene.bundleVersionId);
+  s3.files.delete(modelKey);
+  const bound = await bind(approved);
+  assert.equal(bound.status, 200, approved.logs());
+  assert.notEqual((await bound.json() as RoomSceneBinding).revision, library.binding.revision);
+  assert.equal((await readLibrary()).items[0]?.status, "connected");
+  assert.equal((await bind(approved)).status, 409);
+  assert.deepEqual(s3.files.get(modelKey), model);
+  assert.equal((await fetch(s3.origin + modelKey)).status, 403);
+  for (const id of [roomId, randomUUID()]) {
+    assert.equal((await apiRequest(approved, `/api/rooms/${id}/scene-files/${privateVersion.archiveSha256}/scene.glb`,
+      "GET", undefined, ownerToken)).status, 404);
+  }
   const closed = await call("close", owner, { expectedRevision: allowGuests.expectedRevision + 1 });
   assert.equal(closed.status, 200, api.logs());
   assert.equal((await readAdmin(ownerToken)).status, 404);

@@ -1,7 +1,10 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { roomSceneModel, roomScenePackage } from "../../apps/api/src/testing/room-scene-package";
+import { startPrivateSceneStoreFixture } from "../../apps/api/src/testing/private-scene-store";
 import { completeGuestEntry } from "./guest-entry";
 import { startReferenceTemplateFixture } from "./reference-template-fixture";
 
@@ -35,6 +38,155 @@ test.afterAll(async () => {
   test.setTimeout(120_000);
   await fixture?.close();
 });
+
+test("a manager connects the same custom ZIP after addressed operator approval", async ({ page, browser, request }) => {
+  test.setTimeout(240_000);
+  const load = (name: string) => import(pathToFileURL(resolve(`apps/api/dist/${name}.js`)).href);
+  const { createIntegrationTestKey, integrationKeysEnv, signIntegrationAssertion } = await load("testing/integration-assertions");
+  const { ROOM_PAGE_SCOPES } = await load("integration-auth");
+  const signer = createIntegrationTestKey();
+  const tenantId = `pt_${"A".repeat(26)}`;
+  const ownerSubject = `acct_${"A".repeat(26)}`;
+  const bundleId = "room-library";
+  const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+  const firstZip = roomScenePackage("Original private model");
+  const nextZip = roomScenePackage("Approved private model", undefined, 2);
+  const approval = (version: string, archiveSha256: string, roomId?: string) =>
+    JSON.stringify({ tenantId, ownerSubject, bundleId, version, archiveSha256, roomId });
+  const app = "https://spaces.example.test";
+  const s3 = await startPrivateSceneStoreFixture();
+  let custom: typeof fixture | undefined;
+  try {
+    custom = await startReferenceTemplateFixture(process.env.VRATA_TEST_POSTGRES_URL!, {
+      identityProtocol: 2, devRoleQuery: false,
+      extraEnv: origin => ({
+        ...s3.env, RUNTIME_BASE_URL: app, VRATA_PRIVATE_ASSET_ORIGIN: origin.replace("127.0.0.1", "localhost"),
+        VRATA_PORTAL_MANAGED: "true", VRATA_ADHOC_ROOMS: "false",
+        VRATA_INTEGRATION_KEYS: integrationKeysEnv([signer]), VRATA_ROOM_PAGE_SCOPES: JSON.stringify({ [signer.kid]: ROOM_PAGE_SCOPES }),
+        VRATA_PORTAL_PAGE_LOGIN_URL: "https://portal.example.test/login/space",
+        VRATA_PRIVATE_SCENE_APPROVAL: approval("v1", digest(firstZip))
+      })
+    });
+    const { origin, restartApi } = custom;
+    const prefix = `${origin}/integration/v1/tenants/${tenantId}`;
+    const headers = (claim = {}) => ({ authorization: `Bearer ${signIntegrationAssertion(signer, claim)}`, "idempotency-key": randomUUID() });
+    expect((await request.put(prefix, { data: { displayName: "Custom model fixture" }, headers: headers() })).status()).toBe(200);
+    const imported = await request.post(`${prefix}/bundles/${bundleId}/versions`, {
+      headers: headers(), multipart: { version: "v1", bundle: { name: "original.zip", mimeType: "application/zip", buffer: firstZip } }
+    });
+    expect(imported.status()).toBe(201);
+    const { bundleVersionId } = await imported.json();
+    const created = await request.post(`${prefix}/rooms`, { headers: headers(), data: {
+      kind: "custom", name: "Custom model fixture", ownerSubject, bundleVersionId, visibility: "private",
+      accessUntil: new Date(Date.now() + 3600_000).toISOString()
+    } });
+    expect(created.status()).toBe(201);
+    const { roomId } = await created.json();
+    const portalRoom = `${prefix}/rooms/${roomId}`;
+    expect((await request.post(`${portalRoom}/publish`, {
+      headers: headers(), data: { bundleVersionId, expectedPublishedVersionId: null }
+    })).status()).toBe(200);
+
+    // The browser sees the configured HTTPS origin. Forward it to the real, isolated loopback API.
+    await page.route(`${app}/**`, async route => {
+      const { pathname, search } = new URL(route.request().url());
+      try {
+        await route.fulfill({ response: await route.fetch({ url: `${origin}${pathname}${search}` }) });
+      } catch (error) {
+        // The panel polls while the fixture is restarting to apply operator configuration.
+        if (!(error instanceof Error) || !error.message.includes("ECONNREFUSED")) throw error;
+        await route.abort("connectionrefused");
+      }
+    });
+    const verifier = randomBytes(32).toString("base64url");
+    await page.addInitScript(({ roomId, verifier }) => {
+      if (location.hash.startsWith("#pageCode=")) sessionStorage.setItem(`vrata.page-verifier.${roomId}.admin`, verifier);
+    }, { roomId, verifier });
+    const openAdmin = async () => {
+      const code = await request.post(`${portalRoom}/page-codes`, { headers: headers({
+        sub: ownerSubject, roomPage: { version: "room-pages-v1", tenantId, roomId, returnTarget: "admin", audience: "manager",
+          challenge: createHash("sha256").update(verifier).digest("base64url") }
+      }) });
+      expect(code.status()).toBe(201);
+      // Reusing the same address with a new fragment alone would skip page startup.
+      await page.goto("about:blank");
+      await page.goto((await code.json()).returnUrl);
+      await expect.poll(() => new URL(page.url()).hash === "").toBe(true);
+    };
+    await openAdmin();
+    const model = page.locator(".room-page-scene-library");
+    const upload = async (version: string, buffer: Buffer) => {
+      await model.getByLabel("Version number").fill(version);
+      await model.getByLabel("Scene ZIP file").setInputFiles({ name: "scene.zip", mimeType: "application/zip", buffer });
+      await model.getByRole("button", { name: "Upload scene version" }).click();
+    };
+    const refresh = () => model.getByRole("button", { name: "Refresh scene versions" }).click();
+    const activate = model.getByRole("button", { name: "Activate scene version" });
+    const select = model.getByLabel("Scene version to activate");
+    await upload("v1", firstZip);
+    await expect(model.getByText(/^v1 — Connected/)).toBeVisible();
+    await upload("v2", nextZip);
+    await expect(model.getByText(/^v2 — Pending approval/)).toBeVisible();
+    await expect(model.getByText(digest(nextZip), { exact: true })).toBeVisible();
+    await expect(activate).toBeHidden();
+
+    await restartApi({ VRATA_PRIVATE_SCENE_APPROVAL: approval("v2", digest(nextZip), roomId) });
+    await refresh();
+    await expect(model.getByText(/^v2 — Approved/)).toBeVisible();
+    await select.selectOption({ label: "Room library: v2" });
+    await restartApi({ VRATA_PRIVATE_SCENE_APPROVAL: approval("v2", "d".repeat(64), roomId) });
+    await activate.click();
+    await expect(model.getByText(/needs current approval from the operator/)).toBeVisible();
+    await expect(model.getByText(/^v1 — Connected/)).toBeVisible();
+
+    const nextApproval = approval("v2", digest(nextZip), roomId);
+    await restartApi({ VRATA_PRIVATE_SCENE_APPROVAL: nextApproval });
+    await refresh();
+    await select.selectOption({ label: "Room library: v2" });
+    await activate.click();
+    await expect(model.getByText(/^v2 — Connected/)).toBeVisible();
+    await expect(model.getByText(/^v1 — Pending approval/)).toBeVisible();
+
+    // Use real loopback origins for the runtime and its separate asset host.
+    await restartApi({ RUNTIME_BASE_URL: origin, VRATA_PORTAL_PAGE_LOGIN_URL: "", VRATA_PRIVATE_SCENE_APPROVAL: nextApproval });
+    const grant = await request.post(`${portalRoom}/grants`, { headers: headers(), data: {
+      role: "host", purpose: "visit", subject: ownerSubject
+    } });
+    expect(grant.status()).toBe(201);
+    const context = await browser.newContext({ deviceScaleFactor: 0.25 });
+    try {
+      const runtime = await context.newPage();
+      const checkModel = await observeSceneBytes(runtime, "**/c/*/scene.glb", roomSceneModel(2));
+      await runtime.goto((await grant.json()).entryUrl);
+      await runtime.locator("#guest-name-input").fill("Recipient");
+      await runtime.locator("#guest-enter-without-audio").click({ noWaitAfter: true });
+      await checkModel();
+      await expect.poll(() => runtime.evaluate(() => (window as any).__VRATA_DEBUG__?.sceneDebug?.state)).toBe("loaded");
+    } finally {
+      await context.close();
+    }
+
+    await restartApi({ VRATA_PRIVATE_SCENE_APPROVAL: approval("v1", digest(firstZip), roomId) });
+    await openAdmin();
+    await select.selectOption({ label: "Room library: v1" });
+    await activate.click();
+    await expect(model.getByText(/^v1 — Connected/)).toBeVisible();
+  } finally {
+    try { await custom?.close(); } finally { await s3.close(); }
+  }
+});
+
+async function observeSceneBytes(page: Page, url: string, model: Buffer) {
+  const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+  let observed: { status: number; hash: string } | undefined;
+  await page.route(url, async route => {
+    // Capture the real response before Chromium can evict it from the inspector buffer.
+    const response = await route.fetch();
+    observed = { status: response.status(), hash: hash(await response.body()) };
+    await route.fulfill({ response });
+  });
+  return () => expect.poll(() => observed, { timeout: 30_000 }).toEqual({ status: 200, hash: hash(model) });
+}
 
 function observeRoomEntry(page: Page) {
   const requests: string[] = [];
@@ -304,34 +456,26 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
       await expect(model.getByText(`Active scene: ${version}`)).toBeVisible();
       await expect(model.getByText("The selected scene will load on the next entry or reload.")).toBeVisible();
     };
-    const visitor = await other.newPage();
-    const load = async (sha: string, modelBytes: Buffer, first = false) => {
-      const [modelResponse] = await Promise.all([
-        visitor.waitForResponse(response => new URL(response.url()).pathname === `/api/rooms/${roomId}/scene-files/${sha}/scene.glb`,
-          { timeout: 30_000 }),
-        (async () => {
-          if (first) await visitor.goto(`${roomLink}?lang=en`);
-          else await visitor.reload({ waitUntil: "domcontentloaded" });
-          await completeGuestEntry(visitor, "Scene visitor");
-        })()
-      ]);
-      expect(modelResponse.status()).toBe(200);
-      expect(createHash("sha256").update(await modelResponse.body()).digest("hex"))
-        .toBe(createHash("sha256").update(modelBytes).digest("hex"));
-      await expect.poll(() => visitor.evaluate(() =>
-        (window as Window & { __VRATA_DEBUG__?: { sceneBundleState?: string } }).__VRATA_DEBUG__?.sceneBundleState),
-      { timeout: 20_000 }).toBe("loaded");
+    const load = async (sha: string, modelBytes: Buffer) => {
+      const visitor = await other.newPage();
+      try {
+        const checkModel = await observeSceneBytes(visitor, `**/api/rooms/${roomId}/scene-files/${sha}/scene.glb`, modelBytes);
+        await visitor.goto(`${roomLink}?lang=en`);
+        await completeGuestEntry(visitor, "Scene visitor");
+        await checkModel();
+        await expect.poll(() => visitor.evaluate(() =>
+          (window as Window & { __VRATA_DEBUG__?: { sceneBundleState?: string } }).__VRATA_DEBUG__?.sceneBundleState),
+        { timeout: 20_000 }).toBe("loaded");
+      } finally { await visitor.close(); }
     };
-    try {
-      await activate("v1");
-      await delegatedModel.getByRole("button", { name: applyLabel }).click();
-      await expect(delegatedModel.getByText("The active scene changed. Refresh scene versions before trying again.")).toBeVisible();
-      await load(hash, roomSceneModel(), true);
-      await activate("v2");
-      await load(hashB, roomSceneModel(2));
-      await activate("v1");
-      await load(hash, roomSceneModel());
-    } finally { await visitor.close(); }
+    await activate("v1");
+    await delegatedModel.getByRole("button", { name: applyLabel }).click();
+    await expect(delegatedModel.getByText("The active scene changed. Refresh scene versions before trying again.")).toBeVisible();
+    await load(hash, roomSceneModel());
+    await activate("v2");
+    await load(hashB, roomSceneModel(2));
+    await activate("v1");
+    await load(hash, roomSceneModel());
 
     const controls = page.locator(".room-page-controls");
     const delegatedControls = administrator.locator(".room-page-controls");

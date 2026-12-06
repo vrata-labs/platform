@@ -35,7 +35,7 @@ export type RoomSceneVersion = {
   version: string;
   archiveSha256: string;
   sizeBytes: number;
-  status: "validated" | "pending-approval";
+  status: "validated" | "pending-approval" | "approved" | "connected";
   warnings: string[];
 };
 

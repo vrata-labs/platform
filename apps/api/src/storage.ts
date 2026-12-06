@@ -555,6 +555,7 @@ export class MemoryStorage implements Storage {
       (m.publishedVersionId ?? null) !== expected || (expected === null ? m.bundleVersionId !== id : m.bundleVersionId !== expected) ||
       [...this.rooms.values()].some(other => other.roomId !== roomId && other.managed?.bundleVersionId === id)) return false;
     this.privatePublications.set(roomId, op);
+    if (m.publishedVersionId !== id) this.roomSceneLibrary.changeBinding(roomId);
     m.bundleVersionId = id;
     m.bundleContentHash = version.contentHash;
     m.publishedVersionId = id;
@@ -2966,21 +2967,23 @@ export class PostgresStorage implements Storage {
     }
   }
   async registerPrivateSceneVersion(v: PrivateSceneVersion) {
-    const {rows}=await this.pool.query(`insert into integration_private_versions(tenant_id,bundle_id,version,version_id,record)
+    const {rows}=await this.effectDatabase.query(`insert into integration_private_versions(tenant_id,bundle_id,version,version_id,record)
       values ($1,$2,$3,$4,$5::jsonb) on conflict (tenant_id,bundle_id,version) do nothing returning record`,
       [v.tenantId,v.bundleId,v.version,v.bundleVersionId,JSON.stringify(v)]);
     if (rows[0]) return rows[0].record as PrivateSceneVersion;
-    const existing=await this.pool.query("select record from integration_private_versions where tenant_id=$1 and bundle_id=$2 and version=$3",[v.tenantId,v.bundleId,v.version]);
+    const existing=await this.effectDatabase.query("select record from integration_private_versions where tenant_id=$1 and bundle_id=$2 and version=$3",[v.tenantId,v.bundleId,v.version]);
     const record=existing.rows[0]?.record as PrivateSceneVersion|undefined;
     return record?.contentHash===v.contentHash ? record : null;
   }
   async getPrivateSceneVersion(tenantId:string,id:string) {
-    return (await this.pool.query("select record from integration_private_versions where tenant_id=$1 and version_id=$2",[tenantId,id])).rows[0]?.record as PrivateSceneVersion ?? null;
+    return (await this.effectDatabase.query("select record from integration_private_versions where tenant_id=$1 and version_id=$2",[tenantId,id])).rows[0]?.record as PrivateSceneVersion ?? null;
   }
   async publishPrivateScene(roomId: string, id: string, expected: string | null, op: string) {
-    try {
-      const result = await this.pool.query(`with active_room as materialized (
-        select room_id,tenant_id from integration_rooms where room_id=$1 and status='active' and kind='custom' for update
+    const publish = async (client: PoolClient) => {
+      // Page writes and roster changes already hold these locks in the same order.
+      if (!(await client.query("select 1 from rooms where room_id=$1 for no key update", [roomId])).rowCount) return false;
+      const result = await client.query(`with active_room as materialized (
+        select room_id,tenant_id from integration_rooms where room_id=$1 and status='active' and kind='custom' for no key update
       )
       update integration_private_room_versions binding
         set version_id=next.version_id, content_hash=next.record->>'contentHash', published=true, publish_operation=$4
@@ -2991,7 +2994,14 @@ export class PostgresStorage implements Storage {
           or ($3::uuid is null and not binding.published and binding.version_id=$2)
           or ($3::uuid is not null and binding.published and binding.version_id=$3))`,
       [roomId,id,expected,op]);
+      if (result.rowCount && id !== expected) {
+        await client.query("update rooms set scene_binding_revision=gen_random_uuid() where room_id=$1", [roomId]);
+      }
       return result.rowCount === 1;
+    };
+    if (this.effectClient) return publish(this.effectClient);
+    try {
+      return await roomFenceTransaction(this.pool, {}, publish);
     } catch (error) {
       // The binding is unique within the tenant, including concurrent creates.
       if (isUniqueViolation(error)) return false;

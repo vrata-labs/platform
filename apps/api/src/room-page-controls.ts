@@ -67,7 +67,8 @@ export function parsePageControlCommand(input: unknown): PageControlCommand | nu
 type LocalInvite = Pick<RoomInviteRecord, "inviteId" | "roomId" | "role" | "tokenHash" | "waitingRoomEnabled" | "expiresAt" | "createdAt" | "createdBy">;
 export interface PageControlStorage extends Pick<Storage, "getRoom" | "roomAdministrators" | "roomIdentities"
   | "listRoomInvites" | "revokeRoomInvite" | "listWaitingRoomRequests" | "updateWaitingRoomRequest"
-  | "listSceneBundles" | "listSceneBundleVersions" | "setRoomSceneBundleUrl">, RoomSceneLibraryStorage {
+  | "listSceneBundles" | "listSceneBundleVersions" | "setRoomSceneBundleUrl" | "getPrivateSceneVersion"
+  | "registerPrivateSceneVersion" | "publishPrivateScene">, RoomSceneLibraryStorage {
   pageParticipants(roomId: string): Promise<RoomPageControls["participants"]>;
   updatePageRoom(room: RoomRecord, patch: Partial<RoomRecord>): Promise<RoomRecord>;
   createPageInvite(input: LocalInvite): Promise<RoomInviteRecord | null>;

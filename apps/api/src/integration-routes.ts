@@ -11,7 +11,7 @@ import { INTEGRATION_CONTRACT, SUBJECT_PATTERN, loadIntegrationKeyring, verifyIn
 import { parseBody, readRequestBuffer } from "./request-body.js";
 import { isPageReturnTarget, PAGE_VERIFIER_PATTERN, pageSecret, pageSecretHash, portalPageLoginConfig,
   portalPageRuntimeOrigin, ROOM_PAGES_EXTENSION, roomPageReturnUrl } from "./portal-page-login.js";
-import { preparePrivateScene, privateSceneApproval, privateSceneHash, privateSceneStore } from "./private-scene-release.js";
+import { matchesPrivateSceneRelease, preparePrivateScene, privateSceneApproval, privateSceneHash, privateSceneStore } from "./private-scene-release.js";
 import { completeGrantRevocation } from "./grant-revocation.js";
 import { createGrantCode, grantCodeHash, grantEntryUrl } from "./room-grants.js";
 import { RETURN_CONTEXT_ID_PATTERN, RETURN_CONTEXT_KINDS } from "./return-targets.js";
@@ -807,8 +807,8 @@ export function createIntegrationRoutes(context: IntegrationRoutesContext) {
       if (parsed.kind==="custom") {
         const approval=privateSceneApproval();
         const version=await storage.getPrivateSceneVersion(tenantId,parsed.bundleVersionId);
-        if (!approval || !version || tenantId!==approval.tenantId || parsed.ownerSubject!==approval.ownerSubject ||
-            version.bundleId!==approval.bundleId || version.version!==approval.version || version.archiveSha256!==approval.archiveSha256) throw new IntegrationRequestError("invalid_request","Version is not approved for this owner and tenant");
+        if (!approval || approval.roomId || !version || parsed.ownerSubject!==approval.ownerSubject ||
+            !matchesPrivateSceneRelease(approval, version)) throw new IntegrationRequestError("invalid_request","Version is not approved for this owner and tenant");
         try { return created(await storage.createManagedRoom({roomId,tenantId,name:parsed.name},{
           managedBy:principal.principal,kind:"custom",customVersion:version,ownerSubject:parsed.ownerSubject,
           accessUntil:parsed.accessUntil,graceSeconds:parsed.graceSeconds,operationId:operation.operationId
@@ -1028,14 +1028,15 @@ export function createIntegrationRoutes(context: IntegrationRoutesContext) {
       const roomId=publishing![2]!, room=await requireRoom(storage,principal,tenantId,roomId), body=await readJsonBody(request);
       if (!isPlainObject(body)) throw new IntegrationRequestError("invalid_request","Expected a version to publish");
       assertOnlyKeys(body,["bundleVersionId","expectedPublishedVersionId"]);
-      if (room.managed?.kind!=="custom" || room.managed.ownerSubject!==approval.ownerSubject)
+      if (room.managed?.kind!=="custom" || room.managed.ownerSubject!==approval.ownerSubject ||
+          (approval.roomId && approval.roomId!==roomId))
         throw new IntegrationRequestError("forbidden_scope","Room is not part of this addressed delivery");
       const versionId=body.bundleVersionId, expected=body.expectedPublishedVersionId;
       if (typeof versionId!=="string" || !UUID_PATTERN.test(versionId) ||
           (expected!==null && (typeof expected!=="string" || !UUID_PATTERN.test(expected))))
         throw new IntegrationRequestError("invalid_request","Expected a version UUID and a previous UUID or null");
       const version=await storage.getPrivateSceneVersion(tenantId,versionId);
-      if (!version || version.archiveSha256!==approval.archiveSha256 || version.bundleId!==approval.bundleId || version.version!==approval.version)
+      if (!version || !matchesPrivateSceneRelease(approval, version))
         throw new IntegrationRequestError("forbidden_scope","Version is not approved for publication");
       return runOperation(response,storage,{principal,idempotencyKey,kind:"room.publish",resourceType:"room",resourceId:roomId,requestId,
         requestHash:integrationRequestHash("POST",url.pathname,body)},async op=>{

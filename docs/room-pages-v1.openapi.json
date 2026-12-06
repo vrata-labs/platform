@@ -592,6 +592,7 @@
       "patch": {
         "operationId": "bindRoomSceneVersion",
         "summary": "Activate an exact library or catalog version for the next entry or reload",
+        "description": "Custom rooms accept only a room-library version with current operator approval for the room, owner, bundle, version and archive digest. Missing approval returns 403 room_scene_approval_required, including for a rollback.",
         "security": [{ "RoomPageToken": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": {
           "type": "object", "additionalProperties": false, "required": ["expectedRevision", "expectedActive", "target"],
@@ -1049,7 +1050,7 @@
           "version": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" },
           "archiveSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 52428800 },
-          "status": { "enum": ["validated", "pending-approval"] },
+          "status": { "enum": ["validated", "pending-approval", "approved", "connected"] },
           "warnings": { "type": "array", "maxItems": 20, "items": { "type": "string" } }
         }
       },
