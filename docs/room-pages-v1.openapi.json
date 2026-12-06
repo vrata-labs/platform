@@ -457,12 +457,13 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["name", "role", "capabilities", "page"],
+                   "required": ["name", "role", "capabilities", "page", "roomControls"],
                   "properties": {
                     "name": { "type": "string" },
                     "role": { "enum": ["owner", "administrator"] },
                     "capabilities": { "type": "array", "items": { "type": "string" }, "example": ["page:write", "monitor:read", "read-keys:write"] },
-                    "page": {
+                     "roomControls": { "$ref": "#/components/schemas/RoomControls" },
+                     "page": {
                       "oneOf": [
                         { "type": "null" },
                         { "allOf": [
@@ -478,6 +479,7 @@
               }
             }
           },
+          "401": { "description": "Page session expired during the request" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
@@ -490,6 +492,40 @@
           "200": { "$ref": "#/components/responses/VisibleCardHead" },
           "404": { "$ref": "#/components/responses/HiddenCardHead" },
           "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/controls": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "applyRoomPageControl",
+        "summary": "Apply one permitted room settings, invitation, queue, roster or meeting command",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomControlRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "New invitation; the URL is returned once",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "type": "object", "additionalProperties": false,
+              "required": ["inviteLink", "expiresAt"], "properties": {
+                "inviteLink": { "type": "string", "format": "uri" }, "expiresAt": { "type": "string", "format": "date-time" }
+              } } } }
+          },
+          "204": {
+            "description": "Applied, or confirmed invitation request repeated without returning its URL",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } }
+          },
+          "400": { "description": "Invalid command or target format" },
+          "401": { "description": "Page session expired during the request" },
+          "403": { "description": "Origin, role, target or room policy forbids the operation" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "description": "Revision changed or waiting decision already finalized. Read admin state again." },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       }
     },
@@ -796,6 +832,90 @@
       }
     },
     "schemas": {
+      "RoomControls": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["revision", "capabilities", "settings", "session", "participants", "roster", "invites", "waiting"],
+        "properties": {
+          "revision": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Room settings snapshot revision" },
+          "capabilities": {
+            "type": "object",
+            "required": ["settings", "directGuest", "guestAccess", "localInvites", "managedInvite", "roster", "sessionActions", "liveMeeting"],
+            "properties": {
+              "settings": { "type": "boolean" }, "directGuest": { "type": "boolean" }, "guestAccess": { "type": "boolean" },
+              "localInvites": { "type": "boolean" }, "managedInvite": { "type": "boolean" }, "roster": { "type": "boolean" },
+              "sessionActions": { "type": "array", "items": { "$ref": "#/components/schemas/RoomPageSessionAction" } },
+              "liveMeeting": { "type": "boolean" }
+            }
+          },
+          "settings": {
+            "type": "object",
+            "required": ["flags", "template", "admission", "managed", "remoteBrowser"],
+            "properties": {
+              "flags": { "type": "array", "items": { "type": "object", "required": ["field", "value", "source", "editable", "restriction"],
+                "properties": {
+                  "field": { "$ref": "#/components/schemas/RoomPageFlag" }, "value": { "type": "boolean" },
+                  "source": { "enum": ["room", "portal"] }, "editable": { "type": "boolean" },
+                  "restriction": { "enum": [null, "portal-policy", "owner-only", "admission-policy", "room-unavailable"] }
+                } } },
+              "template": { "type": "object", "description": "Pinned template id, version, settings and declared surface labels and object types" },
+              "admission": { "type": "object", "description": "Saved room visibility (nullable) and operator or portal source" },
+              "managed": { "type": ["object", "null"], "description": "Portal delivery kind, status, cutoff terms, revision, effective guest mode and configured media flags" },
+              "remoteBrowser": { "type": "object", "description": "Policy value and operator or portal source; no URLs" }
+            }
+          },
+          "session": { "type": ["object", "null"], "required": ["revision", "locked", "ended", "presenterParticipantId"],
+            "properties": { "revision": { "type": "integer", "minimum": 0 }, "locked": { "type": "boolean" },
+              "ended": { "type": "boolean" }, "presenterParticipantId": { "type": ["string", "null"] } } },
+          "participants": { "type": "array", "items": { "type": "object", "required": ["participantId", "displayName"],
+            "properties": { "participantId": { "type": "string" }, "displayName": { "type": ["string", "null"] } } } },
+          "roster": { "type": ["object", "null"], "required": ["revision", "items"],
+            "properties": { "revision": { "type": "integer", "minimum": 0 }, "items": { "type": "array", "items": {
+              "type": "object", "required": ["assignmentId", "label"], "properties": {
+                "assignmentId": { "type": "string", "format": "uuid" }, "label": { "type": "string" }
+              } } } } },
+          "invites": { "type": "array", "items": { "type": "object", "required": ["inviteId", "role", "expiresAt", "waitingRoomEnabled"],
+            "properties": { "inviteId": { "type": "string", "format": "uuid" }, "role": { "type": "string" },
+              "expiresAt": { "type": "string", "format": "date-time" }, "waitingRoomEnabled": { "type": "boolean" } } } },
+          "waiting": { "type": "array", "items": { "type": "object", "required": ["requestId", "displayName"],
+            "properties": { "requestId": { "type": "string", "format": "uuid" }, "displayName": { "type": "string" } } } }
+        }
+      },
+      "RoomPageFlag": { "enum": ["voice", "spatialAudio", "screenShare", "avatarsEnabled", "avatarFallbackCapsulesEnabled", "avatarSeatsEnabled", "guestAllowed"] },
+      "RoomPageSessionAction": { "enum": ["lock", "unlock", "end", "grant-presenter", "revoke-presenter", "transfer-host", "remove", "transfer-owner"] },
+      "RoomControlRequest": {
+        "oneOf": [
+          { "type": "object", "additionalProperties": false, "required": ["type", "field", "value", "expectedRevision"], "properties": {
+            "type": { "const": "set-flag" }, "field": { "$ref": "#/components/schemas/RoomPageFlag" }, "value": { "type": "boolean" },
+            "expectedRevision": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "value", "expectedRevision"], "properties": {
+            "type": { "const": "guest-access" }, "value": { "enum": ["owner", "invite", "public"] },
+            "expectedRevision": { "type": "integer", "minimum": 0 }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "action", "expectedRevision"], "properties": {
+            "type": { "const": "session" }, "action": { "$ref": "#/components/schemas/RoomPageSessionAction" },
+            "target": { "type": "string", "description": "Required for participant actions; absent for lock, unlock and end" },
+            "expectedRevision": { "type": "integer", "minimum": 0 }
+          }, "if": { "properties": { "action": { "enum": ["lock", "unlock", "end"] } } },
+            "then": { "not": { "required": ["target"] } }, "else": { "required": ["target"] }
+          },
+          { "type": "object", "additionalProperties": false, "required": ["type", "target", "expectedRevision"], "properties": {
+            "type": { "enum": ["assign-administrator", "revoke-administrator"] }, "target": { "type": "string" },
+            "expectedRevision": { "type": "integer", "minimum": 0 }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "requestId", "role", "waitingRoom"], "properties": {
+            "type": { "const": "create-invite" }, "requestId": { "type": "string", "format": "uuid" }, "role": { "enum": ["guest", "member"] },
+            "waitingRoom": { "type": "boolean" }, "expectedRevision": { "type": "integer", "minimum": 0, "description": "Required for a managed guest grant; omitted for standalone invitations" }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "target"], "properties": {
+            "type": { "const": "revoke-invite" }, "target": { "type": "string", "format": "uuid" }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "target", "decision"], "properties": {
+            "type": { "const": "waiting-decision" }, "target": { "type": "string", "format": "uuid" }, "decision": { "enum": ["approved", "rejected"] }
+          } }
+        ]
+      },
       "RoomReadScopes": {
         "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true,
         "items": { "enum": ["page:read", "count:read", "names:read", "monitor:read"] }

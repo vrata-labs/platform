@@ -1,5 +1,10 @@
+import { createHmac } from "node:crypto";
 import type { RoomInviteRecord } from "../storage-contracts.js";
 import { IdentityStorageError } from "./contracts.js";
+
+export function hashInviteTokenWithSecret(token: string, secret: string): string {
+  return createHmac("sha256", secret).update(token).digest("base64url");
+}
 
 export function assertV2InviteInput(input: { role: RoomInviteRecord["role"]; expiresAt: string; tokenHash: string; waitingRoomEnabled: boolean }, now = Date.now): void {
   const lifetime = Date.parse(input.expiresAt) - now();

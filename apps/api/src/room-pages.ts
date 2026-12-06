@@ -7,18 +7,22 @@ import { isPortalManagedDeployment } from "./feature-flags.js";
 import { json } from "./http-responses.js";
 import { validCounter, validId } from "./identity/authority.js";
 import { IdentityStorageError } from "./identity/contracts.js";
+import { lifecycleV2Error } from "./identity/http-lifecycle.js";
+import { RoomAdministratorNotFound } from "./identity/room-administrators.js";
 import { createRoomIdentityService } from "./identity/service.js";
 import { isPageReturnTarget, PAGE_VERIFIER_PATTERN, pageSecret, pageSecretHash, pageVerifierChallenge, PORTAL_PAGE_CODE_PATTERN,
   portalPageEntryUrl, portalPageLoginConfig, portalPageRuntimeOrigin, ROOM_PAGES_EXTENSION, roomPageReturnUrl } from "./portal-page-login.js";
 import { parseBody } from "./request-body.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
+import { applyPageControls, parsePageControlCommand, readPageControls, type PageControlCommand, type PageControlEffect,
+  type PageControlsContext } from "./room-page-controls.js";
 import { PageImageUploadError, parsePageImageEdits, receivePageImage, validPageImageId, type RoomPageImage } from "./room-page-images.js";
 import { canUseRoomReadKeys, entryStatus, roomMonitor, type ExternalRead, type PageObservation } from "./room-monitor.js";
 import type { RoomPageSettingsPatch, RoomPageSource, Storage } from "./storage-contracts.js";
 import { MAX_READ_KEY_LIFETIME_SECONDS, type ReadKeyCommand } from "./storage-room-read-keys.js";
 import { canEditRoomPage, canPublishRoomPage, canReadRoomCard, currentPageSettings, MAX_PAGE_DESCRIPTION_LENGTH } from "./storage-room-page-settings.js";
 
-export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?)$/;
+export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?)$/;
 const ROOM_NOT_FOUND = { error: "room_not_found" };
 const PAGE_UNAVAILABLE = { error: "room_page_unavailable" };
 const READ_KEY_PREFIX = /^Bearer[ \t]+rk1\./i;
@@ -231,15 +235,17 @@ async function exchangePageSession(request: IncomingMessage, response: ServerRes
 }
 
 export async function serveRoomPageRoute(request: IncomingMessage, response: ServerResponse, storage: Promise<Storage>,
-  url: URL, route: RegExpExecArray, getSecret: () => string, logEvent: (event: Record<string, unknown>) => void): Promise<boolean> {
+  url: URL, route: RegExpExecArray, getSecret: () => string, logEvent: (event: Record<string, unknown>) => void,
+  controls: PageControlsContext & { committed(roomId: string, command: PageControlCommand): void }): Promise<boolean> {
   const [, encodedRoomId, operation, imageId, keyId] = route;
   const sessionOperation = operation === "page-session";
   const entryOperation = operation === "page-entry";
   const settingsOperation = operation === "admin/page";
   const uploadOperation = operation === "admin/page/images";
   const keysOperation = operation?.startsWith("admin/read-keys");
-  const write = sessionOperation || entryOperation || settingsOperation || uploadOperation || (keysOperation && request.method !== "GET");
-  const allowedMethods = sessionOperation ? ["POST", "DELETE"] : entryOperation || uploadOperation ? ["POST"]
+  const controlOperation = operation === "admin/controls";
+  const write = sessionOperation || entryOperation || settingsOperation || uploadOperation || controlOperation || (keysOperation && request.method !== "GET");
+  const allowedMethods = sessionOperation ? ["POST", "DELETE"] : entryOperation || uploadOperation || controlOperation ? ["POST"]
     : settingsOperation ? ["PATCH"] : keysOperation ? (keyId ? ["DELETE"] : ["GET", "POST"]) : ["GET", "HEAD"];
   if (!allowedMethods.includes(request.method ?? "")) return false;
   const roomId = decodeRoomId(encodedRoomId!);
@@ -258,6 +264,12 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
     }
     const store = await storage;
     const portal = credential?.portal && isPortalManagedDeployment() ? store.managedRoomPageSessions : undefined;
+    const withControls = <T>(id: string, mutation: boolean, effect: PageControlEffect<T>): Promise<T | null> => {
+      if (!credential) return Promise.resolve(null);
+      if (!credential.portal) return store.roomPageSessions.withControls(id, credential.hash, mutation, effect);
+      const origin = portal && portalPageRuntimeOrigin();
+      return portal && origin ? portal.withControls(id, credential.hash, origin, mutation, effect) : Promise.resolve(null);
+    };
     const readPage = async (id: string, release: (room: RoomPageSource, role: RoomPageAuthority["role"]) => void, observation: PageObservation = false) => {
       if (!credential) return;
       if (!credential.portal) {
@@ -342,16 +354,39 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
         }
       }
     } else if (roomId && operation === "admin") {
-      await readPage(roomId, (room, role) => {
-        if (role === "viewer") return;
+      await withControls(roomId, false, async (scoped, room, { role, ...actor }, assertCurrent) => {
+        const roomControls = request.method === "HEAD" ? undefined : await readPageControls(scoped, roomId, room, { role, ...actor });
         const page = canEditRoomPage(roomId, room) ? {
           ...currentPageSettings(room), images: pageImages(roomId, room.images),
           allowedVisibilities: canPublishRoomPage(room) ? ["public", "authenticated"] : ["authenticated"]
         } : null;
         const capabilities = [...(page ? ["page:write"] : []), "monitor:read"];
         if (role === "owner" && canUseRoomReadKeys(room)) capabilities.push("read-keys:write");
-        json(response, 200, { name: room.name, role, capabilities, page });
+        assertCurrent();
+        json(response, 200, { name: room.name, role, capabilities, page, roomControls });
       });
+    } else if (roomId && controlOperation && credential) {
+      const command = request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() === "application/json" && url.search === ""
+        ? parsePageControlCommand(await parseBody<unknown>(request).catch(() => null)) : null;
+      if (!command) {
+        json(response, 400, { error: "invalid_room_control" });
+        return true;
+      }
+      const result = await withControls(roomId, true, (scoped, page, actor, assertCurrent) =>
+        applyPageControls(scoped, roomId, page, actor, command, controls, assertCurrent));
+      if (result) {
+        controls.committed(roomId, command);
+        logEvent({ service: "api", event: "room_page_control", action: command.type, roomId, actorId: result.actorId, result: "allowed" });
+        if (result.inviteLink) {
+          await withControls(roomId, false, async (_scoped, _page, _actor, assertCurrent) => {
+            assertCurrent();
+            json(response, 201, { inviteLink: result.inviteLink, expiresAt: result.expiresAt });
+          });
+        } else {
+          response.writeHead(204, { "cache-control": "no-store" });
+          response.end();
+        }
+      }
     } else if (roomId && (settingsOperation || uploadOperation) && credential) {
       if (uploadOperation) {
         let editable = false;
@@ -394,7 +429,12 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
     }
     if (!response.headersSent) json(response, 404, ROOM_NOT_FOUND);
   } catch (error) {
-    if (error instanceof PageImageUploadError && !response.headersSent && !response.destroyed) {
+    const controlError = (controlOperation || operation === "admin") && (lifecycleV2Error(error)
+      || (error instanceof RoomAdministratorNotFound ? { status: 404, error: error.code } : null)
+      || (error instanceof Error && error.message === "waiting_decision_finalized" ? { status: 409, error: error.message } : null));
+    if (controlError && !response.headersSent && !response.destroyed) {
+      json(response, controlError.status, { error: controlError.error });
+    } else if (error instanceof PageImageUploadError && !response.headersSent && !response.destroyed) {
       if (!request.complete) response.setHeader("connection", "close");
       json(response, error.status, { error: error.code });
     } else if (!response.headersSent && !response.destroyed) {

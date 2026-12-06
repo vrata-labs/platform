@@ -75,7 +75,9 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites$`, probes: [{ method: "POST", path: room("/invites"), body: () => ({ role: "guest" }), policy: "closed" }, { method: "GET", path: room("/invites"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites\/([^/]+)\/revoke$`, probes: [{ method: "POST", path: room(`/invites/${randomUUID()}/revoke`), body: () => ({}), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/manifest$`, probes: [{ method: "GET", path: room("/manifest"), policy: "public" }] },
-  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?)$`, probes: [
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?)$`, probes: [
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/controls`, policy: "closed",
+      body: () => ({ type: "session", action: "lock", expectedRevision: 0 }) },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/presence-summary`, policy: "closed" },

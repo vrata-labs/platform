@@ -69,6 +69,7 @@ import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential
 import { admitV2RoomSession, type V2AdmissionRequest } from "./identity/http-admission.js";
 import { currentSessionControlV2, ManagedRoomAccessBlocked, resolveRoomRequestV2, untrustedSessionRoom, type VerifiedRoomRequestV2 } from "./identity/http-authority.js";
 import { applyRoomLifecycleV2, lifecycleV2Error, roomIdentityActorFromHttp } from "./identity/http-lifecycle.js";
+import { hashInviteTokenWithSecret } from "./identity/invite-policy.js";
 import { RoomAdministratorNotFound, type RoomAdministratorCommand } from "./identity/room-administrators.js";
 import { createMediaScreenService } from "./media-screen-service.js";
 import { IdentityStorageError } from "./identity/contracts.js";
@@ -373,10 +374,6 @@ function createInviteToken(): string {
 
 function hashInviteToken(token: string, env: NodeJS.ProcessEnv = process.env): string {
   return hashInviteTokenWithSecret(token, getStateTokenSecret(env));
-}
-
-function hashInviteTokenWithSecret(token: string, secret: string): string {
-  return createHmac("sha256", secret).update(token).digest("base64url");
 }
 
 const controlPlanePermissions: ControlPlanePermission[] = [
@@ -2334,7 +2331,22 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
   const pageMatch = ROOM_PAGE_ROUTE.exec(url.pathname);
-  if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, url, pageMatch, getStateTokenSecret, logEvent)) return;
+  if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, url, pageMatch, getStateTokenSecret, logEvent, {
+    inviteLink: (roomId, token) => createInviteLink(roomId, token, request),
+    secret: getStateTokenSecret,
+    committed(roomId, command) {
+      if (command.type === "session") {
+        const action = command.action;
+        if (action.type === "end") presenceByRoom.delete(roomId);
+        if (action.type === "remove") deletePresence(roomId, action.targetParticipantId);
+        mediaScreenService.invalidate(roomId);
+        if (action.type === "remove" || action.type === "end") managedRoomEnforcer.kick();
+      } else if (command.type === "guest-access" || command.type === "revoke-administrator") {
+        mediaScreenService.invalidate(roomId);
+        managedRoomEnforcer.kick();
+      } else if (command.type === "assign-administrator" || command.type === "set-flag") mediaScreenService.invalidate(roomId);
+    }
+  })) return;
   if (isRoomReadKey) return json(response, 404, { error: "room_not_found" });
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
   if (method !== "OPTIONS") assertVirtualDataPath(url.pathname);

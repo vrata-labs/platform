@@ -26,3 +26,8 @@
 .room-page-monitor dd { margin: 0 0 .65rem; overflow-wrap: anywhere; }
 .room-page-monitor input[readonly] { display: block; width: min(100%, 30rem); }
 .room-page-monitor li { margin-block: .4rem; overflow-wrap: anywhere; }
+.room-page-controls { margin-block-start: 1.5rem; overflow-wrap: anywhere; }
+.room-page-controls fieldset { margin-block: 1.2rem; }
+.room-page-controls legend { font-weight: 600; }
+.room-page-controls button { margin: .25rem .4rem .25rem 0; }
+.room-page-controls input:not([type="checkbox"]) { display: block; width: min(100%, 30rem); }

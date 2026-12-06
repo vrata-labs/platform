@@ -212,7 +212,6 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     headers: ownerSession, data: { participantId: member.participantId, expectedRevision: 0 }
   });
   expect(assigned.status()).toBe(201);
-  const { assignment } = await assigned.json();
 
   const other = await browser.newContext({ deviceScaleFactor: 0.25 });
   try {
@@ -234,6 +233,26 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     const entryRequests = observeRoomEntry(page);
     await signIn(page, owner.identityCredential);
     await signIn(administrator, member.identityCredential);
+
+    const controls = page.locator(".room-page-controls");
+    const delegatedControls = administrator.locator(".room-page-controls");
+    await expect(controls.getByRole("link", { name: "Go to room entry for live media, documents and surfaces" }))
+      .toHaveAttribute("href", `${new URL(roomLink).pathname}?lang=en`);
+    await expect(controls.getByRole("group", { name: "Administrators" })).toBeVisible();
+    await expect(delegatedControls.getByRole("group", { name: "Administrators" })).toHaveCount(0);
+    const voice = controls.getByLabel("Voice (room setting)", { exact: true });
+    const voiceWasOn = await voice.isChecked();
+    await expect(delegatedControls.getByRole("checkbox", { name: /^Voice \(room setting\)/ })).toBeDisabled();
+    await voice.setChecked(!voiceWasOn);
+    await expect(controls.getByText("Room controls updated.")).toBeVisible();
+    await expect(voice).toBeChecked({ checked: !voiceWasOn });
+    await voice.setChecked(voiceWasOn);
+    await expect(voice).toBeEnabled();
+    await controls.getByRole("button", { name: "Create invitation" }).click();
+    await expect(controls.getByLabel(/^Invitation link/)).toHaveValue(/\/rooms\/[^?]+\?invite=/);
+    page.once("dialog", dialog => { void dialog.dismiss(); });
+    await controls.getByRole("button", { name: "Revoke", exact: true }).first().click();
+    await expect(controls.getByLabel(/^Invitation link/)).toBeVisible();
 
     const monitoring = page.locator(".room-page-monitor");
     const adminMonitoring = administrator.locator(".room-page-monitor");
@@ -376,14 +395,16 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await expect(anonymousCard.getByText(description)).toHaveCount(0);
     await expect(anonymousCard.locator("#about-images img")).toHaveCount(0);
 
-    const revoked = await request.post(`${roster}/${assignment.assignmentId}/revoke`, {
-      headers: ownerSession, data: { expectedRevision: 1 }
-    });
-    expect(revoked.status()).toBe(200);
+    await page.bringToFront();
+    const revokeAccess = controls.getByRole("group", { name: "Administrators" }).getByRole("button", { name: "Revoke", exact: true });
+    page.once("dialog", dialog => { void dialog.accept(); });
+    await revokeAccess.click();
+    await expect(revokeAccess).toHaveCount(0);
     await administrator.bringToFront();
     await expect(administrator.getByText("You no longer have management access.")).toBeVisible({ timeout: 15_000 });
     await expect(adminSave).toBeHidden();
     await expect(adminMonitoring).toBeHidden();
+    await expect(delegatedControls).toBeHidden();
     await expect(administrator.getByLabel("Description")).toHaveValue("");
     expect(entryRequests).toEqual([]);
   } finally {

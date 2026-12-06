@@ -58,6 +58,14 @@ const panel = mountRoomPageAdmin(element("room-page-admin"), {
     if (!response.ok) throw new RoomPageAdminError(response.status);
     return response.blob();
   },
+  async runControl(command) {
+    const response = await tab.request(`${tab.api}/admin/controls`, "POST", command);
+    if (!response.ok) throw new RoomPageAdminError(response.status);
+    return response.status === 204 ? null : response.json();
+  },
+  meetingUrl(managed) {
+    return managed ? back.href : `/rooms/${encodeURIComponent(roomId)}?${new URLSearchParams({ lang: currentLocale() })}`;
+  },
   async readMonitor() {
     const response = await tab.request(`${tab.api}/monitor`);
     if (!response.ok) throw new RoomPageAdminError(response.status);

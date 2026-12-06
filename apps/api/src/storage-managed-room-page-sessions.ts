@@ -1,9 +1,11 @@
 import type { Pool, PoolClient } from "pg";
 
 import { roomFenceTransaction } from "./identity/fence-transaction.js";
+import { fail } from "./identity/authority.js";
 import type { PageReturnTarget } from "./portal-page-login.js";
 import { canUseRoomReadKeys, type PageObservation } from "./room-monitor.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
+import type { PageControlEffect, PageControlStorage } from "./room-page-controls.js";
 import type { NormalizedPageImage } from "./room-page-images.js";
 import type { RoomPageSettingsPatch, RoomPageSource } from "./storage-contracts.js";
 import { activeAssignmentId } from "./storage-managed-room-administrators.js";
@@ -32,6 +34,7 @@ export interface ManagedRoomPageSessions {
   updateSettings(roomId: string, tokenHash: string, origin: string, patch: RoomPageSettingsPatch, upload?: NormalizedPageImage): Promise<PageSettingsResult | null>;
   revoke(roomId: string, tokenHash: string): Promise<void>;
   manageReadKeys(roomId: string, tokenHash: string, origin: string, command: ReadKeyCommand): Promise<AuthorizedReadKeyResult | null>;
+  withControls<T>(roomId: string, tokenHash: string, origin: string, write: boolean, effect: PageControlEffect<T>): Promise<T | null>;
 }
 
 async function lockRoom(client: PoolClient, roomId: string, write: boolean): Promise<boolean> {
@@ -40,7 +43,7 @@ async function lockRoom(client: PoolClient, roomId: string, write: boolean): Pro
   return result.rowCount === 1;
 }
 
-async function pageAuthority(client: PoolClient, access: PageAccess, audience: IssueInput["audience"]) {
+async function pageAuthority(client: PoolClient, access: PageAccess, audience: IssueInput["audience"], write = false) {
   const { rows: [room] } = await client.query<{
     kind: string; status: string; owner_subject: string | null; room_type: string | null; cutoff: Date; published: boolean;
   }>(`
@@ -51,7 +54,7 @@ async function pageAuthority(client: PoolClient, access: PageAccess, audience: I
     join integration_tenants t on t.tenant_id=m.tenant_id and t.managed_by=m.managed_by
     left join integration_private_room_versions v on v.room_id=m.room_id and v.tenant_id=m.tenant_id
     where m.room_id=$1 and m.tenant_id=$2 and m.managed_by=$3
-    for share of m`, [access.roomId, access.tenantId, access.principal]);
+    ${write ? "for no key update of m" : "for share of m"}`, [access.roomId, access.tenantId, access.principal]);
   if (!room || (room.status !== "active" && room.status !== "paused") || (room.kind === "custom" && !room.published)) return null;
 
   let role: Role;
@@ -80,7 +83,7 @@ async function readCredential(client: PoolClient, roomId: string, hash: string):
 
 export function createPostgresManagedRoomPageSessions(pool: Pool,
   source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>, now: () => number,
-  observePage: PostgresPageObserver): ManagedRoomPageSessions {
+  observePage: PostgresPageObserver, controls: (client: PoolClient, roomId: string, tenantId: string) => PageControlStorage): ManagedRoomPageSessions {
   function authorized<T>(roomId: string, tokenHash: string, origin: string, write: boolean,
     effect: (client: PoolClient, room: RoomPageSource, session: Credential, checkAlive: () => void) => T | Promise<T>): Promise<T | null> {
     return roomFenceTransaction(pool, {}, async (client, checkAlive) => {
@@ -88,7 +91,7 @@ export function createPostgresManagedRoomPageSessions(pool: Pool,
       const session = await readCredential(client, roomId, tokenHash);
       if (!session || session.challenge !== null || session.origin !== origin || session.expiresAt.getTime() <= now()
         || (write && session.role === "viewer")) return null;
-      const authority = await pageAuthority(client, session, session.role === "viewer" ? "viewer" : "manager");
+      const authority = await pageAuthority(client, session, session.role === "viewer" ? "viewer" : "manager", write);
       if (authority?.role !== session.role) return null;
       const room = await source(client, roomId);
       checkAlive();
@@ -161,6 +164,26 @@ export function createPostgresManagedRoomPageSessions(pool: Pool,
       return authorized(roomId, tokenHash, origin, command.type !== "list", async (client, room, session) => {
         if (session.role !== "owner" || !canUseRoomReadKeys(room)) return null;
         return { ...await managePostgresRoomReadKeys(client, roomId, command, now()), actorId: session.accountSubject };
+      });
+    },
+    withControls(roomId, tokenHash, origin, write, effect) {
+      return authorized(roomId, tokenHash, origin, write, async (client, room, session, checkAlive) => {
+        if (session.role === "viewer") return null;
+        const protocol = await client.query("select minimum_protocol from room_identity_protocol_policy where singleton for share");
+        if (protocol.rows[0]?.minimum_protocol !== 2) return null;
+        const cutoff = write
+          ? await client.query<{ cutoff: Date }>("select access_until + grace_seconds * interval '1 second' as cutoff from integration_rooms where room_id=$1", [roomId])
+          : null;
+        const assertCurrent = () => {
+          checkAlive();
+          const at = now();
+          if (session.expiresAt.getTime() <= at) fail("identity_session_expired");
+          if (write && (cutoff?.rows[0]?.cutoff.getTime() ?? 0) <= at) fail("room_blocked");
+        };
+        assertCurrent();
+        const result = await effect(controls(client, roomId, session.tenantId), room, { role: session.role, accountSubject: session.accountSubject }, assertCurrent);
+        if (write) assertCurrent();
+        return result;
       });
     },
     async revoke(roomId, tokenHash) {

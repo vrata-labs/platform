@@ -417,6 +417,17 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         return structuredClone(state.authority);
       });
     },
+    async transitionFromPage(scope, actor, expectedRevision, command, checkCurrent) {
+      return persistence.transact(scope, {
+        participantId: "targetParticipantId" in command ? command.targetParticipantId : undefined,
+        roomAdministrators: true, pageAdministrators: true, checkManagedAccess: true
+      }, state => {
+        checkCurrent();
+        if (state.minimumProtocol < 2) fail("identity_forbidden");
+        transitionIdentityAuthority(state, actor, expectedRevision, command, timestamp());
+        return structuredClone(state.authority);
+      });
+    },
     async issueRecovery(input) {
       assertIdentityScope(input);
       if (input.issuer?.actorType !== "admin-token" || input.issuer.role !== "admin" || !validId(input.issuer.actorId)) fail("identity_forbidden");

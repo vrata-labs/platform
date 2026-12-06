@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { isRoomAdministratorAssignmentId } from "@vrata/shared-types";
 import { assertActorSession, fail } from "./authority.js";
 import { roomFenceTransaction } from "./fence-transaction.js";
@@ -6,7 +6,7 @@ import { loadPostgresRoomOwner } from "./postgres.js";
 import {
   assertRoomAdministratorOwner, assignRoomAdministrator, checkRosterRevision, revokeRoomAdministrator,
   roomAdministratorItem, roomAdministratorTarget,
-  type RoomAdministratorAssignment, type RoomAdministratorStorage
+  type RoomAdministratorAssignment, type RoomAdministratorResult, type RoomAdministratorStorage
 } from "./room-administrators.js";
 
 interface AssignmentRow {
@@ -21,18 +21,20 @@ function readAssignment(row: AssignmentRow): RoomAdministratorAssignment {
     assignedAt: row.assigned_at.toISOString(), revokedAt: row.revoked_at?.toISOString() ?? null };
 }
 
-export function createPostgresRoomAdministrators(pool: Pool, now: () => number): RoomAdministratorStorage {
+export function createPostgresRoomAdministrators(pool: Pool, now: () => number, fencedClient?: PoolClient): RoomAdministratorStorage {
   return {
     execute(owner, command) {
       const { tenantId, roomId } = owner.proof;
       const scope = [tenantId, roomId];
-      return roomFenceTransaction(pool, {}, async client => {
+      const execute = async (client: PoolClient): Promise<RoomAdministratorResult> => {
         // Same parent lock as identity changes; writers also exclude delegated effects
         // that hold the parent's SHARE fence.
-        const held = await client.query(command.type === "list"
-          ? "select 1 from rooms where tenant_id=$1 and room_id=$2 for share"
-          : "select 1 from rooms where tenant_id=$1 and room_id=$2 for update", scope);
-        if (!held.rowCount) fail("room_not_found");
+        if (!fencedClient) {
+          const held = await client.query(command.type === "list"
+            ? "select 1 from rooms where tenant_id=$1 and room_id=$2 for share"
+            : "select 1 from rooms where tenant_id=$1 and room_id=$2 for update", scope);
+          if (!held.rowCount) fail("room_not_found");
+        }
         const state = await loadPostgresRoomOwner(client, owner.proof, command.type === "assign" ? command.participantId : undefined);
         assertRoomAdministratorOwner(state, owner, now());
         const { rows: [{ revision }] } = await client.query<{ revision: number }>(`select coalesce(max(revision),0) as revision
@@ -69,7 +71,9 @@ export function createPostgresRoomAdministrators(pool: Pool, now: () => number):
             where tenant_id=$1 and room_id=$2 and assignment_id=$3`, [...scope, record.assignmentId, record.revokedAt, result.revision]);
         }
         return result;
-      }, () => { assertActorSession(owner, now()); return undefined; });
+      };
+      return fencedClient ? execute(fencedClient)
+        : roomFenceTransaction(pool, {}, execute, () => { assertActorSession(owner, now()); return undefined; });
     }
   };
 }

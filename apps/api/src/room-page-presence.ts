@@ -17,7 +17,6 @@ export type RoomPresenceMark = {
 };
 
 type Lease = RoomPresenceMark & { expiresAtMs: number; left: boolean };
-type Participant = { displayName: string | null; expiresAtMs: number };
 type Presences = Pick<RoomPageSettings, "showCount" | "showNames">;
 export type RoomPresenceSummary =
   | { state: "unknown"; pollAfterMs: number }
@@ -56,6 +55,15 @@ export function createMemoryPagePresence(now: () => number) {
     for (const [id, lease] of leases) if (lease.expiresAtMs <= at) leases.delete(id);
     if (leases.size === 0) rooms.delete(roomId);
   }
+  function active(roomId: string, at: number, isCurrent: (mark: RoomPresenceMark) => boolean): Map<string, Lease> {
+    const participants = new Map<string, Lease>();
+    for (const lease of rooms.get(roomId)?.values() ?? []) {
+      if (lease.left || lease.expiresAtMs <= at || !isCurrent(lease)) continue;
+      const key = lease.identityId ?? lease.participantId;
+      if ((participants.get(key)?.expiresAtMs ?? 0) < lease.expiresAtMs) participants.set(key, lease);
+    }
+    return participants;
+  }
   return {
     write(roomId: string, mark: RoomPresenceMark, left: boolean): void {
       const at = now();
@@ -78,12 +86,7 @@ export function createMemoryPagePresence(now: () => number) {
     read(roomId: string, settings: Presences, isCurrent: (mark: RoomPresenceMark) => boolean): RoomPresenceSummary {
       const at = now();
       if (at - startedAt < ROOM_PRESENCE_TTL_MS) return unknownPagePresence();
-      const participants = new Map<string, Participant>();
-      for (const lease of rooms.get(roomId)?.values() ?? []) {
-        if (lease.left || lease.expiresAtMs <= at || !isCurrent(lease)) continue;
-        const key = lease.identityId ?? lease.participantId;
-        if ((participants.get(key)?.expiresAtMs ?? 0) < lease.expiresAtMs) participants.set(key, lease);
-      }
+      const participants = active(roomId, at, isCurrent);
       let expiresAtMs = Infinity;
       const names: string[] = [];
       for (const participant of participants.values()) {
@@ -91,6 +94,9 @@ export function createMemoryPagePresence(now: () => number) {
         if (settings.showNames && participant.displayName !== null) names.push(participant.displayName);
       }
       return projectPresence(settings, at, participants.size, expiresAtMs, names.sort());
+    },
+    participants(roomId: string, isCurrent: (mark: RoomPresenceMark) => boolean) {
+      return [...active(roomId, now(), isCurrent).values()].map(({ participantId, displayName }) => ({ participantId, displayName }));
     },
     prune(): void {
       const at = now();
@@ -122,16 +128,10 @@ export async function writePostgresPagePresence(client: Pool | PoolClient, roomI
     new Date(mark.sessionDeadlineMs), left, ROOM_PRESENCE_TTL_MS]);
 }
 
-export async function readPostgresPagePresence(client: PoolClient, roomId: string, settings: Presences): Promise<RoomPresenceSummary> {
-  // This optional read must not abort the transaction that authorizes the card.
-  await client.query("savepoint room_page_presence_read");
-  try {
-    const { rows: [snapshot] } = await client.query<{
-      measured_at: Date; count: number; expires_at: Date | null; names: string[];
-    }>(`
+const ACTIVE_PRESENCE_SQL = `
       with active as (
         select distinct on (coalesce(p.identity_id, p.participant_id))
-               case when $2 then p.display_name end as display_name, p.expires_at
+               p.participant_id, case when $2 then p.display_name end as display_name, p.expires_at
           from room_page_presence p
           join rooms r using (room_id)
           cross join room_identity_protocol_policy policy
@@ -147,8 +147,23 @@ export async function readPostgresPagePresence(client: PoolClient, roomId: strin
            and ((p.identity_id is null and policy.minimum_protocol=1 and a.room_id is null) or
                 (policy.minimum_protocol>=2 and i.participant_id=p.participant_id and i.auth_epoch=p.auth_epoch and i.revoked_at is null
                  and (i.provenance->>'kind' not in ('grant','managed-room-administrator') or g.grant_id is not null and g.revoked_at is null)))
-         order by coalesce(p.identity_id, p.participant_id), p.expires_at desc, p.connection_id
-      )
+          order by coalesce(p.identity_id, p.participant_id), p.expires_at desc, p.connection_id
+      )`;
+
+export async function readPostgresPageParticipants(client: PoolClient, roomId: string) {
+  const { rows } = await client.query<{ participantId: string; displayName: string | null }>(`${ACTIVE_PRESENCE_SQL}
+    select participant_id as "participantId", display_name as "displayName" from active order by display_name, participant_id`,
+  [roomId, true]);
+  return rows;
+}
+
+export async function readPostgresPagePresence(client: PoolClient, roomId: string, settings: Presences): Promise<RoomPresenceSummary> {
+  // This optional read must not abort the transaction that authorizes the card.
+  await client.query("savepoint room_page_presence_read");
+  try {
+    const { rows: [snapshot] } = await client.query<{
+      measured_at: Date; count: number; expires_at: Date | null; names: string[];
+    }>(`${ACTIVE_PRESENCE_SQL}
       select statement_timestamp() as measured_at, count(*)::integer as count, min(expires_at) as expires_at,
              array(select display_name from active where display_name is not null order by display_name collate "C" limit $3) as names
         from active having exists (select 1 from room_identity_protocol_policy where singleton)`,

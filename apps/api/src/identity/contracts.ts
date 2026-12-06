@@ -150,6 +150,8 @@ export interface RoomIdentityStorage {
   transferHost(proof: RoomIdentityMutationProof, toIdentityId: string, expectedRevision: number): Promise<RoomIdentityAuthority>;
   revoke(scope: RoomIdentityScope, identityId: string, expectedAuthEpoch: number): Promise<RoomIdentityRecord>;
   transition(scope: RoomIdentityScope, actor: RoomIdentityActor, expectedRevision: number, command: RoomIdentityCommand): Promise<RoomIdentityAuthority>;
+  transitionFromPage(scope: RoomIdentityScope, actor: import("./transition.js").RoomPageTransitionActor,
+    expectedRevision: number, command: RoomIdentityCommand, checkCurrent: () => void): Promise<RoomIdentityAuthority>;
   issueRecovery(input: RoomIdentityScope & {
     recoveryId: string; secretHash: string; targetParticipantId: string; targetRole: "host" | "owner";
     expiresAt: string; issuer: { actorType: string; actorId: string; role: string };

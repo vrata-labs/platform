@@ -219,10 +219,18 @@ async function save(client: PoolClient, state: IdentityTransaction): Promise<voi
     pending.displayName, pending.secretHash, pending.createdAt, pending.expiresAt, pending.activatedAt]);
 }
 
-export function createPostgresRoomIdentities(pool: Pool, now = Date.now) {
+export function createPostgresRoomIdentities(pool: Pool, now = Date.now, fencedClient?: PoolClient) {
   async function transaction(scope: RoomIdentityScope, selection: IdentitySelection): Promise<IdentityTransaction | null>;
   async function transaction<T>(scope: RoomIdentityScope, selection: IdentitySelection, apply: (state: IdentityTransaction) => T): Promise<T>;
   async function transaction<T>(scope: RoomIdentityScope, selection: IdentitySelection, apply?: (state: IdentityTransaction) => T): Promise<T | IdentityTransaction | null> {
+    if (fencedClient) {
+      const state = await load(fencedClient, scope, selection, false, new Date(now()).toISOString());
+      if (!apply) return state;
+      if (!state) throw new IdentityStorageError("room_not_found");
+      const result = apply(state);
+      await save(fencedClient, state);
+      return result;
+    }
     const client = await pool.connect();
     try {
       await client.query(apply ? "begin" : "begin isolation level repeatable read read only");

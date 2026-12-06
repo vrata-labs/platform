@@ -80,8 +80,9 @@ import { readPostgresRoomMonitor } from "./storage-room-monitor.js";
 import { createMemoryRoomReadKeys, createPostgresRoomReadKeys } from "./storage-room-read-keys.js";
 import { createMemoryRoomPageSessions, createPostgresRoomPageSessions } from "./storage-room-page-sessions.js";
 import { createPostgresManagedRoomPageSessions } from "./storage-managed-room-page-sessions.js";
+import type { PageControlStorage } from "./room-page-controls.js";
 import { createMemoryPagePresence, presenceRequested, prunePostgresPagePresence, readPostgresPagePresence,
-  ROOM_PRESENCE_TTL_MS, unknownPagePresence, writePostgresPagePresence, type RoomPresenceMark } from "./room-page-presence.js";
+  readPostgresPageParticipants, ROOM_PRESENCE_TTL_MS, unknownPagePresence, writePostgresPagePresence, type RoomPresenceMark } from "./room-page-presence.js";
 import type { StoredPageImage } from "./room-page-images.js";
 import { canReadRoomCard, canReadRoomPageImages, readRoomPageImage, type GalleryChange } from "./storage-room-page-settings.js";
 import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-template-policy.js";
@@ -124,8 +125,8 @@ import { createPostgresRoomPluginAdapter, preparePostgresRoomPluginRemoval } fro
 import { installRoomPluginSchema } from "./plugins/postgres-schema.js";
 import { assertPluginAuthor, pluginSessionGuard } from "./plugins/access-policy.js";
 import { MemoryIntegrationOperations, PostgresIntegrationOperations } from "./storage-integration-operations.js";
-import { MemoryManagedRooms, PostgresManagedRooms } from "./storage-managed-rooms.js";
-import { createPostgresManagedRoomAdministrators } from "./storage-managed-room-administrators.js";
+import { insertManagedRoomGrant, MemoryManagedRooms, PostgresManagedRooms } from "./storage-managed-rooms.js";
+import { createPostgresManagedRoomAdministrators, executeManagedOwnerRoster } from "./storage-managed-room-administrators.js";
 
 export { initPostgresStorageWithRetry } from "./storage-init-retry.js";
 
@@ -271,6 +272,14 @@ function builtInRooms(): RoomRecord[] {
   ];
 }
 
+function isNewPageInvite(previous: RoomInviteRecord | null | undefined, input: Parameters<PageControlStorage["createPageInvite"]>[0]): boolean {
+  if (!previous) return true;
+  if (previous.roomId !== input.roomId || previous.role !== input.role || previous.waitingRoomEnabled !== input.waitingRoomEnabled) {
+    throw new IdentityStorageError("authority_conflict");
+  }
+  return false;
+}
+
 export class MemoryStorage implements Storage {
   private tenants = new Map<string, TenantRecord>([["demo-tenant", { tenantId: "demo-tenant", name: "Demo Tenant" }]]);
   private templates = new Map<string, TemplateRecord>([...defaultTemplates, ...referenceParents].map((item) => [item.templateId, structuredClone(item)]));
@@ -322,7 +331,7 @@ export class MemoryStorage implements Storage {
       }, (roomId, imageId) => this.roomPageImages.get(roomId)?.find(image => image.id === imageId)?.bytes,
       (roomId, room, observation) => this.observeRoomPage(roomId, room, pagePresenceFields(room, observation), observation === "monitor"),
       (roomId, command) => this.roomReadKeys.manage(roomId, command),
-      (roomId, change) => this.roomMonitorChanges.set(roomId, change));
+      (roomId, change) => this.roomMonitorChanges.set(roomId, change), this);
     this.pluginAdapter = createMemoryRoomPlugins(roomId => this.rooms.get(roomId), {
       minimum: () => this.identityPolicy.current(), now: identityNow,
       check: (actor, author) => {
@@ -647,6 +656,13 @@ export class MemoryStorage implements Storage {
       lastChange: this.roomMonitorChanges.get(roomId) ?? null
     } };
   }
+  async pageParticipants(roomId: string) {
+    const room = this.roomPageSource(roomId);
+    if (!room || room.disabled || room.ended) return [];
+    return this.roomPagePresence.participants(roomId, mark => mark.identityId !== null && mark.authEpoch !== null
+      && this.identityAdapter.isCurrentPresenceIdentity({ roomId, tenantId: room.tenantId, participantId: mark.participantId,
+        identityId: mark.identityId, authEpoch: mark.authEpoch }));
+  }
   async recordRoomPagePresence(roomId: string, mark: RoomPresenceMark, left: boolean): Promise<void> {
     this.roomPagePresence.write(roomId, mark, left);
   }
@@ -841,6 +857,13 @@ export class MemoryStorage implements Storage {
     this.rooms.set(roomId, structuredClone(updated));
     return structuredClone(updated);
   }
+  async updatePageRoom(room: RoomRecord, patch: Partial<RoomRecord>): Promise<RoomRecord> {
+    const current = this.rooms.get(room.roomId);
+    if (!current || JSON.stringify(current) !== JSON.stringify(room)) throw new IdentityStorageError("authority_conflict");
+    const updated = await this.updateRoom(room.roomId, patch);
+    if (!updated) throw new IdentityStorageError("room_not_found");
+    return updated;
+  }
   async deleteRoom(roomId: string, pluginDeletion?: { tenantId: string; deletionId: string; cleanedDocumentKeys?: readonly string[] }, documentStorageKeys?: string[]): Promise<boolean> {
     const room = this.rooms.get(roomId);
     if (room && pluginDeletion && room.tenantId !== pluginDeletion.tenantId) return false;
@@ -894,6 +917,10 @@ export class MemoryStorage implements Storage {
   async createRoomInvite(input: Parameters<Storage["createRoomInvite"]>[0]): Promise<RoomInviteRecord> {
     if (input.protocolVersion === 2) throw new IdentityStorageError("identity_forbidden");
     return this.createRoomInviteSync(input);
+  }
+  async createPageInvite(input: Parameters<PageControlStorage["createPageInvite"]>[0]): Promise<RoomInviteRecord | null> {
+    if (!isNewPageInvite(this.roomInvites.get(input.inviteId), input)) return null;
+    return this.createRoomInviteSync({ ...input, protocolVersion: 2 });
   }
   async createRoomInviteV2(input: Parameters<Storage["createRoomInviteV2"]>[0]): Promise<RoomInviteRecord> {
     assertV2InviteInput(input, this.identityNow);
@@ -1400,8 +1427,23 @@ export class PostgresStorage implements Storage {
     const source = (client: PoolClient, roomId: string) => this.readRoomPageSourceFrom(client, roomId);
     const observePage = (client: PoolClient, roomId: string, room: RoomPageSource, observation: PageObservation) =>
       this.observeRoomPage(client, roomId, room, pagePresenceFields(room, observation), observation === "monitor");
-    this.roomPageSessions = createPostgresRoomPageSessions(pool, source, identityNow, observePage);
-    this.managedRoomPageSessions = createPostgresManagedRoomPageSessions(pool, source, identityNow, observePage);
+    const pageStorage = (client: PoolClient) => Object.assign(new PostgresStorage(pool, identityNow, client, true), {
+      roomIdentities: createPostgresRoomIdentities(pool, identityNow, client),
+      roomAdministrators: createPostgresRoomAdministrators(pool, identityNow, client)
+    });
+    this.roomPageSessions = createPostgresRoomPageSessions(pool, source, identityNow, observePage, pageStorage);
+    this.managedRoomPageSessions = createPostgresManagedRoomPageSessions(pool, source, identityNow, observePage, (client, roomId, tenantId) => {
+      const managed: PageControlStorage["managed"] = {
+        roster: command => executeManagedOwnerRoster(client, { roomId, tenantId }, command),
+        updateGuest: (revision, guestAccess, operationId) => this.applyManagedRoomAccess(client, roomId, revision, { guestAccess }, operationId),
+        async hasGuestInvite(id) {
+          const result = await client.query("select 1 from integration_grants where room_id=$1 and grant_id=$2 and role='guest' and purpose='invite'", [roomId, id]);
+          return Boolean(result.rowCount);
+        },
+        issueGuestInvite: input => insertManagedRoomGrant(client, input)
+      };
+      return Object.assign(pageStorage(client), { managed });
+    });
     this.roomReadKeys = createPostgresRoomReadKeys(pool, identityNow, source,
       (client, roomId, room, presence, monitor) => this.observeRoomPage(client, roomId, room, presence, monitor));
     this.roomAdministrators = createPostgresRoomAdministrators(pool, identityNow);
@@ -1983,6 +2025,10 @@ export class PostgresStorage implements Storage {
   recordRoomPagePresence(roomId: string, mark: RoomPresenceMark, left: boolean): Promise<void> {
     return writePostgresPagePresence(this.effectDatabase, roomId, mark, left);
   }
+  pageParticipants(roomId: string) {
+    if (!this.effectClient) throw new Error("room_read_fence_required");
+    return readPostgresPageParticipants(this.effectClient, roomId);
+  }
   pruneRoomPagePresence(): Promise<void> { return prunePostgresPagePresence(this.pool); }
   async readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void> {
     await roomFenceTransaction(this.pool, {}, async (client, checkAlive) => {
@@ -2190,6 +2236,10 @@ export class PostgresStorage implements Storage {
       return this.updateLockedRoom(client, existing, input, versionSnapshot);
     });
   }
+  async updatePageRoom(room: RoomRecord, patch: Partial<RoomRecord>): Promise<RoomRecord> {
+    if (!this.effectClient || !this.effectRoomWrite) throw new Error("room_write_fence_required");
+    return this.updateLockedRoom(this.effectClient, room, patch, room.templateSnapshot);
+  }
   private async updateLockedRoom(client: PoolClient, existing: RoomRecord, input: Partial<RoomRecord>,
     versionSnapshot: RoomTemplateVersionSnapshotV1): Promise<RoomRecord> {
     const roomId = existing.roomId;
@@ -2362,21 +2412,30 @@ export class PostgresStorage implements Storage {
         createdAt: new Date(at).toISOString(), createdBy: input.actor.actorType === "admin-token" ? input.actor.actorId : input.actor.proof.participantId,
         revokedAt: null, revokedBy: null
       };
-      await client.query(`insert into room_invites
-        (invite_id,room_id,token_hash,role,protocol_version,waiting_room_enabled,created_at,expires_at,created_by)
-        values ($1,$2,$3,$4,2,$5,$6,$7,$8)`, [invite.inviteId, invite.roomId, invite.tokenHash,
-        invite.role, invite.waitingRoomEnabled, invite.createdAt, invite.expiresAt, invite.createdBy]);
+      await this.insertV2Invite(client, invite);
       await client.query("commit");
       return invite;
     } catch (error) { await client.query("rollback"); throw error; }
     finally { client.release(); }
+  }
+  private async insertV2Invite(client: PoolClient, invite: Parameters<PageControlStorage["createPageInvite"]>[0]): Promise<void> {
+    await client.query(`insert into room_invites
+      (invite_id,room_id,token_hash,role,protocol_version,waiting_room_enabled,created_at,expires_at,created_by)
+      values ($1,$2,$3,$4,2,$5,$6,$7,$8)`, [invite.inviteId, invite.roomId, invite.tokenHash,
+      invite.role, invite.waitingRoomEnabled, invite.createdAt, invite.expiresAt, invite.createdBy]);
+  }
+  async createPageInvite(input: Parameters<PageControlStorage["createPageInvite"]>[0]): Promise<RoomInviteRecord | null> {
+    if (!this.effectClient || !this.effectRoomWrite) throw new Error("room_write_fence_required");
+    if (!isNewPageInvite(await this.getRoomInvite(input.inviteId), input)) return null;
+    await this.insertV2Invite(this.effectClient, input);
+    return { ...input, protocolVersion: 2, revokedAt: null, revokedBy: null };
   }
   async listRoomInvites(roomId: string): Promise<RoomInviteRecord[]> {
     const result = await this.effectDatabase.query(`select invite_id, room_id, token_hash, role, protocol_version, waiting_room_enabled, created_at, expires_at, revoked_at, created_by, revoked_by from room_invites where room_id = $1 order by created_at desc`, [roomId]);
     return result.rows.map(mapRoomInviteRow);
   }
   async getRoomInvite(inviteId: string): Promise<RoomInviteRecord | null> {
-    const result = await this.pool.query(`select invite_id, room_id, token_hash, role, protocol_version, waiting_room_enabled, created_at, expires_at, revoked_at, created_by, revoked_by from room_invites where invite_id = $1`, [inviteId]);
+    const result = await this.effectDatabase.query(`select invite_id, room_id, token_hash, role, protocol_version, waiting_room_enabled, created_at, expires_at, revoked_at, created_by, revoked_by from room_invites where invite_id = $1`, [inviteId]);
     return result.rows[0] ? mapRoomInviteRow(result.rows[0]) : null;
   }
   async getRoomInviteByTokenHash(tokenHash: string): Promise<RoomInviteRecord | null> {

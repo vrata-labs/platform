@@ -7,12 +7,12 @@ import type { IntegrationOperationWriter, IntegrationStore, ManagedRoomGrantInpu
 import { PostgresIntegrationOperations } from "./storage-integration-operations.js";
 import { insertManagedRoomGrant } from "./storage-managed-rooms.js";
 
-type RosterCommand =
+export type ManagedRosterCommand =
   | { type: "list" }
   | { type: "assign"; subject: string; expectedRevision: number }
   | { type: "revoke"; assignmentId: string; expectedRevision: number };
 
-export type ManagedRoomAdministratorMutation = Exclude<RosterCommand, { type: "list" }>;
+export type ManagedRoomAdministratorMutation = Exclude<ManagedRosterCommand, { type: "list" }>;
 
 interface AssignmentItem {
   assignmentId: string;
@@ -52,7 +52,7 @@ interface RoomAdministration {
 }
 
 export interface ManagedRoomAdministratorStorage {
-  withOwnerRoster<T>(scope: AdministrationScope, command: RosterCommand, call: (roster: OwnerRoster) => Promise<T>): Promise<ScopedResult<T>>;
+  withOwnerRoster<T>(scope: AdministrationScope, command: ManagedRosterCommand, call: (roster: OwnerRoster) => Promise<T>): Promise<ScopedResult<T>>;
   withEntryAssignment<T>(scope: AdministrationScope, assignmentId: string, call: (entry: {
     operations: IntegrationOperationWriter;
     issue(input: GrantInput): Promise<ManagedRoomGrantIssueResult>;
@@ -104,7 +104,9 @@ export async function activeAssignmentId(client: PoolClient, scope: Pick<Adminis
   return active?.assignment_id ?? null;
 }
 
-async function executeCommand(client: PoolClient, scope: AdministrationScope, command: RosterCommand): Promise<RosterResult> {
+/** Caller holds the room and integration fences and has verified the current owner. */
+export async function executeManagedOwnerRoster(client: PoolClient, scope: Pick<AdministrationScope, "tenantId" | "roomId">,
+  command: ManagedRosterCommand): Promise<RosterResult> {
   const { roomId } = scope;
   const { rows: [{ revision }] } = await client.query<{ revision: number }>(`
     select coalesce(max(revision), 0) as revision from integration_room_administrators where room_id = $1`, [roomId]);
@@ -155,7 +157,7 @@ export function createPostgresManagedRoomAdministrators(pool: Pool, storage: {
         if (room.owner_subject !== scope.accountSubject) return "room_administrator_forbidden";
         // Commit the roster and its saved response together, including on an uncertain commit or a retry.
         const value = await call({
-          execute: () => executeCommand(client, scope, command),
+          execute: () => executeManagedOwnerRoster(client, scope, command),
           operations: operationWriter(client)
         });
         return { value };
