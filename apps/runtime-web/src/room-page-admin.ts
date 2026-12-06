@@ -1,12 +1,15 @@
 import { t, type MessageKey, type RuntimeLocale } from "./i18n/i18n.js";
+import { createPageGallery, type PageImage } from "./room-page-gallery.js";
 import "./room-page-admin.css";
 
 type Visibility = "public" | "authenticated";
-type PageSettings = { description: string; visibility: Visibility; showCount: boolean; showNames: boolean; revision: number };
+type PageSettings = { description: string; visibility: Visibility; showCount: boolean; showNames: boolean; revision: number; images: PageImage[] };
 type RoomAdmin = { name: string; capabilities: string[]; page: (PageSettings & { allowedVisibilities: Visibility[] }) | null };
 export interface RoomPageAdminClient {
   read(): Promise<RoomAdmin>;
   save(settings: Omit<PageSettings, "revision"> & { expectedRevision: number }): Promise<PageSettings>;
+  upload(file: File, expectedRevision: number): Promise<PageSettings>;
+  readImage(id: string): Promise<Blob>;
 }
 
 export class RoomPageAdminError extends Error {
@@ -33,6 +36,15 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
         <p data-label="pageAdmin.privatePolicy" hidden></p>
         <label><input type="checkbox" name="showCount" /> <span data-label="pageAdmin.showCount"></span></label>
         <label><input type="checkbox" name="showNames" /> <span data-label="pageAdmin.showNames"></span></label>
+        <section>
+          <h2 data-label="about.gallery"></h2>
+          <ol class="room-page-gallery"></ol>
+          <p data-label="pageAdmin.imageLimits"></p>
+          <label><span data-label="pageAdmin.imageFile"></span>
+            <input type="file" accept="image/jpeg,image/png,image/webp" />
+          </label>
+          <button type="button" data-label="pageAdmin.imageUpload" disabled></button>
+        </section>
       </fieldset>
       <button class="primary" type="submit" data-label="pageAdmin.save"></button>
     </form>
@@ -50,6 +62,8 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
   const privatePolicy = find<HTMLParagraphElement>('[data-label="pageAdmin.privatePolicy"]');
   const showCount = find<HTMLInputElement>('[name="showCount"]');
   const showNames = find<HTMLInputElement>('[name="showNames"]');
+  const file = find<HTMLInputElement>('input[type="file"]');
+  const add = find<HTMLButtonElement>('[data-label="pageAdmin.imageUpload"]');
   const save = find<HTMLButtonElement>('[type="submit"]');
   const reload = find<HTMLButtonElement>('[data-label="pageAdmin.reload"]');
   const status = find<HTMLParagraphElement>('[role="status"]');
@@ -63,6 +77,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
   let focusReload = false;
   let generation = 0;
   let mounted = true;
+  const gallery = createPageGallery(find(".room-page-gallery"), file, id => client.readImage(id), () => locale);
 
   function editablePage(admin: RoomAdmin | null) {
     return admin?.capabilities.includes("page:write") ? admin.page : null;
@@ -74,6 +89,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     menu.hidden = form.hidden = !page;
     fields.disabled = reload.disabled = busy;
     save.disabled = busy || conflict;
+    add.disabled = busy || conflict || !file.files?.length;
     visibility.disabled = publicOption.disabled = !page?.allowedVisibilities.includes("public");
     privatePolicy.hidden = !visibility.disabled;
     status.textContent = message ? t(message, {}, locale) : "";
@@ -91,6 +107,8 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     visibility.value = page?.visibility ?? "authenticated";
     showCount.checked = page?.showCount ?? false;
     showNames.checked = page?.showNames ?? false;
+    file.value = "";
+    gallery.setImages(page?.images ?? []);
   }
 
   function accessDenied(): void {
@@ -130,20 +148,26 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     }
   }
 
-  async function submit(): Promise<void> {
+  async function submit(upload?: File): Promise<void> {
     const page = editablePage(room);
     if (!room || !page || busy || conflict) return;
     const attempt = ++generation;
     const draft = { description: description.value, visibility: visibility.value as Visibility,
-      showCount: showCount.checked, showNames: showNames.checked, expectedRevision: page.revision };
+      showCount: showCount.checked, showNames: showNames.checked, expectedRevision: page.revision, images: gallery.draft() };
     busy = true;
     message = "pageAdmin.saving";
     render();
     try {
-      const settings = await client.save(draft);
+      const settings = await (upload ? client.upload(upload, page.revision) : client.save(draft));
       if (attempt !== generation) return;
-      setRoom({ ...room, page: { ...page, ...settings } });
-      message = "pageAdmin.saved";
+      if (upload) {
+        room = { ...room, page: { ...page, ...settings } };
+        gallery.append(settings.images.filter(image => !page.images.some(previous => previous.id === image.id)));
+        file.value = "";
+      } else {
+        setRoom({ ...room, page: { ...page, ...settings } });
+      }
+      message = upload ? "pageAdmin.imageAdded" : "pageAdmin.saved";
     } catch (error) {
       if (attempt !== generation) return;
       const code = error instanceof RoomPageAdminError ? error.status : null;
@@ -151,6 +175,8 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
       else if (code === 409 || code === 403) {
         conflict = true;
         message = code === 409 ? "pageAdmin.conflict" : "pageAdmin.policyChanged";
+      } else if (upload && (code === 413 || code === 415 || code === 422)) {
+        message = "pageAdmin.imageRejected";
       } else message = "pageAdmin.saveError";
     } finally {
       if (attempt === generation) {
@@ -162,6 +188,11 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
 
   menu.querySelector("button")!.addEventListener("click", () => description.focus());
   reload.addEventListener("click", () => void load());
+  file.addEventListener("change", render);
+  add.addEventListener("click", () => {
+    const selected = file.files?.[0];
+    if (selected) void submit(selected);
+  });
   form.addEventListener("submit", event => { event.preventDefault(); void submit(); });
 
   function setLocale(next: RuntimeLocale): void {
@@ -170,6 +201,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
       element.textContent = t(element.dataset.label as MessageKey, {}, locale);
     }
     menu.setAttribute("aria-label", t("about.admin", {}, locale));
+    gallery.refresh();
     render();
   }
   function clear(): void {

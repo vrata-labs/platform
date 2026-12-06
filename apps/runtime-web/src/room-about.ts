@@ -43,7 +43,10 @@ let canManage = false;
 let login: string | null = null;
 let pageMessage: MessageKey | null = "about.loading";
 let actionMessage: MessageKey | null = null;
-let imageObjects: string[] = [];
+type GalleryImage = { figure: HTMLElement; image: HTMLImageElement; caption: HTMLElement; src?: string };
+const galleryImages = new Map<string, GalleryImage>();
+let loadGeneration = 0;
+let loading = false;
 
 function render(): void {
   translateStaticText(document);
@@ -54,7 +57,7 @@ function render(): void {
   description.textContent = card?.description ?? "";
   description.hidden = !card?.description;
   gallery.hidden = !card?.images;
-  galleryEmpty.hidden = images.childElementCount > 0;
+  galleryEmpty.hidden = galleryImages.size > 0;
   // Only the canonical prejoin path is accepted here; never carry over the
   // card's query, invitation or fragment to the runtime.
   join.hidden = card?.joinUrl !== roomPath;
@@ -68,47 +71,86 @@ function render(): void {
   actionStatus.textContent = actionMessage ? t(actionMessage) : "";
 }
 
-async function showImages(items: RoomCard["images"]): Promise<void> {
-  for (const url of imageObjects) URL.revokeObjectURL(url);
-  imageObjects = [];
-  images.replaceChildren();
+function showImages(items: RoomCard["images"]): void {
+  const wanted = new Set((items ?? []).map(item => item.url));
+  for (const [url, entry] of galleryImages) {
+    if (wanted.has(url)) continue;
+    if (entry.src) URL.revokeObjectURL(entry.src);
+    entry.figure.remove();
+    galleryImages.delete(url);
+  }
   const imagePath = `${api}/page/images/`;
   for (const item of items ?? []) {
     if (typeof item.url !== "string" || !item.url.startsWith(imagePath)
       || !/^[A-Za-z0-9_-]+$/.test(item.url.slice(imagePath.length))) continue;
-    const response = await request(item.url).catch(() => null);
-    if (!response?.ok || !/^image\/(?:jpeg|png|webp)$/.test(response.headers.get("content-type") ?? "")) continue;
-    const src = URL.createObjectURL(await response.blob());
-    imageObjects.push(src);
-    const image = document.createElement("img");
-    image.src = src;
-    image.alt = typeof item.alt === "string" ? item.alt : "";
-    images.append(image);
+    let entry = galleryImages.get(item.url);
+    if (!entry) {
+      entry = { figure: document.createElement("figure"), image: document.createElement("img"),
+        caption: document.createElement("figcaption") };
+      entry.figure.hidden = true;
+      entry.figure.append(entry.image, entry.caption);
+      galleryImages.set(item.url, entry);
+      void loadImage(item.url, entry);
+    }
+    entry.image.alt = entry.caption.textContent = item.alt;
+    entry.caption.hidden = !item.alt;
+    images.append(entry.figure);
+  }
+}
+
+async function loadImage(url: string, entry: GalleryImage): Promise<void> {
+  const blob = await request(url).then(response => response.ok ? response.blob() : null).catch(() => null);
+  if (galleryImages.get(url) !== entry) return;
+  if (blob?.type === "image/webp") {
+    entry.src = URL.createObjectURL(blob);
+    entry.image.src = entry.src;
+    entry.figure.hidden = false;
+  } else {
+    entry.figure.remove();
+    galleryImages.delete(url);
+    render();
   }
 }
 
 async function loadCard(): Promise<void> {
-  const response = await request(`${api}/page`);
-  login = response.headers.get("x-vrata-page-login");
-  card = response.ok ? await response.json() as RoomCard : null;
-  canManage = false;
-  if (tab.session()) {
-    const access = await request(`${api}/admin`).catch(() => null);
-    canManage = access?.ok ?? false;
-    if (response.status === 404 && access?.status === 404) tab.forget();
-  }
-  if (card) {
-    pageMessage = card.status ? pageStatusKeys[card.status] : null;
-    if (tab.session()?.token.startsWith("rp1p.") && !card.joinUrl && !card.portalEntryAvailable
-      && card.status !== "ended" && card.status !== "unavailable") {
-      actionMessage = "about.portalEntryUnavailable";
+  const generation = ++loadGeneration;
+  loading = true;
+  try {
+    const response = await request(`${api}/page`);
+    const current = response.ok ? await response.json() as RoomCard : null;
+    if (generation !== loadGeneration) return;
+    login = response.headers.get("x-vrata-page-login");
+    card = current;
+    showImages(card?.images);
+    if (card) {
+      pageMessage = card.status ? pageStatusKeys[card.status] : null;
+      if (tab.session()?.token.startsWith("rp1p.") && !card.joinUrl && !card.portalEntryAvailable
+        && card.status !== "ended" && card.status !== "unavailable") {
+        actionMessage = "about.portalEntryUnavailable";
+      }
+    } else {
+      canManage = false;
+      pageMessage = response.status === 404 ? "about.hidden" : "about.error";
+      if (response.status !== 404) login = null;
     }
-  } else {
-    pageMessage = response.status === 404 ? "about.hidden" : "about.error";
-    if (!canManage && response.status !== 404) login = null;
+    render();
+    if (tab.session()) {
+      const access = await request(`${api}/admin`).catch(() => null);
+      if (generation !== loadGeneration) return;
+      canManage = access?.ok ?? false;
+      if (response.status === 404 && access?.status === 404) tab.forget();
+      render();
+    }
+  } catch {
+    if (generation !== loadGeneration) return;
+    card = null;
+    canManage = false;
+    pageMessage = "about.error";
+    showImages(undefined);
+    render();
+  } finally {
+    if (generation === loadGeneration) loading = false;
   }
-  await showImages(card?.images);
-  render();
 }
 
 async function runAction(button: HTMLButtonElement, onError: MessageKey, action: () => Promise<void>): Promise<void> {
@@ -167,4 +209,20 @@ setLocale(resolveRuntimeLocale({ stored: tabValue(LOCALE_STORAGE_KEY), query: ne
 bindLanguageSwitch(element<HTMLSelectElement>("about-language"), () => sessionStorage);
 onLocaleChange(render);
 render();
-void start().catch(() => { pageMessage = "about.error"; render(); });
+void start();
+
+function recheck(): void {
+  if (roomId && !loading && !document.hidden) void loadCard();
+}
+const check = window.setInterval(recheck, 10_000);
+document.addEventListener("visibilitychange", recheck);
+window.addEventListener("pagehide", event => {
+  loadGeneration++;
+  loading = false;
+  card = null;
+  canManage = false;
+  showImages(undefined);
+  render();
+  if (!event.persisted) window.clearInterval(check);
+});
+window.addEventListener("pageshow", event => { if (event.persisted) recheck(); });

@@ -11,10 +11,11 @@ import { isPageReturnTarget, PAGE_VERIFIER_PATTERN, pageSecret, pageSecretHash, 
   portalPageEntryUrl, portalPageLoginConfig, portalPageRuntimeOrigin, ROOM_PAGES_EXTENSION, roomPageReturnUrl } from "./portal-page-login.js";
 import { parseBody } from "./request-body.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
+import { PageImageUploadError, parsePageImageEdits, receivePageImage, validPageImageId, type RoomPageImage } from "./room-page-images.js";
 import type { RoomPageSettingsPatch, RoomPageSource, Storage } from "./storage-contracts.js";
-import { canEditRoomPage, canPublishRoomPage, currentPageSettings, legacyPublicCard, MAX_PAGE_DESCRIPTION_LENGTH } from "./storage-room-page-settings.js";
+import { canEditRoomPage, canPublishRoomPage, canReadRoomPageImages, currentPageSettings, legacyPublicCard, MAX_PAGE_DESCRIPTION_LENGTH } from "./storage-room-page-settings.js";
 
-export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|page-entry|admin|admin\/page)$/;
+export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|page-entry|admin|admin\/page|admin\/page\/images|page\/images\/([^/]+))$/;
 const ROOM_NOT_FOUND = { error: "room_not_found" };
 const PAGE_UNAVAILABLE = { error: "room_page_unavailable" };
 
@@ -58,6 +59,11 @@ function entryStatus(room: RoomPageSource): "ready" | "restricted" | "unavailabl
   return "ready";
 }
 
+function pageImages(roomId: string, images: RoomPageImage[]) {
+  const path = `/api/v1/rooms/${encodeURIComponent(roomId)}/page/images/`;
+  return images.map(({ id, alt }) => ({ id, alt, url: `${path}${id}` }));
+}
+
 function sendCard(response: ServerResponse, roomId: string, room: RoomPageSource, verified: boolean): boolean {
   const joinUrl = `/rooms/${encodeURIComponent(roomId)}`;
   if (room.managed && !verified) return false;
@@ -69,14 +75,14 @@ function sendCard(response: ServerResponse, roomId: string, room: RoomPageSource
     json(response, 200, { name: room.name, joinUrl: room.managed ? null : joinUrl, ...portalEntry });
     return true;
   }
-  if (!verified && (!canPublishRoomPage(room) || room.settings.visibility !== "public")) return false;
+  if (!canReadRoomPageImages(room, verified)) return false;
   json(response, 200, {
     name: room.name,
     description: room.settings.description,
     status,
     joinUrl: !room.managed && canEnter ? joinUrl : null,
     ...portalEntry,
-    images: []
+    images: pageImages(roomId, room.images).map(({ alt, url }) => ({ alt, url }))
   });
   return true;
 }
@@ -104,6 +110,12 @@ async function readSettingsPatch(request: IncomingMessage): Promise<RoomPageSett
         if (typeof value !== "boolean") return null;
         patch[field] = value;
         break;
+      case "images": {
+        const images = parsePageImageEdits(value);
+        if (!images) return null;
+        patch.images = images;
+        break;
+      }
       default:
         return null;
     }
@@ -177,12 +189,14 @@ async function exchangePageSession(request: IncomingMessage, response: ServerRes
 
 export async function serveRoomPageRoute(request: IncomingMessage, response: ServerResponse, storage: Promise<Storage>,
   url: URL, route: RegExpExecArray, getSecret: () => string, logEvent: (event: Record<string, unknown>) => void): Promise<boolean> {
-  const [, encodedRoomId, operation] = route;
+  const [, encodedRoomId, operation, imageId] = route;
   const sessionOperation = operation === "page-session";
   const entryOperation = operation === "page-entry";
   const settingsOperation = operation === "admin/page";
-  const write = sessionOperation || entryOperation || settingsOperation;
-  const allowedMethods = sessionOperation ? ["POST", "DELETE"] : entryOperation ? ["POST"] : settingsOperation ? ["PATCH"] : ["GET", "HEAD"];
+  const uploadOperation = operation === "admin/page/images";
+  const write = sessionOperation || entryOperation || settingsOperation || uploadOperation;
+  const allowedMethods = sessionOperation ? ["POST", "DELETE"] : entryOperation || uploadOperation ? ["POST"]
+    : settingsOperation ? ["PATCH"] : ["GET", "HEAD"];
   if (!allowedMethods.includes(request.method ?? "")) return false;
   const roomId = decodeRoomId(encodedRoomId!);
   response.setHeader("x-robots-tag", "noindex");
@@ -236,37 +250,77 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
       if (room && (credential?.portal ? room.managed : room.settings && !room.managed)) {
         await readPage(roomId, current => sendCard(response, roomId, current, true));
       }
+    } else if (roomId && validPageImageId(imageId)) {
+      const release = (bytes: Buffer) => {
+        response.writeHead(200, {
+          "content-type": "image/webp", "content-length": bytes.length, "cache-control": "no-store",
+          "x-content-type-options": "nosniff", "cross-origin-resource-policy": "same-origin", "referrer-policy": "no-referrer"
+        });
+        response.end(request.method === "HEAD" ? undefined : bytes);
+      };
+      await store.readPublicRoomPageImage(roomId, imageId, release);
+      if (!response.headersSent && credential) {
+        if (!credential.portal) await store.roomPageSessions.readImage(roomId, credential.hash, imageId, release);
+        else {
+          const origin = portal && portalPageRuntimeOrigin();
+          if (portal && origin) await portal.readImage(roomId, credential.hash, origin, imageId, release);
+        }
+      }
     } else if (roomId && operation === "admin") {
       await readPage(roomId, (room, role) => {
         if (role === "viewer") return;
         const page = canEditRoomPage(roomId, room) ? {
-          ...currentPageSettings(room), allowedVisibilities: canPublishRoomPage(room) ? ["public", "authenticated"] : ["authenticated"]
+          ...currentPageSettings(room), images: pageImages(roomId, room.images),
+          allowedVisibilities: canPublishRoomPage(room) ? ["public", "authenticated"] : ["authenticated"]
         } : null;
         json(response, 200, { name: room.name, role, capabilities: page ? ["page:write"] : [], page });
       });
-    } else if (roomId && settingsOperation && credential) {
-      const patch = await readSettingsPatch(request);
+    } else if (roomId && (settingsOperation || uploadOperation) && credential) {
+      if (uploadOperation) {
+        let editable = false;
+        await readPage(roomId, (room, role) => {
+          editable = role !== "viewer" && canEditRoomPage(roomId, room);
+        });
+        if (!editable) {
+          json(response, 404, ROOM_NOT_FOUND);
+          return true;
+        }
+      }
+      const revision = url.searchParams.get("expectedRevision");
+      const patch = uploadOperation
+        ? (url.searchParams.size === 1 && revision !== null && /^\d{1,10}$/.test(revision) && validCounter(Number(revision))
+          ? { expectedRevision: Number(revision) } : null)
+        : await readSettingsPatch(request);
       if (!patch) {
         json(response, 400, { error: "invalid_room_page_settings" });
         return true;
       }
+      const upload = uploadOperation ? await receivePageImage(request) : undefined;
       const origin = portal && portalPageRuntimeOrigin();
       const result = credential.portal
-        ? (portal && origin ? await portal.updateSettings(roomId, credential.hash, origin, patch) : null)
-        : await store.roomPageSessions.updateSettings(roomId, credential.hash, patch);
+        ? (portal && origin ? await portal.updateSettings(roomId, credential.hash, origin, patch, upload) : null)
+        : await store.roomPageSessions.updateSettings(roomId, credential.hash, patch, upload);
       if (result?.kind === "updated") {
-        logEvent({ service: "api", event: "room_page_settings_updated", roomId, actorId: result.actorId,
+        logEvent({ service: "api", event: uploadOperation ? "room_page_image_added" : "room_page_settings_updated", roomId, actorId: result.actorId,
           revision: result.settings.revision, result: "allowed" });
-        json(response, 200, result.settings);
+        json(response, uploadOperation ? 201 : 200, result.gallery
+          ? { ...result.settings, images: pageImages(roomId, result.gallery.images) } : result.settings);
+      } else if (result?.kind === "unchanged") {
+        json(response, 200, { ...result.settings, images: pageImages(roomId, result.images) });
       } else if (result?.kind === "conflict") {
         json(response, 409, { error: "room_page_revision_conflict" });
       } else if (result?.kind === "publication_forbidden") {
         json(response, 403, { error: "room_page_publication_forbidden" });
+      } else if (result?.kind === "gallery_full" || result?.kind === "unknown_image") {
+        json(response, 422, { error: result.kind === "gallery_full" ? "room_page_gallery_full" : "unknown_room_page_image" });
       }
     }
     if (!response.headersSent) json(response, 404, ROOM_NOT_FOUND);
   } catch (error) {
-    if (!response.headersSent && !response.destroyed) json(response, 503, PAGE_UNAVAILABLE);
+    if (error instanceof PageImageUploadError && !response.headersSent && !response.destroyed) {
+      if (!request.complete) response.setHeader("connection", "close");
+      json(response, error.status, { error: error.code });
+    } else if (!response.headersSent && !response.destroyed) json(response, 503, PAGE_UNAVAILABLE);
     else if (!response.destroyed && !response.writableEnded) throw error;
   }
   return true;

@@ -195,7 +195,10 @@ export interface RoomPageSettings {
   revision: number;
 }
 
-export type RoomPageSettingsPatch = Partial<Omit<RoomPageSettings, "revision">> & { expectedRevision: number };
+export type RoomPageSettingsPatch = Partial<Omit<RoomPageSettings, "revision">> & {
+  expectedRevision: number;
+  images?: import("./room-page-images.js").RoomPageImage[];
+};
 
 /** Snapshot of just the stored fields needed by the page policy. Room visibility is deliberately not defaulted. */
 export interface RoomPageSource {
@@ -211,6 +214,7 @@ export interface RoomPageSource {
   ended: boolean;
   managedPageReadOnly?: boolean;
   settings: RoomPageSettings | null;
+  images: import("./room-page-images.js").StoredPageImage[];
 }
 
 export type ManagedRoomKind = "reference" | "demo-instance" | "custom";
@@ -597,6 +601,7 @@ export interface Storage extends IntegrationStore {
   listRooms(options?: { hideAuthenticatedPages: true; currentRoomId?: string }): Promise<RoomRecord[]>;
   getRoom(roomId: string): Promise<RoomRecord | null>;
   readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
+  readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
   readonly roomPageSessions: import("./storage-room-page-sessions.js").RoomPageSessions;
   getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null>;
   createRoom(input: Partial<RoomRecord>): Promise<RoomRecord>;

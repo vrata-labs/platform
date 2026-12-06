@@ -178,7 +178,7 @@ test("a personal owner can recover and read a closed card without starting VR", 
   await expect(page.locator("#leave-space")).toBeEnabled();
 });
 
-test("the owner and administrator edit the card without starting VR, and stale or revoked tabs cannot save", async ({ page, browser, request }) => {
+test("room managers edit the card and gallery without VR, and stale or revoked tabs cannot save", async ({ page, browser, request }) => {
   const { origin, adminToken } = fixture;
   const operator = { "x-vrata-admin-token": adminToken };
   const created = await request.post(`${origin}/api/rooms`, {
@@ -246,11 +246,38 @@ test("the owner and administrator edit the card without starting VR, and stale o
     await page.unroute(`${pageApi}/admin/page`);
     await save.click();
     await expect(page.getByText("Settings saved.")).toBeVisible();
+    const file = page.getByLabel("Screenshot file");
+    const upload = page.getByRole("button", { name: "Upload screenshot" });
+    await file.setInputFiles({ name: "broken.png", mimeType: "image/png", buffer: Buffer.from("Not a PNG") });
+    await upload.click();
+    await expect(page.getByText("Couldn't add the screenshot.", { exact: false })).toBeVisible();
+
+    for (const [index, color] of ["red", "green", "blue"].entries()) {
+      const png = await page.evaluate(color => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 20;
+        const context = canvas.getContext("2d")!;
+        context.fillStyle = color;
+        context.fillRect(0, 0, 20, 20);
+        return canvas.toDataURL("image/png").split(",")[1];
+      }, color);
+      await file.setInputFiles({ name: `${color}.png`, mimeType: "image/png", buffer: Buffer.from(png, "base64") });
+      await upload.click();
+      await expect(page.getByLabel(`Screenshot ${index + 1} caption`)).toBeVisible();
+      await page.getByLabel(`Screenshot ${index + 1} caption`).fill(`${color} preview`);
+    }
+    const rows = page.locator(".room-page-gallery li");
+    await rows.nth(1).getByRole("button", { name: "Move up" }).click();
+    await rows.nth(2).getByRole("button", { name: "Remove screenshot" }).click();
+    await save.click();
+    await expect(page.getByText("Settings saved.")).toBeVisible();
 
     const anonymousCard = await other.newPage();
     await anonymousCard.goto(`${aboutUrl}?lang=en`);
     await expect(anonymousCard.getByText(description, { exact: true })).toBeVisible();
     await expect(anonymousCard.locator("#about-description strong")).toHaveCount(0);
+    await expect(anonymousCard.locator("#about-images figcaption")).toHaveText(["green preview", "red preview"]);
+    await expect(anonymousCard.getByRole("img", { name: "green preview" })).toHaveJSProperty("naturalWidth", 20);
 
     const adminSave = administrator.getByRole("button", { name: "Save settings" });
     await administrator.getByLabel("Audience").selectOption("authenticated");
@@ -264,9 +291,10 @@ test("the owner and administrator edit the card without starting VR, and stale o
     await expect(administrator.getByLabel("Show participant names")).not.toBeChecked();
     await adminSave.click();
     await expect(administrator.getByText("Settings saved.")).toBeVisible();
-    await anonymousCard.reload();
-    await expect(anonymousCard.getByText("This page is unavailable or requires verified access.")).toBeVisible();
+    await anonymousCard.bringToFront();
+    await expect(anonymousCard.getByText("This page is unavailable or requires verified access.")).toBeVisible({ timeout: 15_000 });
     await expect(anonymousCard.getByText(description)).toHaveCount(0);
+    await expect(anonymousCard.locator("#about-images img")).toHaveCount(0);
 
     const revoked = await request.post(`${roster}/${assignment.assignmentId}/revoke`, {
       headers: ownerSession, data: { expectedRevision: 1 }

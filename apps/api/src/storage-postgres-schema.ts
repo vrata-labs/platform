@@ -1,5 +1,7 @@
 import type { PoolClient } from "pg";
 
+import { MAX_PAGE_IMAGES, MAX_PAGE_IMAGE_BYTES } from "./room-page-images.js";
+
 const DEFAULT_AVATAR_CONFIG_JSON = '{"avatarsEnabled":true,"avatarCatalogUrl":"/assets/avatars/catalog.v1.json","avatarQualityProfile":"desktop-standard","avatarFallbackCapsulesEnabled":true,"avatarSeatsEnabled":true}' as const;
 export const DEFAULT_SESSION_CONTROL_JSON = '{"hostParticipantId":null,"presenterParticipantId":null,"presenterGrantedAt":null,"presenterGrantedBy":null,"presenterRevokedAt":null,"presenterRevokedBy":null,"lockedAt":null,"lockedBy":null,"endedAt":null,"endedBy":null,"removedParticipants":{}}' as const;
 export const DEFAULT_PERSONAL_STATE_JSON = '{}' as const;
@@ -14,6 +16,17 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
     );
     alter table room_page_settings add column if not exists show_count boolean not null default false;
     alter table room_page_settings add column if not exists show_names boolean not null default false;
+    create table if not exists room_page_images (
+      room_id text not null references room_page_settings(room_id) on delete cascade,
+      image_id uuid not null,
+      position integer not null check (position >= 0 and position < ${MAX_PAGE_IMAGES}),
+      alt text not null,
+      checksum text not null,
+      added_revision integer not null,
+      thumbnail bytea not null check (octet_length(thumbnail) between 1 and ${MAX_PAGE_IMAGE_BYTES}),
+      primary key (room_id, image_id),
+      unique (room_id, checksum)
+    );
     create table if not exists room_page_sessions (
       token_hash text primary key,
       room_id text not null references rooms(room_id) on delete cascade,

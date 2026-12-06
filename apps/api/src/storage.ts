@@ -76,6 +76,8 @@ import { initializePostgresStorage } from "./storage-postgres-init.js";
 import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, installRoomPageSchema } from "./storage-postgres-schema.js";
 import { createMemoryRoomPageSessions, createPostgresRoomPageSessions } from "./storage-room-page-sessions.js";
 import { createPostgresManagedRoomPageSessions } from "./storage-managed-room-page-sessions.js";
+import type { StoredPageImage } from "./room-page-images.js";
+import { canReadRoomPageImages, readRoomPageImage, type GalleryChange } from "./storage-room-page-settings.js";
 import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-template-policy.js";
 import { roomSupportsRemoteBrowserUrlPolicy } from "./room-browser-url-policy.js";
 import { transitionPostgresReferenceCatalog } from "./storage-template-catalog.js";
@@ -271,6 +273,7 @@ export class MemoryStorage implements Storage {
   private roomDocuments = new Map<string, RoomDocumentRecord>();
   private rooms = new Map(builtInRooms().map(room => [room.roomId, room]));
   private roomPageSettings = new Map<string, RoomPageSettings>();
+  private roomPageImages = new Map<string, (StoredPageImage & { bytes: Buffer })[]>();
   private diagnostics = new Map<string, RuntimeDiagnosticRecord[]>();
   private xrTelemetry = new Map<string, XrTelemetryEventRecord[]>();
   private sceneBundles = new Map<string, SceneBundleRecord>();
@@ -300,7 +303,10 @@ export class MemoryStorage implements Storage {
     this.roomIdentities = this.identityAdapter.storage;
     this.roomAdministrators = this.identityAdapter.administrators;
     this.roomPageSessions = createMemoryRoomPageSessions(roomId => this.roomPageSource(roomId),
-      proof => this.identityAdapter.roomPageAuthority(proof), identityNow, (roomId, settings) => this.roomPageSettings.set(roomId, settings));
+      proof => this.identityAdapter.roomPageAuthority(proof), identityNow, (roomId, settings, gallery) => {
+        if (gallery) this.savePageImages(roomId, gallery);
+        this.roomPageSettings.set(roomId, settings);
+      }, (roomId, imageId) => this.roomPageImages.get(roomId)?.find(image => image.id === imageId)?.bytes);
     this.pluginAdapter = createMemoryRoomPlugins(roomId => this.rooms.get(roomId), {
       minimum: () => this.identityPolicy.current(), now: identityNow,
       check: (actor, author) => {
@@ -600,6 +606,20 @@ export class MemoryStorage implements Storage {
   async readRoomPageSource(roomId: string): Promise<RoomPageSource | null> {
     return this.roomPageSource(roomId);
   }
+  async readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void> {
+    const room = this.roomPageSource(roomId);
+    if (!room || !canReadRoomPageImages(room, false)) return;
+    const image = this.roomPageImages.get(roomId)?.find(image => image.id === imageId);
+    if (image) release(image.bytes);
+  }
+  private savePageImages(roomId: string, gallery: GalleryChange): void {
+    const current = this.roomPageImages.get(roomId) ?? [];
+    if (gallery.addition) {
+      this.roomPageImages.set(roomId, [...current, { ...gallery.addition.image, bytes: gallery.addition.bytes }]);
+    } else {
+      this.roomPageImages.set(roomId, gallery.images.map(image => ({ ...image, bytes: current.find(old => old.id === image.id)!.bytes })));
+    }
+  }
   private roomPageSource(roomId: string): RoomPageSource | null {
     const room = this.rooms.get(roomId);
     if (!room) return null;
@@ -616,7 +636,8 @@ export class MemoryStorage implements Storage {
       identityBound: currentLifecycle !== undefined,
       locked: Boolean(lifecycle?.lockedAt),
       ended: Boolean(lifecycle?.endedAt),
-      settings: structuredClone(this.roomPageSettings.get(roomId) ?? null)
+      settings: structuredClone(this.roomPageSettings.get(roomId) ?? null),
+      images: (this.roomPageImages.get(roomId) ?? []).map(({ id, alt, checksum, addedRevision }) => ({ id, alt, checksum, addedRevision }))
     };
   }
   async getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null> {
@@ -662,6 +683,7 @@ export class MemoryStorage implements Storage {
     if (this.identityAdapter.hasRoomBindings(room.roomId) || (this.identityPolicy.current() >= 2 && this.rooms.has(room.roomId))) throw new Error(IDENTITY_LIFECYCLE_REQUIRES_V2);
     this.rooms.set(room.roomId, structuredClone(room));
     this.roomPageSettings.delete(room.roomId);
+    this.roomPageImages.delete(room.roomId);
     this.mediaIncarnations.set(room.roomId, crypto.randomUUID().replaceAll("-", ""));
     return structuredClone(room);
   }
@@ -782,6 +804,7 @@ export class MemoryStorage implements Storage {
     if (room) documentStorageKeys?.push(...[...this.roomDocuments.values()].filter(document => document.roomId === roomId).map(document => document.storageKey));
     this.identityAdapter.deleteRoom(roomId);
     this.roomPageSettings.delete(roomId);
+    this.roomPageImages.delete(roomId);
     this.roomPageSessions.deleteRoom(roomId);
     this.mediaIncarnations.delete(roomId);
     this.remoteBrowserPolicyRevisions.delete(roomId);
@@ -1872,6 +1895,17 @@ export class PostgresStorage implements Storage {
   async readRoomPageSource(roomId: string): Promise<RoomPageSource | null> {
     return this.readRoomPageSourceFrom(this.effectDatabase, roomId);
   }
+  async readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void> {
+    await roomFenceTransaction(this.pool, {}, async (client, checkAlive) => {
+      const locked = await client.query("select 1 from rooms where room_id=$1 for share", [roomId]);
+      if (!locked.rowCount) return;
+      const room = await this.readRoomPageSourceFrom(client, roomId);
+      if (!room || !canReadRoomPageImages(room, false)) return;
+      const bytes = await readRoomPageImage(client, roomId, imageId);
+      checkAlive();
+      if (bytes) release(bytes);
+    });
+  }
   private async readRoomPageSourceFrom(database: Pool | PoolClient, roomId: string): Promise<RoomPageSource | null> {
     const result = await database.query<RoomPageSource>(`
       select r.tenant_id as "tenantId", r.name, r.room_type as "roomType", r.visibility as "roomVisibility",
@@ -1884,7 +1918,10 @@ export class PostgresStorage implements Storage {
              case when p.room_id is not null then
                 jsonb_build_object('visibility', p.visibility, 'description', p.description, 'revision', p.revision,
                                    'showCount', p.show_count, 'showNames', p.show_names)
-             end as settings
+             end as settings,
+             coalesce((select jsonb_agg(jsonb_build_object('id', i.image_id, 'alt', i.alt, 'checksum', i.checksum,
+                                       'addedRevision', i.added_revision) order by i.position)
+                       from room_page_images i where i.room_id = r.room_id), '[]'::jsonb) as images
       from rooms r
       left join room_page_settings p on p.room_id = r.room_id
       left join integration_rooms ir on ir.room_id = r.room_id

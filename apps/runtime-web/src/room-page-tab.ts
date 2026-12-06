@@ -37,9 +37,10 @@ export function createRoomPageTab(roomId: string) {
     const headers = new Headers();
     if (validSession(session)) headers.set("authorization", `Bearer ${session.token}`);
     else if (session) remember(null);
-    if (data) headers.set("content-type", "application/json");
-    return fetch(path, { method, headers, body: data ? JSON.stringify(data) : undefined, credentials: "omit",
-      cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(10_000) });
+    const body = data instanceof Blob ? data : data ? JSON.stringify(data) : undefined;
+    if (typeof body === "string") headers.set("content-type", "application/json");
+    return fetch(path, { method, headers, body, credentials: "omit",
+      cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(body instanceof Blob ? 25_000 : 10_000) });
   }
 
   async function exchange(response: Response): Promise<void> {

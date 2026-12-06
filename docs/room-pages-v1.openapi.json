@@ -318,7 +318,7 @@
                         { "type": "null" },
                         { "allOf": [
                           { "$ref": "#/components/schemas/PageSettings" },
-                          { "required": ["allowedVisibilities"], "properties": {
+                           { "required": ["allowedVisibilities", "images"], "properties": {
                             "allowedVisibilities": { "type": "array", "items": { "enum": ["public", "authenticated"] } }
                           } }
                         ] }
@@ -364,7 +364,12 @@
               "description": { "type": "string", "maxLength": 1000, "description": "Plain text; limit counted in UTF-16 code units" },
               "visibility": { "enum": ["public", "authenticated"] },
               "showCount": { "type": "boolean" },
-              "showNames": { "type": "boolean" }
+              "showNames": { "type": "boolean" },
+              "images": {
+                "type": "array", "maxItems": 6,
+                "description": "Complete ordered list of existing images. Omitted entries are deleted; omitting the field preserves the gallery.",
+                "items": { "$ref": "#/components/schemas/PageImageEdit" }
+              }
             }
           } } }
         },
@@ -374,11 +379,96 @@
             "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageSettings" } } }
           },
-          "400": { "description": "Invalid room page settings (invalid_room_page_settings)" },
+          "400": { "description": "Invalid room page settings (invalid_room_page_settings)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
           "403": { "description": "Origin rejected (page_origin_forbidden) or public mode forbidden (room_page_publication_forbidden)" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
-          "409": { "description": "Read the current settings before retrying (room_page_revision_conflict)" },
+          "409": { "description": "Read the current settings before retrying (room_page_revision_conflict)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "422": { "description": "An image does not belong to the current gallery (unknown_room_page_image)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/page/images": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "expectedRevision", "in": "query", "required": true, "schema": { "type": "integer", "minimum": 0, "maximum": 2147483647 } }
+      ],
+      "post": {
+        "operationId": "uploadRoomPageImage",
+        "summary": "Append a normalized screenshot as a current manager",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": {
+          "required": true,
+          "description": "Raw bytes of one still image. Maximum 5 MiB and 16,000,000 pixels. Stored only as metadata-free WebP, up to 1280 pixels on the longest side and 768 KiB.",
+          "content": {
+            "image/jpeg": { "schema": { "type": "string", "format": "binary" } },
+            "image/png": { "schema": { "type": "string", "format": "binary" } },
+            "image/webp": { "schema": { "type": "string", "format": "binary" } }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/PageImageUploadReceipt" },
+          "201": { "$ref": "#/components/responses/PageImageUploadReceipt" },
+          "400": { "description": "Invalid revision (invalid_room_page_settings) or interrupted upload (incomplete_room_page_image)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "408": { "description": "Upload deadline exceeded (room_page_image_timeout)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "409": { "description": "Read the current settings before retrying (room_page_revision_conflict)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "413": { "description": "Upload exceeds the byte limit (room_page_image_too_large)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "415": { "description": "Unsupported media type (unsupported_room_page_image_type)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "422": { "description": "File invalid or outside image limits (invalid_room_page_image) or gallery full (room_page_gallery_full)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "503": { "description": "Page storage unavailable (room_page_unavailable) or upload capacity exhausted (room_page_image_busy)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page/images/{imageId}": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "imageId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+      ],
+      "get": {
+        "operationId": "getRoomPageImage",
+        "summary": "Read a room screenshot under the current page visibility policy",
+        "security": [{}, { "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Room screenshot thumbnail",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "Content-Length": { "schema": { "type": "integer", "maximum": 786432 } }
+            },
+            "content": { "image/webp": { "schema": { "type": "string", "format": "binary" } } }
+          },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headRoomPageImage",
+        "summary": "Check access to the same image without returning bytes",
+        "security": [{}, { "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Accessible WebP thumbnail, without a body",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "Content-Length": { "schema": { "type": "integer", "maximum": 786432 } }
+            }
+          },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
         }
       }
     }
@@ -481,6 +571,13 @@
         "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomPageUnavailable" } } }
       },
+      "PageImageUploadReceipt": {
+        "description": "Current committed settings and gallery. 201 adds a new thumbnail; 200 returns an already stored thumbnail without changing the revision.",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": {
+          "allOf": [{ "$ref": "#/components/schemas/PageSettings" }, { "required": ["images"] }]
+        } } }
+      },
       "VisibleCardHead": {
         "description": "Accessible room page resource, without a body",
         "headers": {
@@ -512,7 +609,25 @@
           "description": { "type": "string", "maxLength": 1000, "description": "Plain text; limit counted in UTF-16 code units" },
           "showCount": { "type": "boolean" },
           "showNames": { "type": "boolean" },
-          "revision": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+          "revision": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+          "images": { "type": "array", "maxItems": 6, "items": { "$ref": "#/components/schemas/AdminPageImage" } }
+        }
+      },
+      "PageImageAlt": { "type": "string", "maxLength": 180, "description": "Plain caption; limit counted in UTF-16 code units" },
+      "PageImageUrl": { "type": "string", "pattern": "^/api/v1/rooms/[^/?#]+/page/images/[a-f0-9-]{36}$" },
+      "PageImageEdit": {
+        "type": "object", "additionalProperties": false, "required": ["id", "alt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "alt": { "$ref": "#/components/schemas/PageImageAlt" }
+        }
+      },
+      "AdminPageImage": {
+        "type": "object", "additionalProperties": false, "required": ["id", "alt", "url"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "alt": { "$ref": "#/components/schemas/PageImageAlt" },
+          "url": { "$ref": "#/components/schemas/PageImageUrl" }
         }
       },
       "PortalPageCode": { "type": "string", "pattern": "^pc1\\.[A-Za-z0-9_-]{43}$" },
@@ -546,7 +661,13 @@
           "status": { "enum": ["ready", "restricted", "unavailable", "ended"] },
           "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] },
           "portalEntryAvailable": { "const": true, "description": "The configured managed entry action is available." },
-          "images": { "type": "array", "maxItems": 0, "items": { "type": "object" } }
+          "images": { "type": "array", "maxItems": 6, "items": {
+            "type": "object", "additionalProperties": false, "required": ["alt", "url"],
+            "properties": {
+              "alt": { "$ref": "#/components/schemas/PageImageAlt" },
+              "url": { "$ref": "#/components/schemas/PageImageUrl" }
+            }
+          } }
         }
       },
       "JoinUrl": { "type": "string", "pattern": "^/rooms/[^/?#]+$", "example": "/rooms/demo-room" },
@@ -561,6 +682,12 @@
         "additionalProperties": false,
         "required": ["error"],
         "properties": { "error": { "const": "room_page_unavailable" } }
+      },
+      "PageError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": { "error": { "type": "string" } }
       }
     }
   }

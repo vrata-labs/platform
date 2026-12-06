@@ -47,6 +47,16 @@ const panel = mountRoomPageAdmin(element("room-page-admin"), {
     const response = await tab.request(`${tab.api}/admin/page`, "PATCH", patch);
     if (!response.ok) throw new RoomPageAdminError(response.status);
     return response.json();
+  },
+  async upload(file, expectedRevision) {
+    const response = await tab.request(`${tab.api}/admin/page/images?expectedRevision=${expectedRevision}`, "POST", file);
+    if (!response.ok) throw new RoomPageAdminError(response.status);
+    return response.json();
+  },
+  async readImage(id) {
+    const response = await tab.request(`${tab.api}/page/images/${encodeURIComponent(id)}`);
+    if (!response.ok) throw new RoomPageAdminError(response.status);
+    return response.blob();
   }
 }, {
   locale: currentLocale(),

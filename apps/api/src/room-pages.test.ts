@@ -5,6 +5,7 @@ import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 
 import { Pool } from "pg";
+import sharp from "sharp";
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
@@ -41,7 +42,14 @@ const publishedPage = (roomId: string, status = "ready", joinUrl: string | null 
 const settings = (visibility = "authenticated", revision = 0, description = "") =>
   ({ visibility, revision, description, showCount: false, showNames: false });
 const adminView = (name: string, role: string, pageSettings = settings(), allowedVisibilities = ["authenticated"]) =>
-  ({ name, role, capabilities: ["page:write"], page: { ...pageSettings, allowedVisibilities } });
+  ({ name, role, capabilities: ["page:write"], page: { ...pageSettings, allowedVisibilities, images: [] } });
+type ImageReceipt = { revision: number; images: { id: string; alt: string; url: string }[] };
+
+function uploadImage(api: ApiProcess, roomPath: string, token: string, revision: number, bytes: Buffer, contentType = "image/png") {
+  return fetch(`${api.baseUrl}${roomPath}/admin/page/images?expectedRevision=${revision}`, {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": contentType }, body: new Uint8Array(bytes)
+  });
+}
 
 async function page(api: ApiProcess, roomId: string, method = "GET", query = "") {
   const response = await fetch(`${api.baseUrl}/api/v1/rooms/${roomId}/page${query}`, { method });
@@ -306,13 +314,21 @@ test("portal page management rechecks the owner and exact administrator assignme
   const administratorToken = await exchangedToken(await issuedCode(administrator, { assignmentId }));
   assert.deepEqual(await (await readAdmin(administratorToken)).json(),
     adminView("Custom room", "administrator", settings("authenticated", 1, "Private model, safe description")));
+  const screenshot = await sharp({ create: { width: 4, height: 4, channels: 3, background: "blue" } }).png().toBuffer();
+  const upload = await uploadImage(api, pagePath, administratorToken, 1, screenshot);
+  assert.equal(upload.status, 201);
+  const { images: [image] } = await upload.json() as ImageReceipt;
+  assert.equal((await apiRequest(api, image!.url, "HEAD")).status, 404);
+  assert.equal((await apiRequest(api, image!.url, "HEAD", undefined, administratorToken)).status, 200);
   const pending = await issuedCode(administrator, { assignmentId });
   const revoked = await call(`administrators/${assignmentId}/revoke`, owner, { expectedRevision: 1 });
   assert.equal(revoked.status, 200);
   assert.equal((await exchange(pending)).status, 404);
   assert.equal((await readAdmin(administratorToken)).status, 404);
-  assert.equal((await patch(administratorToken, { expectedRevision: 1, description: "Denied" })).status, 404);
+  assert.equal((await patch(administratorToken, { expectedRevision: 2, description: "Denied" })).status, 404);
   assert.equal((await apiRequest(api, `${pagePath}/page`, "GET", undefined, administratorToken)).status, 404);
+  assert.equal((await apiRequest(api, image!.url, "GET", undefined, administratorToken)).status, 404);
+  assert.equal((await uploadImage(api, pagePath, administratorToken, 2, screenshot)).status, 404);
 
   const replacement = await assign(2);
   assert.notEqual(replacement, assignmentId);
@@ -327,6 +343,7 @@ test("portal page management rechecks the owner and exact administrator assignme
   const closed = await call("close", owner, { expectedRevision: 0 });
   assert.equal(closed.status, 200, api.logs());
   assert.equal((await readAdmin(ownerToken)).status, 404);
+  assert.equal((await apiRequest(api, image!.url, "HEAD", undefined, ownerToken)).status, 404);
   assert.equal((await issue(owner)).status, 404);
 });
 
@@ -644,9 +661,126 @@ test("memory standard ownership and administrator assignments grant page roles o
   assert.deepEqual(await save("owner", 0), { kind: "updated", actorId: owner.identityId,
     settings: { ...settings("authenticated", 1), showCount: true } });
   assert.deepEqual(await save("administrator", 0), { kind: "conflict" });
+  const bytes = await sharp({ create: { width: 4, height: 4, channels: 3, background: "white" } }).webp().toBuffer();
+  const upload = await storage.roomPageSessions.updateSettings(room.roomId, "administrator", { expectedRevision: 1 },
+    { bytes, checksum: createHash("sha256").update(bytes).digest("hex") });
+  assert.ok(upload?.kind === "updated" && upload.gallery?.addition);
+  const { id } = upload.gallery.addition.image;
+  let received: Buffer | undefined;
+  await storage.readPublicRoomPageImage(room.roomId, id, value => { received = value; });
+  assert.equal(received, undefined);
+  await storage.roomPageSessions.readImage(room.roomId, "owner", id, value => { received = value; });
+  assert.deepEqual(received, bytes);
   assert.ok(!(await storage.listRooms({ hideAuthenticatedPages: true })).some(item => item.roomId === room.roomId));
   assert.equal((await storage.roomIdentities.resolve(owner))?.isOwner, false);
   assert.equal((await storage.roomIdentities.resolve(administrator))?.roomAdministratorAssignmentId, undefined);
+});
+
+test("gallery writes and thumbnails share the live room policy and revision across PostgreSQL replicas", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 240_000
+}, async t => {
+  const { storage, pool, start } = await postgresFixture(t);
+  const api = await start();
+  const replica = await start();
+  await storage.identityProtocol.raise(2);
+  const roomId = "gallery-room";
+  await create(api, roomId, { pageVisibility: "public" });
+  await create(api, "other-gallery-room", { pageVisibility: "public" });
+  const room = { tenantId, roomId };
+  const owner = await storage.roomIdentities.create({
+    ...room, displayName: "Gallery owner", baseRole: "member",
+    provenance: { kind: "invite", inviteId: randomUUID(), role: "member" }
+  });
+  await storage.roomIdentities.assignFirstOwner(room, operator, owner.participantId, 0);
+  const path = `/api/v1/rooms/${roomId}`;
+  const login = await apiRequest(api, `${path}/page-session`, "POST", { identityCredential: createRoomIdentityCodec(secret).sign(owner) });
+  assert.equal(login.status, 201);
+  const { token } = await login.json() as { token: string };
+  const upload = (revision: number, bytes: Buffer, mime?: string, at = api) => uploadImage(at, path, token, revision, bytes, mime);
+  const patch = (body: unknown) => apiRequest(replica, `${path}/admin/page`, "PATCH", body, token);
+  const read = (url: string, method = "GET", credential?: string) => apiRequest(replica, url, method, undefined, credential);
+  const source = (color: string, width: number, height: number) => sharp({ create: { width, height, channels: 3, background: color } });
+  const png = await source("red", 1600, 800).withMetadata({ exif: { IFD0: { Artist: "test-only" } } }).png().toBuffer();
+  const jpeg = await source("green", 8, 8).jpeg().toBuffer();
+  const webp = await source("blue", 8, 8).webp().toBuffer();
+  const badPixels = await source("white", 4001, 4000).png().toBuffer();
+
+  assert.equal((await upload(1, png, "text/plain")).status, 415);
+  assert.equal((await upload(1, jpeg, "image/png")).status, 422);
+  assert.equal((await upload(1, Buffer.from("not an image"))).status, 422);
+  assert.equal((await upload(1, Buffer.alloc(5 * 1024 * 1024 + 1))).status, 413);
+  assert.equal((await upload(1, badPixels)).status, 422);
+  assert.equal((await uploadImage(api, path, "invalid", 1, png)).status, 404);
+  assert.deepEqual(await page(replica, roomId), publishedPage(roomId));
+
+  await pool.query(`create function fail_gallery_insert() returns trigger language plpgsql as $$
+    begin raise exception 'test storage failure'; end $$;
+    create trigger fail_gallery_insert after insert on room_page_images for each row execute function fail_gallery_insert()`);
+  assert.equal((await upload(1, png)).status, 503);
+  assert.equal((await storage.readRoomPageSource(roomId))?.settings?.revision, 1);
+  assert.deepEqual(await page(replica, roomId), publishedPage(roomId));
+  assert.equal((await pool.query("select * from room_page_images where room_id=$1", [roomId])).rowCount, 0);
+  await pool.query("drop trigger fail_gallery_insert on room_page_images");
+
+  const added = await Promise.all([upload(1, png), upload(1, png, "image/png", replica)]);
+  assert.deepEqual(added.map(response => response.status).sort(), [200, 201]);
+  const [first, repeated] = await Promise.all(added.map(response => response.json() as Promise<ImageReceipt>));
+  assert.deepEqual(first, repeated);
+  const [red] = first!.images;
+  assert.ok(red);
+  const thumb = await read(red.url);
+  assert.equal(thumb.headers.get("content-type"), "image/webp");
+  assert.equal(thumb.headers.get("cache-control"), "no-store");
+  const info = await sharp(Buffer.from(await thumb.arrayBuffer())).metadata();
+  assert.deepEqual([info.width, info.height, info.exif, info.icc, info.xmp], [1280, 640, undefined, undefined, undefined]);
+  const head = await read(red.url, "HEAD");
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("content-length"), thumb.headers.get("content-length"));
+  assert.equal(await head.text(), "");
+  const crossRoom = red.url.replace(roomId, "other-gallery-room");
+  assert.equal((await read(crossRoom, "GET", token)).status, 404);
+  assert.equal((await read(crossRoom, "HEAD")).status, 404);
+  assert.equal((await upload(1, jpeg, "image/jpeg")).status, 409);
+
+  const greenUpload = await upload(2, jpeg, "image/jpeg");
+  assert.equal(greenUpload.status, 201);
+  const { images: [, green] } = await greenUpload.json() as ImageReceipt;
+  const blueUpload = await upload(3, webp, "image/webp");
+  assert.equal(blueUpload.status, 201);
+  const { images: [, , blue] } = await blueUpload.json() as ImageReceipt;
+  assert.ok(green && blue);
+  assert.equal((await patch({ expectedRevision: 4, images: [{ id: randomUUID(), alt: "" }] })).status, 422);
+  const ordered = [{ id: green.id, alt: "Green screen" }, { id: red.id, alt: "Red screen" }];
+  assert.equal((await patch({ expectedRevision: 4, images: ordered })).status, 200);
+  const publicCard = await (await read(`${path}/page`)).json();
+  assert.deepEqual(publicCard.images, [{ url: green.url, alt: "Green screen" }, { url: red.url, alt: "Red screen" }]);
+  assert.equal((await read(blue.url)).status, 404);
+  assert.equal((await pool.query("select count(*)::int as count from room_page_images where room_id=$1", [roomId])).rows[0].count, 2);
+
+  assert.equal((await patch({ expectedRevision: 5, visibility: "authenticated" })).status, 200);
+  for (const method of ["GET", "HEAD"]) {
+    const hidden = await read(red.url, method);
+    const absent = await read(crossRoom, method);
+    assert.deepEqual([hidden.status, await hidden.text(), hidden.headers.get("cache-control")],
+      [absent.status, await absent.text(), absent.headers.get("cache-control")]);
+    assert.equal((await read(red.url, method, token)).status, 200);
+  }
+  assert.equal((await patch({ expectedRevision: 6, images: [] })).status, 200);
+  const restored = await upload(7, png);
+  assert.equal(restored.status, 201);
+  const restoredImage = (await restored.json() as ImageReceipt).images[0]!;
+  assert.notEqual(restoredImage.url, red.url, "re-uploading never reopens a removed URL");
+  assert.equal((await read(red.url, "HEAD", token)).status, 404);
+  for (const [index, color] of ["cyan", "magenta", "yellow", "black", "white"].entries()) {
+    assert.equal((await upload(8 + index, await source(color, 8, 8).png().toBuffer())).status, 201);
+  }
+  const overQuota = await upload(13, jpeg, "image/jpeg");
+  assert.equal(overQuota.status, 422);
+  assert.deepEqual(await overQuota.json(), { error: "room_page_gallery_full" });
+  assert.equal((await storage.readRoomPageSource(roomId))?.settings?.revision, 13);
+  assert.equal(await storage.deleteRoom(roomId), true);
+  assert.equal((await read(restoredImage.url, "HEAD", token)).status, 404);
+  assert.equal((await pool.query("select 1 from room_page_images where room_id=$1", [roomId])).rowCount, 0);
 });
 
 test("room pages in memory expose only the allowed projection without entering the room", { timeout: 120_000 }, async t => {

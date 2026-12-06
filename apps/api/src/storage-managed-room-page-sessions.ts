@@ -3,9 +3,11 @@ import type { Pool, PoolClient } from "pg";
 import { roomFenceTransaction } from "./identity/fence-transaction.js";
 import type { PageReturnTarget } from "./portal-page-login.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
+import type { NormalizedPageImage } from "./room-page-images.js";
 import type { RoomPageSettingsPatch, RoomPageSource } from "./storage-contracts.js";
 import { activeAssignmentId } from "./storage-managed-room-administrators.js";
-import { prepareRoomPageSettings, saveRoomPageSettings, type PageSettingsResult } from "./storage-room-page-settings.js";
+import { canReadRoomPageImages, prepareRoomPageSettings, readRoomPageImage, saveRoomPageSettings,
+  type PageSettingsResult } from "./storage-room-page-settings.js";
 
 type Role = RoomPageAuthority["role"];
 type PageAccess = { tenantId: string; roomId: string; principal: string; accountSubject: string; assignmentId: string | null };
@@ -21,7 +23,8 @@ export interface ManagedRoomPageSessions {
   issue(input: IssueInput): Promise<Date | null>;
   exchange(input: Recipient & { roomId: string; codeHash: string; challenge: string; tokenHash: string }): Promise<Date | null>;
   read(roomId: string, tokenHash: string, origin: string, release: (room: RoomPageSource, role: Role) => void): Promise<void>;
-  updateSettings(roomId: string, tokenHash: string, origin: string, patch: RoomPageSettingsPatch): Promise<PageSettingsResult | null>;
+  readImage(roomId: string, tokenHash: string, origin: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
+  updateSettings(roomId: string, tokenHash: string, origin: string, patch: RoomPageSettingsPatch, upload?: NormalizedPageImage): Promise<PageSettingsResult | null>;
   revoke(roomId: string, tokenHash: string): Promise<void>;
 }
 
@@ -128,10 +131,17 @@ export function createPostgresManagedRoomPageSessions(pool: Pool,
     async read(roomId, tokenHash, origin, release) {
       await authorized(roomId, tokenHash, origin, false, (_client, room, session) => release(room, session.role));
     },
-    updateSettings(roomId, tokenHash, origin, patch) {
+    async readImage(roomId, tokenHash, origin, imageId, release) {
+      await authorized(roomId, tokenHash, origin, false, async (client, room, session) => {
+        if (!canReadRoomPageImages(room, true)) return;
+        const bytes = await readRoomPageImage(client, roomId, imageId);
+        if (bytes && session.expiresAt.getTime() > now()) release(bytes);
+      });
+    },
+    updateSettings(roomId, tokenHash, origin, patch, upload) {
       return authorized(roomId, tokenHash, origin, true, async (client, room, session) => {
-        const result = prepareRoomPageSettings(roomId, room, patch, session.accountSubject);
-        if (result?.kind === "updated") await saveRoomPageSettings(client, roomId, result.settings);
+        const result = prepareRoomPageSettings(roomId, room, patch, session.accountSubject, upload);
+        if (result?.kind === "updated") await saveRoomPageSettings(client, roomId, result.settings, result.gallery);
         return result;
       });
     },
