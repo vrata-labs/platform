@@ -49,6 +49,8 @@ export function initialRoomPageSettings(room: RoomRecord, visibility: RoomPageVi
   return {
     visibility: isPublicPageRoomEligible(room.roomType, room.visibility) ? visibility : "authenticated",
     description: "",
+    showCount: false,
+    showNames: false,
     revision: 1
   };
 }

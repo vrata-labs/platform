@@ -38,6 +38,10 @@ const legacyPage = (roomId: string) => ({ status: 200, body: { name: roomId, joi
 const publishedPage = (roomId: string, status = "ready", joinUrl: string | null = `/rooms/${roomId}`) => ({
   status: 200, body: { name: roomId, description: "", status, joinUrl, images: [] }
 });
+const settings = (visibility = "authenticated", revision = 0, description = "") =>
+  ({ visibility, revision, description, showCount: false, showNames: false });
+const adminView = (name: string, role: string, pageSettings = settings(), allowedVisibilities = ["authenticated"]) =>
+  ({ name, role, capabilities: ["page:write"], page: { ...pageSettings, allowedVisibilities } });
 
 async function page(api: ApiProcess, roomId: string, method = "GET", query = "") {
   const response = await fetch(`${api.baseUrl}/api/v1/rooms/${roomId}/page${query}`, { method });
@@ -286,17 +290,28 @@ test("portal page management rechecks the owner and exact administrator assignme
   assert.equal((await issue(administrator)).status, 404);
   assert.equal((await issue(owner, { returnTarget: "admin" })).status, 503, "standalone login needs its configured portal URL");
   const ownerToken = await exchangedToken(await issuedCode(owner));
-  assert.deepEqual(await (await readAdmin(ownerToken)).json(), { name: "Custom room", role: "owner" });
+  assert.deepEqual(await (await readAdmin(ownerToken)).json(), adminView("Custom room", "owner"));
+  const patch = (token: string, data: unknown) => apiRequest(api, `${pagePath}/admin/page`, "PATCH", data, token);
+  const publicAttempt = await patch(ownerToken, { expectedRevision: 0, visibility: "public" });
+  assert.equal(publicAttempt.status, 403);
+  assert.deepEqual(await publicAttempt.json(), { error: "room_page_publication_forbidden" });
+  assert.equal((await storage.readRoomPageSource(roomId))?.settings, null);
+  const ownerSave = await patch(ownerToken, { expectedRevision: 0, description: "Private model, safe description" });
+  assert.equal(ownerSave.status, 200);
+  assert.deepEqual(await ownerSave.json(), settings("authenticated", 1, "Private model, safe description"));
+  assert.deepEqual(await page(api, roomId), denied);
 
   const assignmentId = await assign(0);
   assert.equal((await issue(administrator)).status, 404, "delegated requests must name the observed assignment");
   const administratorToken = await exchangedToken(await issuedCode(administrator, { assignmentId }));
-  assert.deepEqual(await (await readAdmin(administratorToken)).json(), { name: "Custom room", role: "administrator" });
+  assert.deepEqual(await (await readAdmin(administratorToken)).json(),
+    adminView("Custom room", "administrator", settings("authenticated", 1, "Private model, safe description")));
   const pending = await issuedCode(administrator, { assignmentId });
   const revoked = await call(`administrators/${assignmentId}/revoke`, owner, { expectedRevision: 1 });
   assert.equal(revoked.status, 200);
   assert.equal((await exchange(pending)).status, 404);
   assert.equal((await readAdmin(administratorToken)).status, 404);
+  assert.equal((await patch(administratorToken, { expectedRevision: 1, description: "Denied" })).status, 404);
   assert.equal((await apiRequest(api, `${pagePath}/page`, "GET", undefined, administratorToken)).status, 404);
 
   const replacement = await assign(2);
@@ -322,7 +337,7 @@ test("operator assigns a standard room owner once; room pages use the same admin
   const api = await start();
   await storage.identityProtocol.raise(2);
   const roomId = "standard-owner-room";
-  await create(api, roomId, { pageVisibility: "authenticated" });
+  await create(api, roomId, { pageVisibility: "public" });
   const replica = await start();
   const adminHeaders = { "x-vrata-admin-token": adminToken };
   const path = `/api/rooms/${roomId}`;
@@ -377,12 +392,29 @@ test("operator assigns a standard room owner once; room pages use the same admin
   assert.equal((await ownerRequest(roomId, owner.participantId, 0)).status, 409);
   assert.equal((await ownerRequest(roomId, delegate.participantId, 1)).status, 409);
   assert.equal((await adminPage(viewerBeforeClaim)).status, 404);
-  assert.deepEqual(await (await adminPage(await pageSession(owner))).json(), { name: roomId, role: "owner" });
+  const ownerPageToken = await pageSession(owner);
+  const expectedAdmin = (role: string, pageSettings = settings("public", 1)) => adminView(roomId, role, pageSettings, ["public", "authenticated"]);
+  assert.deepEqual(await (await adminPage(ownerPageToken)).json(), expectedAdmin("owner"));
 
   const host = await invited("host", "Meeting host");
   assert.equal((await storage.roomIdentities.resolve(host))?.role, "host", "owner assignment preserves initial host admission");
   assert.equal((await ownerRequest(roomId, host.participantId, 2, api, stateTokens.sign(host))).status, 403);
-  assert.equal((await adminPage(await pageSession(host))).status, 404);
+  const hostPageToken = await pageSession(host);
+  assert.equal((await adminPage(hostPageToken)).status, 404);
+  const save = (token: string, body: unknown, target = api, headers?: Record<string, string>, id = roomId) =>
+    apiRequest(target, `/api/v1/rooms/${id}/admin/page`, "PATCH", body, token, headers);
+  const description = "Agenda <draft>\nBring your notes 📝";
+  const change = { expectedRevision: 1, description };
+  assert.equal((await save(hostPageToken, change)).status, 404);
+  assert.equal((await save(ownerToken, change)).status, 404);
+  assert.equal((await save(ownerPageToken, change, api, undefined, "other-owner-room")).status, 404);
+  assert.equal((await save(ownerPageToken, change, api, { origin, "sec-fetch-site": "cross-site" })).status, 403);
+  assert.equal((await save(ownerPageToken, { ...change, sceneBundleUrl: "private-scene" })).status, 400);
+  assert.equal((await save(ownerPageToken, { expectedRevision: 1, description: "a".repeat(1001) })).status, 400);
+  const firstWrites = await Promise.all([save(ownerPageToken, change), save(ownerPageToken, change, replica)]);
+  assert.deepEqual(firstWrites.map(result => result.status).sort(), [200, 409], "one revision is writable across replicas");
+  assert.deepEqual(await firstWrites.find(result => result.ok)!.json(), settings("public", 2, description));
+  assert.deepEqual(await page(replica, roomId), { status: 200, body: { ...publishedPage(roomId).body, description } });
   for (const identity of [guest, host]) {
     assert.equal((await apiRequest(api, roster, "GET", undefined, stateTokens.sign(identity))).status, 403);
   }
@@ -396,13 +428,35 @@ test("operator assigns a standard room owner once; room pages use the same admin
   const first = await assigned.json() as { revision: number; assignment: { assignmentId: string } };
   assert.equal(first.revision, 1);
   const delegatedSession = await pageSession(delegate);
-  assert.deepEqual(await (await adminPage(delegatedSession)).json(), { name: roomId, role: "administrator" });
+  assert.deepEqual(await (await adminPage(delegatedSession)).json(), expectedAdmin("administrator", settings("public", 2, description)));
+  const listContains = async (target: ApiProcess, suffix: string, headers?: Record<string, string>) => {
+    const response = await apiRequest(target, suffix, "GET", undefined, undefined, headers);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const { items } = await response.json() as { items: { roomId: string }[] };
+    return items.some(item => item.roomId === roomId);
+  };
+  assert.equal(await listContains(api, "/api/rooms?previous=public"), true);
+  const selector = "/api/rooms/other-owner-room/spaces";
+  const selectorAccess = { authorization: `Bearer ${stateTokens.sign(foreign)}` };
+  assert.equal(await listContains(api, selector, selectorAccess), true);
+  const closedPage = await save(delegatedSession, { expectedRevision: 2, visibility: "authenticated", showNames: true });
+  assert.equal(closedPage.status, 200);
+  assert.deepEqual(await closedPage.json(), { ...settings("authenticated", 3, description), showNames: true });
+  assert.deepEqual(await page(replica, roomId, "GET", "?previous=public"), denied);
+  assert.deepEqual(await page(replica, roomId, "HEAD"), hiddenHead);
+  assert.equal(await listContains(replica, "/api/rooms?previous=public"), false);
+  assert.equal(await listContains(replica, selector, selectorAccess), false);
+  assert.equal(await listContains(replica, "/api/rooms", adminHeaders), true);
+  assert.equal((await save(ownerPageToken, { expectedRevision: 2, visibility: "public" })).status, 409);
+  assert.equal((await apiRequest(replica, `/api/v1/rooms/${roomId}/page`, "GET", undefined, ownerPageToken)).status, 200);
   const delegateToken = stateTokens.sign(delegate);
   assert.equal((await apiRequest(api, roster, "GET", undefined, delegateToken)).status, 403);
   assert.equal((await apiRequest(api, `${path}/invites`, "POST", { role: "guest" }, delegateToken)).status, 403);
   const revoked = await apiRequest(api, `${roster}/${first.assignment.assignmentId}/revoke`, "POST", { expectedRevision: 1 }, ownerToken);
   assert.equal(revoked.status, 200);
   assert.equal((await adminPage(delegatedSession)).status, 404);
+  assert.equal((await save(delegatedSession, { expectedRevision: 3, visibility: "public" })).status, 404);
   const again = await assign(2);
   assert.equal(again.status, 201);
   assert.notEqual((await again.json()).assignment.assignmentId, first.assignment.assignmentId);
@@ -500,7 +554,8 @@ test("standalone page sessions verify scope, viewer and manager rights and never
   assert.deepEqual(await card.json(), {
     name: "Team workspace", description: "Members only", status: "restricted", joinUrl: `/rooms/${roomId}`, images: []
   });
-  assert.deepEqual(await (await read(roomId, "admin", ownerSession.token)).json(), { name: "Team workspace", role: "owner" });
+  assert.deepEqual(await (await read(roomId, "admin", ownerSession.token)).json(),
+    adminView("Team workspace", "owner", settings("authenticated", 1, "Members only")));
   assert.equal((await read(roomId, "admin", viewerSession.token)).status, 404, "meeting host is not a room manager");
   assert.equal((await read(roomId, "admin", ownerStateToken)).status, 404);
   assert.equal((await apiRequest(api, `${paths(roomId)}/admin`, "GET", undefined, undefined, { "x-vrata-admin-token": adminToken })).status, 404);
@@ -526,7 +581,8 @@ test("standalone page sessions verify scope, viewer and manager rights and never
   const assigned = await assign(0);
   assert.equal(assigned.type, "assign");
   const administrator = await issue(roomId, viewerProof);
-  assert.deepEqual(await (await read(roomId, "admin", administrator.token)).json(), { name: "Team workspace", role: "administrator" });
+  assert.deepEqual(await (await read(roomId, "admin", administrator.token)).json(),
+    adminView("Team workspace", "administrator", settings("authenticated", 1, "Members only")));
   assert.equal((await read(roomId, "admin", viewerSession.token)).status, 404, "a viewer session cannot gain management");
   await storage.roomAdministrators.execute(ownerActor, { type: "revoke", assignmentId: assigned.assignment.assignmentId, expectedRevision: 1 });
   assert.equal((await read(roomId, "admin", administrator.token)).status, 404);
@@ -583,6 +639,12 @@ test("memory standard ownership and administrator assignments grant page roles o
   assert.ok(await storage.roomPageSessions.issue(credential(administrator), "administrator"));
   assert.equal(await storage.roomPageSessions.read(room.roomId, "owner", (_room, role) => assert.equal(role, "owner")), true);
   assert.equal(await storage.roomPageSessions.read(room.roomId, "administrator", (_room, role) => assert.equal(role, "administrator")), true);
+  const save = (token: string, expectedRevision: number) =>
+    storage.roomPageSessions.updateSettings(room.roomId, token, { expectedRevision, visibility: "authenticated", showCount: true });
+  assert.deepEqual(await save("owner", 0), { kind: "updated", actorId: owner.identityId,
+    settings: { ...settings("authenticated", 1), showCount: true } });
+  assert.deepEqual(await save("administrator", 0), { kind: "conflict" });
+  assert.ok(!(await storage.listRooms({ hideAuthenticatedPages: true })).some(item => item.roomId === room.roomId));
   assert.equal((await storage.roomIdentities.resolve(owner))?.isOwner, false);
   assert.equal((await storage.roomIdentities.resolve(administrator))?.roomAdministratorAssignmentId, undefined);
 });
@@ -623,7 +685,7 @@ test("room pages in memory expose only the allowed projection without entering t
   }
   const list = await (await fetch(`${api.baseUrl}/api/rooms`)).json() as { items: { roomId: string }[] };
   assert.ok(list.items.some(room => room.roomId === "legacy-public"));
-  assert.ok(!list.items.some(room => ["published-unlisted", "unrecorded-virtual-room"].includes(room.roomId)));
+  assert.ok(!list.items.some(room => ["published-unlisted", "unrecorded-virtual-room", "protected-page"].includes(room.roomId)));
 });
 
 test("room page settings and live room lifecycle use one PostgreSQL snapshot; failed creation and deletion leave no settings", {
@@ -646,7 +708,7 @@ test("room page settings and live room lifecycle use one PostgreSQL snapshot; fa
   assert.deepEqual(await page(api, "pg-protected"), denied);
   assert.deepEqual(await page(api, "pg-private"), denied);
   assert.deepEqual(await page(api, "pg-managed-tenant"), denied);
-  assert.deepEqual((await storage.readRoomPageSource("pg-private"))?.settings, { visibility: "authenticated", description: "", revision: 1 });
+  assert.deepEqual((await storage.readRoomPageSource("pg-private"))?.settings, settings("authenticated", 1));
   assert.deepEqual(await page(api, "pg-public"), publishedPage("pg-public"));
 
   await storage.identityProtocol.raise(2);
@@ -687,14 +749,14 @@ test("previous API storage can read and write the same PostgreSQL database witho
   const legacy = await previous.createRoom({ roomId: "before-room-pages", name: "before-room-pages", visibility: "public" });
   await storage.init();
   await storage.createAdministrativeRoom({ roomId: "rollback-protected", name: "Protected", visibility: "unlisted" }, "authenticated");
-  await pool.query("update room_page_settings set description='Protected text', revision=3 where room_id='rollback-protected'");
-  const settings = { visibility: "authenticated", description: "Protected text", revision: 3 };
+  await pool.query("update room_page_settings set description='Protected text', revision=3, show_count=true where room_id='rollback-protected'");
+  const saved = { ...settings("authenticated", 3, "Protected text"), showCount: true };
   await previous.init();
   assert.deepEqual(await previous.getRoom(legacy.roomId), legacy);
   await previous.createRoom({ roomId: "during-rollback", name: "during-rollback", visibility: "public" });
 
   const api = await start();
-  assert.deepEqual((await storage.readRoomPageSource("rollback-protected"))?.settings, settings);
+  assert.deepEqual((await storage.readRoomPageSource("rollback-protected"))?.settings, saved);
   assert.deepEqual(await page(api, "before-room-pages"), legacyPage("before-room-pages"));
   assert.deepEqual(await page(api, "rollback-protected"), denied);
   assert.deepEqual(await page(api, "during-rollback"), legacyPage("during-rollback"));

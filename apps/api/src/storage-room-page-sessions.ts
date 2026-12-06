@@ -4,7 +4,8 @@ import type { Pool, PoolClient } from "pg";
 import { roomFenceTransaction } from "./identity/fence-transaction.js";
 import { loadPostgresRoomPageAuthority } from "./identity/postgres.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
-import type { RoomPageSource } from "./storage-contracts.js";
+import type { RoomPageSettings, RoomPageSettingsPatch, RoomPageSource } from "./storage-contracts.js";
+import { prepareRoomPageSettings, saveRoomPageSettings, type PageSettingsResult } from "./storage-room-page-settings.js";
 
 type RoomPageRole = RoomPageAuthority["role"];
 type PageSession = RoomIdentityProof & RoomPageAuthority & { expiresAtSeconds: number };
@@ -14,6 +15,7 @@ export interface RoomPageSessions {
   issue(proof: RoomIdentityCredential, tokenHash: string): Promise<number | null>;
   /** Delivers the response synchronously while the current authority and session are still protected. */
   read(roomId: string, tokenHash: string, release: ReleasePage): Promise<boolean>;
+  updateSettings(roomId: string, tokenHash: string, patch: RoomPageSettingsPatch): Promise<PageSettingsResult | null>;
   revoke(roomId: string, tokenHash: string): Promise<void>;
 }
 
@@ -27,16 +29,21 @@ function createSession(proof: RoomIdentityCredential, authority: RoomPageAuthori
     ? { tenantId, roomId, identityId, participantId, authEpoch, ...authority, expiresAtSeconds } : null;
 }
 
-function releaseSession(session: PageSession, room: RoomPageSource, current: RoomPageAuthority | null, now: number, release: ReleasePage): boolean {
-  if (!current || now >= session.expiresAtSeconds * 1000) return false;
-  if (session.role !== "viewer" && (session.role !== current.role || session.assignmentId !== current.assignmentId)) return false;
-  release(room, session.role);
-  return true;
+function sessionIsCurrent(session: PageSession, current: RoomPageAuthority | null, now: number): boolean {
+  return !!current && now < session.expiresAtSeconds * 1000
+    && (session.role === "viewer" || (session.role === current.role && session.assignmentId === current.assignmentId));
 }
 
 export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPageSource | null,
-  authority: (proof: RoomIdentityProof) => RoomPageAuthority | null, now: () => number) {
+  authority: (proof: RoomIdentityProof) => RoomPageAuthority | null, now: () => number,
+  save: (roomId: string, settings: RoomPageSettings) => void) {
   const byRoom = new Map<string, Map<string, PageSession>>();
+  function authorized(roomId: string, tokenHash: string) {
+    const session = byRoom.get(roomId)?.get(tokenHash);
+    if (!session || session.expiresAtSeconds * 1000 <= now()) return null;
+    const room = source(roomId);
+    return room && !room.managed && sessionIsCurrent(session, authority(session), now()) ? { room, session } : null;
+  }
   return {
     async issue(proof, tokenHash) {
       const room = source(proof.roomId);
@@ -58,10 +65,18 @@ export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPag
       return session.expiresAtSeconds;
     },
     async read(roomId, tokenHash, release) {
-      const session = byRoom.get(roomId)?.get(tokenHash);
-      if (!session || session.expiresAtSeconds * 1000 <= now()) return false;
-      const room = source(roomId);
-      return !!room && !room.managed && releaseSession(session, room, authority(session), now(), release);
+      const access = authorized(roomId, tokenHash);
+      if (!access) return false;
+      release(access.room, access.session.role);
+      return true;
+    },
+    async updateSettings(roomId, tokenHash, patch) {
+      // No await between checking the live room/authority and writing to the map.
+      const access = authorized(roomId, tokenHash);
+      if (!access || access.session.role === "viewer") return null;
+      const result = prepareRoomPageSettings(roomId, access.room, patch, access.session.identityId);
+      if (result?.kind === "updated") save(roomId, result.settings);
+      return result;
     },
     async revoke(roomId, tokenHash) { byRoom.get(roomId)?.delete(tokenHash); },
     deleteRoom(roomId: string) { byRoom.delete(roomId); }
@@ -70,6 +85,23 @@ export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPag
 
 export function createPostgresRoomPageSessions(pool: Pool, source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>,
   now: () => number): RoomPageSessions {
+  function authorized<T>(roomId: string, tokenHash: string, write: boolean,
+    effect: (client: PoolClient, room: RoomPageSource, session: PageSession) => T | Promise<T>): Promise<T | null> {
+    return roomFenceTransaction(pool, {}, async (client, checkAlive) => {
+      const locked = await client.query(`select 1 from rooms where room_id=$1 ${write ? "for no key update" : "for share"}`, [roomId]);
+      if (!locked.rowCount) return null;
+      const { rows: [session] } = await client.query<PageSession>(`select tenant_id as "tenantId", room_id as "roomId",
+        identity_id as "identityId", participant_id as "participantId", auth_epoch as "authEpoch",
+        role, assignment_id as "assignmentId", expires_at_seconds::double precision as "expiresAtSeconds"
+        from room_page_sessions where room_id=$1 and token_hash=$2 for share`, [roomId, tokenHash]);
+      if (!session || session.expiresAtSeconds * 1000 <= now() || (write && session.role === "viewer")) return null;
+      const room = await source(client, roomId);
+      if (!room || room.managed) return null;
+      const current = await loadPostgresRoomPageAuthority(client, session);
+      checkAlive();
+      return sessionIsCurrent(session, current, now()) ? await effect(client, room, session) : null;
+    });
+  }
   return {
     issue(proof, tokenHash) {
       return roomFenceTransaction(pool, {}, async client => {
@@ -93,20 +125,17 @@ export function createPostgresRoomPageSessions(pool: Pool, source: (client: Pool
         return session.expiresAtSeconds;
       });
     },
-    read(roomId, tokenHash, release) {
-      return roomFenceTransaction(pool, {}, async (client, checkAlive) => {
-        const locked = await client.query("select 1 from rooms where room_id=$1 for share", [roomId]);
-        if (!locked.rowCount) return false;
-        const { rows: [session] } = await client.query<PageSession>(`select tenant_id as "tenantId", room_id as "roomId",
-          identity_id as "identityId", participant_id as "participantId", auth_epoch as "authEpoch",
-          role, assignment_id as "assignmentId", expires_at_seconds::double precision as "expiresAtSeconds"
-          from room_page_sessions where room_id=$1 and token_hash=$2 for share`, [roomId, tokenHash]);
-        if (!session || session.expiresAtSeconds * 1000 <= now()) return false;
-        const room = await source(client, roomId);
-        if (!room || room.managed) return false;
-        const current = await loadPostgresRoomPageAuthority(client, session);
-        checkAlive();
-        return releaseSession(session, room, current, now(), release);
+    async read(roomId, tokenHash, release) {
+      return (await authorized(roomId, tokenHash, false, (_client, room, session) => {
+        release(room, session.role);
+        return true;
+      })) ?? false;
+    },
+    updateSettings(roomId, tokenHash, patch) {
+      return authorized(roomId, tokenHash, true, async (client, room, session) => {
+        const result = prepareRoomPageSettings(roomId, room, patch, session.identityId);
+        if (result?.kind === "updated") await saveRoomPageSettings(client, roomId, result.settings);
+        return result;
       });
     },
     async revoke(roomId, tokenHash) {

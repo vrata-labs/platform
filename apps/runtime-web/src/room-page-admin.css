@@ -1,0 +1,18 @@
+.room-page-admin h1 { margin-block: .75rem; }
+.room-page-admin fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.room-page-admin fieldset > label { display: block; margin-block: .6rem; }
+.room-page-admin select { display: block; }
+.room-page-admin textarea {
+  display: block;
+  width: 100%;
+  min-height: 7rem;
+  resize: vertical;
+  border: 1px solid currentColor;
+  border-radius: .4rem;
+  background: transparent;
+  color: inherit;
+  padding: .5rem;
+  font: inherit;
+}
+.room-page-admin input[type="checkbox"] { min-height: 0; }
+.room-page-admin [role="status"]:empty { margin: 0; }

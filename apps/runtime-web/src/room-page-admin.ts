@@ -1,0 +1,193 @@
+import { t, type MessageKey, type RuntimeLocale } from "./i18n/i18n.js";
+import "./room-page-admin.css";
+
+type Visibility = "public" | "authenticated";
+type PageSettings = { description: string; visibility: Visibility; showCount: boolean; showNames: boolean; revision: number };
+type RoomAdmin = { name: string; capabilities: string[]; page: (PageSettings & { allowedVisibilities: Visibility[] }) | null };
+export interface RoomPageAdminClient {
+  read(): Promise<RoomAdmin>;
+  save(settings: Omit<PageSettings, "revision"> & { expectedRevision: number }): Promise<PageSettings>;
+}
+
+export class RoomPageAdminError extends Error {
+  constructor(readonly status: number) { super(`room_page_admin_${status}`); }
+}
+
+export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdminClient,
+  options: { locale: RuntimeLocale; onAccessChange: (allowed: boolean) => void }) {
+  const root = container.ownerDocument.createElement("section");
+  root.className = "room-page-admin";
+  root.innerHTML = `
+    <h1></h1>
+    <nav hidden><button type="button" data-label="pageAdmin.card"></button></nav>
+    <form method="post" hidden>
+      <fieldset>
+        <legend data-label="pageAdmin.card"></legend>
+        <label><span data-label="pageAdmin.description"></span><textarea rows="4" maxlength="1000"></textarea></label>
+        <label><span data-label="pageAdmin.visibility"></span>
+          <select>
+            <option value="public" data-label="pageAdmin.public"></option>
+            <option value="authenticated" data-label="pageAdmin.authenticated"></option>
+          </select>
+        </label>
+        <p data-label="pageAdmin.privatePolicy" hidden></p>
+        <label><input type="checkbox" name="showCount" /> <span data-label="pageAdmin.showCount"></span></label>
+        <label><input type="checkbox" name="showNames" /> <span data-label="pageAdmin.showNames"></span></label>
+      </fieldset>
+      <button class="primary" type="submit" data-label="pageAdmin.save"></button>
+    </form>
+    <p role="status"></p>
+    <button type="button" data-label="pageAdmin.reload"></button>`;
+  container.replaceChildren(root);
+  const find = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
+  const title = find<HTMLHeadingElement>("h1");
+  const menu = find<HTMLElement>("nav");
+  const fields = find<HTMLFieldSetElement>("fieldset");
+  const form = find<HTMLFormElement>("form");
+  const description = find<HTMLTextAreaElement>("textarea");
+  const visibility = find<HTMLSelectElement>("select");
+  const publicOption = find<HTMLOptionElement>('option[value="public"]');
+  const privatePolicy = find<HTMLParagraphElement>('[data-label="pageAdmin.privatePolicy"]');
+  const showCount = find<HTMLInputElement>('[name="showCount"]');
+  const showNames = find<HTMLInputElement>('[name="showNames"]');
+  const save = find<HTMLButtonElement>('[type="submit"]');
+  const reload = find<HTMLButtonElement>('[data-label="pageAdmin.reload"]');
+  const status = find<HTMLParagraphElement>('[role="status"]');
+
+  let room: RoomAdmin | null = null;
+  let locale = options.locale;
+  let message: MessageKey | null = "pageAdmin.loading";
+  let busy = false;
+  let conflict = false;
+  let checking = false;
+  let focusReload = false;
+  let generation = 0;
+  let mounted = true;
+
+  function editablePage(admin: RoomAdmin | null) {
+    return admin?.capabilities.includes("page:write") ? admin.page : null;
+  }
+
+  function render(): void {
+    const page = editablePage(room);
+    title.textContent = room?.name ?? t("about.admin", {}, locale);
+    menu.hidden = form.hidden = !page;
+    fields.disabled = reload.disabled = busy;
+    save.disabled = busy || conflict;
+    visibility.disabled = publicOption.disabled = !page?.allowedVisibilities.includes("public");
+    privatePolicy.hidden = !visibility.disabled;
+    status.textContent = message ? t(message, {}, locale) : "";
+    if (focusReload && !busy) {
+      reload.focus();
+      focusReload = false;
+    }
+  }
+
+  function setRoom(admin: RoomAdmin | null): void {
+    room = admin;
+    conflict = false;
+    const page = editablePage(admin);
+    description.value = page?.description ?? "";
+    visibility.value = page?.visibility ?? "authenticated";
+    showCount.checked = page?.showCount ?? false;
+    showNames.checked = page?.showNames ?? false;
+  }
+
+  function accessDenied(): void {
+    const lost = Boolean(room);
+    setRoom(null);
+    focusReload = lost && form.contains(root.ownerDocument.activeElement);
+    message = lost ? "pageAdmin.accessLost" : "pageAdmin.denied";
+    options.onAccessChange(false);
+  }
+
+  async function load(silent = false): Promise<void> {
+    if (!mounted || busy || (silent && (checking || !room))) return;
+    const attempt = silent ? generation : ++generation;
+    if (silent) checking = true;
+    else {
+      busy = true;
+      message = "pageAdmin.loading";
+      render();
+    }
+    try {
+      const current = await client.read();
+      if (attempt !== generation) return;
+      options.onAccessChange(true);
+      if (silent && Boolean(editablePage(room)) === Boolean(editablePage(current))) return;
+      setRoom(current);
+      message = editablePage(current) ? null : "pageAdmin.readOnly";
+    } catch (error) {
+      if (attempt !== generation) return;
+      if (error instanceof RoomPageAdminError && error.status === 404) accessDenied();
+      else if (!silent) message = "pageAdmin.loadError";
+    } finally {
+      if (silent) checking = false;
+      if (attempt === generation) {
+        if (!silent) busy = false;
+        render();
+      }
+    }
+  }
+
+  async function submit(): Promise<void> {
+    const page = editablePage(room);
+    if (!room || !page || busy || conflict) return;
+    const attempt = ++generation;
+    const draft = { description: description.value, visibility: visibility.value as Visibility,
+      showCount: showCount.checked, showNames: showNames.checked, expectedRevision: page.revision };
+    busy = true;
+    message = "pageAdmin.saving";
+    render();
+    try {
+      const settings = await client.save(draft);
+      if (attempt !== generation) return;
+      setRoom({ ...room, page: { ...page, ...settings } });
+      message = "pageAdmin.saved";
+    } catch (error) {
+      if (attempt !== generation) return;
+      const code = error instanceof RoomPageAdminError ? error.status : null;
+      if (code === 404) accessDenied();
+      else if (code === 409 || code === 403) {
+        conflict = true;
+        message = code === 409 ? "pageAdmin.conflict" : "pageAdmin.policyChanged";
+      } else message = "pageAdmin.saveError";
+    } finally {
+      if (attempt === generation) {
+        busy = false;
+        render();
+      }
+    }
+  }
+
+  menu.querySelector("button")!.addEventListener("click", () => description.focus());
+  reload.addEventListener("click", () => void load());
+  form.addEventListener("submit", event => { event.preventDefault(); void submit(); });
+
+  function setLocale(next: RuntimeLocale): void {
+    locale = next;
+    for (const element of Array.from(root.querySelectorAll<HTMLElement>("[data-label]"))) {
+      element.textContent = t(element.dataset.label as MessageKey, {}, locale);
+    }
+    menu.setAttribute("aria-label", t("about.admin", {}, locale));
+    render();
+  }
+  function clear(): void {
+    generation++;
+    setRoom(null);
+    busy = false;
+    focusReload = false;
+    message = "pageAdmin.loading";
+    render();
+  }
+
+  setLocale(locale);
+  return {
+    load, setLocale, clear,
+    unmount() {
+      clear();
+      mounted = false;
+      root.remove();
+    }
+  };
+}

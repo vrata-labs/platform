@@ -190,8 +190,12 @@ export type RoomPageVisibility = "public" | "authenticated";
 export interface RoomPageSettings {
   visibility: RoomPageVisibility;
   description: string;
+  showCount: boolean;
+  showNames: boolean;
   revision: number;
 }
+
+export type RoomPageSettingsPatch = Partial<Omit<RoomPageSettings, "revision">> & { expectedRevision: number };
 
 /** Snapshot of just the stored fields needed by the page policy. Room visibility is deliberately not defaulted. */
 export interface RoomPageSource {
@@ -205,6 +209,7 @@ export interface RoomPageSource {
   identityBound: boolean;
   locked: boolean;
   ended: boolean;
+  managedPageReadOnly?: boolean;
   settings: RoomPageSettings | null;
 }
 
@@ -589,7 +594,7 @@ export interface Storage extends IntegrationStore {
   transitionReferenceTemplateCatalog(target: ReferenceCatalogState): Promise<TemplateCatalogPointer[]>;
   getTemplateVersion(templateId: string, version?: string): Promise<RoomTemplateVersionSnapshotV1 | null>;
   listAssets(): Promise<AssetRecord[]>;
-  listRooms(): Promise<RoomRecord[]>;
+  listRooms(options?: { hideAuthenticatedPages: true; currentRoomId?: string }): Promise<RoomRecord[]>;
   getRoom(roomId: string): Promise<RoomRecord | null>;
   readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
   readonly roomPageSessions: import("./storage-room-page-sessions.js").RoomPageSessions;

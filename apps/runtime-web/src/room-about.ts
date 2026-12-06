@@ -1,10 +1,9 @@
-import { createRoomIdentityTab } from "./identity-session-tab.js";
 import { bindLanguageSwitch, translateStaticText } from "./i18n/dom.js";
 import { currentLocale, LOCALE_STORAGE_KEY, onLocaleChange, resolveRuntimeLocale, setLocale, t, type MessageKey } from "./i18n/i18n.js";
-import { beginPortalPageLogin, exchangePortalPageReturn } from "./portal-page-session.js";
+import { beginPortalPageLogin } from "./portal-page-session.js";
+import { createRoomPageTab, roomIdFromPagePath, tabValue } from "./room-page-tab.js";
 
 type EntryStatus = "ready" | "restricted" | "unavailable" | "ended";
-type PageSession = { token: string; expiresAt: string };
 type RoomCard = {
   name: string;
   description?: string;
@@ -34,61 +33,17 @@ const pageStatusKeys = {
   ready: "about.ready", restricted: "about.restricted", unavailable: "about.unavailable", ended: "about.ended"
 } satisfies Record<EntryStatus, MessageKey>;
 
-const roomId = (() => {
-  try { return decodeURIComponent(location.pathname.split("/")[2] ?? ""); } catch { return ""; }
-})();
+const roomId = roomIdFromPagePath();
 const roomPath = `/rooms/${encodeURIComponent(roomId)}`;
-const api = `/api/v1${roomPath}`;
-const sessionKey = `vrata.room-page-session.${encodeURIComponent(roomId)}`;
-const identity = createRoomIdentityTab({
-  getItem: key => sessionStorage.getItem(key),
-  setItem: (key, value) => sessionStorage.setItem(key, value),
-  removeItem: key => sessionStorage.removeItem(key)
-}, roomId);
+const tab = createRoomPageTab(roomId);
+const { api, request } = tab;
 
-let session: PageSession | null = null;
 let card: RoomCard | null = null;
 let canManage = false;
 let login: string | null = null;
 let pageMessage: MessageKey | null = "about.loading";
 let actionMessage: MessageKey | null = null;
 let imageObjects: string[] = [];
-
-function tabValue(key: string): string | null {
-  try { return sessionStorage.getItem(key); } catch { return null; }
-}
-
-function request(path: string, method = "GET", data?: object): Promise<Response> {
-  const headers = new Headers();
-  if (session) headers.set("authorization", `Bearer ${session.token}`);
-  if (data) headers.set("content-type", "application/json");
-  return fetch(path, { method, headers, body: data ? JSON.stringify(data) : undefined,
-    credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer" });
-}
-
-function validSession(value: PageSession | null): value is PageSession {
-  return Boolean(value && /^rp1p?\.[A-Za-z0-9_-]{43}$/.test(value.token) && Date.parse(value.expiresAt) > Date.now());
-}
-
-function rememberSession(value: PageSession | null): void {
-  session = value;
-  try {
-    if (value) sessionStorage.setItem(sessionKey, JSON.stringify(value));
-    else sessionStorage.removeItem(sessionKey);
-  } catch { /* A storage-denied tab can still use the session until it navigates away. */ }
-}
-
-async function exchangeSession(response: Response): Promise<void> {
-  if (response.status === 404) {
-    rememberSession(null);
-    throw new Error("page_session_denied");
-  }
-  if (!response.ok) throw new Error("page_session_unavailable");
-  const { token, expiresAt } = await response.json();
-  const value = { token, expiresAt };
-  if (!validSession(value)) throw new Error("invalid_page_session");
-  rememberSession(value);
-}
 
 function render(): void {
   translateStaticText(document);
@@ -106,7 +61,7 @@ function render(): void {
   join.href = `${roomPath}?${new URLSearchParams({ onboard: "1", lang: currentLocale() })}`;
   portalEntry.hidden = !card?.portalEntryAvailable;
   portalLogin.hidden = Boolean(card) || login !== "portal";
-  localLogin.hidden = login !== "local" || Boolean(session) || !identity.identityCredential();
+  localLogin.hidden = login !== "local" || Boolean(tab.session()) || !tab.hasIdentity();
   recovery.hidden = Boolean(card) || login !== "local" || canManage;
   admin.hidden = !canManage;
   admin.href = `${roomPath}/admin`;
@@ -137,14 +92,14 @@ async function loadCard(): Promise<void> {
   login = response.headers.get("x-vrata-page-login");
   card = response.ok ? await response.json() as RoomCard : null;
   canManage = false;
-  if (session) {
+  if (tab.session()) {
     const access = await request(`${api}/admin`).catch(() => null);
     canManage = access?.ok ?? false;
-    if (response.status === 404 && access?.status === 404) rememberSession(null);
+    if (response.status === 404 && access?.status === 404) tab.forget();
   }
   if (card) {
     pageMessage = card.status ? pageStatusKeys[card.status] : null;
-    if (session?.token.startsWith("rp1p.") && !card.joinUrl && !card.portalEntryAvailable
+    if (tab.session()?.token.startsWith("rp1p.") && !card.joinUrl && !card.portalEntryAvailable
       && card.status !== "ended" && card.status !== "unavailable") {
       actionMessage = "about.portalEntryUnavailable";
     }
@@ -171,9 +126,7 @@ portalLogin.addEventListener("click", () => void runAction(portalLogin, "about.e
   location.assign(await beginPortalPageLogin(roomId, "about"));
 }));
 localLogin.addEventListener("click", () => void runAction(localLogin, "about.hidden", async () => {
-  const identityCredential = identity.identityCredential();
-  if (!identityCredential) throw new Error("page_identity_unavailable");
-  await exchangeSession(await request(`${api}/page-session`, "POST", { identityCredential }));
+  await tab.signIn();
   await loadCard();
 }));
 portalEntry.addEventListener("click", () => void runAction(portalEntry, "about.portalEntryUnavailable", async () => {
@@ -189,25 +142,15 @@ recovery.addEventListener("submit", event => {
   const recoveryCredential = recoveryCode.value.trim();
   recoveryCode.value = "";
   void runAction(recoveryButton, "people.recoveryFailed", async () => {
-    const response = await request(`${api}/page-session`, "POST", { recoveryCredential });
-    if (!response.ok) throw new Error("identity_recovery_denied");
-    const { identityCredential } = await response.json();
-    identity.rememberIdentity(identityCredential);
-    await exchangeSession(await request(`${api}/page-session`, "POST", { identityCredential }));
+    await tab.recover(recoveryCredential);
     await loadCard();
   });
 });
 
 async function start(): Promise<void> {
   // The return code is removed before the page requests any room data.
-  const returning = exchangePortalPageReturn(roomId, "about");
   try {
-    if (returning) {
-      await exchangeSession(await returning);
-    } else {
-      const saved = JSON.parse(tabValue(sessionKey) ?? "null") as PageSession | null;
-      if (validSession(saved)) session = saved;
-    }
+    await tab.restore("about");
   } catch {
     // A failed exchange must not prevent a public page from loading.
     actionMessage = "about.error";

@@ -3,8 +3,9 @@ import type { Pool, PoolClient } from "pg";
 import { roomFenceTransaction } from "./identity/fence-transaction.js";
 import type { PageReturnTarget } from "./portal-page-login.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
-import type { RoomPageSource } from "./storage-contracts.js";
+import type { RoomPageSettingsPatch, RoomPageSource } from "./storage-contracts.js";
 import { activeAssignmentId } from "./storage-managed-room-administrators.js";
+import { prepareRoomPageSettings, saveRoomPageSettings, type PageSettingsResult } from "./storage-room-page-settings.js";
 
 type Role = RoomPageAuthority["role"];
 type PageAccess = { tenantId: string; roomId: string; principal: string; accountSubject: string; assignmentId: string | null };
@@ -20,6 +21,7 @@ export interface ManagedRoomPageSessions {
   issue(input: IssueInput): Promise<Date | null>;
   exchange(input: Recipient & { roomId: string; codeHash: string; challenge: string; tokenHash: string }): Promise<Date | null>;
   read(roomId: string, tokenHash: string, origin: string, release: (room: RoomPageSource, role: Role) => void): Promise<void>;
+  updateSettings(roomId: string, tokenHash: string, origin: string, patch: RoomPageSettingsPatch): Promise<PageSettingsResult | null>;
   revoke(roomId: string, tokenHash: string): Promise<void>;
 }
 
@@ -69,6 +71,24 @@ async function readCredential(client: PoolClient, roomId: string, hash: string):
 
 export function createPostgresManagedRoomPageSessions(pool: Pool,
   source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>, now: () => number): ManagedRoomPageSessions {
+  function authorized<T>(roomId: string, tokenHash: string, origin: string, write: boolean,
+    effect: (client: PoolClient, room: RoomPageSource, session: Credential) => T | Promise<T>): Promise<T | null> {
+    return roomFenceTransaction(pool, {}, async (client, checkAlive) => {
+      if (!await lockRoom(client, roomId, write)) return null;
+      const session = await readCredential(client, roomId, tokenHash);
+      if (!session || session.challenge !== null || session.origin !== origin || session.expiresAt.getTime() <= now()
+        || (write && session.role === "viewer")) return null;
+      const authority = await pageAuthority(client, session, session.role === "viewer" ? "viewer" : "manager");
+      if (authority?.role !== session.role) return null;
+      const room = await source(client, roomId);
+      checkAlive();
+      const at = now();
+      if (!room?.managed || session.expiresAt.getTime() <= at) return null;
+      const endedAccess = authority.cutoff.getTime() <= at;
+      return await effect(client,
+        { ...room, disabled: room.disabled || authority.paused, ended: room.ended || endedAccess, managedPageReadOnly: endedAccess }, session);
+    });
+  }
   return {
     issue(input) {
       return roomFenceTransaction(pool, {}, async client => {
@@ -105,19 +125,14 @@ export function createPostgresManagedRoomPageSessions(pool: Pool,
         return expiresAt;
       });
     },
-    read(roomId, tokenHash, origin, release) {
-      return roomFenceTransaction(pool, {}, async (client, checkAlive) => {
-        if (!await lockRoom(client, roomId, false)) return;
-        const session = await readCredential(client, roomId, tokenHash);
-        if (!session || session.challenge !== null || session.origin !== origin || session.expiresAt.getTime() <= now()) return;
-        const authority = await pageAuthority(client, session, session.role === "viewer" ? "viewer" : "manager");
-        if (authority?.role !== session.role) return;
-        const room = await source(client, roomId);
-        checkAlive();
-        const at = now();
-        if (room?.managed && session.expiresAt.getTime() > at) {
-          release({ ...room, disabled: room.disabled || authority.paused, ended: room.ended || authority.cutoff.getTime() <= at }, session.role);
-        }
+    async read(roomId, tokenHash, origin, release) {
+      await authorized(roomId, tokenHash, origin, false, (_client, room, session) => release(room, session.role));
+    },
+    updateSettings(roomId, tokenHash, origin, patch) {
+      return authorized(roomId, tokenHash, origin, true, async (client, room, session) => {
+        const result = prepareRoomPageSettings(roomId, room, patch, session.accountSubject);
+        if (result?.kind === "updated") await saveRoomPageSettings(client, roomId, result.settings);
+        return result;
       });
     },
     async revoke(roomId, tokenHash) {

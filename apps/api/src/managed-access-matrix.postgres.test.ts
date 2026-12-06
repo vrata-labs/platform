@@ -75,10 +75,12 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites$`, probes: [{ method: "POST", path: room("/invites"), body: () => ({ role: "guest" }), policy: "closed" }, { method: "GET", path: room("/invites"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites\/([^/]+)\/revoke$`, probes: [{ method: "POST", path: room(`/invites/${randomUUID()}/revoke`), body: () => ({}), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/manifest$`, probes: [{ method: "GET", path: room("/manifest"), policy: "public" }] },
-  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|page-entry|admin)$`, probes: [
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|page-session|page-login|page-entry|admin|admin\/page)$`, probes: [
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin`, policy: "closed" },
+    { method: "PATCH", path: f => `/api/v1/rooms/${f.roomId}/admin/page`, policy: "closed",
+      body: () => ({ description: "Updated page", expectedRevision: 0 }) },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page-login`, policy: "closed" },
     { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/page-entry`, policy: "closed" },
     { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "closed",

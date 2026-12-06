@@ -12,6 +12,8 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
       description text not null default '',
       revision integer not null default 1 check (revision > 0)
     );
+    alter table room_page_settings add column if not exists show_count boolean not null default false;
+    alter table room_page_settings add column if not exists show_names boolean not null default false;
     create table if not exists room_page_sessions (
       token_hash text primary key,
       room_id text not null references rooms(room_id) on delete cascade,

@@ -298,15 +298,33 @@
         "security": [{ "RoomPageToken": [] }],
         "responses": {
           "200": {
-            "description": "Room name and confirmed management role",
-            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "description": "Room name, confirmed management role and operations permitted for this request",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Vrata-Page-Login": { "$ref": "#/components/headers/PageLoginMode" }
+            },
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["name", "role"],
-                  "properties": { "name": { "type": "string" }, "role": { "enum": ["owner", "administrator"] } }
+                  "required": ["name", "role", "capabilities", "page"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "role": { "enum": ["owner", "administrator"] },
+                    "capabilities": { "type": "array", "items": { "type": "string" }, "example": ["page:write"] },
+                    "page": {
+                      "oneOf": [
+                        { "type": "null" },
+                        { "allOf": [
+                          { "$ref": "#/components/schemas/PageSettings" },
+                          { "required": ["allowedVisibilities"], "properties": {
+                            "allowedVisibilities": { "type": "array", "items": { "enum": ["public", "authenticated"] } }
+                          } }
+                        ] }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -323,6 +341,44 @@
           "200": { "$ref": "#/components/responses/VisibleCardHead" },
           "404": { "$ref": "#/components/responses/HiddenCardHead" },
           "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/page": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "patch": {
+        "operationId": "patchRoomPageSettings",
+        "summary": "Change page settings as the current owner or assigned administrator",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 2,
+            "required": ["expectedRevision"],
+            "properties": {
+              "expectedRevision": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+              "description": { "type": "string", "maxLength": 1000, "description": "Plain text; limit counted in UTF-16 code units" },
+              "visibility": { "enum": ["public", "authenticated"] },
+              "showCount": { "type": "boolean" },
+              "showNames": { "type": "boolean" }
+            }
+          } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed settings and their new revision",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageSettings" } } }
+          },
+          "400": { "description": "Invalid room page settings (invalid_room_page_settings)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden) or public mode forbidden (room_page_publication_forbidden)" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "description": "Read the current settings before retrying (room_page_revision_conflict)" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       }
     }
@@ -448,6 +504,17 @@
       }
     },
     "schemas": {
+      "PageSettings": {
+        "type": "object",
+        "required": ["visibility", "description", "showCount", "showNames", "revision"],
+        "properties": {
+          "visibility": { "enum": ["public", "authenticated"] },
+          "description": { "type": "string", "maxLength": 1000, "description": "Plain text; limit counted in UTF-16 code units" },
+          "showCount": { "type": "boolean" },
+          "showNames": { "type": "boolean" },
+          "revision": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+        }
+      },
       "PortalPageCode": { "type": "string", "pattern": "^pc1\\.[A-Za-z0-9_-]{43}$" },
       "PageVerifier": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
       "PageSession": {

@@ -164,10 +164,120 @@ test("a personal owner can recover and read a closed card without starting VR", 
   await savedLogin.click();
   await expect(page.getByRole("heading", { name: room.name })).toBeVisible();
   expect(pageSessionWrites).toBe(3);
+  await page.getByRole("link", { name: "Manage space" }).click();
+  await expect(page.getByRole("heading", { name: room.name })).toBeVisible();
+  await expect(page.getByLabel("Audience")).toBeDisabled();
+  await expect(page.getByText("This space cannot have a public page.")).toBeVisible();
+  await page.getByRole("link", { name: "Back to space page" }).click();
+  await expect(page.getByRole("heading", { name: room.name })).toBeVisible();
   expect(entryRequests).toEqual([]);
 
   const ownerEntry = page.waitForResponse(response => new URL(response.url()).pathname === "/api/tokens/state" && response.ok());
   await page.goto(`${roomLink}?onboard=0`);
   expect((await (await ownerEntry).json()).isOwner).toBe(true);
   await expect(page.locator("#leave-space")).toBeEnabled();
+});
+
+test("the owner and administrator edit the card without starting VR, and stale or revoked tabs cannot save", async ({ page, browser, request }) => {
+  const { origin, adminToken } = fixture;
+  const operator = { "x-vrata-admin-token": adminToken };
+  const created = await request.post(`${origin}/api/rooms`, {
+    headers: operator,
+    data: { tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Editable meeting", pageVisibility: "public" }
+  });
+  expect(created.status(), created.ok() ? undefined : await created.text()).toBe(201);
+  const { roomId, roomLink, aboutUrl } = await created.json() as RoomLinks;
+  const roomApi = `${origin}/api/rooms/${roomId}`;
+  const pageApi = `${origin}/api/v1/rooms/${roomId}`;
+  const adminUrl = `${roomLink}/admin?lang=en`;
+  const enter = async (displayName: string) => {
+    const invite = await request.post(`${roomApi}/invites`, { headers: operator, data: { role: "member" } });
+    expect(invite.status()).toBe(201);
+    const inviteToken = new URL((await invite.json()).inviteLink).searchParams.get("invite");
+    const joined = await request.post(`${origin}/api/tokens/state`, {
+      data: { roomId, displayName, inviteToken, identityProtocolVersion: 2 }
+    });
+    expect(joined.status()).toBe(200);
+    return await joined.json() as { participantId: string; identityCredential: string; token: string };
+  };
+  const owner = await enter("Page owner");
+  const member = await enter("Page administrator");
+  const assignedOwner = await request.post(`${roomApi}/owner/assign-first`, {
+    headers: operator, data: { participantId: owner.participantId, expectedRevision: 0 }
+  });
+  expect(assignedOwner.status()).toBe(201);
+  const ownerSession = { authorization: `Bearer ${owner.token}` };
+  const roster = `${roomApi}/administrators`;
+  const assigned = await request.post(roster, {
+    headers: ownerSession, data: { participantId: member.participantId, expectedRevision: 0 }
+  });
+  expect(assigned.status()).toBe(201);
+  const { assignment } = await assigned.json();
+
+  const other = await browser.newContext({ deviceScaleFactor: 0.25 });
+  try {
+    const administrator = await other.newPage();
+    const signIn = async (tab: Page, identityCredential: string) => {
+      await tab.addInitScript(({ roomId, identityCredential }) => {
+        sessionStorage.setItem(`vrata.identity.v2.${encodeURIComponent(roomId)}`, identityCredential);
+      }, { roomId, identityCredential });
+      await tab.goto(adminUrl);
+      await expect(tab.getByText("Management is unavailable or requires verified access.")).toBeVisible();
+      await tab.getByRole("button", { name: "Sign in with saved access" }).click();
+      await expect(tab.getByLabel("Description")).toBeVisible();
+    };
+
+    const shell = await request.get(adminUrl);
+    expect(shell.status()).toBe(200);
+    expect(shell.headers()["x-robots-tag"]).toBe("noindex");
+    expect(await shell.text()).toBe(await (await request.get(`${origin}/rooms/missing-page/admin`)).text());
+    const entryRequests = observeRoomEntry(page);
+    await signIn(page, owner.identityCredential);
+    await signIn(administrator, member.identityCredential);
+
+    const save = page.getByRole("button", { name: "Save settings" });
+    const description = "Agenda <strong>draft</strong>";
+    await page.getByLabel("Description").fill(description);
+    await page.route(`${pageApi}/admin/page`, route => route.abort());
+    await save.click();
+    await expect(page.getByText("Couldn't confirm the save.", { exact: false })).toBeVisible();
+    await expect(save).toBeEnabled();
+    await expect(page.getByLabel("Description")).toHaveValue(description);
+    await page.unroute(`${pageApi}/admin/page`);
+    await save.click();
+    await expect(page.getByText("Settings saved.")).toBeVisible();
+
+    const anonymousCard = await other.newPage();
+    await anonymousCard.goto(`${aboutUrl}?lang=en`);
+    await expect(anonymousCard.getByText(description, { exact: true })).toBeVisible();
+    await expect(anonymousCard.locator("#about-description strong")).toHaveCount(0);
+
+    const adminSave = administrator.getByRole("button", { name: "Save settings" });
+    await administrator.getByLabel("Audience").selectOption("authenticated");
+    await adminSave.click();
+    await expect(administrator.getByText("Someone changed the settings.", { exact: false })).toBeVisible();
+    await expect(adminSave).toBeDisabled();
+    await administrator.getByRole("button", { name: "Reload settings" }).click();
+    await expect(administrator.getByLabel("Description")).toHaveValue(description);
+    await administrator.getByLabel("Audience").selectOption("authenticated");
+    await administrator.getByLabel("Show participant count").check();
+    await expect(administrator.getByLabel("Show participant names")).not.toBeChecked();
+    await adminSave.click();
+    await expect(administrator.getByText("Settings saved.")).toBeVisible();
+    await anonymousCard.reload();
+    await expect(anonymousCard.getByText("This page is unavailable or requires verified access.")).toBeVisible();
+    await expect(anonymousCard.getByText(description)).toHaveCount(0);
+
+    const revoked = await request.post(`${roster}/${assignment.assignmentId}/revoke`, {
+      headers: ownerSession, data: { expectedRevision: 1 }
+    });
+    expect(revoked.status()).toBe(200);
+    await administrator.bringToFront();
+    await expect(administrator.getByText("You no longer have management access.")).toBeVisible({ timeout: 15_000 });
+    await expect(adminSave).toBeHidden();
+    await expect(administrator.getByLabel("Description")).toHaveValue("");
+    expect(entryRequests).toEqual([]);
+  } finally {
+    await other.close();
+  }
 });

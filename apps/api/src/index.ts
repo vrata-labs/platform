@@ -2273,7 +2273,8 @@ async function listRuntimeSpaces(storage: Awaited<typeof storagePromise>, roomId
     }];
   }
 
-  const rooms = (await storage.listRooms())
+  const rooms = (await storage.listRooms({ hideAuthenticatedPages: true,
+    currentRoomId: request && v2SessionsByRequest.get(request)?.room.roomId === roomId ? roomId : undefined }))
     .filter((room) => room.tenantId === currentRoom.tenantId)
     .filter((room) => !isRoomDisabled(room))
     .filter((room) => room.roomId === currentRoom.roomId || ((!isRoomAccessPolicyEnabled() || sanitizeRoomVisibility(room.visibility) === "public") && room.guestAllowed !== false))
@@ -2306,18 +2307,19 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `localhost:${apiPort}`}`);
-  if ((method === "GET" || method === "HEAD") && /^\/rooms\/[^/]+\/about$/.test(url.pathname)) {
+  const pageShell = /^\/rooms\/[^/]+\/(about|admin)$/.exec(url.pathname);
+  if ((method === "GET" || method === "HEAD") && pageShell) {
     response.setHeader("x-robots-tag", "noindex");
     response.setHeader("referrer-policy", "no-referrer");
     response.setHeader("x-frame-options", "DENY");
     response.setHeader("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
-    if (!await serveStatic(response, join(runtimeStaticRoot, "room-about.html"))) {
+    if (!await serveStatic(response, join(runtimeStaticRoot, `room-${pageShell[1]}.html`))) {
       json(response, 503, { error: "room_pages_build_missing" });
     }
     return;
   }
   const pageMatch = ROOM_PAGE_ROUTE.exec(url.pathname);
-  if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, url, pageMatch, getStateTokenSecret)) return;
+  if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, url, pageMatch, getStateTokenSecret, logEvent)) return;
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
   if (method !== "OPTIONS") assertVirtualDataPath(url.pathname);
   const storage = await storagePromise;
@@ -2707,7 +2709,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   if (method === "GET" && url.pathname === "/api/rooms") {
     const actorResult = resolveControlPlaneActor(request);
     const canListPrivate = actorResult.ok && actorResult.actor.actorType === "admin-token";
-    const listed = await storage.listRooms();
+    const listed = await storage.listRooms(canListPrivate ? undefined : { hideAuthenticatedPages: true });
     const hidden = canListPrivate ? new Set<string>() : await managedTenantIds(storage, listed.map((room) => room.tenantId));
     const rooms = listed.filter((room) => canListPrivate || (!hidden.has(room.tenantId) && !isRoomDisabled(room) && (!isRoomAccessPolicyEnabled() || sanitizeRoomVisibility(room.visibility) === "public")));
     json(response, 200, { items: rooms.map((room) => ({ ...roomResponseRecord(request, room), ...roomLinks(room.roomId, request) })) });

@@ -300,7 +300,7 @@ export class MemoryStorage implements Storage {
     this.roomIdentities = this.identityAdapter.storage;
     this.roomAdministrators = this.identityAdapter.administrators;
     this.roomPageSessions = createMemoryRoomPageSessions(roomId => this.roomPageSource(roomId),
-      proof => this.identityAdapter.roomPageAuthority(proof), identityNow);
+      proof => this.identityAdapter.roomPageAuthority(proof), identityNow, (roomId, settings) => this.roomPageSettings.set(roomId, settings));
     this.pluginAdapter = createMemoryRoomPlugins(roomId => this.rooms.get(roomId), {
       minimum: () => this.identityPolicy.current(), now: identityNow,
       check: (actor, author) => {
@@ -588,7 +588,11 @@ export class MemoryStorage implements Storage {
     return [...this.templates.values()].map(({ templateId, currentVersion, status }) => ({ templateId, currentVersion, status }));
   }
   async listAssets(): Promise<AssetRecord[]> { return Array.from(this.assets.values()); }
-  async listRooms(): Promise<RoomRecord[]> { return Array.from(this.rooms.values(), (room) => structuredClone(room)); }
+  async listRooms(options?: Parameters<Storage["listRooms"]>[0]): Promise<RoomRecord[]> {
+    return [...this.rooms.values()]
+      .filter(room => !options || room.roomId === options.currentRoomId || this.roomPageSettings.get(room.roomId)?.visibility !== "authenticated")
+      .map(room => structuredClone(room));
+  }
   async getRoom(roomId: string): Promise<RoomRecord | null> {
     const room = this.rooms.get(roomId);
     return room ? structuredClone(room) : null;
@@ -1842,7 +1846,7 @@ export class PostgresStorage implements Storage {
       processedUrl: row.processed_url ?? row.url
     }));
   }
-  async listRooms(): Promise<RoomRecord[]> {
+  async listRooms(options?: Parameters<Storage["listRooms"]>[0]): Promise<RoomRecord[]> {
     const result = await this.pool.query(`
       select r.room_id, r.tenant_id, r.template_id, r.template_version, r.template_snapshot,
              tv.template_id as template_version_template_id, tv.version as template_version_resolved,
@@ -1856,8 +1860,10 @@ export class PostgresStorage implements Storage {
       left join integration_rooms ir on ir.room_id = r.room_id
       left join integration_private_room_versions pv on pv.room_id = ir.room_id
       left join template_versions tv on tv.template_id = r.template_id and tv.version = coalesce(r.template_version, t.current_version)
+      left join room_page_settings p on p.room_id = r.room_id
+      where not $1::boolean or r.room_id = $2 or p.visibility is distinct from 'authenticated'
       order by r.room_id
-    `);
+    `, [Boolean(options), options?.currentRoomId ?? null]);
     return result.rows.map(mapRoomRow);
   }
   async getRoom(roomId: string): Promise<RoomRecord | null> {
@@ -1876,7 +1882,8 @@ export class PostgresStorage implements Storage {
              nullif(coalesce(a.lifecycle, r.session_control)->>'lockedAt', '') is not null as locked,
              nullif(coalesce(a.lifecycle, r.session_control)->>'endedAt', '') is not null as ended,
              case when p.room_id is not null then
-               jsonb_build_object('visibility', p.visibility, 'description', p.description, 'revision', p.revision)
+                jsonb_build_object('visibility', p.visibility, 'description', p.description, 'revision', p.revision,
+                                   'showCount', p.show_count, 'showNames', p.show_names)
              end as settings
       from rooms r
       left join room_page_settings p on p.room_id = r.room_id
