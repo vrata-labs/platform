@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
+import { createServer } from "node:http";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -8,7 +9,11 @@ import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import sharp from "sharp";
 import type { IssuedRoomReadKey, RoomMonitor, RoomPageControls, RoomPageControlRequest, RoomReadScope } from "@vrata/shared-types";
-import { MAX_ROOM_SCENE_VERSIONS, MAX_ROOM_SCENE_ZIP_BYTES, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
+import { readRoomSceneFile } from "@vrata/asset-pipeline";
+import {
+  MAX_ROOM_SCENE_VERSIONS, MAX_ROOM_SCENE_ZIP_BYTES, roomSceneManifestPath,
+  type ActiveRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneLibrary, type RoomSceneVersion
+} from "@vrata/shared-types";
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
@@ -366,7 +371,14 @@ test("portal page management rechecks the owner and exact administrator assignme
   assert.equal(privateVersion.status, "pending-approval");
   assert.equal(privateVersion.archiveSha256, createHash("sha256").update(privateArchive).digest("hex"));
   const libraryResponse = await apiRequest(api, modelPath, "GET", undefined, ownerToken);
-  assert.deepEqual(await libraryResponse.json(), { uploadAllowed: true, items: [privateVersion] });
+  const library = await libraryResponse.json() as RoomSceneLibrary;
+  assert.equal(library.uploadAllowed, true);
+  assert.deepEqual(library.items, [privateVersion]);
+  assert.equal(library.binding.restriction, "managed");
+  assert.equal((await apiRequest(api, `${pagePath}/admin/scene-binding`, "PATCH", {
+    expectedRevision: library.binding.revision, expectedActive: library.binding.active,
+    target: { source: "library", archiveSha256: privateVersion.archiveSha256 }
+  }, administratorToken)).status, 403);
   assert.equal((await pool.query("select version_id from integration_private_versions where tenant_id=$1", [tenant])).rowCount, 1);
   assert.equal((await pool.query("select version_id from integration_private_room_versions where room_id=$1", [roomId])).rows[0]?.version_id,
     scene.bundleVersionId);
@@ -1313,7 +1325,9 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
     begin raise exception 'test failure after writing the archive'; end $$;
     create trigger fail_scene_insert after insert on room_scene_versions for each row execute function fail_scene_insert()`);
   assert.equal((await upload("v1")).status, 503);
-  assert.deepEqual(await library(), { uploadAllowed: true, items: [] });
+  const empty = await library();
+  assert.equal(empty.uploadAllowed, true);
+  assert.deepEqual(empty.items, []);
   assert.equal((await pool.query("select 1 from room_scene_versions")).rowCount, 0);
   assert.deepEqual(await manifestScene(), active);
   await pool.query("drop trigger fail_scene_insert on room_scene_versions");
@@ -1327,12 +1341,12 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const conflict = await upload("v1", roomScenePackage("Different archive"));
   assert.equal(conflict.status, 409);
   assert.deepEqual(await conflict.json(), { error: "room_scene_version_conflict" });
-  assert.deepEqual(await library(), { uploadAllowed: true, items: [expected] });
+  assert.deepEqual((await library()).items, [expected]);
   assert.deepEqual((await pool.query("select archive from room_scene_versions where room_id=$1 and archive_sha256=$2",
     [roomId, hash])).rows[0]?.archive, archive);
 
   for (let version = 2; version < MAX_ROOM_SCENE_VERSIONS; version++) {
-    assert.equal((await upload(`v${version}`, roomScenePackage(`Version ${version}`))).status, 201);
+    assert.equal((await upload(`v${version}`, roomScenePackage(`Version ${version}`, undefined, version))).status, 201);
   }
   const lastSlot = await Promise.all([upload("last-a", roomScenePackage("Last A")), upload("last-b", roomScenePackage("Last B"), replica)]);
   assert.deepEqual(lastSlot.map(response => response.status).sort(), [201, 409]);
@@ -1342,8 +1356,123 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   assert.deepEqual(await manifestScene(), active);
   assert.deepEqual(await page(replica, roomId), publishedPage(roomId));
 
+  const nextArchive = roomScenePackage("Version 2", undefined, 2);
+  const hashB = createHash("sha256").update(nextArchive).digest("hex");
+  const targetA = { source: "library", archiveSha256: hash } as const;
+  const targetB = { source: "library", archiveSha256: hashB } as const;
+  const modelA = roomSceneManifestPath(roomId, hash);
+  const modelB = roomSceneManifestPath(roomId, hashB);
+  const stateTokens = createRoomSessionV2Codec(secret);
+  const runtimeToken = stateTokens.sign(owner);
+  const bind = (before: RoomSceneBinding, target: RoomSceneChoice, server = api, pageToken = token) =>
+    apiRequest(server, `${path}/admin/scene-binding`, "PATCH", {
+      expectedRevision: before.revision, expectedActive: before.active, target
+    }, pageToken);
+  const sceneRead = (url: string, method = "GET", credential: string | null = runtimeToken) =>
+    apiRequest(replica, url, method, undefined, credential ?? undefined);
+  const checkActive = async (version: ActiveRoomScene, manifestPath: string, bytes: Buffer) => {
+    assert.deepEqual((await library()).binding.active, version);
+    assert.deepEqual(await manifestScene(), { url: manifestPath, roomArchiveSha256: version?.source === "library" && version.archiveSha256 });
+    const response = await sceneRead(manifestPath);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    const head = await sceneRead(manifestPath, "HEAD");
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), readRoomSceneFile(bytes, "scene.json"));
+    const model = await sceneRead(new URL("scene.glb", `${replica.baseUrl}${manifestPath}`).pathname);
+    assert.equal(model.status, 200);
+    assert.deepEqual(Buffer.from(await model.arrayBuffer()), readRoomSceneFile(bytes, "scene.glb"));
+  };
+  assert.equal((await sceneRead(modelA)).status, 404, "an uploaded but inactive version stays private");
+  const [accepted, stale] = await Promise.all([bind(empty.binding, targetA), bind(empty.binding, targetA, replica)]);
+  assert.deepEqual([accepted.status, stale.status].sort(), [200, 409]);
+  const boundA = await (accepted.ok ? accepted : stale).json() as RoomSceneBinding;
+  await checkActive(targetA, modelA, archive);
+  for (const credential of [null, token, stateTokens.sign(owner, { nowSeconds: 100, lifetimeSeconds: 1 })]) {
+    assert.equal((await sceneRead(modelA, "GET", credential)).status, 404);
+    assert.equal((await sceneRead(modelA, "HEAD", credential)).status, 404);
+  }
+  const foreign = await storage.roomIdentities.create({
+    tenantId: otherTenant, roomId: otherRoom, displayName: "Other visitor", baseRole: "member",
+    provenance: { kind: "invite", inviteId: randomUUID(), role: "member" }
+  });
+  assert.equal((await sceneRead(modelA, "GET", stateTokens.sign(foreign))).status, 404);
+  const foreignArchive = roomScenePackage("Other room's version");
+  const foreignHash = createHash("sha256").update(foreignArchive).digest("hex");
+  await pool.query(`insert into room_scene_versions (room_id,tenant_id,version,archive_sha256,size_bytes,warnings,archive)
+    values ($1,$2,'v1',$3,$4,'{}',$5)`, [otherRoom, otherTenant, foreignHash, foreignArchive.length, foreignArchive]);
+  assert.equal((await bind(boundA, { source: "library", archiveSha256: foreignHash })).status, 422);
+
+  await pool.query("update room_scene_versions set archive=$3 where room_id=$1 and archive_sha256=$2",
+    [roomId, hashB, Buffer.alloc(nextArchive.length)]);
+  assert.equal((await bind(boundA, targetB)).status, 503);
+  await checkActive(targetA, modelA, archive);
+  await pool.query("update room_scene_versions set archive=$3 where room_id=$1 and archive_sha256=$2", [roomId, hashB, nextArchive]);
+  const second = await bind(boundA, targetB);
+  assert.equal(second.status, 200, await second.clone().text());
+  const boundB = await second.json() as RoomSceneBinding;
+  await checkActive(targetB, modelB, nextArchive);
+  assert.equal((await sceneRead(modelA)).status, 404);
+  assert.equal((await bind(boundB, targetA, replica)).status, 200);
+  await checkActive(targetA, modelA, archive);
+  assert.equal((await bind(boundA, targetB)).status, 409, "A → B → A still invalidates the first A revision");
+  assert.deepEqual(await page(replica, roomId), publishedPage(roomId));
+
+  const delegate = await storage.roomIdentities.create({
+    ...room, displayName: "Scene administrator", baseRole: "member", provenance: { kind: "invite", inviteId: randomUUID(), role: "member" }
+  });
+  const codec = createRoomIdentityCodec(secret);
+  const ownerActor = { actorType: "room-session", proof: owner, expiresAtSeconds: codec.verify(codec.sign(owner), room)!.expiresAtSeconds } as const;
+  const assigned = await storage.roomAdministrators.execute(ownerActor, { type: "assign", participantId: delegate.participantId, expectedRevision: 0 });
+  assert.ok(assigned?.type === "assign");
+  const delegated = await apiRequest(api, `${path}/page-session`, "POST", { identityCredential: codec.sign(delegate) });
+  assert.equal(delegated.status, 201);
+  const { token: delegatedToken } = await delegated.json();
+
+  // The trusted catalog's availability check is deliberately in flight when the page assignment is revoked.
+  let releaseCatalog!: () => void;
+  let catalogRequested!: () => void;
+  const held = new Promise<void>(resolve => { releaseCatalog = resolve; });
+  const requested = new Promise<void>(resolve => { catalogRequested = resolve; });
+  const assetHost = createServer(async (req, res) => {
+    if (req.url === "/good/scene.json") {
+      catalogRequested();
+      await held;
+      res.end(readRoomSceneFile(archive, "scene.json"));
+    } else if (req.url === "/good/scene.glb") {
+      res.end(readRoomSceneFile(archive, "scene.glb"));
+    } else { res.writeHead(404); res.end(); }
+  });
+  await new Promise<void>(resolve => assetHost.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => assetHost.close(() => resolve())));
+  const catalogOrigin = `http://127.0.0.1:${(assetHost.address() as { port: number }).port}`;
+  for (const version of ["good", "missing"]) {
+    await storage.createSceneBundle({ bundleId: "test-catalog", version, storageKey: `${version}/scene.json`,
+      publicUrl: `${catalogOrigin}/${version}/scene.json`, provider: "minio-default" });
+  }
+  const catalog = { source: "catalog", bundleId: "test-catalog", version: "good" } as const;
+  const beforeCatalog = (await library()).binding;
+  assert.equal((await bind(beforeCatalog, { ...catalog, version: "missing" })).status, 503);
+  const pending = bind(beforeCatalog, catalog, replica, delegatedToken);
+  try {
+    await Promise.race([requested, pending.then(response => { throw new Error(`Catalog read did not start: ${response.status}`); })]);
+    await storage.roomAdministrators.execute(ownerActor, {
+      type: "revoke", assignmentId: assigned.assignment.assignmentId, expectedRevision: 1
+    });
+  } finally { releaseCatalog(); }
+  assert.equal((await pending).status, 404);
+  await checkActive(targetA, modelA, archive);
+  const catalogBound = await bind(beforeCatalog, catalog);
+  assert.equal(catalogBound.status, 200, await catalogBound.clone().text());
+  assert.deepEqual(await manifestScene(), { url: `${catalogOrigin}/good/scene.json` });
+  assert.equal((await bind(await catalogBound.json(), targetA)).status, 200);
+  await checkActive(targetA, modelA, archive);
+  const monitor = await apiRequest(replica, `${path}/monitor`, "GET", undefined, token);
+  assert.equal((await monitor.json() as RoomMonitor).configuration.sceneVersion, "v1");
+
   assert.equal(await storage.deleteRoom(roomId), true);
-  assert.equal((await pool.query("select 1 from room_scene_versions")).rowCount, 0);
+  assert.equal((await pool.query("select 1 from room_scene_versions where room_id=$1", [roomId])).rowCount, 0);
 });
 
 test("room pages in memory expose only the allowed projection without entering the room", { timeout: 120_000 }, async t => {

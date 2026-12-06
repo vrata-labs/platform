@@ -2,7 +2,7 @@ import { initPostgresStorageWithRetry } from "./storage-init-retry.js";
 import { Pool, type PoolClient } from "pg";
 import { RoomPluginStorageError } from "./plugins/contracts.js";
 import { expectedReferenceCatalog, getTemplateVersion as getSeedTemplateVersion, listReferenceTemplateVersionContracts, listTemplateDefinitions, planReferenceCatalogTransition, PRODUCT_ROOM_TEMPLATE_IDS, PRODUCT_ROOM_TEMPLATE_VERSION, type ReferenceCatalogState, type TemplateCatalogPointer } from "@vrata/templates";
-import { DEFAULT_PRIVATE_ROOM_MEDIA_MODES, type RoomTemplateStatus, type RoomTemplateVersionSnapshotV1 } from "@vrata/shared-types";
+import { DEFAULT_PRIVATE_ROOM_MEDIA_MODES, roomSceneHashFromManifestPath, type RoomTemplateStatus, type RoomTemplateVersionSnapshotV1 } from "@vrata/shared-types";
 
 import type { SceneBundleCreateInput, SceneBundleRecord } from "./scene-bundle-storage.js";
 import type { PrivateSceneVersion } from "./private-scene-release.js";
@@ -62,6 +62,7 @@ import type {
   RoomPageVisibility,
   RoomPersonalState,
   RoomRecord,
+  RoomSceneBindingGuard,
   RoomSessionControlState,
   RuntimeDiagnosticRecord,
   SceneBundleUpdateInput,
@@ -84,7 +85,7 @@ import type { PageControlStorage } from "./room-page-controls.js";
 import { createMemoryPagePresence, presenceRequested, prunePostgresPagePresence, readPostgresPagePresence,
   readPostgresPageParticipants, ROOM_PRESENCE_TTL_MS, unknownPagePresence, writePostgresPagePresence, type RoomPresenceMark } from "./room-page-presence.js";
 import type { StoredPageImage } from "./room-page-images.js";
-import { createMemoryRoomSceneLibrary, postgresRoomSceneLibrary } from "./storage-room-scene-library.js";
+import { createMemoryRoomSceneLibrary, postgresRoomSceneLibrary, readPostgresRoomSceneArchive } from "./storage-room-scene-library.js";
 import { canReadRoomCard, canReadRoomPageImages, readRoomPageImage, type GalleryChange } from "./storage-room-page-settings.js";
 import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-template-policy.js";
 import { roomSupportsRemoteBrowserUrlPolicy } from "./room-browser-url-policy.js";
@@ -292,6 +293,8 @@ export class MemoryStorage implements Storage {
   private roomPageImages = new Map<string, (StoredPageImage & { bytes: Buffer })[]>();
   private roomSceneLibrary = createMemoryRoomSceneLibrary();
   listRoomSceneVersions = this.roomSceneLibrary.listRoomSceneVersions;
+  readRoomSceneArchive = this.roomSceneLibrary.readRoomSceneArchive;
+  async roomSceneRevision(roomId: string) { return this.roomSceneLibrary.roomSceneRevision(roomId); }
   saveRoomSceneVersion = this.roomSceneLibrary.saveRoomSceneVersion;
   private readonly roomPagePresence: ReturnType<typeof createMemoryPagePresence>;
   private readonly roomMonitorChanges = new Map<string, RoomMonitorChange>();
@@ -517,13 +520,16 @@ export class MemoryStorage implements Storage {
     this.rooms.set(roomId, { ...room, personalState: value });
     return structuredClone(value);
   }
-  async setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string): Promise<RoomRecord | null> {
+  async setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string, guard?: RoomSceneBindingGuard): Promise<RoomRecord | null> {
     const room = this.rooms.get(roomId);
     if (!room || room.tenantId !== tenantId) return null;
+    guard?.assertCurrent();
+    if (guard && this.roomSceneLibrary.roomSceneRevision(roomId) !== guard.revision) return null;
     assertRoomTemplatePatch(room, { sceneBundleUrl });
     const updated = { ...room, sceneBundleUrl, templateSnapshot: {
       ...room.templateSnapshot, roomConfig: { ...room.templateSnapshot.roomConfig, sceneBundleUrl }
     } };
+    if (room.sceneBundleUrl !== sceneBundleUrl) this.roomSceneLibrary.changeBinding(roomId);
     this.rooms.set(roomId, updated);
     return updated;
   }
@@ -654,8 +660,10 @@ export class MemoryStorage implements Storage {
     if (!monitor) return presence ? { ...room, presence } : room;
     const catalogVersions = record.sceneBundleUrl
       ? [...this.sceneBundles.values()].filter(bundle => bundle.publicUrl === record.sceneBundleUrl) : [];
+    const libraryHash = roomSceneHashFromManifestPath(roomId, record.sceneBundleUrl);
     return { ...room, presence, monitor: {
-      sceneVersion: catalogVersions.length === 1 ? catalogVersions[0]!.version : null,
+      sceneVersion: libraryHash ? this.roomSceneLibrary.versionOf(roomId, room.tenantId, libraryHash)
+        : catalogVersions.length === 1 ? catalogVersions[0]!.version : null,
       enabledPluginCount: this.pluginAdapter.countEnabled({ tenantId: room.tenantId, roomId }),
       lastChange: this.roomMonitorChanges.get(roomId) ?? null
     } };
@@ -859,6 +867,7 @@ export class MemoryStorage implements Storage {
       || existing.sessionControl?.endedAt !== updated.sessionControl?.endedAt) {
       this.remoteBrowserPolicyRevisions.delete(roomId);
     }
+    if (existing.sceneBundleUrl !== updated.sceneBundleUrl) this.roomSceneLibrary.changeBinding(roomId);
     this.rooms.set(roomId, structuredClone(updated));
     return structuredClone(updated);
   }
@@ -1181,7 +1190,8 @@ export class MemoryStorage implements Storage {
   async getXrTelemetry(roomId: string): Promise<XrTelemetryEventRecord[]> {
     return (this.xrTelemetry.get(roomId) ?? []).map((entry) => structuredClone(entry));
   }
-  async listSceneBundles(): Promise<SceneBundleRecord[]> {
+  async listSceneBundles(allVersions = false): Promise<SceneBundleRecord[]> {
+    if (allVersions) return [...this.sceneBundles.values()];
     const latest = new Map<string, SceneBundleRecord>();
     for (const item of this.sceneBundles.values()) {
       const existing = latest.get(item.bundleId);
@@ -1252,9 +1262,9 @@ export class MemoryStorage implements Storage {
     this.sceneBundles.set(this.sceneBundleKey(bundleId, updated.version), updated);
     return updated;
   }
-  async listSceneBundleVersions(bundleId: string): Promise<SceneBundleRecord[]> {
+  async listSceneBundleVersions(bundleId: string, versionForShare?: string): Promise<SceneBundleRecord[]> {
     return Array.from(this.sceneBundles.values())
-      .filter((item) => item.bundleId === bundleId)
+      .filter((item) => item.bundleId === bundleId && (versionForShare === undefined || item.version === versionForShare))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   async setCurrentSceneBundleVersion(bundleId: string, version: string): Promise<SceneBundleRecord | null> {
@@ -1465,6 +1475,9 @@ export class PostgresStorage implements Storage {
     this.roomPluginAccess = plugins.access;
   }
   private get effectDatabase(): Pool | PoolClient { return this.effectClient ?? this.pool; }
+  readRoomSceneArchive(roomId: string, tenantId: string, archiveSha256: string) {
+    return readPostgresRoomSceneArchive(this.effectDatabase, roomId, tenantId, archiveSha256);
+  }
   async releasePersonalRoomOwnerResponse(proof: RoomIdentityCredential, send: (room: RoomRecord, identity: RoomIdentityRecord) => undefined): Promise<void> {
     await roomFenceTransaction(this.pool, {}, async (client, checkAlive) => {
       const held = await client.query("select 1 from rooms where tenant_id=$1 and room_id=$2 for share", [proof.tenantId, proof.roomId]);
@@ -1716,17 +1729,20 @@ export class PostgresStorage implements Storage {
       [tenantId, roomId, JSON.stringify(state)]);
     return result.rows[0] ? result.rows[0].personal_state ?? {} : null;
   }
-  async setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string): Promise<RoomRecord | null> {
+  async setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string, guard?: RoomSceneBindingGuard): Promise<RoomRecord | null> {
     if (this.effectClient && !this.effectRoomWrite) throw new Error("scene_binding_requires_room_write_fence");
     const room = await this.getRoom(roomId);
     if (!room || room.tenantId !== tenantId) return null;
     assertRoomTemplatePatch(room, { sceneBundleUrl });
+    guard?.assertCurrent();
     const result = await this.effectDatabase.query(`update rooms set scene_bundle_url=$3,
       template_snapshot=jsonb_set(coalesce(template_snapshot,$6::jsonb),'{roomConfig,sceneBundleUrl}',to_jsonb($3::text),true)
       where tenant_id=$1 and room_id=$2 and template_id=$4
         and coalesce(template_version,(select t.current_version from templates t where t.template_id=rooms.template_id))=$5
-      returning room_id`, [tenantId, roomId, sceneBundleUrl, room.templateId, room.templateVersion, JSON.stringify(room.templateSnapshot)]);
+        and ($7::uuid is null or scene_binding_revision=$7)
+      returning room_id`, [tenantId, roomId, sceneBundleUrl, room.templateId, room.templateVersion, JSON.stringify(room.templateSnapshot), guard?.revision ?? null]);
     if (!result.rowCount) {
+      if (guard) return null;
       if (await this.getRoom(roomId)) throw new Error("room_template_binding_changed");
       return null;
     }
@@ -2787,8 +2803,8 @@ export class PostgresStorage implements Storage {
       createdAt: new Date(row.created_at).toISOString()
     }));
   }
-  async listSceneBundles(): Promise<SceneBundleRecord[]> {
-    const result = await this.pool.query(`select distinct on (bundle_id) bundle_id, storage_key, public_url, checksum, size_bytes, schema_version, entry_scene, preview_url, created_by, content_type, provider, version, status, is_current, created_at from scene_bundles order by bundle_id, is_current desc, created_at desc`);
+  async listSceneBundles(allVersions = false): Promise<SceneBundleRecord[]> {
+    const result = await this.effectDatabase.query(`select ${allVersions ? "" : "distinct on (bundle_id)"} bundle_id, storage_key, public_url, checksum, size_bytes, schema_version, entry_scene, preview_url, created_by, content_type, provider, version, status, is_current, created_at from scene_bundles order by bundle_id, is_current desc, created_at desc`);
     return result.rows.map((row: { bundle_id: string; storage_key: string; public_url: string; checksum: string | null; size_bytes: string | number | null; schema_version: number | null; entry_scene: string | null; preview_url: string | null; created_by: string | null; content_type: string; provider: SceneBundleRecord["provider"]; version: string; status: SceneBundleRecord["status"]; is_current: boolean; created_at: string }) => ({
       bundleId: row.bundle_id,
       storageKey: row.storage_key,
@@ -2887,8 +2903,9 @@ export class PostgresStorage implements Storage {
     );
     return updated;
   }
-  async listSceneBundleVersions(bundleId: string): Promise<SceneBundleRecord[]> {
-    const result = await this.pool.query(`select bundle_id, storage_key, public_url, checksum, size_bytes, schema_version, entry_scene, preview_url, created_by, content_type, provider, version, status, is_current, created_at from scene_bundles where bundle_id = $1 order by created_at desc`, [bundleId]);
+  async listSceneBundleVersions(bundleId: string, versionForShare?: string): Promise<SceneBundleRecord[]> {
+    const result = await this.effectDatabase.query(`select bundle_id, storage_key, public_url, checksum, size_bytes, schema_version, entry_scene, preview_url, created_by, content_type, provider, version, status, is_current, created_at from scene_bundles where bundle_id = $1
+      and ($2::text is null or version = $2) order by created_at desc ${versionForShare === undefined ? "" : "for share"}`, [bundleId, versionForShare ?? null]);
     return result.rows.map((row: { bundle_id: string; storage_key: string; public_url: string; checksum: string | null; size_bytes: string | number | null; schema_version: number | null; entry_scene: string | null; preview_url: string | null; created_by: string | null; content_type: string; provider: SceneBundleRecord["provider"]; version: string; status: SceneBundleRecord["status"]; is_current: boolean; created_at: string }) => ({
       bundleId: row.bundle_id,
       storageKey: row.storage_key,

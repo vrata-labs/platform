@@ -18,6 +18,7 @@ export interface RoomManifest {
   sceneBundle?: {
     url: string;
     integrity?: SceneBundleIntegrity;
+    roomArchiveSha256?: string;
   };
   privateScene?: { bundleVersionId:string; contentHash:string; integrity:SceneBundleIntegrity };
   realtime: {

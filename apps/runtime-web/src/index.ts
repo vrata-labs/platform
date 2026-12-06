@@ -1,4 +1,4 @@
-import { createRoomAccessDebugState, type RoomAccessDebugState, type RoomPermission, type RoomRole, type RoomTemplateSettings, type RoomTemplateSnapshotV1, type RoomTemplateSurface, type SceneBundleIntegrity } from "@vrata/shared-types";
+import { createRoomAccessDebugState, ROOM_SCENE_HASH_PATTERN, roomSceneManifestPath, type RoomAccessDebugState, type RoomPermission, type RoomRole, type RoomTemplateSettings, type RoomTemplateSnapshotV1, type RoomTemplateSurface, type SceneBundleIntegrity } from "@vrata/shared-types";
 import { DocumentActionError, DocumentUploadError } from "./document-feedback.js";
 import { isRoomAdministratorAssignmentId, parseDocumentUploadPolicy, type DocumentUploadPolicy } from "@vrata/shared-types";
 import { parseAuthorityRevision, type AuthoritySlots } from "./participant-authority.js";
@@ -15,6 +15,7 @@ interface RoomManifest {
   sceneBundle?: {
     url: string;
     integrity?: SceneBundleIntegrity;
+    roomArchiveSha256?: string;
   };
   privateScene?: {bundleVersionId:string;contentHash:string;integrity:SceneBundleIntegrity};
   realtime: {
@@ -400,6 +401,7 @@ export interface RuntimeBootResult {
   sceneReleaseId?: string;
   sceneIntegrity?: SceneBundleIntegrity;
   sceneBundleUrl?: string;
+  roomSceneFiles?: true;
   privateScene?: {bundleVersionId:string;contentHash:string};
   roomStateUrl: string;
   theme: {
@@ -562,6 +564,12 @@ export async function bootRuntime(
     { ...accessRequest, identityProtocolVersion: healthFeatures.identityProtocolVersion === 2 ? 2 : undefined }) : null;
   const accessDebug = accessResponse?.access ?? createRoomAccessDebugState("guest");
   const manifest = await fetchRoomManifest(apiBaseUrl, roomId, accessResponse?.token);
+  const roomArchiveSha256 = manifest.sceneBundle?.roomArchiveSha256;
+  const roomScenePath = roomArchiveSha256 && ROOM_SCENE_HASH_PATTERN.test(roomArchiveSha256)
+    ? roomSceneManifestPath(roomId, roomArchiveSha256) : undefined;
+  if (roomArchiveSha256 && (!roomScenePath || roomScenePath !== manifest.sceneBundle?.url || manifest.privateScene)) {
+    throw new Error("invalid_room_scene_binding");
+  }
   if (manifest.templateSnapshot?.defaults) {
     const lock = manifest.templateSnapshot.assetLock;
     const integrity = manifest.sceneBundle?.integrity;
@@ -598,7 +606,9 @@ export async function bootRuntime(
       sceneReleaseId: manifest.templateSnapshot.assetLock?.sceneReleaseId
     } : {}),
     ...(manifest.sceneBundle?.integrity ? { sceneIntegrity: manifest.sceneBundle.integrity } : {}),
-    sceneBundleUrl: manifest.privateScene ? new URL(`/api/rooms/${encodeURIComponent(roomId)}/delivery-descriptor`,apiBaseUrl).href : manifest.sceneBundle?.url,
+    sceneBundleUrl: manifest.privateScene ? new URL(`/api/rooms/${encodeURIComponent(roomId)}/delivery-descriptor`,apiBaseUrl).href
+      : roomScenePath ? new URL(roomScenePath, apiBaseUrl).href : manifest.sceneBundle?.url,
+    ...(roomScenePath ? { roomSceneFiles: true } : {}),
     ...(manifest.privateScene ? {privateScene:{bundleVersionId:manifest.privateScene.bundleVersionId,contentHash:manifest.privateScene.contentHash},
       sceneIntegrity:manifest.privateScene.integrity} : {}),
     roomStateUrl: manifest.realtime.roomStateUrl,

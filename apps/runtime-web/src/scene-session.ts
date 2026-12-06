@@ -5,6 +5,7 @@ import type { SceneBundleManifest, SceneBundleRenderProfile, SceneBundleSpawnPoi
 import { disposeSceneObject } from "./scene-dispose.js";
 import { loadSceneBundle } from "./scene-loader.js";
 import type { PrivateSceneFileFetch } from "./private-scene-source.js";
+import type { RoomSceneFileFetch } from "./room-scene-source.js";
 import type { RoomTemplateSurface, SceneBundleIntegrity } from "@vrata/shared-types";
 import { assertTemplateSceneSurfaces } from "./template-layout.js";
 
@@ -32,6 +33,7 @@ export async function startSceneBundleSession(input: {
   renderer?: THREE.WebGLRenderer;
   bundleUrl: string;
   privateFile?: PrivateSceneFileFetch;
+  roomFile?: RoomSceneFileFetch;
   integrity?: SceneBundleIntegrity;
   requiredSurfaces?: RoomTemplateSurface[];
   requestedCleanSceneMode: boolean;
@@ -52,6 +54,7 @@ export async function startSceneBundleSession(input: {
     const loadedScene = await (input.loadSceneBundleImpl ?? loadSceneBundle)({
       bundleUrl: input.bundleUrl,
       ...(input.privateFile ? {privateFile:input.privateFile} : {}),
+      ...(input.roomFile ? { roomFile: input.roomFile } : {}),
       ...(input.integrity ? { integrity: input.integrity } : {}),
       renderer: input.renderer,
       onLoadStage(stage) {

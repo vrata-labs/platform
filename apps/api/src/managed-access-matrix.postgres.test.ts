@@ -46,6 +46,9 @@ const room = (suffix: string) => (f: Fixture) => `/api/rooms/${f.roomId}${suffix
 const surfaceGuard = (f: Fixture) => `/api/rooms/${f.roomId}/documents/${f.documentId}/surface-guard`;
 const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/delivery-descriptor$`, probes: [{method:"POST",path:room("/delivery-descriptor"),policy:"closed"}] },
+  { pattern: String.raw`^\/api\/rooms\/([^/]+)\/scene-files(?:\/([a-f0-9]{64})\/([a-zA-Z0-9._/-]{1,240}))?$`, probes: [
+    { method: "GET", path: room(`/scene-files/${"a".repeat(64)}/scene.json`), policy: "closed" },
+    { method: "HEAD", path: room(`/scene-files/${"a".repeat(64)}/scene.glb`), policy: "closed" }] },
   // Scope helpers of the request boundary, not routes: the room and participant of a path, the routes it may defer.
   { pattern: String.raw`^\/api\/rooms\/([^/]+)(?:\/|$)`, probes: [] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)`, probes: [] },
@@ -75,7 +78,7 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites$`, probes: [{ method: "POST", path: room("/invites"), body: () => ({ role: "guest" }), policy: "closed" }, { method: "GET", path: room("/invites"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites\/([^/]+)\/revoke$`, probes: [{ method: "POST", path: room(`/invites/${randomUUID()}/revoke`), body: () => ({}), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/manifest$`, probes: [{ method: "GET", path: room("/manifest"), policy: "public" }] },
-  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?|admin\/scene-versions)$`, probes: [
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?|admin\/scene-versions|admin\/scene-binding)$`, probes: [
     { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/controls`, policy: "closed",
       body: () => ({ type: "session", action: "lock", expectedRevision: 0 }) },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
@@ -90,6 +93,8 @@ const ROUTES: Route[] = [
     { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/admin/read-keys/675380ad-2340-4476-8cac-f3967dd88944`, policy: "closed" },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin/scene-versions`, policy: "closed" },
     { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/scene-versions?version=v1`, policy: "closed" },
+    { method: "PATCH", path: f => `/api/v1/rooms/${f.roomId}/admin/scene-binding`, policy: "closed",
+      body: () => ({ expectedRevision: randomUUID(), expectedActive: null, target: { source: "library", archiveSha256: "a".repeat(64) } }) },
     { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin`, policy: "closed" },
     { method: "PATCH", path: f => `/api/v1/rooms/${f.roomId}/admin/page`, policy: "closed",
       body: () => ({ description: "Updated page", expectedRevision: 0 }) },
@@ -136,7 +141,7 @@ const ROUTES: Route[] = [
 /** Room route regexes in the built handlers, with character classes kept whole. */
 function builtRoomRoutePatterns(): Set<string> {
   const found = new Set<string>();
-  for (const file of ["index.js", "room-notes-routes.js", "plugins/http.js", "room-pages.js"]) {
+  for (const file of ["index.js", "room-notes-routes.js", "plugins/http.js", "room-pages.js", "room-scene-files.js"]) {
     const source = readFileSync(fileURLToPath(new URL(`./${file}`, import.meta.url)), "utf8");
     for (const match of source.matchAll(/\/(\^\\\/api\\\/(?:v1\\\/)?rooms\\\/(?:\\.|\[[^\]\n]*\]|[^/\n\\[])*)\//g)) found.add(match[1]!);
   }

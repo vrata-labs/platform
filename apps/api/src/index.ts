@@ -140,10 +140,10 @@ import {
 
 import { defaultManifest } from "./default-room-manifest.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
+import { loadBoundSceneMediaSurfaces, ROOM_SCENE_FILES_ROUTE, serveRoomSceneFile } from "./room-scene-files.js";
 import { PREJOIN_SETTINGS_ROUTE, readPrejoinSettings } from "./room-prejoin-settings.js";
 import { hasRoomReadCredential, ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
 import { portalPageEntryUrl, portalPageLoginConfig } from "./portal-page-login.js";
-import { loadSceneMediaSurfaces } from "./scene-media-surfaces.js";
 import { legacySceneMediaSurfaces } from "./legacy-scene-media-surfaces.js";
 import { normalizeRoomAvatarOverrides } from "./room-input.js";
 import { assertRoomTemplatePatch, listRoomTemplateMetadata, resolveRoomTemplateCreate, roomTemplateSessionContext, templateInputError } from "./room-template-policy.js";
@@ -2319,6 +2319,10 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `localhost:${apiPort}`}`);
+  const sceneFile = ROOM_SCENE_FILES_ROUTE.exec(url.pathname);
+  if (sceneFile) {
+    return serveRoomSceneFile(request, response, await storagePromise, sceneFile, getBearerToken(request), getStateTokenSecret());
+  }
   const pageShell = /^\/rooms\/[^/]+\/(about|admin)$/.exec(url.pathname);
   if ((method === "GET" || method === "HEAD") && pageShell) {
     response.setHeader("x-robots-tag", "noindex");
@@ -2685,7 +2689,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       ...(room.managed?.kind === "custom" ? { sceneEffectVersionId: room.managed.publishedVersionId } : {}),
       ...(payload.includeSceneContext === true ? {
         sceneMediaSurfaces: context?.surfaces
-          ?? await loadSceneMediaSurfaces(room.sceneBundleUrl, `http://127.0.0.1:${request.socket.localPort ?? process.env.API_PORT ?? "4000"}`),
+          ?? await loadBoundSceneMediaSurfaces(storage, room, `http://127.0.0.1:${request.socket.localPort ?? process.env.API_PORT ?? "4000"}`),
         sceneEffectSwitches: await privateSceneSwitchDefaults(storage, room),
         ...(context ? { roomTemplate: context } : {})
       } : {})

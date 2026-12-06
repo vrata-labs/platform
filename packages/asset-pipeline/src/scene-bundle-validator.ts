@@ -820,7 +820,7 @@ function roomScenePath(path: string): boolean {
     && path.split("/").every(part => /^[a-z0-9._-]+$/i.test(part));
 }
 
-function readRoomSceneZip(zip: Buffer, custom: boolean): Map<string, Buffer> {
+function readRoomSceneZip(zip: Buffer, custom: boolean, selectedPath?: string): Map<string, Buffer> {
   const entries = parseZipEntries(zip, custom ? 6 : 64);
   const declaredBytes = entries.reduce((sum, entry) => sum + entry.uncompressedSize, 0);
   if (zip.length > defaultMaxBundleBytes || declaredBytes > defaultMaxBundleBytes) throw new Error("scene_bundle_too_large");
@@ -837,11 +837,16 @@ function readRoomSceneZip(zip: Buffer, custom: boolean): Map<string, Buffer> {
     }
     const limit = path === "scene.json" ? 1024 * 1024 : defaultMaxMainAssetBytes;
     if (entry.uncompressedSize < 1 || entry.uncompressedSize > limit) throw new Error("scene_asset_too_large");
+    if (selectedPath !== undefined && path !== selectedPath) continue;
     const bytes = readZipEntry(zip, entry, entry.uncompressedSize, true);
     if (bytes.length !== entry.uncompressedSize || crc32(bytes) !== entry.checksum) throw new Error("invalid_zip_entry_checksum");
     files.set(path, bytes);
   }
   return files;
+}
+
+export function readRoomSceneFile(zip: Buffer, path: string): Buffer | undefined {
+  return readRoomSceneZip(zip, false, path).get(path);
 }
 
 /** Untrusted room uploads reuse the scene manifest and baked GLB checks without extracting to disk. */

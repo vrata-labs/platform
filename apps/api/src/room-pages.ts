@@ -18,12 +18,13 @@ import { applyPageControls, parsePageControlCommand, readPageControls, type Page
   type PageControlsContext } from "./room-page-controls.js";
 import { PageImageUploadError, parsePageImageEdits, receivePageImage, validPageImageId, type RoomPageImage } from "./room-page-images.js";
 import { serveRoomSceneLibrary } from "./room-page-scene-library.js";
+import { bindRoomScene } from "./room-page-scene-binding.js";
 import { canUseRoomReadKeys, entryStatus, roomMonitor, type ExternalRead, type PageObservation } from "./room-monitor.js";
 import type { RoomPageSettingsPatch, RoomPageSource, Storage } from "./storage-contracts.js";
 import { MAX_READ_KEY_LIFETIME_SECONDS, type ReadKeyCommand } from "./storage-room-read-keys.js";
 import { canEditRoomPage, canPublishRoomPage, canReadRoomCard, currentPageSettings, MAX_PAGE_DESCRIPTION_LENGTH } from "./storage-room-page-settings.js";
 
-export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?|admin\/scene-versions)$/;
+export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?|admin\/scene-versions|admin\/scene-binding)$/;
 const ROOM_NOT_FOUND = { error: "room_not_found" };
 const PAGE_UNAVAILABLE = { error: "room_page_unavailable" };
 const READ_KEY_PREFIX = /^Bearer[ \t]+rk1\./i;
@@ -246,10 +247,11 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
   const keysOperation = operation?.startsWith("admin/read-keys");
   const controlOperation = operation === "admin/controls";
   const sceneLibrary = operation === "admin/scene-versions";
+  const sceneBinding = operation === "admin/scene-binding";
   const write = sessionOperation || entryOperation || settingsOperation || uploadOperation || controlOperation
-    || ((keysOperation || sceneLibrary) && request.method !== "GET");
+    || sceneBinding || ((keysOperation || sceneLibrary) && request.method !== "GET");
   const allowedMethods = sessionOperation ? ["POST", "DELETE"] : entryOperation || uploadOperation || controlOperation ? ["POST"]
-    : settingsOperation ? ["PATCH"] : keysOperation || sceneLibrary ? (keyId ? ["DELETE"] : ["GET", "POST"]) : ["GET", "HEAD"];
+    : settingsOperation || sceneBinding ? ["PATCH"] : keysOperation || sceneLibrary ? (keyId ? ["DELETE"] : ["GET", "POST"]) : ["GET", "HEAD"];
   if (!allowedMethods.includes(request.method ?? "")) return false;
   const roomId = decodeRoomId(encodedRoomId!);
   response.setHeader("x-robots-tag", "noindex");
@@ -370,6 +372,8 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
       });
     } else if (roomId && sceneLibrary && credential) {
       await serveRoomSceneLibrary(request, response, url, roomId, (mutation, effect) => withControls(roomId, mutation, effect), logEvent);
+    } else if (roomId && sceneBinding && credential) {
+      await bindRoomScene(request, response, url, roomId, store, (mutation, effect) => withControls(roomId, mutation, effect), logEvent);
     } else if (roomId && controlOperation && credential) {
       const command = request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() === "application/json" && url.search === ""
         ? parsePageControlCommand(await parseBody<unknown>(request).catch(() => null)) : null;
@@ -437,7 +441,7 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
       json(response, 404, ROOM_NOT_FOUND);
     }
   } catch (error) {
-    const controlError = (controlOperation || sceneLibrary || operation === "admin") && (lifecycleV2Error(error)
+    const controlError = (controlOperation || sceneLibrary || sceneBinding || operation === "admin") && (lifecycleV2Error(error)
       || (error instanceof RoomAdministratorNotFound ? { status: 404, error: error.code } : null)
       || (error instanceof Error && error.message === "waiting_decision_finalized" ? { status: 409, error: error.message } : null));
     if (controlError && !response.headersSent && !response.destroyed) {

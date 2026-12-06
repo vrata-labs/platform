@@ -149,6 +149,7 @@ import { applySpatialSettings, createSpatialAudioSettings, resolveSpatialAudioMo
 import { captureCanvasDiagnostics, inspectSceneObject } from "./scene-debug.js";
 import { loadSceneBundle } from "./scene-loader.js";
 import { privateSceneSource } from "./private-scene-source.js";
+import { roomSceneSource } from "./room-scene-source.js";
 import { createSceneLoadingStatus } from "./scene-loading-status.js";
 import { startSceneBundleSession } from "./scene-session.js";
 import { createSceneFrameReadiness } from "./scene-frame-readiness.js";
@@ -8908,6 +8909,7 @@ async function main(): Promise<void> {
       renderer,
       bundleUrl: boot.sceneBundleUrl,
       ...(boot.privateScene ? {privateFile:privateSceneSource(boot.sceneBundleUrl,boot.roomId,boot.privateScene,()=>roomStateAccessToken)} : {}),
+      ...(boot.roomSceneFiles ? { roomFile: roomSceneSource(boot.sceneBundleUrl, () => roomStateAccessToken) } : {}),
       integrity: boot.sceneIntegrity,
       requiredSurfaces: boot.templateSurfaces,
       requestedCleanSceneMode,

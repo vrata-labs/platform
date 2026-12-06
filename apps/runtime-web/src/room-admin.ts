@@ -91,6 +91,11 @@ const panel = mountRoomPageAdmin(element("room-page-admin"), {
     if (!response.ok) throw new RoomSceneError(response.status);
     return response.json();
   },
+  async bindScene(change) {
+    const response = await tab.request(`${tab.api}/admin/scene-binding`, "PATCH", change);
+    if (!response.ok) throw new RoomSceneError(response.status, (await response.json()).error);
+    return response.json();
+  },
   uploadScene,
   async runControl(command) {
     const response = await tab.request(`${tab.api}/admin/controls`, "POST", command);

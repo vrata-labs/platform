@@ -4,6 +4,11 @@ import type { PrivateSceneVersion } from "./private-scene-release.js";
 import type { ReferenceCatalogState, TemplateCatalogPointer } from "@vrata/templates";
 import type { SurfaceGuardInput, SurfaceGuardResult, SurfaceMarkBatch, SurfaceMarkResult } from "./document-surface-guard-storage.js";
 
+export type RoomSceneBindingGuard = {
+  revision: string;
+  assertCurrent: () => void;
+};
+
 export interface TenantRecord {
   tenantId: string;
   name: string;
@@ -587,7 +592,8 @@ export interface Storage extends IntegrationStore {
   /** Absent in every tenant, floor 1, unbound; grants nothing on a persisted room. */
   withLegacyVirtualRoomEffect<T>(roomId: string, options: VirtualRoomEffectOptions,
     effect: (scoped: VirtualRoomEffectStorage) => Promise<T>): Promise<T>;
-  setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string): Promise<RoomRecord | null>;
+  setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string, guard?: RoomSceneBindingGuard): Promise<RoomRecord | null>;
+  readRoomSceneArchive(roomId: string, tenantId: string, archiveSha256: string): Promise<Buffer | null>;
   getPersonalRoomState(tenantId: string, roomId: string): Promise<RoomPersonalState | null>;
   updatePersonalRoomState(tenantId: string, roomId: string, state: RoomPersonalState): Promise<RoomPersonalState | null>;
   reserveIdentityAdmission(input: import("./identity/admission-limits.js").AdmissionLimitInput): Promise<boolean>;
@@ -656,11 +662,11 @@ export interface Storage extends IntegrationStore {
   getDiagnostics(roomId: string): Promise<RuntimeDiagnosticRecord[]>;
   addXrTelemetry(roomId: string, participantId: string, payload: Record<string, unknown>): Promise<void>;
   getXrTelemetry(roomId: string): Promise<XrTelemetryEventRecord[]>;
-  listSceneBundles(): Promise<SceneBundleRecord[]>;
+  listSceneBundles(allVersions?: boolean): Promise<SceneBundleRecord[]>;
   getSceneBundle(bundleId: string): Promise<SceneBundleRecord | null>;
   createSceneBundle(input: SceneBundleCreateInput & { publicUrl: string; provider: SceneBundleRecord["provider"] }): Promise<SceneBundleRecord>;
   updateSceneBundle(bundleId: string, input: SceneBundleUpdateInput): Promise<SceneBundleRecord | null>;
-  listSceneBundleVersions(bundleId: string): Promise<SceneBundleRecord[]>;
+  listSceneBundleVersions(bundleId: string, versionForShare?: string): Promise<SceneBundleRecord[]>;
   setCurrentSceneBundleVersion(bundleId: string, version: string): Promise<SceneBundleRecord | null>;
 }
 

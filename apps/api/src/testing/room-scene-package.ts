@@ -1,8 +1,8 @@
 import { createStoredZip } from "../stored-zip.js";
 
-/** A self-contained GLB with one triangle and a valid room spawn. */
-export function roomScenePackage(label = "Test triangle", assetUri?: string): Buffer {
-  const points = [0, 0, 0, 1, 0, 0, 0, 1, 0];
+/** A self-contained GLB with one triangle, with optional negative-test input. */
+export function roomSceneModel(width = 1, assetUri?: string): Buffer {
+  const points = [0, 0, 0, width, 0, 0, 0, 1, 0];
   const binary = Buffer.alloc(points.length * 4);
   points.forEach((value, index) => binary.writeFloatLE(value, index * 4));
   const gltf = JSON.stringify({
@@ -11,7 +11,7 @@ export function roomScenePackage(label = "Test triangle", assetUri?: string): Bu
     meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
     buffers: [{ byteLength: binary.length, uri: assetUri }],
     bufferViews: [{ buffer: 0, byteLength: binary.length, target: 34962 }],
-    accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] }]
+    accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [width, 1, 0] }]
   });
   const json = Buffer.from(gltf.padEnd(Math.ceil(gltf.length / 4) * 4));
   const header = Buffer.alloc(20);
@@ -23,11 +23,15 @@ export function roomScenePackage(label = "Test triangle", assetUri?: string): Bu
   const binHeader = Buffer.alloc(8);
   binHeader.writeUInt32LE(binary.length, 0);
   binHeader.write("BIN\0", 4);
+  return Buffer.concat([header, json, binHeader, binary]);
+}
+
+export function roomScenePackage(label = "Test triangle", assetUri?: string, width = 1): Buffer {
   return createStoredZip([
     { name: "scene.json", content: JSON.stringify({
       schemaVersion: 1, sceneId: "test-triangle", label, source: "fixture", glbPath: "scene.glb",
       spawnPoints: [{ id: "entry", position: { x: 0, y: 1.6, z: 2 } }]
     }) },
-    { name: "scene.glb", content: Buffer.concat([header, json, binHeader, binary]) }
+    { name: "scene.glb", content: roomSceneModel(width, assetUri) }
   ]);
 }

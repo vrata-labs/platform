@@ -542,10 +542,12 @@
             "description": "Scene metadata and whether room policy permits uploads",
             "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
             "content": { "application/json": { "schema": {
-              "type": "object", "additionalProperties": false, "required": ["uploadAllowed", "items"],
+              "type": "object", "additionalProperties": false, "required": ["uploadAllowed", "items", "binding", "catalog"],
               "properties": {
                 "uploadAllowed": { "type": "boolean" },
-                "items": { "type": "array", "maxItems": 8, "items": { "$ref": "#/components/schemas/RoomSceneVersion" } }
+                "items": { "type": "array", "maxItems": 8, "items": { "$ref": "#/components/schemas/RoomSceneVersion" } },
+                "binding": { "$ref": "#/components/schemas/RoomSceneBinding" },
+                "catalog": { "type": "array", "items": { "$ref": "#/components/schemas/CatalogSceneChoice" } }
               }
             } } }
           },
@@ -582,6 +584,68 @@
           "415": { "$ref": "#/components/responses/RoomSceneError" },
           "422": { "$ref": "#/components/responses/RoomSceneError" },
           "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/scene-binding": {
+      "parameters": [{ "$ref": "#/components/parameters/ReadRoomId" }],
+      "patch": {
+        "operationId": "bindRoomSceneVersion",
+        "summary": "Activate an exact library or catalog version for the next entry or reload",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["expectedRevision", "expectedActive", "target"],
+          "properties": {
+            "expectedRevision": { "type": "string", "format": "uuid" },
+            "expectedActive": { "$ref": "#/components/schemas/ActiveRoomScene" },
+            "target": { "oneOf": [
+              { "$ref": "#/components/schemas/LibrarySceneChoice" }, { "$ref": "#/components/schemas/CatalogSceneChoice" }
+            ] }
+          }
+        } } } },
+        "responses": {
+          "200": { "description": "Committed binding", "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomSceneBinding" } } } },
+          "400": { "$ref": "#/components/responses/RoomSceneError" },
+          "401": { "$ref": "#/components/responses/RoomSceneError" },
+          "403": { "$ref": "#/components/responses/RoomSceneError" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "$ref": "#/components/responses/RoomSceneError" },
+          "422": { "$ref": "#/components/responses/RoomSceneError" },
+          "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
+      }
+    },
+    "/api/rooms/{roomId}/scene-files/{archiveSha256}/{path}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ReadRoomId" },
+        { "name": "archiveSha256", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+        { "name": "path", "in": "path", "required": true, "description": "Relative file path inside the scene ZIP; may contain slashes.",
+          "schema": { "type": "string", "pattern": "^[a-zA-Z0-9._/-]{1,240}$" } }
+      ],
+      "get": {
+        "operationId": "getBoundRoomSceneFile", "security": [{ "RoomRuntimeToken": [] }],
+        "responses": {
+          "200": { "description": "Exact bytes of the requested file in the active archive",
+            "headers": { "Cache-Control": { "schema": { "const": "private, no-store" } } },
+            "content": {
+              "application/json": { "schema": { "type": "object", "description": "Scene bundle manifest" } },
+              "model/gltf-binary": { "schema": { "type": "string", "format": "binary" } },
+              "image/*": { "schema": { "type": "string", "format": "binary" } },
+              "audio/wav": { "schema": { "type": "string", "format": "binary" } }
+            } },
+          "404": { "description": "No current room session, active binding or file",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomNotFound" } } } },
+          "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
+      },
+      "head": {
+        "operationId": "headBoundRoomSceneFile", "security": [{ "RoomRuntimeToken": [] }],
+        "responses": {
+          "200": { "description": "File metadata without a body",
+            "headers": { "Cache-Control": { "schema": { "const": "private, no-store" } } } },
+          "404": { "description": "No current room session, active binding or file" },
+          "503": { "description": "Scene storage is unavailable" }
         }
       }
     },
@@ -735,7 +799,9 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Opaque room page token. Not a VR session or operator credential."
-      }
+      },
+      "RoomRuntimeToken": { "type": "http", "scheme": "bearer", "bearerFormat": "rs2",
+        "description": "Current identity v2 room session obtained through runtime admission." }
     },
     "headers": {
       "NoStore": { "required": true, "schema": { "type": "string", "const": "no-store" } },
@@ -955,6 +1021,27 @@
       },
       "RoomPageFlag": { "enum": ["voice", "spatialAudio", "screenShare", "avatarsEnabled", "avatarFallbackCapsulesEnabled", "avatarSeatsEnabled", "guestAllowed"] },
       "RoomPageSessionAction": { "enum": ["lock", "unlock", "end", "grant-presenter", "revoke-presenter", "transfer-host", "remove", "transfer-owner"] },
+      "LibrarySceneChoice": {
+        "type": "object", "additionalProperties": false, "required": ["source", "archiveSha256"],
+        "properties": { "source": { "const": "library" }, "archiveSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+      },
+      "CatalogSceneChoice": {
+        "type": "object", "additionalProperties": false, "required": ["source", "bundleId", "version"],
+        "properties": { "source": { "const": "catalog" }, "bundleId": { "type": "string" },
+          "version": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" } }
+      },
+      "ActiveRoomScene": { "oneOf": [
+        { "$ref": "#/components/schemas/LibrarySceneChoice" }, { "$ref": "#/components/schemas/CatalogSceneChoice" }, { "type": "null" },
+        { "type": "object", "additionalProperties": false, "required": ["source"], "properties": { "source": { "const": "legacy" } } }
+      ] },
+      "RoomSceneBinding": {
+        "type": "object", "additionalProperties": false, "required": ["active", "revision", "restriction"],
+        "properties": {
+          "active": { "$ref": "#/components/schemas/ActiveRoomScene" },
+          "revision": { "type": "string", "format": "uuid" },
+          "restriction": { "enum": ["reference-template", "managed", "room-unavailable", null] }
+        }
+      },
       "RoomSceneVersion": {
         "type": "object", "additionalProperties": false,
         "required": ["version", "archiveSha256", "sizeBytes", "status", "warnings"],

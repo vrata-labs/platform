@@ -12,6 +12,7 @@ import { SceneEffects } from "./scene-effects.js";
 import { isSceneAudioWav, SCENE_AUDIO_MAX_BYTES, type SceneBundleIntegrity } from "@vrata/shared-types";
 import { assertSelfContainedGlb, verifySceneBytes } from "./scene-integrity.js";
 import type { PrivateSceneFileFetch } from "./private-scene-source.js";
+import type { RoomSceneFileFetch } from "./room-scene-source.js";
 
 export interface LoadedSceneBundle {
   effects?: SceneEffects;
@@ -60,12 +61,21 @@ async function applyMaterialOverrides(input: {
   root: THREE.Object3D;
   manifest: SceneBundleManifest;
   bundleUrl: string;
+  roomFile?: RoomSceneFileFetch;
 }): Promise<void> {
   if (!input.manifest.materialOverrides || input.manifest.materialOverrides.length === 0) {
     return;
   }
   const textureLoader = new THREE.TextureLoader();
   const textureCache = new Map<string, Promise<THREE.Texture>>();
+  async function loadTexture(url: string): Promise<THREE.Texture> {
+    if (!input.roomFile) return textureLoader.loadAsync(url);
+    const response = await input.roomFile(url);
+    if (!response.ok) throw new Error("room_scene_texture_unavailable");
+    const objectUrl = URL.createObjectURL(await response.blob());
+    try { return await textureLoader.loadAsync(objectUrl); }
+    finally { URL.revokeObjectURL(objectUrl); }
+  }
 
   input.root.traverse((child) => {
     if (!(child instanceof THREE.Mesh)) {
@@ -88,7 +98,7 @@ async function applyMaterialOverrides(input: {
         const mapMaterial = material as THREE.MeshBasicMaterial | THREE.MeshStandardMaterial | THREE.MeshPhongMaterial;
         const textureUrl = resolveSceneAssetUrl(input.bundleUrl, override.mapPath);
         if (!textureCache.has(textureUrl)) {
-          textureCache.set(textureUrl, textureLoader.loadAsync(textureUrl).then((texture) => {
+          textureCache.set(textureUrl, loadTexture(textureUrl).then((texture) => {
             texture.colorSpace = THREE.SRGBColorSpace;
             return texture;
           }));
@@ -124,6 +134,7 @@ async function readSceneAsset(response: Response, onProgress?: (loaded: number, 
 export async function loadSceneBundle(input: {
   bundleUrl: string;
   privateFile?: PrivateSceneFileFetch;
+  roomFile?: RoomSceneFileFetch;
   integrity?: SceneBundleIntegrity;
   renderer?: THREE.WebGLRenderer;
   onLoadStage?: (stage: string) => void;
@@ -132,7 +143,8 @@ export async function loadSceneBundle(input: {
   const startedAt = performance.now();
   input.onLoadStage?.("manifest_requested");
   if (input.privateFile && !input.integrity) throw new Error("private_scene_integrity_required");
-  const response = input.privateFile ? await input.privateFile("scene.json") : await fetch(input.bundleUrl);
+  const fetchBundleFile = input.roomFile ?? fetch;
+  const response = input.privateFile ? await input.privateFile("scene.json") : await fetchBundleFile(input.bundleUrl);
   if (!response.ok) {
     throw new Error(`failed_to_load_scene_bundle_manifest:${response.status}`);
   }
@@ -150,9 +162,9 @@ export async function loadSceneBundle(input: {
   const group = new THREE.Group();
   group.name = `scene-bundle:${manifest.sceneId}`;
   if (input.privateFile && manifest.glbPath!=="scene.glb") throw new Error("private_scene_expected_glb");
-  const logicalBase=input.privateFile ? input.bundleUrl : response.url;
+  const logicalBase = input.privateFile || input.roomFile ? input.bundleUrl : response.url;
   const sceneAssetUrl = resolveSceneAssetUrl(logicalBase, manifest.glbPath);
-  if (input.integrity && !/[.]glb$/i.test(sceneAssetUrl)) throw new Error("verified_scene_requires_glb");
+  if ((input.integrity || input.roomFile) && !/[.]glb$/i.test(sceneAssetUrl)) throw new Error("verified_scene_requires_glb");
   const missingAssets = new Set<string>();
   let effects: SceneEffects | undefined;
   input.onLoadStage?.("asset_load_started");
@@ -176,7 +188,7 @@ export async function loadSceneBundle(input: {
     let gltf;
     if (/[.]glb$/i.test(sceneAssetUrl)) {
       input.onLoadStage?.("asset_response_requested");
-      const assetResponse = input.privateFile ? await input.privateFile("scene.glb") : await fetch(sceneAssetUrl);
+      const assetResponse = input.privateFile ? await input.privateFile("scene.glb") : await fetchBundleFile(sceneAssetUrl);
       if (!assetResponse.ok) {
         throw new Error(`failed_to_load_scene_asset:${assetResponse.status}`);
       }
@@ -185,9 +197,9 @@ export async function loadSceneBundle(input: {
       input.onLoadStage?.("asset_buffer_loaded");
       if (input.integrity) {
         await verifySceneBytes(assetBuffer, input.integrity.assetSha256, "asset");
-        assertSelfContainedGlb(assetBuffer);
         input.onLoadStage?.("asset_verified");
       }
+      if (input.integrity || input.roomFile) assertSelfContainedGlb(assetBuffer);
       gltf = await loader.parseAsync(assetBuffer, new URL("./", sceneAssetUrl).toString());
       input.onLoadStage?.("asset_parsed");
     } else {
@@ -201,8 +213,10 @@ export async function loadSceneBundle(input: {
         }
       }
       if (manifest.sceneEffects?.length) effects = new SceneEffects(gltf.scene, gltf.animations, manifest.sceneEffects, async (sound, signal) => {
+        const audioUrl = resolveSceneAssetUrl(logicalBase, sound.path);
         const audio = input.privateFile ? await input.privateFile(sound.path, signal) :
-          await fetch(resolveSceneAssetUrl(logicalBase, sound.path), { signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" });
+          input.roomFile ? await input.roomFile(audioUrl, signal) :
+          await fetch(audioUrl, { signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" });
         const reader = audio.body?.getReader();
         try {
           if (!audio.ok || !reader || Number(audio.headers.get("content-length")) > SCENE_AUDIO_MAX_BYTES) throw new Error("scene_audio_unavailable");
@@ -233,7 +247,8 @@ export async function loadSceneBundle(input: {
   await applyMaterialOverrides({
     root: group,
     manifest,
-    bundleUrl: logicalBase
+    bundleUrl: logicalBase,
+    roomFile: input.roomFile
   });
   input.onLoadStage?.("material_overrides_applied");
 

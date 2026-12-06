@@ -154,7 +154,7 @@ curl -I -H "Authorization: Bearer $PAGE_TOKEN" \
 
 ## Библиотека моделей
 
-`GET /admin/scene-versions` возвращает `uploadAllowed` и `items`: номер версии `version`, SHA-256 исходного ZIP `archiveSha256`, размер архива `sizeBytes`, состояние `status` и коды предупреждений `warnings`. Нужен действующий владелец или назначенный администратор этой комнаты. Для эталонной комнаты портала загрузка запрещена.
+`GET /admin/scene-versions` возвращает `uploadAllowed` и `items`: номер версии `version`, SHA-256 исходного ZIP `archiveSha256`, размер архива `sizeBytes`, состояние `status` и коды предупреждений `warnings`. Нужен действующий владелец или назначенный администратор этой комнаты. Для эталонной комнаты портала загрузка запрещена. `binding` описывает активную версию, её ревизию и ограничение на смену (`restriction`); `catalog` перечисляет доступные точные версии общего каталога.
 
 `POST /admin/scene-versions?version=v1` принимает исходные байты одного ZIP (`application/zip` или `application/x-zip-compressed`). Номер состоит из 1–64 латинских букв, цифр, точек, подчёркиваний или дефисов. В корне ZIP нужен `scene.json`; он ссылается на GLB со встроенными текстурами и буферами. Допустимы только файлы, на которые ссылается манифест: модель, изображения JPEG/PNG/WebP и объявленные WAV-эффекты. Для заказной поставки используются `scene.json`, `scene.glb` и объявленные WAV-эффекты. Нет ссылок за пределы пакета. Лимиты: 50 МиБ на ZIP и его распакованные файлы, 40 МиБ на GLB, 1 МиБ на манифест, до 64 записей ZIP, до восьми версий и 200 МиБ архивов в комнате.
 
@@ -168,6 +168,19 @@ curl -sS -H "Authorization: Bearer $PAGE_TOKEN" "$BASE/admin/scene-versions"
 curl -i -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: application/zip' \
   --data-binary @scene.zip "$BASE/admin/scene-versions?version=v1"
 ```
+
+`PATCH /admin/scene-binding` меняет активную сцену. Передайте `expectedRevision` и `expectedActive` из `binding`, а в `target` — `{ "source": "library", "archiveSha256": "…" }` либо `{ "source": "catalog", "bundleId": "meeting", "version": "v2" }`. У `expectedActive` также возможны `null` (нет привязки) и `{ "source": "legacy" }` (прежний URL или отдельная поставка). URL файла передавать нельзя. Возврат версии — тот же запрос с её точным идентификатором и актуальными предусловиями. `200` возвращает новую привязку; повтор выбора уже активной версии не меняет ревизию.
+
+```sh
+curl -sS -X PATCH -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: application/json' \
+  --data "$(jq -nc --arg rev "$REVISION" --argjson active "$ACTIVE_JSON" --arg hash "$ARCHIVE_SHA256" \
+    '{expectedRevision:$rev,expectedActive:$active,target:{source:"library",archiveSha256:$hash}}')" \
+  "$BASE/admin/scene-binding"
+```
+
+Для изменения `400` означает неверный запрос, `403` — запрет шаблона, поставки или источника, `404` — отсутствие прав управления, `409` — привязка изменилась (сначала перечитайте библиотеку), `422` — выбранной версии нет среди доступных, `503` — не удалось прочитать байты. Неудачный запрос не переключает модель.
+
+Новый вход или перезагрузка получают текущую активную версию. Для версии библиотеки обычный манифест runtime содержит `sceneBundle.roomArchiveSha256` и путь к `scene.json`. `GET` и `HEAD /api/rooms/{roomId}/scene-files/{archiveSha256}/{path}` принимают только действующий Bearer сеанса комнаты identity v2. Ключ сборщика и токен страниц здесь не действуют. Файлы не кешируются; снятая версия, чужая комната или истёкший сеанс получают `404`, ошибка чтения — `503`. Сцена и её файлы не входят в карточку или галерею. Прежние URL сцен и публичный каталог продолжают работать по своим маршрутам.
 
 ## Мониторинг комнаты и ключи сборщика
 

@@ -7,6 +7,7 @@ import { MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLib
 import { json } from "./http-responses.js";
 import { readBoundedUpload } from "./request-body.js";
 import type { PageControlEffect } from "./room-page-controls.js";
+import { readSceneBinding } from "./room-page-scene-binding.js";
 import type { RoomPageSource, RoomRecord } from "./storage-contracts.js";
 import { canEditRoomPage } from "./storage-room-page-settings.js";
 import { existingSceneUpload, type StoredRoomSceneVersion } from "./storage-room-scene-library.js";
@@ -14,6 +15,7 @@ import { existingSceneUpload, type StoredRoomSceneVersion } from "./storage-room
 const MAX_PARALLEL_UPLOADS = 2;
 const UPLOAD_TIMEOUT_MS = 90_000;
 let uploads = 0;
+export type SceneLibraryAuthority = <T>(write: boolean, effect: PageControlEffect<T>) => Promise<T | null>;
 
 function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | null) {
   const custom = room?.managed?.kind === "custom";
@@ -25,19 +27,23 @@ function publicVersion(item: StoredRoomSceneVersion, custom: boolean): RoomScene
 }
 
 export async function serveRoomSceneLibrary(request: IncomingMessage, response: ServerResponse, url: URL, roomId: string,
-  authorize: <T>(write: boolean, effect: PageControlEffect<T>) => Promise<T | null>,
+  authorize: SceneLibraryAuthority,
   logEvent: (event: Record<string, unknown>) => void): Promise<void> {
   const access = await authorize(false, async (storage, page, _actor, assertCurrent) => {
-    const policy = libraryPolicy(roomId, page, await storage.getRoom(roomId));
+    const room = await storage.getRoom(roomId);
+    if (!room) return null;
+    const policy = libraryPolicy(roomId, page, room);
     const items = await storage.listRoomSceneVersions(roomId, page.tenantId);
-    assertCurrent();
     if (request.method === "GET") {
+      const { binding, catalog } = await readSceneBinding(storage, page, room);
       const result: RoomSceneLibrary = {
-        uploadAllowed: policy.uploadAllowed, items: items.map(item => publicVersion(item, policy.custom))
+        uploadAllowed: policy.uploadAllowed, items: items.map(item => publicVersion(item, policy.custom)), binding, catalog
       };
+      assertCurrent();
       json(response, 200, result);
       return null;
     }
+    assertCurrent();
     return { ...policy, items, tenantId: page.tenantId };
   });
   if (!access) return;
