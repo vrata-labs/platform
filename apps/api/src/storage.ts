@@ -348,6 +348,10 @@ export class MemoryStorage implements Storage {
         if (actor.actorType === "room-session") {
           const current = this.identityAdapter.assertCurrentEffect(pluginSessionGuard(actor, author));
           if (author) assertPluginAuthor(current, room.roomType);
+        } else if (actor.actorType === "page-session") {
+          if (!author) throw new IdentityStorageError("identity_forbidden");
+          this.roomPageSessions.assertPluginAuthor(actor);
+          this.identityAdapter.authorizeInvite(scope.roomId, { actorType: "admin-token", actorId: "plugin-page-manager", role: "admin" }, () => null!);
         } else {
           if (!author) throw new IdentityStorageError("identity_forbidden");
           // Reuse the adapter's synchronous admin lifecycle admission, without creating an invite.
@@ -1471,7 +1475,7 @@ export class PostgresStorage implements Storage {
         this.applyManagedRoomAccess(client, roomId, revision, { guestAccess }, operationId)
     });
     this.identityProtocol = createPostgresIdentityProtocol(pool);
-    const plugins = createPostgresRoomPluginAdapter(pool, identityNow);
+    const plugins = createPostgresRoomPluginAdapter(pool, identityNow, source);
     this.roomPlugins = plugins.storage;
     this.roomPluginAccess = plugins.access;
   }

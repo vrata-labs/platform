@@ -502,6 +502,7 @@ const markdownBoardStatusEl = mustElement<HTMLDivElement>("#markdown-board-statu
 const startShareButton = mustElement<HTMLButtonElement>("#start-share");
 const stopShareButton = mustElement<HTMLButtonElement>("#stop-share");
 const hostControlsEl = mustElement<HTMLDivElement>("#host-controls");
+const roomSpaceAdminLink = mustElement<HTMLAnchorElement>("#room-space-admin");
 const hostControlsStatusEl = mustElement<HTMLDivElement>("#host-controls-status");
 const lockRoomButton = mustElement<HTMLButtonElement>("#lock-room");
 const unlockRoomButton = mustElement<HTMLButtonElement>("#unlock-room");
@@ -1569,7 +1570,7 @@ let roomPluginAuthorReady = false;
 let hostBindings: ReturnType<typeof bindHostControls> | undefined;
 const { renderHostControls, refreshSessionControl, runHostControlAction, canManageHostControls, authorityRevision,
   observeAdmissionRevision, acceptRenewedAuthority, peopleAuthority, participantLabel, refreshDiagnostics,
-  isRoomAdministrator, roomAdministratorAuthorityKey, roomAdministrators, commandSnapshot, participantCommands,
+  isRoomAdministrator, isRoomOwner, roomAdministratorAuthorityKey, roomAdministrators, commandSnapshot, participantCommands,
   offlinePresenter, beginFallbackPresence, observeRealtimePresence, resetCommandPresence } = createHostControlsRuntime({
   apiBaseUrl, roomId,
   get participantId() { return participantId; },
@@ -1588,10 +1589,19 @@ const { renderHostControls, refreshSessionControl, runHostControlAction, canMana
   onAuthorityChanged: () => {
     hostBindings?.sync();
     roomStateRenewal.sync();
+    syncRoomSpaceAdminAccess();
     meetingNavigation?.requestSync(); if (roomPluginAuthorReady) roomPluginAuthor.sync();
   },
   onPluginBindingsRevision: revision => { roomPluginRuntime.observeRevisionHint(revision); if (roomPluginAuthorReady) roomPluginAuthor.observeRevision(revision); }
 });
+function hasRoomPageManagement(): boolean {
+  return activeIdentityProtocolVersion === 2 && (isRoomOwner() || isRoomAdministrator());
+}
+function syncRoomSpaceAdminAccess(): void {
+  const allowed = hasRoomPageManagement() && runtimeBootReady && !sessionControlBlocked && !runtimeSessionGate.reason;
+  roomSpaceAdminLink.hidden = !allowed;
+  roomSpaceAdminLink.href = `/rooms/${encodeURIComponent(roomId)}/admin?${new URLSearchParams({ lang: currentLocale() })}`;
+}
 let sessionControlBlocked = false;
 let meetingTools: ReturnType<typeof createMeetingToolTransition> | null = null;
 let meetingToolsCurrent: (() => MeetingToolContext) | null = null;
@@ -4634,7 +4644,7 @@ const roomPluginAuthorPanel = createRoomPluginAuthorPanel({ document,
 const roomPluginAuthor = new RoomPluginAuthorSession({
   http: createRoomPluginAuthorHttp({ apiBaseUrl, roomId, token: () => roomStateAccessToken || null }),
   context: () => ({ eligible: activeIdentityProtocolVersion === 2 && runtimeBootReady && !sessionControlBlocked && !runtimeSessionGate.reason
-    && (debugState.access.role === "host" || debugState.personalRoom.isOwner || isRoomAdministrator()), online: navigator.onLine }),
+    && debugState.access.role === "host" && !hasRoomPageManagement(), online: navigator.onLine }),
   render: state => roomPluginAuthorPanel.render(state),
   changed: () => roomPluginRuntime.kick()
 });
@@ -8777,7 +8787,7 @@ async function main(): Promise<void> {
     lastSurfaceCommandAccepted: null
   };
   const verifiedAccess = observeAdmissionRevision(boot.authorityRevision, { participantId: boot.participantId, access: boot.access,
-    isOwner: boot.isOwner, guestWhiteboardDraw: boot.guestWhiteboardDraw,
+    isOwner: boot.isOwner, isRoomPageOwner: boot.isRoomPageOwner, guestWhiteboardDraw: boot.guestWhiteboardDraw,
     isRoomAdministrator: boot.isRoomAdministrator, roomAdministratorRevision: boot.roomAdministratorRevision });
   if (verifiedAccess) Object.assign(debugState.access, verifiedAccess);
   initializeMeetingTools();
@@ -9115,6 +9125,7 @@ async function main(): Promise<void> {
   runtimeBootReady = !sessionControlBlocked;
   if (runtimeBootReady) offerVrEntryIfChosen();
   notifyRoomPluginBootReady();
+  syncRoomSpaceAdminAccess();
   roomPluginAuthor.sync();
   reportRuntimeBootDiagnostics(reportDiagnostics);
 }
@@ -9132,7 +9143,7 @@ const sessionUpgradeUi = mountSessionUpgradeUi({
   },
   confirmDiscard: () => window.confirm(t("notes.updateWithoutDraft"))
 });
-onLocaleChange(() => { syncNotesAccessUi(); renderHostControls(); syncRemoteMicStatus(); });
+onLocaleChange(() => { syncNotesAccessUi(); renderHostControls(); syncRoomSpaceAdminAccess(); syncRemoteMicStatus(); });
 
 meetingNavigation = createMeetingNavigationRuntime({
   document, selectSurface: selectMediaSurface, authority: peopleAuthority, participantCommands, offlinePresenter, roomAdministrators,

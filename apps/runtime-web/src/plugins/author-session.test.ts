@@ -47,6 +47,7 @@ test("ineligible and floor-1 sessions stay hidden without retry noise", async ()
   h.context.eligible = false; h.session.sync(); h.context.eligible = true; h.failLibrary(null); h.session.sync(); await delay(1);
   assert.deepEqual(h.calls, ["library", "library"], "a new eligibility period may read again"); assert.equal(h.session.state().phase, "ready");
   h.session.sync(); h.session.sync(); await delay(1); assert.equal(h.calls.length, 2, "stable authority renders do not re-read");
+  h.session.refresh(); await delay(1); assert.equal(h.calls.length, 3, "an explicit page poll re-reads a visible panel");
 });
 
 test("a write is single-flight, refreshes the library and asks the runtime to revalidate", async () => {

@@ -67,6 +67,7 @@ interface StateTokenResponse {
   identityCredential?: string;
   waitingCredential?: string;
   isOwner?: boolean;
+  isRoomPageOwner?: boolean;
   isRoomAdministrator?: boolean;
   roomAdministratorRevision?: number;
   authorityRevision?: number;
@@ -387,6 +388,7 @@ export interface RuntimeBootResult {
   participantId?: string;
   identityCredential?: string;
   isOwner?: boolean;
+  isRoomPageOwner?: boolean;
   isRoomAdministrator?: boolean;
   roomAdministratorRevision?: number;
   authorityRevision?: number;
@@ -514,6 +516,7 @@ export interface RuntimeSessionControlResponse {
     permissions: RoomPermission[];
     guestWhiteboardDraw?: boolean;
     isOwner?: boolean;
+    isRoomPageOwner?: boolean;
     isRoomAdministrator?: boolean;
     access?: RoomAccessDebugState;
     status: "active" | "blocked";
@@ -590,6 +593,7 @@ export async function bootRuntime(
       participantId: accessResponse.participantId,
       identityCredential: accessResponse.identityCredential,
       isOwner: accessResponse.isOwner === true,
+      isRoomPageOwner: accessResponse.isRoomPageOwner === true,
       isRoomAdministrator: accessResponse.isRoomAdministrator,
       roomAdministratorRevision: accessResponse.roomAdministratorRevision,
       authorityRevision: accessResponse.authorityRevision,

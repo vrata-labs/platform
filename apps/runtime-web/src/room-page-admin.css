@@ -35,3 +35,12 @@
 .room-page-scene-library li { margin-block: .5rem; }
 .room-page-scene-library progress { display: block; max-width: 100%; margin-top: .5rem; }
 .room-page-scene-library progress[hidden] { display: none; }
+.room-page-plugins { margin-block-start: 1.5rem; overflow-wrap: anywhere; }
+.room-plugin-author-entry { display: grid; gap: .5rem; margin-block-start: 1rem; padding-block-start: .75rem; border-top: 1px solid currentColor; }
+.room-plugin-author-entry h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.room-plugin-author fieldset { display: grid; gap: .4rem; margin: 0; padding: .5rem; border: 1px solid currentColor; border-radius: .4rem; }
+.room-plugin-author-field { display: grid; gap: .25rem; overflow-wrap: anywhere; }
+.room-plugin-author-capability { display: flex; flex-wrap: wrap; gap: .4rem; align-items: flex-start; overflow-wrap: anywhere; }
+.room-page-plugins button { margin: .25rem .4rem .25rem 0; }
+.room-page-plugins input:not([type="checkbox"]):not([type="file"]), .room-page-plugins select { max-width: 100%; }
+#room-plugin-author-message[data-kind="error"] { color: #b91c1c; }

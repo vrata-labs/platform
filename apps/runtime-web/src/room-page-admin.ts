@@ -3,7 +3,9 @@ import { t, type MessageKey, type RuntimeLocale } from "./i18n/i18n.js";
 import { mountRoomPageControls, type RoomPageControlsClient } from "./room-page-controls.js";
 import { createPageGallery, type PageImage } from "./room-page-gallery.js";
 import { mountRoomPageMonitor, type RoomPageMonitorClient } from "./room-page-monitor.js";
+import { mountRoomPagePlugins } from "./room-page-plugins.js";
 import { mountRoomSceneLibrary, type RoomSceneLibraryClient } from "./room-page-scene-library.js";
+import type { RoomPluginAuthorHttpClient } from "./plugins/author-http.js";
 import "./room-page-admin.css";
 
 type Visibility = "public" | "authenticated";
@@ -14,6 +16,7 @@ export interface RoomPageAdminClient extends RoomPageMonitorClient, RoomPageCont
   save(settings: Omit<PageSettings, "revision"> & { expectedRevision: number }): Promise<PageSettings>;
   upload(file: File, expectedRevision: number): Promise<PageSettings>;
   readImage(id: string): Promise<Blob>;
+  plugins: RoomPluginAuthorHttpClient;
 }
 
 export class RoomPageAdminError extends Error {
@@ -30,6 +33,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
       <button type="button" data-label="pageAdmin.card"></button>
       <button type="button" data-label="roomControls.title"></button>
       <button type="button" data-label="roomScenes.title"></button>
+      <button type="button" data-label="room.behaviors"></button>
       <button type="button" data-label="pageMonitor.title"></button>
     </nav>
     <form method="post" hidden>
@@ -61,6 +65,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     <button type="button" data-label="pageAdmin.reload"></button>
     <section hidden class="room-page-controls"></section>
     <section hidden class="room-page-scene-library"></section>
+    <section hidden class="room-page-plugins"></section>
     <section hidden class="room-page-monitor"></section>`;
   container.replaceChildren(root);
   const find = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
@@ -70,6 +75,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
   const controlsLink = find<HTMLButtonElement>('nav [data-label="roomControls.title"]');
   const monitorLink = find<HTMLButtonElement>('nav [data-label="pageMonitor.title"]');
   const sceneLink = find<HTMLButtonElement>('nav [data-label="roomScenes.title"]');
+  const pluginLink = find<HTMLButtonElement>('nav [data-label="room.behaviors"]');
   const fields = find<HTMLFieldSetElement>("fieldset");
   const form = find<HTMLFormElement>("form");
   const description = find<HTMLTextAreaElement>("textarea");
@@ -97,6 +103,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
   const monitorRoot = find<HTMLElement>(".room-page-monitor");
   const controlsRoot = find<HTMLElement>(".room-page-controls");
   const sceneRoot = find<HTMLElement>(".room-page-scene-library");
+  const pluginRoot = find<HTMLElement>(".room-page-plugins");
   const scenes = mountRoomSceneLibrary(sceneRoot, client, () => locale, protectedAccessDenied);
   const controls = mountRoomPageControls(controlsRoot, client, () => locale, () => load(true, true),
     error => error instanceof RoomPageAdminError ? error.status : null);
@@ -104,6 +111,10 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     if (error instanceof RoomPageAdminError && (error.status === 401 || error.status === 404)) {
       protectedAccessDenied();
     }
+  });
+  const plugins = mountRoomPagePlugins(pluginRoot, client.plugins, {
+    onAccessDenied: protectedAccessDenied,
+    changed: () => { void monitor.load(); }
   });
 
   function editablePage(admin: RoomAdmin | null) {
@@ -117,7 +128,8 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     monitorLink.hidden = !room?.capabilities.includes("monitor:read");
     controlsLink.hidden = !room?.roomControls;
     sceneLink.hidden = !room;
-    menu.hidden = cardLink.hidden && monitorLink.hidden && controlsLink.hidden && sceneLink.hidden;
+    pluginLink.hidden = !room?.capabilities.includes("plugins:write");
+    menu.hidden = cardLink.hidden && monitorLink.hidden && controlsLink.hidden && sceneLink.hidden && pluginLink.hidden;
     fields.disabled = reload.disabled = busy;
     save.disabled = busy || conflict;
     add.disabled = busy || conflict || !file.files?.length;
@@ -142,6 +154,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     gallery.setImages(page?.images ?? []);
     controls.setView(admin?.roomControls ?? null);
     scenes.setAccess(Boolean(admin));
+    plugins.setAccess(Boolean(admin?.capabilities.includes("plugins:write")));
     setMonitorAccess();
   }
 
@@ -152,7 +165,8 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
   function accessDenied(): void {
     const lost = Boolean(room);
     const active = root.ownerDocument.activeElement;
-    focusReload = lost && (form.contains(active) || monitorRoot.contains(active) || controlsRoot.contains(active) || sceneRoot.contains(active));
+    focusReload = lost && (form.contains(active) || monitorRoot.contains(active) || controlsRoot.contains(active)
+      || sceneRoot.contains(active) || pluginRoot.contains(active));
     setRoom(null);
     message = lost ? "pageAdmin.accessLost" : "pageAdmin.denied";
     options.onAccessChange(false);
@@ -181,6 +195,8 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
       if (silent && room && Boolean(editablePage(room)) === Boolean(editablePage(current))) {
         room = { ...room, capabilities: current.capabilities, roomControls: current.roomControls };
         controls.setView(current.roomControls ?? null);
+        plugins.setAccess(current.capabilities.includes("plugins:write"));
+        plugins.refresh();
         setMonitorAccess();
         void monitor.load();
         return;
@@ -245,6 +261,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
   cardLink.addEventListener("click", () => description.focus());
   controlsLink.addEventListener("click", () => controls.heading.focus());
   sceneLink.addEventListener("click", () => scenes.heading.focus());
+  pluginLink.addEventListener("click", () => plugins.heading.focus());
   monitorLink.addEventListener("click", () => monitor.heading.focus());
   reload.addEventListener("click", () => void load());
   file.addEventListener("change", render);
@@ -282,6 +299,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     unmount() {
       clear();
       mounted = false;
+      plugins.unmount();
       root.remove();
     }
   };

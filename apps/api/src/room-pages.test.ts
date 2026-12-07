@@ -10,6 +10,7 @@ import { Pool } from "pg";
 import sharp from "sharp";
 import type { IssuedRoomReadKey, RoomMonitor, RoomPageControls, RoomPageControlRequest, RoomReadScope } from "@vrata/shared-types";
 import { readRoomSceneFile } from "@vrata/asset-pipeline";
+import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import {
   MAX_ROOM_SCENE_VERSIONS, MAX_ROOM_SCENE_ZIP_BYTES, roomSceneManifestPath,
   type ActiveRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneLibrary, type RoomSceneVersion
@@ -53,7 +54,7 @@ const publishedPage = (roomId: string, status = "ready", joinUrl: string | null 
 const settings = (visibility = "authenticated", revision = 0, description = "") =>
   ({ visibility, revision, description, showCount: false, showNames: false });
 const adminView = (name: string, role: string, pageSettings = settings(), allowedVisibilities = ["authenticated"]) =>
-  ({ name, role, capabilities: ["page:write", "monitor:read", ...(role === "owner" ? ["read-keys:write"] : [])],
+  ({ name, role, capabilities: ["page:write", "monitor:read", "plugins:write", ...(role === "owner" ? ["read-keys:write"] : [])],
     page: { ...pageSettings, allowedVisibilities, images: [] } });
 async function assertAdminView(response: Response, expected: ReturnType<typeof adminView>): Promise<RoomPageControls> {
   assert.equal(response.status, 200);
@@ -246,6 +247,7 @@ test("portal page codes for a verified viewer are scoped to one room, recipient 
   assert.equal(entry.headers.get("cache-control"), "no-store");
   assert.deepEqual(await entry.json(), { entryUrl: `${entryRoute}?version=room-pages-v1&roomId=${roomId}&lang=ru` });
   assert.equal((await apiRequest(api, `${pagePath}/admin`, "GET", undefined, token)).status, 404);
+  assert.equal((await apiRequest(api, `${pagePath}/admin/plugins/packages`, "GET", undefined, token)).status, 403);
   const runtimeRead = await apiRequest(api, `/api/rooms/${roomId}`, "GET", undefined, token);
   assert.ok([403, 404, 409].includes(runtimeRead.status));
   assert.equal((await runtimeRead.json()).name, undefined);
@@ -327,6 +329,32 @@ test("portal page management rechecks the owner and exact administrator assignme
   assert.equal((await issue(administrator)).status, 404);
   assert.equal((await issue(owner, { returnTarget: "admin" })).status, 503, "standalone login needs its configured portal URL");
   const ownerToken = await exchangedToken(await issuedCode(owner));
+  const pluginLibrary = (token: string) => apiRequest(api, `${pagePath}/admin/plugins/packages`, "GET", undefined, token);
+  const ownerPlugins = await pluginLibrary(ownerToken);
+  assert.equal(ownerPlugins.status, 200);
+  assert.deepEqual(await ownerPlugins.json(), { packages: [], bindings: [], revision: 0 });
+  const managedAuthor = storage.roomPluginAccess.author({ actorType: "page-session", scope: { tenantId: tenant, roomId },
+    tokenHash: createHash("sha256").update(ownerToken).digest("hex"), portal: true, origin });
+  const pausedArtifact = createRoomPluginArtifact({ schemaVersion: 1, sdkApiVersion: 1, id: "paused-managed", version: "1.0.0",
+    displayName: "Paused managed", requestedCapabilities: ["status.set"],
+    configSchema: { label: { type: "string", required: false, minLength: 0, maxLength: 40 } } }, "export function init() {}").bytes;
+  const pausedReservation = await managedAuthor.reservePackage(pausedArtifact, "f".repeat(64));
+  await pool.query("update integration_rooms set status='paused' where room_id=$1", [roomId]);
+  const pausedAdmin = await readAdmin(ownerToken);
+  assert.equal(pausedAdmin.status, 200);
+  const pausedCapabilities = (await pausedAdmin.json()).capabilities as string[];
+  assert.equal(pausedCapabilities.includes("monitor:read"), true);
+  assert.equal(pausedCapabilities.includes("plugins:write"), false);
+  assert.equal((await apiRequest(api, `${pagePath}/monitor`, "GET", undefined, ownerToken)).status, 200);
+  const pausedPlugins = await pluginLibrary(ownerToken);
+  assert.equal(pausedPlugins.status, 403);
+  assert.deepEqual(await pausedPlugins.json(), { error: "plugin_author_forbidden" });
+  await assert.rejects(storage.roomPluginAccess.continuation.settleUpload(pausedReservation, "acked"), { code: "room_blocked" });
+  await assert.rejects(managedAuthor.publishPackage(pausedReservation), { code: "room_blocked" });
+  assert.equal((await pool.query("select upload_settled from room_plugin_packages where package_id=$1",
+    [pausedReservation.package.packageId])).rows[0].upload_settled, false);
+  await pool.query("update integration_rooms set status='active' where room_id=$1", [roomId]);
+  assert.equal((await pluginLibrary(ownerToken)).status, 200);
   const ownerControls = await assertAdminView(await readAdmin(ownerToken), adminView("Custom room", "owner"));
   assert.equal(ownerControls.capabilities.roster, true);
   assert.equal(ownerControls.capabilities.settings, false);
@@ -343,6 +371,7 @@ test("portal page management rechecks the owner and exact administrator assignme
   const assignmentId = await assign(0);
   assert.equal((await issue(administrator)).status, 404, "delegated requests must name the observed assignment");
   const administratorToken = await exchangedToken(await issuedCode(administrator, { assignmentId }));
+  assert.equal((await pluginLibrary(administratorToken)).status, 200);
   const delegated = await assertAdminView(await readAdmin(administratorToken),
     adminView("Custom room", "administrator", settings("authenticated", 1, "Private model, safe description")));
   const control = (token: string, command: RoomPageControlRequest) => apiRequest(api, `${pagePath}/admin/controls`, "POST", command, token);
@@ -394,6 +423,7 @@ test("portal page management rechecks the owner and exact administrator assignme
   assert.equal(revoked.status, 204);
   assert.equal((await exchange(pending)).status, 404);
   assert.equal((await readAdmin(administratorToken)).status, 404);
+  assert.equal((await pluginLibrary(administratorToken)).status, 401);
   assert.equal((await control(administratorToken, makeInvite)).status, 404);
   assert.equal((await patch(administratorToken, { expectedRevision: 2, description: "Denied" })).status, 404);
   assert.equal((await apiRequest(api, `${pagePath}/page`, "GET", undefined, administratorToken)).status, 404);
@@ -452,6 +482,15 @@ test("portal page management rechecks the owner and exact administrator assignme
     assert.equal((await apiRequest(approved, `/api/rooms/${id}/scene-files/${privateVersion.archiveSha256}/scene.glb`,
       "GET", undefined, ownerToken)).status, 404);
   }
+  await pool.query("update integration_rooms set access_until=now()-interval '1 second' where room_id=$1", [roomId]);
+  const expiredAdmin = await readAdmin(ownerToken);
+  assert.equal(expiredAdmin.status, 200);
+  const expiredCapabilities = (await expiredAdmin.json()).capabilities as string[];
+  assert.equal(expiredCapabilities.includes("monitor:read"), true);
+  assert.equal(expiredCapabilities.includes("plugins:write"), false);
+  assert.equal((await apiRequest(api, `${pagePath}/monitor`, "GET", undefined, ownerToken)).status, 200);
+  assert.equal((await pluginLibrary(ownerToken)).status, 403);
+  await pool.query("update integration_rooms set access_until=now()+interval '1 hour' where room_id=$1", [roomId]);
   const closed = await call("close", owner, { expectedRevision: allowGuests.expectedRevision + 1 });
   assert.equal(closed.status, 200, api.logs());
   assert.equal((await readAdmin(ownerToken)).status, 404);
@@ -522,6 +561,18 @@ test("operator assigns a standard room owner once; room pages use the same admin
     { ownerParticipantId: owner.participantId, revision: 1, changed: false });
   assert.equal((await ownerRequest(roomId, owner.participantId, 0)).status, 409);
   assert.equal((await ownerRequest(roomId, delegate.participantId, 1)).status, 409);
+  const admission = (identity: typeof owner) => apiRequest(api, "/api/tokens/state", "POST", {
+    identityProtocolVersion: 2, roomId, identityCredential: identities.sign(identity)
+  });
+  const ownerAdmission = await admission(owner), delegateAdmission = await admission(delegate);
+  assert.equal(ownerAdmission.status, 200); assert.equal(delegateAdmission.status, 200);
+  assert.deepEqual(await ownerAdmission.json().then(body => [body.isOwner, body.isRoomPageOwner]), [false, true]);
+  assert.deepEqual(await delegateAdmission.json().then(body => [body.isOwner, body.isRoomPageOwner]), [false, false]);
+  const ownerProjection = await apiRequest(api, `${path}/session-control`, "GET", undefined, ownerToken);
+  const delegateProjection = await apiRequest(api, `${path}/session-control`, "GET", undefined, stateTokens.sign(delegate));
+  assert.equal(ownerProjection.status, 200); assert.equal(delegateProjection.status, 200);
+  assert.deepEqual(await ownerProjection.json().then(body => [body.participant.isOwner, body.participant.isRoomPageOwner]), [false, true]);
+  assert.deepEqual(await delegateProjection.json().then(body => [body.participant.isOwner, body.participant.isRoomPageOwner]), [false, false]);
   assert.equal((await adminPage(viewerBeforeClaim)).status, 404);
   const ownerPageToken = await pageSession(owner);
   const expectedAdmin = (role: string, pageSettings = settings("public", 1)) => adminView(roomId, role, pageSettings, ["public", "authenticated"]);
@@ -729,6 +780,20 @@ test("standalone page sessions verify scope, viewer and manager rights and never
   await storage.roomIdentities.revoke(room, viewer.identityId, viewer.authEpoch);
   assert.equal((await read(roomId, "page", viewerSession.token)).status, 404);
   assert.equal((await read(roomId, "admin", newSession.token)).status, 404);
+
+  const endedSession = await issue(roomId, ownerProof);
+  const endedAuthority = await storage.roomIdentities.authority(room);
+  await storage.roomIdentities.transition(room, { actorType: "room-session", proof: owner,
+    expiresAtSeconds: Math.floor(Date.now() / 1000) + 600 }, endedAuthority!.revision, { type: "end" });
+  const endedAdmin = await read(roomId, "admin", endedSession.token);
+  assert.equal(endedAdmin.status, 200);
+  const endedCapabilities = (await endedAdmin.json()).capabilities as string[];
+  assert.equal(endedCapabilities.includes("monitor:read"), true);
+  assert.equal(endedCapabilities.includes("plugins:write"), false);
+  assert.equal((await apiRequest(api, `${paths(roomId)}/monitor`, "GET", undefined, endedSession.token)).status, 200);
+  const endedPlugins = await apiRequest(api, `${paths(roomId)}/admin/plugins/packages`, "GET", undefined, endedSession.token);
+  assert.equal(endedPlugins.status, 403);
+  assert.deepEqual(await endedPlugins.json(), { error: "plugin_author_forbidden" });
 });
 
 test("room page controls share settings, invitations, waiting decisions and identity transitions with VR", {

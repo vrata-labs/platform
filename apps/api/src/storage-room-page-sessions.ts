@@ -7,6 +7,8 @@ import { loadPostgresRoomPageAuthority } from "./identity/postgres.js";
 import { fail } from "./identity/authority.js";
 import { canUseRoomReadKeys, type PageObservation } from "./room-monitor.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
+import { IdentityStorageError } from "./identity/contracts.js";
+import { RoomPluginAccessError, type RoomPluginPageSessionActor } from "./plugins/access-contracts.js";
 import type { PageControlEffect, PageControlStorage } from "./room-page-controls.js";
 import type { NormalizedPageImage } from "./room-page-images.js";
 import type { RoomPageSettings, RoomPageSettingsPatch, RoomPageSource } from "./storage-contracts.js";
@@ -43,6 +45,28 @@ function createSession(proof: RoomIdentityCredential, authority: RoomPageAuthori
 function sessionIsCurrent(session: PageSession, current: RoomPageAuthority | null, now: number): boolean {
   return !!current && now < session.expiresAtSeconds * 1000
     && (session.role === "viewer" || (session.role === current.role && session.assignmentId === current.assignmentId));
+}
+
+export interface RoomPagePluginAccess { assertCurrent(): void }
+const pagePluginInactive = (): never => { throw new IdentityStorageError("identity_not_active"); };
+const pagePluginExpired = (): never => { throw new IdentityStorageError("identity_session_expired"); };
+
+/** Called by the plugin repository on its already-held parent room fence. */
+export async function assertPostgresRoomPagePluginAuthor(client: PoolClient, actor: RoomPluginPageSessionActor,
+  source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>, now: () => number): Promise<RoomPagePluginAccess> {
+  if (actor.actorType !== "page-session" || actor.portal || actor.origin !== null) throw new IdentityStorageError("identity_forbidden");
+  const { rows: [session] } = await client.query<PageSession>(`select tenant_id as "tenantId", room_id as "roomId",
+    identity_id as "identityId", participant_id as "participantId", auth_epoch as "authEpoch",
+    role, assignment_id as "assignmentId", expires_at_seconds::double precision as "expiresAtSeconds"
+    from room_page_sessions where room_id=$1 and token_hash=$2 for share`, [actor.scope.roomId, actor.tokenHash]);
+  if (!session || session.tenantId !== actor.scope.tenantId || session.roomId !== actor.scope.roomId) return pagePluginInactive();
+  if (session.expiresAtSeconds * 1000 <= now()) return pagePluginExpired();
+  const room = await source(client, actor.scope.roomId);
+  if (!room || room.managed) return pagePluginInactive();
+  const current = await loadPostgresRoomPageAuthority(client, session);
+  if (!sessionIsCurrent(session, current, now())) return pagePluginInactive();
+  if (session.role === "viewer") throw new RoomPluginAccessError("plugin_author_forbidden");
+  return { assertCurrent: () => { if (session.expiresAtSeconds * 1000 <= now()) pagePluginExpired(); } };
 }
 
 export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPageSource | null,
@@ -118,9 +142,16 @@ export function createMemoryRoomPageSessions(source: (roomId: string) => RoomPag
       return effect(controls, access.room, { role: access.session.role, proof: access.session, expiresAtSeconds: access.session.expiresAtSeconds },
         assertCurrent);
     },
+    assertPluginAuthor(actor: RoomPluginPageSessionActor) {
+      if (actor.actorType !== "page-session" || actor.portal || actor.origin !== null) throw new IdentityStorageError("identity_forbidden");
+      const access = authorized(actor.scope.roomId, actor.tokenHash);
+      if (!access) throw new IdentityStorageError("identity_not_active");
+      if (access.session.tenantId !== actor.scope.tenantId) pagePluginInactive();
+      if (access.session.role === "viewer") throw new RoomPluginAccessError("plugin_author_forbidden");
+    },
     async revoke(roomId, tokenHash) { byRoom.get(roomId)?.delete(tokenHash); },
     deleteRoom(roomId: string) { byRoom.delete(roomId); }
-  } satisfies RoomPageSessions & { deleteRoom(roomId: string): void };
+  } satisfies RoomPageSessions & { deleteRoom(roomId: string): void; assertPluginAuthor(actor: RoomPluginPageSessionActor): void };
 }
 
 export function createPostgresRoomPageSessions(pool: Pool, source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>,

@@ -142,8 +142,8 @@ import { defaultManifest } from "./default-room-manifest.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
 import { loadBoundSceneMediaSurfaces, ROOM_SCENE_FILES_ROUTE, serveRoomSceneFile } from "./room-scene-files.js";
 import { PREJOIN_SETTINGS_ROUTE, readPrejoinSettings } from "./room-prejoin-settings.js";
-import { hasRoomReadCredential, ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
-import { portalPageEntryUrl, portalPageLoginConfig } from "./portal-page-login.js";
+import { hasRoomReadCredential, pageCredential, ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
+import { portalPageEntryUrl, portalPageLoginConfig, portalPageRuntimeOrigin } from "./portal-page-login.js";
 import { legacySceneMediaSurfaces } from "./legacy-scene-media-surfaces.js";
 import { normalizeRoomAvatarOverrides } from "./room-input.js";
 import { assertRoomTemplatePatch, listRoomTemplateMetadata, resolveRoomTemplateCreate, roomTemplateSessionContext, templateInputError } from "./room-template-policy.js";
@@ -838,6 +838,18 @@ async function resolveRoomPluginActor(request: IncomingMessage, roomId: string):
     return { actorType: "administrator", scope: { tenantId: room.tenantId, roomId: room.roomId } };
   }
   const token = getBearerToken(request);
+  if (token?.startsWith("rp1.") || token?.startsWith("rp1p.")) {
+    const credential = pageCredential(request);
+    if (!credential) throw new RoomPluginHttpError(401, "identity_required");
+    const room = await storage.getRoom(roomId);
+    if (!room) throw new RoomPluginHttpError(404, "room_not_found");
+    const origin = credential.portal ? portalPageRuntimeOrigin() : null;
+    if (credential.portal && (!isPortalManagedDeployment() || !origin || !storage.managedRoomPageSessions)) {
+      throw new RoomPluginHttpError(401, "identity_required");
+    }
+    return { actorType: "page-session", scope: { tenantId: room.tenantId, roomId: room.roomId },
+      tokenHash: credential.hash, portal: credential.portal, origin };
+  }
   if (!token?.startsWith("rs2.")) throw new RoomPluginHttpError(401, "identity_required");
   const foreignRoom = untrustedSessionRoom(token) !== roomId;
   let verified: VerifiedRoomRequestV2 | null;

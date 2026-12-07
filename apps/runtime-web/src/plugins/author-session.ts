@@ -62,6 +62,11 @@ export class RoomPluginAuthorSession {
     if (returned) this.message = null;
     if (returned || this.phase === "hidden") void this.reload();
   }
+  /** Re-read an already visible panel, for example when its page is polled. */
+  refresh(): void {
+    if (this.closed || this.phase === "hidden" || this.busy) return;
+    void this.reload(true);
+  }
   /** Session-control hint. After a failed read, retries are spaced by at least 5 s. */
   observeRevision(revision: unknown): void {
     if (this.closed || this.phase === "hidden" || this.busy || typeof revision !== "number") return;

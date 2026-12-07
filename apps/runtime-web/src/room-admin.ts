@@ -1,6 +1,7 @@
 import { bindLanguageSwitch, translateStaticText } from "./i18n/dom.js";
 import { currentLocale, LOCALE_STORAGE_KEY, onLocaleChange, resolveRuntimeLocale, setLocale, t, type MessageKey } from "./i18n/i18n.js";
 import { beginPortalPageLogin } from "./portal-page-session.js";
+import { createRoomPluginAuthorHttp } from "./plugins/author-http.js";
 import { mountRoomPageAdmin, RoomPageAdminError } from "./room-page-admin.js";
 import { createRoomPageTab, roomIdFromPagePath, tabValue } from "./room-page-tab.js";
 import { RoomSceneError, type RoomSceneLibraryClient } from "./room-page-scene-library.js";
@@ -62,7 +63,15 @@ const uploadScene: RoomSceneLibraryClient["uploadScene"] = (file, version, progr
     request.send(file);
   });
 
+const pluginHttp = createRoomPluginAuthorHttp({
+  apiBaseUrl: location.origin,
+  roomId,
+  basePath: `${tab.api}/admin/plugins/`,
+  token: () => tab.session()?.token ?? null
+});
+
 const panel = mountRoomPageAdmin(element("room-page-admin"), {
+  plugins: pluginHttp,
   async read() {
     await restored;
     if (!roomId) throw new RoomPageAdminError(404);

@@ -3,6 +3,7 @@ import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
 import type { Storage } from "../storage-contracts.js";
 import { json } from "../http-responses.js";
 import { releaseFencedResponse } from "../identity/response-release.js";
+import { browserOriginAllowed, pageCredential } from "../room-pages.js";
 import { RoomPluginAccessError, type RoomPluginAuthorActor } from "./access-contracts.js";
 import type { RoomPluginBlobStorage } from "./blob-storage.js";
 import { ROOM_PLUGIN_BINDING_HTTP_BYTES, parseRoomPluginBindingHttpBody, parseRoomPluginUnbindHttpBody,
@@ -18,7 +19,7 @@ export interface RoomPluginHttpDependencies {
   resolveActor: (request: IncomingMessage, roomId: string) => Promise<RoomPluginAuthorActor>;
 }
 
-function assertHeaders(request: IncomingMessage): void {
+function assertHeaders(request: IncomingMessage, pageRoute: boolean): void {
   const authorization = request.headers.authorization, admin = request.headers["x-vrata-admin-token"];
   for (const name of ["authorization", "x-vrata-admin-token", "origin"]) {
     if (request.rawHeaders.filter((_, index) => index % 2 === 0 && request.rawHeaders[index].toLowerCase() === name).length > 1) {
@@ -26,6 +27,12 @@ function assertHeaders(request: IncomingMessage): void {
     }
   }
   if (authorization !== undefined && admin !== undefined) throw new RoomPluginHttpError(400, "plugin_invalid_request");
+  if (pageRoute) {
+    const write = request.method !== "GET" && request.method !== "HEAD";
+    if (write && !browserOriginAllowed(request, true)) throw new RoomPluginHttpError(403, "plugin_request_forbidden");
+    if (admin !== undefined || !pageCredential(request)) throw new RoomPluginHttpError(401, "identity_required");
+    return;
+  }
   if (authorization !== undefined && (typeof authorization !== "string" || authorization.length > 4103
     // RFC authentication schemes are case-insensitive; the RS2 prefix and credential bytes are not.
     || !/^[Bb][Ee][Aa][Rr][Ee][Rr] rs2\.[A-Za-z0-9_-]{1,3000}\.[A-Za-z0-9_-]{43}$/.test(authorization))) {
@@ -53,8 +60,11 @@ function segment(encoded: string, kind: "room" | "package" | "plugin"): string {
 
 export async function handleRoomPluginHttp(request: IncomingMessage, response: ServerResponse, url: URL,
   deps: RoomPluginHttpDependencies): Promise<boolean> {
-  const family = /^\/api\/rooms\/([^/]+)\/plugins(?:\/(.*))?$/.exec(url.pathname);
+  const roomFamily = /^\/api\/rooms\/([^/]+)\/plugins(?:\/(.*))?$/.exec(url.pathname);
+  const pageFamily = /^\/api\/v1\/rooms\/([^/]+)\/admin\/plugins(?:\/(.*))?$/.exec(url.pathname);
+  const family = roomFamily ?? pageFamily;
   if (!family) return false;
+  const pageRoute = pageFamily !== null;
   let released = false;
   const send = (status: number, body: unknown) => { json(response, status, body); released = true; };
   const fenced = async (run: (release: () => void) => Promise<void>, sendResponse: () => void) => {
@@ -69,11 +79,14 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
     const packageRoute = /^packages\/([^/]+)(\/content)?$/.exec(route);
     const bindingRoute = /^bindings\/([^/]+)$/.exec(route);
     if (route !== "packages" && route !== "runtime" && !packageRoute && !bindingRoute) return false;
-    assertHeaders(request);
+    // Page credentials manage metadata only; runtime snapshots and source bytes stay on RS2 routes.
+    if (pageRoute && (route === "runtime" || packageRoute?.[2] === "/content")) throw new RoomPluginHttpError(404, "room_not_found");
+    assertHeaders(request, pageRoute);
     const roomId = segment(family[1], "room");
     const actor = await deps.resolveActor(request, roomId);
     const actorRoom = actor.actorType === "room-session" ? actor.proof.roomId : actor.scope.roomId;
-    if (actorRoom !== roomId || (actor.actorType === "administrator") !== (request.headers["x-vrata-admin-token"] !== undefined)) {
+    if (actorRoom !== roomId || pageRoute !== (actor.actorType === "page-session")
+      || !pageRoute && (actor.actorType === "administrator") !== (request.headers["x-vrata-admin-token"] !== undefined)) {
       throw new RoomPluginHttpError(401, "identity_required");
     }
     // Runtime and source bytes require an actual session, never an administrator author override.

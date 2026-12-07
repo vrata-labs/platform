@@ -101,10 +101,10 @@ export function roomPluginAuthorFailure(status: number, code: unknown, route: "l
   return "unavailable";
 }
 
-/** Room-author routes with the caller's own RS2 session; no admin token, cookies or redirects. */
-export function createRoomPluginAuthorHttp(input: { apiBaseUrl: string; roomId: string; token(): string | null; fetch?: typeof fetch }) {
+/** Author routes with the caller's own RS2 or page session; no admin token, cookies or redirects. */
+export function createRoomPluginAuthorHttp(input: { apiBaseUrl: string; roomId: string; token(): string | null; fetch?: typeof fetch; basePath?: string }) {
   const fetcher = input.fetch ?? globalThis.fetch;
-  const base = `/api/rooms/${encodeURIComponent(input.roomId)}/plugins/`;
+  const base = input.basePath ?? `/api/rooms/${encodeURIComponent(input.roomId)}/plugins/`;
   async function call(path: string, method: string, body: Uint8Array | object | undefined, maximum: number, timeoutMs: number,
     route: Parameters<typeof roomPluginAuthorFailure>[2]): Promise<Uint8Array> {
     const token = input.token();
@@ -155,3 +155,5 @@ export function createRoomPluginAuthorHttp(input: { apiBaseUrl: string; roomId: 
     }
   };
 }
+
+export type RoomPluginAuthorHttpClient = ReturnType<typeof createRoomPluginAuthorHttp>;

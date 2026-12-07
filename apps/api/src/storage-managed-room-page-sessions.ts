@@ -2,6 +2,9 @@ import type { Pool, PoolClient } from "pg";
 
 import { roomFenceTransaction } from "./identity/fence-transaction.js";
 import { fail } from "./identity/authority.js";
+import { IdentityStorageError } from "./identity/contracts.js";
+import { RoomPluginAccessError, type RoomPluginPageSessionActor } from "./plugins/access-contracts.js";
+import type { RoomPagePluginAccess } from "./storage-room-page-sessions.js";
 import type { PageReturnTarget } from "./portal-page-login.js";
 import { canUseRoomReadKeys, type PageObservation } from "./room-monitor.js";
 import type { RoomPageAuthority } from "./room-page-authority.js";
@@ -79,6 +82,29 @@ async function readCredential(client: PoolClient, roomId: string, hash: string):
     origin, expires_at as "expiresAt"
     from managed_room_page_credentials where room_id=$1 and credential_hash=$2 for share`, [roomId, hash]);
   return result.rows[0];
+}
+
+/** Managed delivery, exact assignment and expiry are revalidated on the plugin transaction's own connection. */
+export async function assertPostgresManagedRoomPagePluginAuthor(client: PoolClient, actor: RoomPluginPageSessionActor,
+  source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>, now: () => number,
+  write: boolean): Promise<RoomPagePluginAccess> {
+  if (actor.actorType !== "page-session" || !actor.portal || !actor.origin) throw new IdentityStorageError("identity_forbidden");
+  const session = await readCredential(client, actor.scope.roomId, actor.tokenHash);
+  if (!session || session.tenantId !== actor.scope.tenantId || session.roomId !== actor.scope.roomId
+    || session.challenge !== null || session.origin !== actor.origin) throw new IdentityStorageError("identity_not_active");
+  if (session.expiresAt.getTime() <= now()) throw new IdentityStorageError("identity_session_expired");
+  const authority = await pageAuthority(client, session, session.role === "viewer" ? "viewer" : "manager", write);
+  if (authority?.role !== session.role) throw new IdentityStorageError("identity_not_active");
+  if (session.role === "viewer") throw new RoomPluginAccessError("plugin_author_forbidden");
+  const room = await source(client, actor.scope.roomId);
+  if (!room?.managed) throw new IdentityStorageError("identity_not_active");
+  const assertCurrent = () => {
+    const at = now();
+    if (session.expiresAt.getTime() <= at) throw new IdentityStorageError("identity_session_expired");
+    if (authority.paused || authority.cutoff.getTime() <= at) throw new IdentityStorageError("room_blocked");
+  };
+  assertCurrent();
+  return { assertCurrent };
 }
 
 export function createPostgresManagedRoomPageSessions(pool: Pool,

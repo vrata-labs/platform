@@ -461,7 +461,7 @@
                   "properties": {
                     "name": { "type": "string" },
                     "role": { "enum": ["owner", "administrator"] },
-                    "capabilities": { "type": "array", "items": { "type": "string" }, "example": ["page:write", "monitor:read", "read-keys:write"] },
+                    "capabilities": { "type": "array", "items": { "type": "string" }, "example": ["page:write", "monitor:read", "plugins:write", "read-keys:write"] },
                      "roomControls": { "$ref": "#/components/schemas/RoomControls" },
                      "page": {
                       "oneOf": [
@@ -525,6 +525,135 @@
           "403": { "description": "Origin, role, target or room policy forbids the operation" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
           "409": { "description": "Revision changed or waiting decision already finalized. Read admin state again." },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/plugins/packages": {
+      "parameters": [{ "$ref": "#/components/parameters/ReadRoomId" }],
+      "get": {
+        "operationId": "listRoomPagePluginPackages",
+        "summary": "Read the current page manager's plugin library without loading plugin code",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Plugin packages, exact bindings and their revision",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomPluginAuthorLibrary" } } }
+          },
+          "401": { "description": "Page session is missing or expired" },
+          "403": { "description": "Current page manager authority is required" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "post": {
+        "operationId": "uploadRoomPagePluginPackage",
+        "summary": "Validate and store one plugin package without enabling it",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": {
+          "required": true,
+          "description": "Raw .vrata-plugin.json bytes, up to 1 MiB",
+          "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored package; the room binding is unchanged",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["package"],
+              "properties": { "package": { "$ref": "#/components/schemas/RoomPluginPackage" } }
+            } } }
+          },
+          "400": { "description": "Invalid plugin package" },
+          "401": { "description": "Page session is missing or expired" },
+          "403": { "description": "Origin or current page manager authority forbids the upload" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "description": "Version conflict, deleted version or room quota exceeded" },
+          "413": { "description": "Package exceeds 1 MiB" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/plugins/packages/{packageId}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ReadRoomId" },
+        { "name": "packageId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+      ],
+      "delete": {
+        "operationId": "deleteRoomPagePluginPackage",
+        "summary": "Delete an unused package version",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Package deleted or deletion is pending",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["deleted", "packageId"],
+              "properties": { "deleted": { "const": true }, "packageId": { "type": "string", "format": "uuid" } }
+            } } }
+          },
+          "401": { "description": "Page session is missing or expired" },
+          "403": { "description": "Origin or current page manager authority forbids deletion" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "description": "Package is bound, missing or has a conflicting state" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/plugins/bindings/{pluginId}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ReadRoomId" },
+        { "name": "pluginId", "in": "path", "required": true,
+          "schema": { "type": "string", "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$" } }
+      ],
+      "put": {
+        "operationId": "putRoomPagePluginBinding",
+        "summary": "Enable, disable, configure, switch or roll back an exact plugin artifact",
+        "description": "Added approved capabilities require capabilityApproval for the exact artifact SHA-256. This route never executes plugin code.",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/RoomPluginBindingWrite" }
+        } } },
+        "responses": {
+          "200": {
+            "description": "Committed binding revision",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["ok", "revision"],
+              "properties": { "ok": { "const": true }, "revision": { "type": "integer", "minimum": 0 } }
+            } } }
+          },
+          "400": { "description": "Invalid binding or config" },
+          "401": { "description": "Page session is missing or expired" },
+          "403": { "description": "Origin, current page manager authority or missing exact-artifact capability approval forbids the write" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "description": "Stale revision, changed binding or missing package" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteRoomPagePluginBinding",
+        "summary": "Remove a disabled plugin binding",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["expectedRevision"],
+          "properties": { "expectedRevision": { "type": "integer", "minimum": 0 } }
+        } } } },
+        "responses": {
+          "200": {
+            "description": "Committed library revision",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["ok", "revision"],
+              "properties": { "ok": { "const": true }, "revision": { "type": "integer", "minimum": 0 } }
+            } } }
+          },
+          "400": { "description": "Invalid expected revision" },
+          "401": { "description": "Page session is missing or expired" },
+          "403": { "description": "Origin or current page manager authority forbids the write" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "description": "Stale revision or the binding is still enabled" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       }
@@ -971,6 +1100,72 @@
       }
     },
     "schemas": {
+      "RoomPluginPackage": {
+        "type": "object", "additionalProperties": false,
+        "required": ["packageId", "pluginId", "version", "artifactSha256", "byteLength", "manifest", "state", "uploadSettled", "createdAt"],
+        "properties": {
+          "packageId": { "type": "string", "format": "uuid" },
+          "pluginId": { "type": "string", "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$" },
+          "version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+          "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "byteLength": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+          "manifest": { "type": "object", "description": "Validated plugin manifest, including requested capabilities and config schema" },
+          "state": { "enum": ["reserved", "ready", "cleanup-pending"] },
+          "uploadSettled": { "type": "boolean" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RoomPluginBinding": {
+        "type": "object", "additionalProperties": false,
+        "required": ["bindingId", "packageId", "pluginId", "version", "artifactSha256", "enabled", "generation", "bindingRevision", "config", "approvedCapabilities"],
+        "properties": {
+          "bindingId": { "type": "string", "format": "uuid" },
+          "packageId": { "type": "string", "format": "uuid" },
+          "pluginId": { "type": "string" },
+          "version": { "type": "string" },
+          "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "enabled": { "type": "boolean" },
+          "generation": { "type": "integer", "minimum": 0 },
+          "bindingRevision": { "type": "integer", "minimum": 0 },
+          "config": { "type": "object", "description": "Primitive values accepted by the selected manifest's config schema" },
+          "approvedCapabilities": { "type": "array", "uniqueItems": true, "items": {
+            "enum": ["scene.effects.setEnabled", "status.set", "seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim"]
+          } }
+        }
+      },
+      "RoomPluginAuthorLibrary": {
+        "type": "object", "additionalProperties": false, "required": ["revision", "packages", "bindings"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "packages": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/RoomPluginPackage" } },
+          "bindings": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/RoomPluginBinding" } }
+        }
+      },
+      "RoomPluginBindingWrite": {
+        "type": "object", "additionalProperties": false,
+        "required": ["expectedRevision", "packageId", "version", "artifactSha256", "enabled", "config", "approvedCapabilities"],
+        "properties": {
+          "expectedRevision": { "type": "integer", "minimum": 0 },
+          "packageId": { "type": "string", "format": "uuid" },
+          "version": { "type": "string" },
+          "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "enabled": { "type": "boolean" },
+          "config": { "type": "object" },
+          "approvedCapabilities": { "type": "array", "uniqueItems": true, "items": {
+            "enum": ["scene.effects.setEnabled", "status.set", "seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim"]
+          } },
+          "capabilityApproval": {
+            "type": "object", "additionalProperties": false, "required": ["artifactSha256", "capabilities"],
+            "description": "Explicit confirmation required when this exact artifact gains approved capabilities",
+            "properties": {
+              "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "capabilities": { "type": "array", "uniqueItems": true, "items": {
+                "enum": ["scene.effects.setEnabled", "status.set", "seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim"]
+              } }
+            }
+          }
+        }
+      },
       "RoomControls": {
         "type": "object",
         "additionalProperties": false,

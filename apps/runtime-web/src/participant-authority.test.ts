@@ -30,6 +30,13 @@ test("personal ownership does not invent the Host capability set for a Member", 
   assert.equal(parsed.isOwner, true); assert.equal(parsed.access.role, "member"); assert.equal(parsed.access.canManageRoomSession, false);
 });
 
+test("standard page ownership stays separate from personal-room VR ownership", () => {
+  const parsed = parseParticipantAuthority({ ...self(), role: "member", permissions: getRoomPermissions("member"), isRoomPageOwner: true }, 9, "self")!;
+  assert.equal(parsed.isOwner, false); assert.equal(parsed.isRoomPageOwner, true);
+  assert.equal(parsed.access.role, "member"); assert.equal(parsed.access.canManageRoomSession, false);
+  assert.equal(parseParticipantAuthority({ ...self(), isRoomPageOwner: "true" }, 9, "self")!.isRoomPageOwner, false);
+});
+
 test("the verified room assignment adds resource controls without changing the base role or adding operator permissions", () => {
   const member = { ...self(), role: "member", permissions: getRoomPermissions("member") };
   const granted = parseParticipantAuthority({ ...member, isRoomAdministrator: true }, 9, "self")!;
@@ -66,4 +73,5 @@ test("authority cache comparison is stable across revision and permission order,
   const second = parseParticipantAuthority({ ...self(), permissions: [...self().permissions].reverse() }, 2, "self")!;
   assert.equal(participantAuthorityKey(first), participantAuthorityKey(second));
   assert.notEqual(participantAuthorityKey(first), participantAuthorityKey({ ...second, isOwner: true }));
+  assert.notEqual(participantAuthorityKey(first), participantAuthorityKey({ ...second, isRoomPageOwner: true }));
 });

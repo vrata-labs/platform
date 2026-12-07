@@ -38,7 +38,8 @@ export async function readParticipantSessionViewV2(storage: Pick<Storage, "roomI
     ...(view.removeProtectedParticipantIds ? { removeProtectedParticipantIds: view.removeProtectedParticipantIds } : {}),
     ...(verified.room.managed?.kind === "custom" ? { canTransferRoomOwnership: false } : {}),
     participant: { participantId: view.identity.participantId, role: view.role,
-      isOwner: view.isOwner, status: "active" as const, reason: null,
+      isOwner: view.isOwner, isRoomPageOwner: view.authority.ownerIdentityId === view.identity.identityId,
+      status: "active" as const, reason: null,
       ...(view.roomAdministratorAssignmentId ? { isRoomAdministrator: true } : {}),
       ...participantAccessProjection(view.role, view.permissions, verified.privateGuest === true) }
   };

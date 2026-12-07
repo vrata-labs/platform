@@ -43,7 +43,7 @@ function decodeRoomId(encoded: string): string | null {
   }
 }
 
-function browserOriginAllowed(request: IncomingMessage, write: boolean): boolean {
+export function browserOriginAllowed(request: IncomingMessage, write: boolean): boolean {
   const site = request.headers["sec-fetch-site"];
   if (site !== undefined && site !== "same-origin") return false;
   const origin = request.headers.origin;
@@ -60,7 +60,7 @@ function browserOriginAllowed(request: IncomingMessage, write: boolean): boolean
   }
 }
 
-function pageCredential(request: IncomingMessage) {
+export function pageCredential(request: IncomingMessage) {
   const match = /^Bearer ((rp1|rp1p)\.[A-Za-z0-9_-]{43})$/i.exec(request.headers.authorization ?? "");
   if (!match || !browserOriginAllowed(request, false)) return null;
   return { hash: pageSecretHash(match[1]!), portal: match[2]!.toLowerCase() === "rp1p" };
@@ -365,7 +365,8 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
           ...currentPageSettings(room), images: pageImages(roomId, room.images),
           allowedVisibilities: canPublishRoomPage(room) ? ["public", "authenticated"] : ["authenticated"]
         } : null;
-        const capabilities = [...(page ? ["page:write"] : []), "monitor:read"];
+        const pluginsWrite = !room.disabled && !room.ended && !room.managedPageReadOnly;
+        const capabilities = [...(page ? ["page:write"] : []), "monitor:read", ...(pluginsWrite ? ["plugins:write"] : [])];
         if (role === "owner" && canUseRoomReadKeys(room)) capabilities.push("read-keys:write");
         assertCurrent();
         json(response, 200, { name: room.name, role, capabilities, page, roomControls });

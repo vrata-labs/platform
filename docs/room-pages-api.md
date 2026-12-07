@@ -84,7 +84,7 @@ curl -i -H 'Content-Type: application/json' \
 {
   "name": "Meeting",
   "role": "owner",
-  "capabilities": ["page:write", "monitor:read", "read-keys:write"],
+  "capabilities": ["page:write", "monitor:read", "plugins:write", "read-keys:write"],
   "page": {
     "description": "",
     "visibility": "public",
@@ -97,7 +97,7 @@ curl -i -H 'Content-Type: application/json' \
 }
 ```
 
-Если карточку нельзя редактировать, `page` равен `null` и `page:write` отсутствует. `monitor:read` доступно обоим управляющим, `read-keys:write` — только действующему владельцу, пока комната не закрыта. `roomControls` содержит доступные действия и настройки комнаты (в примере выше опущено). Ревизия `0` означает, что для старой комнаты ещё не сохранены настройки. Для личных, приватных и управляемых порталом комнат доступен только `authenticated`. Истёкшая поставка не допускает редактирования. Карточка не выдаёт модель сцены. Переключатели числа и имён действуют независимо; следующая выдача применяет сохранённые значения.
+Если карточку нельзя редактировать, `page` равен `null` и `page:write` отсутствует. `monitor:read` доступно обоим управляющим, `plugins:write` — пока комната допускает операции с плагинами, а `read-keys:write` — только действующему владельцу, пока комната не закрыта. `roomControls` содержит доступные действия и настройки комнаты (в примере выше опущено). Ревизия `0` означает, что для старой комнаты ещё не сохранены настройки. Для личных, приватных и управляемых порталом комнат доступен только `authenticated`. Истёкшая поставка не допускает редактирования. Карточка не выдаёт модель сцены. Переключатели числа и имён действуют независимо; следующая выдача применяет сохранённые значения.
 
 Передайте прочитанную ревизию и хотя бы одно изменяемое поле в `PATCH /admin/page`. Разрешены только `description` (обычный текст, до 1000 кодовых единиц UTF-16), `visibility`, `showCount`, `showNames` и `images`. Успех `200` возвращает сохранённые настройки с увеличенной ревизией. Режим `authenticated` сразу исключает карточку из анонимной выдачи и скрывает комнату из публичного списка и списка других комнат в селекторе; адрес прямого входа и правила допуска сохраняются.
 
@@ -185,6 +185,28 @@ curl -sS -X PATCH -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: appli
 Для подключения и возврата заказной версии нужно действующее разрешение на целевой номер и хеш. Если его нет, API возвращает `403 room_scene_approval_required`. После переключения новый вход использует прежний защищённый механизм поставки с дескриптором для допущенного сеанса; путь `/scene-files/…` для заказной комнаты не используется.
 
 Новый вход или перезагрузка получают текущую активную версию. Для версии библиотеки обычный манифест runtime содержит `sceneBundle.roomArchiveSha256` и путь к `scene.json`. `GET` и `HEAD /api/rooms/{roomId}/scene-files/{archiveSha256}/{path}` принимают только действующий Bearer сеанса комнаты identity v2. Ключ сборщика и токен страниц здесь не действуют. Файлы не кешируются; снятая версия, чужая комната или истёкший сеанс получают `404`, ошибка чтения — `503`. Сцена и её файлы не входят в карточку или галерею. Прежние URL сцен и публичный каталог продолжают работать по своим маршрутам.
+
+## Плагины комнаты
+
+Действующий владелец или назначенный администратор управляет библиотекой плагинов через сеанс страницы, пока комната не отключена или завершена, а поставка активна. Маршруты принимают только `PAGE_TOKEN`; токен встречи, ключ сборщика и операторский токен здесь не заменяют его. Сеанс страницы не даёт доступа к `/api/rooms/{roomId}/plugins/runtime` или байтам пакета: исполнение и получение кода по-прежнему доступны только допущенному сеансу комнаты identity v2. Страница администрирования скачивает метаданные и отправляет выбранный пакет, но не запускает его код.
+
+- `GET /admin/plugins/packages` возвращает `revision`, `packages` и `bindings`. У пакета указаны `packageId`, `pluginId`, `version`, `artifactSha256`, `byteLength`, `manifest`, `state`, `uploadSettled` и `createdAt`; у привязки — `bindingId`, `generation`, точные версия и хеш, `enabled`, `bindingRevision`, `config` и `approvedCapabilities`.
+- `POST /admin/plugins/packages` принимает до 1 МиБ байтов одного `.vrata-plugin.json` с `Content-Type: application/octet-stream`. Ответ `201` содержит сохранённый пакет. Загрузка не включает плагин. Повтор тех же байтов возвращает существующую запись; другие байты той же версии дают `409 plugin_version_conflict`, повторная загрузка удалённой версии — `409 plugin_invalid_transition`.
+- `PUT /admin/plugins/bindings/{pluginId}` подключает, отключает или меняет настройки по `expectedRevision`, `packageId`, `version` и `artifactSha256`. Для включения передайте `enabled: true`, настройки и явно принятые `approvedCapabilities`. Если версия добавляет возможности к уже разрешённым, нужен `capabilityApproval` с хешем этих же байтов и полным подтверждённым списком; без него сервер возвращает `403 plugin_capability_approval_required`. Ответ `200` содержит новую `revision`.
+- `DELETE /admin/plugins/bindings/{pluginId}` с JSON `expectedRevision` убирает отключённую привязку. Для временного прекращения работы используйте `PUT` с `enabled: false`, сохраняя остальные поля.
+- `DELETE /admin/plugins/packages/{packageId}` убирает неиспользуемую версию. Подключённый пакет получает `409 plugin_package_bound`; сначала отключите его и удалите привязку.
+
+При `409 plugin_revision_conflict` или `409 plugin_binding_changed` перечитайте библиотеку и проверьте черновик перед повтором. Другие ошибки включают `400` для неверного пакета или настроек, `401` для недействительного сеанса, `403 plugin_author_forbidden` для отсутствия права автора, `404` для утраченного доступа к странице, `409 plugin_quota_exceeded` и `plugin_history_quota_exceeded`, `413 plugin_body_too_large`, `503` для неподтверждённого результата. Все ответы без кеширования.
+
+```sh
+BASE="https://space.example/api/v1/rooms/$ROOM_ID"
+curl -sS -H "Authorization: Bearer $PAGE_TOKEN" "$BASE/admin/plugins/packages"
+curl -i -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: application/octet-stream' \
+  --data-binary @example.vrata-plugin.json "$BASE/admin/plugins/packages"
+curl -i -X PUT -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"expectedRevision":0,"packageId":"PACKAGE_ID","version":"1.0.0","artifactSha256":"SHA256","enabled":true,"config":{"greeting":"Hello"},"approvedCapabilities":["status.set"],"capabilityApproval":{"artifactSha256":"SHA256","capabilities":["status.set"]}}' \
+  "$BASE/admin/plugins/bindings/example.status"
+```
 
 ## Мониторинг комнаты и ключи сборщика
 
