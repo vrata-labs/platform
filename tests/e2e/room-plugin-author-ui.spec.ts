@@ -64,7 +64,7 @@ test("an owner manages external behaviors in the space admin; Host keeps fallbac
         }, { roomId: host.roomId, identityCredential: host.session.identityCredential });
         await admin.goto(`${value.origin}/rooms/${host.roomId}/admin?lang=en`);
         await admin.getByRole("button", { name: "Sign in with saved access" }).click();
-        const panel = admin.locator("#room-plugin-author"), message = admin.locator("#room-plugin-author-message");
+        const panel = admin.locator(".room-page-plugins .room-plugin-author"), message = admin.locator(".room-plugin-author-message");
         await expect(panel).toBeVisible({ timeout: 15_000 });
         await expect(panel).toContainText("No packages uploaded");
 

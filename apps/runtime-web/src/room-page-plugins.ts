@@ -8,13 +8,14 @@ export function mountRoomPagePlugins(root: HTMLElement, http: RoomPluginAuthorHt
   const document = root.ownerDocument;
   root.innerHTML = `
     <h2 tabindex="-1" data-label="room.behaviors"></h2>
-    <div id="room-plugin-author" class="room-plugin-author" hidden>
+    <div class="room-plugin-author" hidden>
       <p class="audio-device-status" data-label="room.pluginHint"></p>
-      <label for="room-plugin-upload-input" data-label="room.pluginPackage"></label>
-      <input id="room-plugin-upload-input" type="file" accept=".json,application/json,application/octet-stream" />
-      <button id="room-plugin-upload-button" type="button" disabled data-label="room.pluginUpload"></button>
-      <p id="room-plugin-author-message" class="meeting-tool-status" role="status" aria-live="polite"></p>
-      <div id="room-plugin-author-list"></div>
+      <label><span data-label="room.pluginPackage"></span>
+        <input class="room-plugin-upload-input" type="file" accept=".json,application/json,application/octet-stream" />
+      </label>
+      <button class="room-plugin-upload-button" type="button" disabled data-label="room.pluginUpload"></button>
+      <p class="meeting-tool-status room-plugin-author-message" role="status" aria-live="polite"></p>
+      <div class="room-plugin-author-list"></div>
     </div>`;
   const find = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
   let allowed = false;
@@ -38,11 +39,11 @@ export function mountRoomPagePlugins(root: HTMLElement, http: RoomPluginAuthorHt
   };
   const panel = createRoomPluginAuthorPanel({
     document,
-    root: find("#room-plugin-author"),
-    list: find("#room-plugin-author-list"),
-    message: find("#room-plugin-author-message"),
-    fileInput: find("#room-plugin-upload-input"),
-    uploadButton: find("#room-plugin-upload-button"),
+    root: find(".room-plugin-author"),
+    list: find(".room-plugin-author-list"),
+    message: find(".room-plugin-author-message"),
+    fileInput: find(".room-plugin-upload-input"),
+    uploadButton: find(".room-plugin-upload-button"),
     upload: bytes => session.upload(bytes),
     apply: intent => session.apply(intent)
   });

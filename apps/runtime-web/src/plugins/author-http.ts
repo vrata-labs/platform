@@ -102,19 +102,22 @@ export function roomPluginAuthorFailure(status: number, code: unknown, route: "l
 }
 
 /** Author routes with the caller's own RS2 or page session; no admin token, cookies or redirects. */
-export function createRoomPluginAuthorHttp(input: { apiBaseUrl: string; roomId: string; token(): string | null; fetch?: typeof fetch; basePath?: string }) {
+export function createRoomPluginAuthorHttp(input: { apiBaseUrl: string; roomId: string; token?(): string | null;
+  fetch?: typeof fetch; basePath?: string; credentialsMode?: "bearer" | "transport" }) {
   const fetcher = input.fetch ?? globalThis.fetch;
+  const transportCredentials = input.credentialsMode === "transport";
   const base = input.basePath ?? `/api/rooms/${encodeURIComponent(input.roomId)}/plugins/`;
   async function call(path: string, method: string, body: Uint8Array | object | undefined, maximum: number, timeoutMs: number,
     route: Parameters<typeof roomPluginAuthorFailure>[2]): Promise<Uint8Array> {
-    const token = input.token();
-    if (!token) throw new RoomPluginAuthorError("session");
+    const token = input.token?.();
+    if (!transportCredentials && !token) throw new RoomPluginAuthorError("session");
     const abort = new AbortController(), timer = setTimeout(() => abort.abort(), timeoutMs);
     try {
       const binary = body instanceof Uint8Array;
       const response = await Reflect.apply(fetcher, globalThis, [new URL(base + path, input.apiBaseUrl).href, {
         method, credentials: "omit", redirect: "error", cache: "no-store", signal: abort.signal,
-        headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": binary ? "application/octet-stream" : "application/json" }) },
+        headers: { ...(transportCredentials ? {} : { authorization: `Bearer ${token}` }),
+          ...(body === undefined ? {} : { "content-type": binary ? "application/octet-stream" : "application/json" }) },
         ...(body === undefined ? {} : { body: binary ? body : JSON.stringify(body) })
       }]) as Response;
       if (response.ok) return await boundedRoomPluginBody(response, maximum);

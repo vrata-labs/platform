@@ -217,10 +217,10 @@
             <div id="room-plugin-author-title" class="host-controls-title" data-i18n="room.behaviors">Room behaviors</div>
             <p class="audio-device-status" data-i18n="room.pluginHint">Packages run in an isolated sandbox without network or page access. Enable only a version whose permissions you accept for this room.</p>
             <label for="room-plugin-upload-input" data-i18n="room.pluginPackage">Plugin package (.vrata-plugin.json, up to 1 MiB)</label>
-            <input id="room-plugin-upload-input" type="file" accept=".json,application/json,application/octet-stream" />
-            <button id="room-plugin-upload-button" type="button" disabled data-i18n="room.pluginUpload">Upload package</button>
-            <p id="room-plugin-author-message" class="meeting-tool-status" role="status" aria-live="polite"></p>
-            <div id="room-plugin-author-list"></div>
+            <input id="room-plugin-upload-input" class="room-plugin-upload-input" type="file" accept=".json,application/json,application/octet-stream" />
+            <button id="room-plugin-upload-button" class="room-plugin-upload-button" type="button" disabled data-i18n="room.pluginUpload">Upload package</button>
+            <p id="room-plugin-author-message" class="meeting-tool-status room-plugin-author-message" role="status" aria-live="polite"></p>
+            <div id="room-plugin-author-list" class="room-plugin-author-list"></div>
           </section>
           <div id="avatar-sandbox-panel" class="avatar-sandbox" hidden>
             <label for="avatar-preset-select">Avatar Sandbox</label>

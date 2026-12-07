@@ -5,6 +5,7 @@ type Reply = { inviteLink: string; expiresAt: string } | null;
 export interface RoomPageControlsClient {
   runControl(command: RoomPageControlRequest): Promise<Reply>;
   meetingUrl(managed: boolean): string;
+  openMeeting?(managed: boolean): void;
 }
 
 export function mountRoomPageControls(root: HTMLElement, client: RoomPageControlsClient, locale: () => RuntimeLocale,
@@ -196,10 +197,14 @@ export function mountRoomPageControls(root: HTMLElement, client: RoomPageControl
   function renderSession(view: RoomPageControls) {
     const session = group(content, label("roomControls.session"));
     if (view.capabilities.liveMeeting) {
-      const link = doc.createElement("a");
-      link.href = client.meetingUrl(view.settings.managed !== null);
-      link.textContent = label("roomControls.liveTools");
-      session.append(link);
+      if (client.openMeeting) {
+        button(session, label("roomControls.liveTools"), () => client.openMeeting!(view.settings.managed !== null));
+      } else {
+        const link = doc.createElement("a");
+        link.href = client.meetingUrl(view.settings.managed !== null);
+        link.textContent = label("roomControls.liveTools");
+        session.append(link);
+      }
     }
     if (!view.session) {
       text(session, label("roomControls.sessionUnavailable"));

@@ -33,14 +33,16 @@ export function createRoomPageTab(roomId: string) {
     } catch { /* The current page can use its in-memory session. */ }
   }
 
-  function request(path: string, method = "GET", data?: object): Promise<Response> {
-    const headers = new Headers();
+  function request(path: string, method = "GET", data?: BodyInit | object,
+    initialHeaders?: Record<string, string>, signal?: AbortSignal): Promise<Response> {
+    const headers = new Headers(initialHeaders);
     if (validSession(session)) headers.set("authorization", `Bearer ${session.token}`);
     else if (session) remember(null);
-    const body = data instanceof Blob ? data : data ? JSON.stringify(data) : undefined;
-    if (typeof body === "string") headers.set("content-type", "application/json");
+    const raw = data instanceof Blob || typeof data === "string" || data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+    const body = (raw ? data : data ? JSON.stringify(data) : undefined) as BodyInit | undefined;
+    if (!raw && typeof body === "string" && !headers.has("content-type")) headers.set("content-type", "application/json");
     return fetch(path, { method, headers, body, credentials: "omit",
-      cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(body instanceof Blob ? 25_000 : 10_000) });
+      cache: "no-store", referrerPolicy: "no-referrer", signal: signal ?? AbortSignal.timeout(body instanceof Blob ? 25_000 : 10_000) });
   }
 
   async function exchange(response: Response): Promise<void> {

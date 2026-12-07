@@ -300,6 +300,8 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
       clear();
       mounted = false;
       plugins.unmount();
+      monitor.unmount();
+      scenes.setAccess(false);
       root.remove();
     }
   };

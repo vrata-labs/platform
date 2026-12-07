@@ -227,6 +227,14 @@ export function mountRoomPageMonitor(root: HTMLElement, client: RoomPageMonitorC
       });
       renderKeys();
       render();
+    },
+    unmount() {
+      monitorGeneration++;
+      keyGeneration++;
+      reading = keysBusy = false;
+      clearTimeout(freshnessTimer);
+      clearSecret();
+      root.replaceChildren();
     }
   };
 }

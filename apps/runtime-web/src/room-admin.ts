@@ -1,10 +1,10 @@
 import { bindLanguageSwitch, translateStaticText } from "./i18n/dom.js";
 import { currentLocale, LOCALE_STORAGE_KEY, onLocaleChange, resolveRuntimeLocale, setLocale, t, type MessageKey } from "./i18n/i18n.js";
 import { beginPortalPageLogin } from "./portal-page-session.js";
-import { createRoomPluginAuthorHttp } from "./plugins/author-http.js";
-import { mountRoomPageAdmin, RoomPageAdminError } from "./room-page-admin.js";
+import { mountRoomPageAdmin } from "./room-page-admin.js";
+import { createRoomPageAdminClient, type RoomPageAdminTransportRequest } from "./room-page-admin-client.js";
 import { createRoomPageTab, roomIdFromPagePath, tabValue } from "./room-page-tab.js";
-import { RoomSceneError, type RoomSceneLibraryClient } from "./room-page-scene-library.js";
+import { RoomSceneError } from "./room-page-scene-library.js";
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const roomId = roomIdFromPagePath();
@@ -36,104 +36,47 @@ setLocale(resolveRuntimeLocale({ stored: tabValue(LOCALE_STORAGE_KEY), query: ne
   cookie: document.cookie, languages: navigator.languages }));
 bindLanguageSwitch(language, () => sessionStorage);
 
-const uploadScene: RoomSceneLibraryClient["uploadScene"] = (file, version, progress, signal) =>
-  new Promise((resolve, reject) => {
+function uploadWithProgress(path: string, init: RoomPageAdminTransportRequest): Promise<Response> {
+  return new Promise((resolve, reject) => {
     const session = tab.session();
     if (!session) return reject(new RoomSceneError(404));
-    if (signal.aborted) return reject(signal.reason);
+    const signal = init.signal;
+    if (signal?.aborted) return reject(signal.reason);
     const request = new XMLHttpRequest();
     const abort = () => request.abort();
-    signal.addEventListener("abort", abort, { once: true });
-    request.addEventListener("loadend", () => signal.removeEventListener("abort", abort));
-    request.open("POST", `${tab.api}/admin/scene-versions?${new URLSearchParams({ version })}`);
+    signal?.addEventListener("abort", abort, { once: true });
+    request.addEventListener("loadend", () => signal?.removeEventListener("abort", abort));
+    request.open(init.method ?? "POST", path);
     request.responseType = "json";
     request.timeout = 110_000;
     request.setRequestHeader("authorization", `Bearer ${session.token}`);
-    request.setRequestHeader("content-type", "application/zip");
+    for (const [key, value] of Object.entries(init.headers ?? {})) request.setRequestHeader(key, value);
     request.upload.onprogress = event => {
-      if (event.lengthComputable && event.total > 0) progress(event.loaded / event.total);
+      if (event.lengthComputable && event.total > 0) init.onUploadProgress?.(event.loaded / event.total);
     };
-    request.upload.onload = () => progress(1);
+    request.upload.onload = () => init.onUploadProgress?.(1);
     request.onload = () => {
-      if ((request.status === 200 || request.status === 201) && request.response) resolve(request.response);
-      else reject(new RoomSceneError(request.status, request.response?.error, request.response?.issues));
+      const body = request.response === null || request.response === undefined ? null : JSON.stringify(request.response);
+      resolve(new Response(body, { status: request.status, headers: { "content-type": "application/json" } }));
     };
     request.onerror = request.ontimeout = () => reject(new RoomSceneError(0));
-    request.onabort = () => reject(signal.reason);
-    request.send(file);
+    request.onabort = () => reject(signal?.reason);
+    request.send(init.body as XMLHttpRequestBodyInit);
   });
+}
 
-const pluginHttp = createRoomPluginAuthorHttp({
-  apiBaseUrl: location.origin,
-  roomId,
-  basePath: `${tab.api}/admin/plugins/`,
-  token: () => tab.session()?.token ?? null
-});
-
-const panel = mountRoomPageAdmin(element("room-page-admin"), {
-  plugins: pluginHttp,
-  async read() {
-    await restored;
-    if (!roomId) throw new RoomPageAdminError(404);
-    const response = await tab.request(`${tab.api}/admin`);
-    login = response.headers.get("x-vrata-page-login");
-    if (!response.ok) throw new RoomPageAdminError(response.status);
-    return response.json();
-  },
-  async save(patch) {
-    const response = await tab.request(`${tab.api}/admin/page`, "PATCH", patch);
-    if (!response.ok) throw new RoomPageAdminError(response.status);
-    return response.json();
-  },
-  async upload(file, expectedRevision) {
-    const response = await tab.request(`${tab.api}/admin/page/images?expectedRevision=${expectedRevision}`, "POST", file);
-    if (!response.ok) throw new RoomPageAdminError(response.status);
-    return response.json();
-  },
-  async readImage(id) {
-    const response = await tab.request(`${tab.api}/page/images/${encodeURIComponent(id)}`);
-    if (!response.ok) throw new RoomPageAdminError(response.status);
-    return response.blob();
-  },
-  async readScenes() {
-    const response = await tab.request(`${tab.api}/admin/scene-versions`);
-    if (!response.ok) throw new RoomSceneError(response.status);
-    return response.json();
-  },
-  async bindScene(change) {
-    const response = await tab.request(`${tab.api}/admin/scene-binding`, "PATCH", change);
-    if (!response.ok) throw new RoomSceneError(response.status, (await response.json()).error);
-    return response.json();
-  },
-  uploadScene,
-  async runControl(command) {
-    const response = await tab.request(`${tab.api}/admin/controls`, "POST", command);
-    if (!response.ok) throw new RoomPageAdminError(response.status);
-    return response.status === 204 ? null : response.json();
-  },
-  meetingUrl(managed) {
-    return managed ? back.href : `/rooms/${encodeURIComponent(roomId)}?${new URLSearchParams({ lang: currentLocale() })}`;
-  },
-  async readMonitor() {
-    const response = await tab.request(`${tab.api}/monitor`);
-    if (!response.ok) throw new RoomPageAdminError(response.status);
-    return response.json();
-  },
-  async listReadKeys() {
-    const response = await tab.request(`${tab.api}/admin/read-keys`);
-    if (!response.ok) throw new RoomPageAdminError(response.status);
-    return response.json();
-  },
-  async issueReadKey(scopes, expiresInSeconds) {
-    const response = await tab.request(`${tab.api}/admin/read-keys`, "POST", { scopes, expiresInSeconds });
-    if (!response.ok) throw new RoomPageAdminError(response.status);
-    return response.json();
-  },
-  async revokeReadKey(id) {
-    const response = await tab.request(`${tab.api}/admin/read-keys/${encodeURIComponent(id)}`, "DELETE");
-    if (!response.ok) throw new RoomPageAdminError(response.status);
+const client = createRoomPageAdminClient(roomId, {
+  request(path, init = {}) {
+    const fullPath = `${tab.api}${path}`;
+    return init.onUploadProgress ? uploadWithProgress(fullPath, init)
+      : tab.request(fullPath, init.method, init.body, init.headers, init.signal);
   }
 }, {
+  meetingUrl: managed => managed ? back.href : `/rooms/${encodeURIComponent(roomId)}?${new URLSearchParams({ lang: currentLocale() })}`,
+  onReadResponse(response) { login = response.headers.get("x-vrata-page-login"); }
+});
+
+const panel = mountRoomPageAdmin(element("room-page-admin"), client, {
   locale: currentLocale(),
   onAccessChange(allowed) {
     needsLogin = !allowed;
@@ -180,7 +123,7 @@ recovery.addEventListener("submit", event => {
 onLocaleChange(renderLanguage);
 renderLanguage();
 const restored = tab.restore("admin").catch(() => { loginMessage = "pageAdmin.denied"; renderLogin(); });
-void panel.load();
+void restored.finally(() => panel.load());
 
 function recheck(): void { if (!document.hidden) void panel.load(true); }
 const check = window.setInterval(recheck, 10_000);
