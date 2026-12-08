@@ -113,12 +113,12 @@ async function postgresFixture(t: TestContext) {
   });
   await admin.query(`create schema "${schema}"`);
   const storage = new PostgresStorage(pool);
-  const start = async (overrides: NodeJS.ProcessEnv = {}) => {
-    const api = await startApiProcess({ ...env, POSTGRES_URL: connectionUrl.toString(), ...overrides });
+  const start = async (overrides: NodeJS.ProcessEnv = {}, entry?: string) => {
+    const api = await startApiProcess({ ...env, POSTGRES_URL: connectionUrl.toString(), ...overrides }, entry);
     replicas.push(api);
     return api;
   };
-  return { pool, storage, start };
+  return { pool, storage, start, replicas };
 }
 
 function apiRequest(api: ApiProcess, path: string, method: string, body?: unknown, token?: string, headers?: Record<string, string>) {
@@ -653,7 +653,8 @@ test("standalone page sessions verify scope, viewer and manager rights and never
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 240_000
 }, async t => {
   const { pool, storage, start } = await postgresFixture(t);
-  const api = await start();
+  // The final assertion distinguishes page-session removal from the separate presence-expiry behavior.
+  const api = await start({ PRESENCE_TTL_MS: "600000" });
   const codec = createRoomIdentityCodec(secret);
   const paths = (id: string) => `/api/v1/rooms/${id}`;
   const exchange = (id: string, identityCredential: string, headers?: Record<string, string>) =>
@@ -760,7 +761,8 @@ test("standalone page sessions verify scope, viewer and manager rights and never
   assert.equal((await read(roomId, "admin", short.token)).status, 404);
   assert.equal((await read(roomId, "page", short.token, "HEAD")).status, 404);
   assert.deepEqual(await database(), before);
-  assert.deepEqual(await Promise.all([runtime("session-control"), runtime("presence")]), runtimeBefore);
+  assert.deepEqual(await Promise.all([runtime("session-control"), runtime("presence")]), runtimeBefore,
+    "page sessions must not change session control or live VR presence");
 
   const assigned = await assign(0);
   assert.equal(assigned.type, "assign");
@@ -1666,28 +1668,331 @@ test("room page settings and live room lifecycle use one PostgreSQL snapshot; fa
   assert.deepEqual(await page(api, "pg-public"), { status: 503, body: { error: "room_page_unavailable" } });
 });
 
-test("previous API storage can read and write the same PostgreSQL database without changing the saved room page policy", {
-  skip: (!postgresUrl || !previousApi) && "Set VRATA_TEST_POSTGRES_URL and VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY for the rollback fixture",
-  timeout: 240_000
+test("previous API and candidate API complete a PostgreSQL rollback cycle without reviving room page access", {
+  skip: !postgresUrl && !process.env.CI && "VRATA_TEST_POSTGRES_URL is not set",
+  timeout: 480_000
 }, async t => {
-  assert.ok(previousApi);
-  const { pool, storage, start } = await postgresFixture(t);
+  assert.ok(postgresUrl);
+  assert.ok(previousApi, "Set VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY to the exact previous API build");
+  const { pool, storage, start, replicas } = await postgresFixture(t);
   const previousStorageUrl = pathToFileURL(resolve(dirname(previousApi), "storage.js")).href;
   const previousBuild = await import(previousStorageUrl) as typeof import("./storage.js");
-  const previous = new previousBuild.PostgresStorage(pool);
-  await previous.init();
-  const legacy = await previous.createRoom({ roomId: "before-room-pages", name: "before-room-pages", visibility: "public" });
-  await storage.init();
-  await storage.createAdministrativeRoom({ roomId: "rollback-protected", name: "Protected", visibility: "unlisted" }, "authenticated");
-  await pool.query("update room_page_settings set description='Protected text', revision=3, show_count=true where room_id='rollback-protected'");
-  const saved = { ...settings("authenticated", 3, "Protected text"), showCount: true };
-  await previous.init();
-  assert.deepEqual(await previous.getRoom(legacy.roomId), legacy);
-  await previous.createRoom({ roomId: "during-rollback", name: "during-rollback", visibility: "public" });
+  const previousStorage = new previousBuild.PostgresStorage(pool);
+  t.diagnostic("initializing previous storage");
+  await previousStorage.init();
+  t.diagnostic("raising previous identity floor");
+  await previousStorage.identityProtocol.raise(2);
 
-  const api = await start();
-  assert.deepEqual((await storage.readRoomPageSource("rollback-protected"))?.settings, saved);
-  assert.deepEqual(await page(api, "before-room-pages"), legacyPage("before-room-pages"));
-  assert.deepEqual(await page(api, "rollback-protected"), denied);
-  assert.deepEqual(await page(api, "during-rollback"), legacyPage("during-rollback"));
+  let current: ApiProcess | undefined;
+  const stopCurrent = async () => {
+    const running = current;
+    current = undefined;
+    assert.ok(running, "each release transition must stop the one running API");
+    await running.stop();
+    const index = replicas.indexOf(running);
+    if (index >= 0) replicas.splice(index, 1);
+  };
+  const startPrevious = async () => {
+    assert.equal(current, undefined);
+    // The initial previous release gives every standard-room owner slot VR owner
+    // semantics. Never run it with a standard-room page owner still assigned.
+    const owners = await pool.query(`select r.room_id as "roomId" from rooms r
+      where coalesce(r.room_type,'standard')='standard' and (r.owner_participant_id is not null or exists (
+        select 1 from room_identity_authority_v2 a where a.tenant_id=r.tenant_id and a.room_id=r.room_id
+          and a.owner_identity_id is not null)) order by r.room_id`);
+    assert.deepEqual(owners.rows, []);
+    t.diagnostic("starting previous API");
+    current = await start({}, previousApi);
+    t.diagnostic("previous API ready");
+    return current;
+  };
+  const startCandidate = async () => {
+    assert.equal(current, undefined);
+    t.diagnostic("starting candidate API");
+    current = await start();
+    t.diagnostic("candidate API ready");
+    return current;
+  };
+
+  type RuntimeAdmission = { identityCredential: string; token: string; participantId: string; isOwner?: boolean };
+  const admit = async (at: ApiProcess, roomId: string, credential: string): Promise<RuntimeAdmission> => {
+    const response = await apiRequest(at, "/api/tokens/state", "POST", { identityProtocolVersion: 2, roomId, identityCredential: credential });
+    assert.equal(response.status, 200);
+    return await response.json() as RuntimeAdmission;
+  };
+  const manifest = async (at: ApiProcess, roomId: string, token: string) => {
+    const response = await apiRequest(at, `/api/rooms/${roomId}/manifest`, "GET", undefined, token);
+    assert.equal(response.status, 200);
+    return await response.json();
+  };
+
+  // Start with data and a real direct-link runtime session written by the exact
+  // previous release. All later phases use this same schema and these same rows.
+  const previous = await startPrevious();
+  const oldRoomId = "before-room-pages";
+  const oldRoom = await create(previous, oldRoomId, { visibility: "public" });
+  const oldRoomLink = `${origin}/rooms/${oldRoomId}`;
+  assert.equal(oldRoom.roomLink, oldRoomLink);
+  const adminHeaders = { "x-vrata-admin-token": adminToken };
+  const oldInviteResponse = await apiRequest(previous, `/api/rooms/${oldRoomId}/invites`, "POST",
+    { role: "member", expiresInSeconds: 86_400 }, undefined, adminHeaders);
+  assert.equal(oldInviteResponse.status, 201);
+  const oldInviteLink = (await oldInviteResponse.json() as { inviteLink: string }).inviteLink;
+  const oldInviteToken = new URL(oldInviteLink).searchParams.get("invite")!;
+  const oldEntryResponse = await apiRequest(previous, "/api/tokens/state", "POST", {
+    identityProtocolVersion: 2, roomId: oldRoomId, displayName: "Previous direct visitor", inviteToken: oldInviteToken
+  });
+  assert.equal(oldEntryResponse.status, 200);
+  let oldCredential = (await oldEntryResponse.json() as RuntimeAdmission).identityCredential;
+  const oldParticipantId = (await admit(previous, oldRoomId, oldCredential)).participantId;
+  const oldManifest = await manifest(previous, oldRoomId, (await admit(previous, oldRoomId, oldCredential)).token);
+  assert.equal(oldManifest.roomId, oldRoomId);
+  await stopCurrent();
+
+  const candidate = await startCandidate();
+  assert.deepEqual(await page(candidate, oldRoomId), legacyPage(oldRoomId));
+  let oldRuntime = await admit(candidate, oldRoomId, oldCredential);
+  assert.equal(oldRuntime.participantId, oldParticipantId);
+  oldCredential = oldRuntime.identityCredential;
+  assert.equal((await manifest(candidate, oldRoomId, oldRuntime.token)).roomId, oldRoomId);
+
+  // A personal room is deliberate: only personal-room owners may exist while
+  // the exact previous binary runs. Ordinary rooms above never get page owners.
+  const personalResponse = await apiRequest(candidate, "/api/personal-room", "POST", {
+    identityProtocolVersion: 2, tenantId, displayName: "Rollback owner", pageVisibility: "authenticated"
+  });
+  assert.equal(personalResponse.status, 201);
+  const personal = await personalResponse.json() as {
+    room: { roomId: string; visibility: string; guestAllowed: boolean }; identityCredential: string;
+  };
+  const roomId = personal.room.roomId;
+  let ownerCredential = personal.identityCredential;
+  assert.equal(personal.room.visibility, "private");
+  assert.equal(personal.room.guestAllowed, false);
+  assert.deepEqual(await page(candidate, roomId), denied);
+  const publicRooms = await (await apiRequest(candidate, "/api/rooms", "GET")).json() as { items: { roomId: string }[] };
+  assert.equal(publicRooms.items.some(room => room.roomId === roomId), false);
+  const pagePath = `/api/v1/rooms/${roomId}`;
+  const pageSession = async (at: ApiProcess, credential: string) => {
+    const response = await apiRequest(at, `${pagePath}/page-session`, "POST", { identityCredential: credential });
+    assert.equal(response.status, 201);
+    return (await response.json() as { token: string }).token;
+  };
+  const ownerPageToken = await pageSession(candidate, ownerCredential);
+  let ownerRuntime = await admit(candidate, roomId, ownerCredential);
+  assert.equal(ownerRuntime.isOwner, true);
+  ownerCredential = ownerRuntime.identityCredential;
+
+  const delegateInviteResponse = await apiRequest(candidate, `/api/rooms/${roomId}/invites`, "POST",
+    { role: "member", expiresInSeconds: 3600 }, ownerRuntime.token);
+  assert.equal(delegateInviteResponse.status, 201);
+  const delegateInvite = new URL((await delegateInviteResponse.json() as { inviteLink: string }).inviteLink).searchParams.get("invite")!;
+  const delegateEntryResponse = await apiRequest(candidate, "/api/tokens/state", "POST", {
+    identityProtocolVersion: 2, roomId, displayName: "Revoked administrator", inviteToken: delegateInvite
+  });
+  assert.equal(delegateEntryResponse.status, 200);
+  const delegateEntry = await delegateEntryResponse.json() as RuntimeAdmission;
+  const admin = async (at: ApiProcess, token: string, expectedStatus = 200) => {
+    const response = await apiRequest(at, `${pagePath}/admin`, "GET", undefined, token);
+    assert.equal(response.status, expectedStatus);
+    return expectedStatus === 200 ? await response.json() : null;
+  };
+  const control = (token: string, command: RoomPageControlRequest) =>
+    apiRequest(candidate, `${pagePath}/admin/controls`, "POST", command, token);
+  assert.equal((await control(ownerPageToken, {
+    type: "assign-administrator", target: delegateEntry.participantId, expectedRevision: 0
+  })).status, 204);
+  const delegatePageToken = await pageSession(candidate, delegateEntry.identityCredential);
+  await admin(candidate, delegatePageToken);
+  const assignedAdmin = await admin(candidate, ownerPageToken);
+  const assignmentId = assignedAdmin.roomControls.roster.items[0].assignmentId as string;
+  assert.equal((await control(ownerPageToken, {
+    type: "revoke-administrator", target: assignmentId, expectedRevision: 1
+  })).status, 204);
+  await admin(candidate, delegatePageToken, 404);
+  assert.equal((await apiRequest(candidate, `${pagePath}/page`, "GET", undefined, delegatePageToken)).status, 404);
+
+  const description = "Closed rollback card";
+  const settingsResponse = await apiRequest(candidate, `${pagePath}/admin/page`, "PATCH", {
+    expectedRevision: 1, description, showCount: true, showNames: true
+  }, ownerPageToken);
+  assert.equal(settingsResponse.status, 200);
+  const savedSettings = { ...settings("authenticated", 3, description), showCount: true, showNames: true };
+  const imageBytes = await sharp({ create: { width: 8, height: 8, channels: 3, background: "navy" } }).png().toBuffer();
+  const imageUpload = await uploadImage(candidate, pagePath, ownerPageToken, 2, imageBytes);
+  assert.equal(imageUpload.status, 201);
+  const image = (await imageUpload.json() as ImageReceipt).images[0]!;
+  assert.equal((await apiRequest(candidate, image.url, "GET")).status, 404);
+  const protectedImage = await apiRequest(candidate, image.url, "GET", undefined, ownerPageToken);
+  assert.equal(protectedImage.status, 200);
+  const protectedImageBytes = Buffer.from(await protectedImage.arrayBuffer());
+  assert.ok(protectedImageBytes.length > 0);
+
+  const issueKey = async (scopes: RoomReadScope[]) => {
+    const response = await apiRequest(candidate, `${pagePath}/admin/read-keys`, "POST",
+      { scopes, expiresInSeconds: 86_400 }, ownerPageToken);
+    assert.equal(response.status, 201);
+    return await response.json() as IssuedRoomReadKey;
+  };
+  const activeKey = await issueKey(["page:read", "monitor:read"]);
+  const revokedKey = await issueKey(["monitor:read"]);
+  assert.equal((await apiRequest(candidate, `${pagePath}/monitor`, "GET", undefined, activeKey.token)).status, 200);
+  assert.equal((await apiRequest(candidate, `${pagePath}/admin/read-keys/${revokedKey.id}`, "DELETE", undefined, ownerPageToken)).status, 204);
+  assert.equal((await apiRequest(candidate, `${pagePath}/monitor`, "GET", undefined, revokedKey.token)).status, 401);
+
+  const sceneVersionsPath = `${pagePath}/admin/scene-versions`;
+  const archiveA = roomScenePackage("Rollback A");
+  const archiveB = roomScenePackage("Rollback B", undefined, 2);
+  const upload = async (version: string, archive: Buffer) => {
+    const response = await uploadScene(candidate, sceneVersionsPath, ownerPageToken, version, archive);
+    assert.equal(response.status, 201);
+    return await response.json() as RoomSceneVersion;
+  };
+  const versionA = await upload("A", archiveA);
+  const versionB = await upload("B", archiveB);
+  assert.equal(versionA.archiveSha256, createHash("sha256").update(archiveA).digest("hex"));
+  assert.equal(versionB.archiveSha256, createHash("sha256").update(archiveB).digest("hex"));
+  const sceneLibrary = async (at: ApiProcess) => {
+    const response = await apiRequest(at, sceneVersionsPath, "GET", undefined, ownerPageToken);
+    assert.equal(response.status, 200);
+    return await response.json() as RoomSceneLibrary;
+  };
+  const activate = async (at: ApiProcess, target: RoomSceneChoice) => {
+    const before = (await sceneLibrary(at)).binding;
+    const response = await apiRequest(at, `${pagePath}/admin/scene-binding`, "PATCH", {
+      expectedRevision: before.revision, expectedActive: before.active, target
+    }, ownerPageToken);
+    assert.equal(response.status, 200);
+    return await response.json() as RoomSceneBinding;
+  };
+  await activate(candidate, { source: "library", archiveSha256: versionA.archiveSha256 });
+  await activate(candidate, { source: "library", archiveSha256: versionB.archiveSha256 });
+
+  // Restore a persisted HTTP binding through the candidate admin API. The local
+  // static fixture lets the previous release read the same compatible scene.
+  const restoredArchive = roomScenePackage("Rollback restored HTTP");
+  const sceneHost = createServer((request, response) => {
+    const content = request.url === "/rollback/scene.json" ? readRoomSceneFile(restoredArchive, "scene.json")
+      : request.url === "/rollback/scene.glb" ? readRoomSceneFile(restoredArchive, "scene.glb") : null;
+    if (!content) { response.writeHead(404); response.end(); return; }
+    response.writeHead(200, { "content-type": request.url!.endsWith(".glb") ? "model/gltf-binary" : "application/json" });
+    response.end(content);
+  });
+  await new Promise<void>(resolve => sceneHost.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => sceneHost.close(() => resolve())));
+  const restoredUrl = `http://127.0.0.1:${(sceneHost.address() as { port: number }).port}/rollback/scene.json`;
+  const restoredBundle = { bundleId: "rollback-http", version: "restored" } as const;
+  await storage.createSceneBundle({ ...restoredBundle, storageKey: "rollback-http/restored/scene.json",
+    publicUrl: restoredUrl, provider: "minio-default" });
+  await activate(candidate, { source: "catalog", ...restoredBundle });
+  ownerRuntime = await admit(candidate, roomId, ownerCredential);
+  ownerCredential = ownerRuntime.identityCredential;
+  assert.equal((await manifest(candidate, roomId, ownerRuntime.token)).sceneBundle.url, restoredUrl);
+  // The release rollback procedure revokes new read credentials before the old
+  // binary starts. Re-deploying the candidate must not resurrect them.
+  assert.equal((await apiRequest(candidate, `${pagePath}/admin/read-keys/${activeKey.id}`, "DELETE", undefined, ownerPageToken)).status, 204);
+  await stopCurrent();
+
+  const rolledBack = await startPrevious();
+  const anonymousMetadata = await apiRequest(rolledBack, `/api/rooms/${oldRoomId}`, "GET");
+  assert.equal(anonymousMetadata.status, 409);
+  assert.deepEqual(await anonymousMetadata.json(), { error: "identity_required", reason: "identity_upgrade_required" });
+  const oldMetadataResponse = await apiRequest(rolledBack, `/api/rooms/${oldRoomId}`, "GET", undefined, undefined, adminHeaders);
+  const oldMetadataText = await oldMetadataResponse.text();
+  assert.equal(oldMetadataResponse.status, 200, oldMetadataText);
+  assert.equal(JSON.parse(oldMetadataText).roomLink, oldRoomLink);
+  const directLinkResponse = await apiRequest(rolledBack, "/api/tokens/state", "POST", {
+    identityProtocolVersion: 2, roomId: oldRoomId, displayName: "Previous returning visitor", inviteToken: oldInviteToken
+  });
+  assert.equal(directLinkResponse.status, 200);
+  oldRuntime = await admit(rolledBack, oldRoomId, oldCredential);
+  assert.equal(oldRuntime.participantId, oldParticipantId);
+  oldCredential = oldRuntime.identityCredential;
+  assert.equal((await manifest(rolledBack, oldRoomId, oldRuntime.token)).roomId, oldRoomId);
+
+  const recoveredResponse = await apiRequest(rolledBack, "/api/personal-room", "POST", {
+    identityProtocolVersion: 2, tenantId, roomId, identityCredential: ownerCredential
+  });
+  const recoveredText = await recoveredResponse.text();
+  assert.equal(recoveredResponse.status, 200, recoveredText);
+  ownerCredential = (JSON.parse(recoveredText) as { identityCredential: string }).identityCredential;
+  const previousOwnerRuntime = await admit(rolledBack, roomId, ownerCredential);
+  assert.equal(previousOwnerRuntime.isOwner, true);
+  ownerCredential = previousOwnerRuntime.identityCredential;
+  assert.equal((await manifest(rolledBack, roomId, previousOwnerRuntime.token)).sceneBundle.url, restoredUrl);
+  const restoredManifestResponse = await fetch(restoredUrl, { signal: AbortSignal.timeout(10_000) });
+  assert.equal(restoredManifestResponse.status, 200);
+  assert.deepEqual(Buffer.from(await restoredManifestResponse.arrayBuffer()), readRoomSceneFile(restoredArchive, "scene.json"));
+  const restoredModelResponse = await fetch(new URL("scene.glb", restoredUrl), { signal: AbortSignal.timeout(10_000) });
+  assert.equal(restoredModelResponse.status, 200);
+  assert.deepEqual(Buffer.from(await restoredModelResponse.arrayBuffer()), readRoomSceneFile(restoredArchive, "scene.glb"));
+
+  // New page and read-key credentials must not become runtime credentials when
+  // presented to an existing protected route or admission on the old release.
+  for (const credential of [ownerPageToken, delegatePageToken, activeKey.token, revokedKey.token]) {
+    const refusedManifest = await apiRequest(rolledBack, `/api/rooms/${roomId}/manifest`, "GET", undefined, credential);
+    assert.ok([401, 409].includes(refusedManifest.status), `old manifest accepted a new credential: HTTP ${refusedManifest.status}`);
+    const admission = await apiRequest(rolledBack, "/api/tokens/state", "POST", {
+      identityProtocolVersion: 2, roomId, identityCredential: credential
+    });
+    assert.ok([400, 401, 403, 404, 409].includes(admission.status), `old admission accepted a new credential: HTTP ${admission.status}`);
+    assert.equal(Object.hasOwn(await admission.json(), "token"), false);
+  }
+
+  // The previous release has none of the new page/read-key/image/scene-file
+  // routes. Neither active nor revoked candidate credentials may gain access.
+  for (const credential of [ownerPageToken, delegatePageToken, activeKey.token, revokedKey.token]) {
+    const missingPage = await apiRequest(rolledBack, `${pagePath}/page`, "GET", undefined, credential);
+    assert.ok([404, 409].includes(missingPage.status), `old page route exposed room data: HTTP ${missingPage.status}`);
+  }
+  assert.equal((await apiRequest(rolledBack, `${pagePath}/page-session`, "POST",
+    { identityCredential: ownerCredential }, undefined, adminHeaders)).status, 404);
+  await admin(rolledBack, previousOwnerRuntime.token, 404);
+  assert.equal((await apiRequest(rolledBack, `${pagePath}/admin/read-keys`, "GET", undefined, previousOwnerRuntime.token)).status, 404);
+  assert.equal((await apiRequest(rolledBack, image.url, "GET", undefined, previousOwnerRuntime.token)).status, 404);
+  assert.equal((await apiRequest(rolledBack, sceneVersionsPath, "GET", undefined, previousOwnerRuntime.token)).status, 404);
+  assert.equal((await apiRequest(rolledBack,
+    `/api/rooms/${roomId}/scene-files/${versionA.archiveSha256}/scene.json`, "GET", undefined, previousOwnerRuntime.token)).status, 404);
+  await stopCurrent();
+
+  const resumed = await startCandidate();
+  assert.deepEqual(await page(resumed, oldRoomId), legacyPage(oldRoomId));
+  oldRuntime = await admit(resumed, oldRoomId, oldCredential);
+  assert.equal(oldRuntime.participantId, oldParticipantId);
+  assert.equal((await manifest(resumed, oldRoomId, oldRuntime.token)).roomId, oldRoomId);
+  const resumedAdmin = await admin(resumed, ownerPageToken);
+  assert.deepEqual(resumedAdmin.page, {
+    ...savedSettings, allowedVisibilities: ["authenticated"], images: [{ id: image.id, alt: "", url: image.url }]
+  });
+  assert.deepEqual((await storage.readRoomPageSource(roomId))?.settings, savedSettings);
+  const resumedPolicy = await storage.getRoom(roomId);
+  assert.equal(resumedPolicy?.visibility, "private");
+  assert.equal(resumedPolicy?.guestAllowed, false);
+  const resumedImage = await apiRequest(resumed, image.url, "GET", undefined, ownerPageToken);
+  assert.equal(resumedImage.status, 200);
+  assert.deepEqual(Buffer.from(await resumedImage.arrayBuffer()), protectedImageBytes);
+  assert.equal((await apiRequest(resumed, `${pagePath}/monitor`, "GET", undefined, activeKey.token)).status, 401);
+  assert.equal((await apiRequest(resumed, `${pagePath}/monitor`, "GET", undefined, revokedKey.token)).status, 401);
+  await admin(resumed, delegatePageToken, 404);
+  const persistedAccess = await pool.query(`select
+    (select revoked_at is not null from room_administrator_assignments_v2 where room_id=$1 and assignment_id=$2) as "assignmentRevoked",
+    (select count(*)::int from room_read_keys where room_id=$1 and key_id=$3) as "activeKeys",
+    (select count(*)::int from room_read_keys where room_id=$1 and key_id=$4) as "revokedKeys"`,
+  [roomId, assignmentId, activeKey.id, revokedKey.id]);
+  assert.deepEqual(persistedAccess.rows[0], { assignmentRevoked: true, activeKeys: 0, revokedKeys: 0 });
+  const persistedArchives = await pool.query<{ version: string; archive_sha256: string; archive: Buffer }>(
+    "select version,archive_sha256,archive from room_scene_versions where room_id=$1 order by version", [roomId]);
+  assert.deepEqual(persistedArchives.rows, [
+    { version: "A", archive_sha256: versionA.archiveSha256, archive: archiveA },
+    { version: "B", archive_sha256: versionB.archiveSha256, archive: archiveB }
+  ]);
+  assert.deepEqual((await sceneLibrary(resumed)).binding.active, { source: "catalog", ...restoredBundle });
+  await activate(resumed, { source: "library", archiveSha256: versionB.archiveSha256 });
+  ownerRuntime = await admit(resumed, roomId, ownerCredential);
+  const activeB = await manifest(resumed, roomId, ownerRuntime.token);
+  const modelB = roomSceneManifestPath(roomId, versionB.archiveSha256);
+  assert.deepEqual(activeB.sceneBundle, { url: modelB, roomArchiveSha256: versionB.archiveSha256 });
+  const sceneB = await apiRequest(resumed, modelB, "GET", undefined, ownerRuntime.token);
+  assert.equal(sceneB.status, 200);
+  assert.deepEqual(Buffer.from(await sceneB.arrayBuffer()), readRoomSceneFile(archiveB, "scene.json"));
 });

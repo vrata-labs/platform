@@ -1164,7 +1164,8 @@ test("Postgres upgrades pre-lifecycle authority rows without replacing their gua
   await f.ids.claimHost(f.mutationProof(host.identity), 0);
   // Reconstruct the released S2a authority shape. Its existing guard functions
   // and identity/recovery records remain present throughout this migration.
-  await f.pool!.query(`drop trigger vrata_identity_lifecycle_v2_monotonic on room_identity_authority_v2;
+  await f.pool!.query(`drop trigger discard_room_read_keys_on_authority_change on room_identity_authority_v2;
+    drop trigger vrata_identity_lifecycle_v2_monotonic on room_identity_authority_v2;
     drop function vrata_identity_lifecycle_v2_monotonic();
     alter table room_identity_authority_v2 drop column lifecycle`);
   const guards = async () => (await f.pool!.query(`select p.proname,p.prosrc from pg_proc p join pg_namespace n on n.oid=p.pronamespace

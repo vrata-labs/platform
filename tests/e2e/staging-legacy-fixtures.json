@@ -12,5 +12,11 @@
   "seat-reconnect": "personal-workspace-basic",
   "rutube-canary": "meeting-room-basic",
   "rutube-full": "meeting-room-basic",
-  "remote-browser-demo": "meeting-room-basic"
+  "remote-browser-demo": "meeting-room-basic",
+  "room-pages-model": {
+    "templateId": "personal-workspace-basic",
+    "roomType": "personal",
+    "ownerParticipantId": "qa-room-pages-model-owner",
+    "pageVisibility": "authenticated"
+  }
 }

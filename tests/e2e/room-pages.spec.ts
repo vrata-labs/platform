@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { roomSceneModel, roomScenePackage } from "../../apps/api/src/testing/room-scene-package";
 import { startPrivateSceneStoreFixture } from "../../apps/api/src/testing/private-scene-store";
 import { completeGuestEntry } from "./guest-entry";
+import { observeRoomEntry, observeSceneBytes } from "./room-pages-observation";
 import { startReferenceTemplateFixture } from "./reference-template-fixture";
 
 type RoomLinks = { roomId: string; roomLink: string; aboutUrl: string };
@@ -175,30 +176,6 @@ test("a manager connects the same custom ZIP after addressed operator approval",
     try { await custom?.close(); } finally { await s3.close(); }
   }
 });
-
-async function observeSceneBytes(page: Page, url: string, model: Buffer) {
-  const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
-  let observed: { status: number; hash: string } | undefined;
-  await page.route(url, async route => {
-    // Capture the real response before Chromium can evict it from the inspector buffer.
-    const response = await route.fetch();
-    observed = { status: response.status(), hash: hash(await response.body()) };
-    await route.fulfill({ response });
-  });
-  return () => expect.poll(() => observed, { timeout: 30_000 }).toEqual({ status: 200, hash: hash(model) });
-}
-
-function observeRoomEntry(page: Page) {
-  const requests: string[] = [];
-  const recordRequest = (request: { url(): string }) => {
-    const path = new URL(request.url()).pathname;
-    if (/\.(?:glb|gltf)$/i.test(path) || /\/(?:manifest|prejoin-settings)$|\/scene-files\//.test(path)
-      || path.startsWith("/api/tokens/") || path === "/api/room-grants/exchange") requests.push(path);
-  };
-  page.on("request", recordRequest);
-  page.on("websocket", socket => requests.push(socket.url()));
-  return requests;
-}
 
 test("the operator chooses the audience and a new visitor opens the listed card before entering", async ({ page, browser, playwright }) => {
   const name = "Open meeting";

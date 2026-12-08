@@ -2,12 +2,12 @@
   "schema": 1,
   "task": "Локальная приёмка страниц пространства, внешнего API и размещения админки в портале",
   "domain": "sql",
-  "scope": ["apps", "packages", "tools", "tests", "infra", ".github", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "playwright.config.ts", "docs/integration-api.md", "docs/room-pages-api.md", "docs/room-pages-v1.openapi.json"],
+  "scope": ["apps", "packages", "tools", "tests", "infra", ".github", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "playwright.config.ts", "playwright.gpu.config.ts", "docs/integration-api.md", "docs/room-pages-api.md", "docs/room-pages-v1.openapi.json"],
   "criteria": [
     {
       "id": "local-suite", "kind": "command", "required": true,
       "description": "Собраны платформа и встраиваемый модуль. Проверены публичная и защищённая карточки, вход, матрица ролей, независимые настройки присутствия, мониторинг внешним клиентом, файлы и смена версий, размещение админки на другом сайте и обратная совместимость. Новые обязательные сценарии выполняются, а не пропускаются.",
-      "argv": ["bash", "-o", "pipefail", "-ec", ": \"${VRATA_TEST_POSTGRES_URL:?}\" \"${VRATA_TEMPLATE_ROLLBACK_STORAGE_MODULE:?}\" \"${VRATA_IDENTITY_ROLLBACK_API_ENTRY:?}\" \"${VRATA_BOUNDARY_ROLLBACK_STORAGE_MODULE:?}\" \"${VRATA_READER_ROLLBACK_STORAGE_MODULE:?}\" \"${VRATA_PLUGIN_ROLLBACK_STORAGE_MODULE:?}\" \"${VRATA_ROOM_ADMIN_ROLLBACK_API_ENTRY:?}\"; pnpm build && pnpm test && pnpm test:e2e"],
+      "argv": ["bash", "-o", "pipefail", "-ec", ": \"${VRATA_TEST_POSTGRES_URL:?}\" \"${VRATA_TEMPLATE_ROLLBACK_STORAGE_MODULE:?}\" \"${VRATA_IDENTITY_ROLLBACK_API_ENTRY:?}\" \"${VRATA_BOUNDARY_ROLLBACK_STORAGE_MODULE:?}\" \"${VRATA_READER_ROLLBACK_STORAGE_MODULE:?}\" \"${VRATA_PLUGIN_ROLLBACK_STORAGE_MODULE:?}\" \"${VRATA_ROOM_ADMIN_ROLLBACK_API_ENTRY:?}\" \"${VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY:?}\"; e2e_options=(); if [[ ${VRATA_E2E_REQUIRE_HARDWARE_RENDERING:-0} == 1 ]]; then e2e_options=(--config playwright.gpu.config.ts); fi; pnpm build && pnpm test && pnpm test:e2e \"${e2e_options[@]}\""],
       "timeout_seconds": 21600
     }
   ]

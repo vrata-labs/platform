@@ -12,26 +12,38 @@ const retainedRooms = new Set<string>();
 // creates or scene overrides just to accommodate these regression fixtures.
 export async function createLegacyStagingRoom(request: APIRequestContext, key: FixtureKey, options: RequestOptions) {
   const input = options.data as Record<string, unknown>;
-  expect(input.templateId).toBe(fixtures[key]);
+  const configured = fixtures[key] as string | { templateId: string; roomType?: string; ownerParticipantId?: string; pageVisibility?: string };
+  const fixture = typeof configured === "string" ? { templateId: configured } : configured;
+  const personal = fixture.roomType === "personal";
+  expect(input.templateId).toBe(fixture.templateId);
   const response = await request.get("/api/templates");
   expect(response.ok()).toBe(true);
   const catalog = await response.json();
-  if (catalog.items.some((row: { templateId: string; currentVersion: string }) => row.templateId === input.templateId && row.currentVersion === "0.1.0")) {
+  if (!personal && catalog.items.some((row: { templateId: string; currentVersion: string }) => row.templateId === input.templateId && row.currentVersion === "0.1.0")) {
     return request.post("/api/rooms", options);
   }
   const roomId = `qa-legacy-${key}-${test.info().retry}`;
   const existing = await request.get(`/api/rooms/${roomId}`, { headers: options.headers });
   expect(existing.ok(), `Provision the pinned Wave 2 fixture ${roomId} before activation`).toBe(true);
   const room = await existing.json();
-  expect(room.templateId).toBe(fixtures[key]);
+  expect(room.templateId).toBe(fixture.templateId);
   expect(room.templateVersion).toBe("0.1.0");
+  if (personal) {
+    expect(room.roomType).toBe("personal");
+    expect(room.ownerParticipantId).toBe(fixture.ownerParticipantId);
+  }
   retainedRooms.add(roomId);
   const { templateId: _templateId, tenantId: _tenantId, ...overrides } = input;
   // Floor 2 freezes the persisted legacy session lifecycle: v2 authority replaces it, so only
   // floor 1 resets it. Retained rooms therefore keep their v2 Host slot between runs.
-  const lifecycle = await identityProtocolOf(request) === 2 ? {} : { sessionControl: {} };
+  const lifecycle = await identityProtocolOf(request) === 2 ? {}
+    : { sessionControl: personal ? { hostParticipantId: fixture.ownerParticipantId } : {} };
+  const roomDefaults = personal ? {
+    roomType: "personal", visibility: "private", guestAllowed: false,
+    ownerParticipantId: fixture.ownerParticipantId, pageVisibility: fixture.pageVisibility
+  } : { roomType: "standard", visibility: "public", guestAllowed: true };
   return request.patch(`/api/rooms/${roomId}`, { ...options, data: {
-    roomType: "standard", visibility: "public", guestAllowed: true, sceneBundleUrl: null,
+    ...roomDefaults, sceneBundleUrl: null,
     features: { voice: true, spatialAudio: true, screenShare: true },
     avatarConfig: { avatarsEnabled: true, avatarCatalogUrl: "/assets/avatars/catalog.v1.json", avatarQualityProfile: "desktop-standard", avatarFallbackCapsulesEnabled: true, avatarSeatsEnabled: true },
     ...overrides, status: "active", disabledAt: null, disabledBy: null,

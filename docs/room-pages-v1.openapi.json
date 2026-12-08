@@ -520,11 +520,11 @@
             "description": "Applied, or confirmed invitation request repeated without returning its URL",
             "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } }
           },
-          "400": { "description": "Invalid command or target format" },
-          "401": { "description": "Page session expired during the request" },
-          "403": { "description": "Origin, role, target or room policy forbids the operation" },
-          "404": { "$ref": "#/components/responses/PageAccessDenied" },
-          "409": { "description": "Revision changed or waiting decision already finalized. Read admin state again." },
+          "400": { "$ref": "#/components/responses/RoomControlError" },
+          "401": { "$ref": "#/components/responses/RoomControlError" },
+          "403": { "$ref": "#/components/responses/RoomControlError" },
+          "404": { "$ref": "#/components/responses/RoomControlError" },
+          "409": { "$ref": "#/components/responses/RoomControlError" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       }
@@ -541,9 +541,9 @@
             "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomPluginAuthorLibrary" } } }
           },
-          "401": { "description": "Page session is missing or expired" },
-          "403": { "description": "Current page manager authority is required" },
-          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       },
@@ -565,12 +565,12 @@
               "properties": { "package": { "$ref": "#/components/schemas/RoomPluginPackage" } }
             } } }
           },
-          "400": { "description": "Invalid plugin package" },
-          "401": { "description": "Page session is missing or expired" },
-          "403": { "description": "Origin or current page manager authority forbids the upload" },
-          "404": { "$ref": "#/components/responses/PageAccessDenied" },
-          "409": { "description": "Version conflict, deleted version or room quota exceeded" },
-          "413": { "description": "Package exceeds 1 MiB" },
+          "400": { "$ref": "#/components/responses/RoomPluginError" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
+          "413": { "$ref": "#/components/responses/RoomPluginError" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       }
@@ -593,10 +593,10 @@
               "properties": { "deleted": { "const": true }, "packageId": { "type": "string", "format": "uuid" } }
             } } }
           },
-          "401": { "description": "Page session is missing or expired" },
-          "403": { "description": "Origin or current page manager authority forbids deletion" },
-          "404": { "$ref": "#/components/responses/PageAccessDenied" },
-          "409": { "description": "Package is bound, missing or has a conflicting state" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       }
@@ -624,17 +624,17 @@
               "properties": { "ok": { "const": true }, "revision": { "type": "integer", "minimum": 0 } }
             } } }
           },
-          "400": { "description": "Invalid binding or config" },
-          "401": { "description": "Page session is missing or expired" },
-          "403": { "description": "Origin, current page manager authority or missing exact-artifact capability approval forbids the write" },
-          "404": { "$ref": "#/components/responses/PageAccessDenied" },
-          "409": { "description": "Stale revision, changed binding or missing package" },
+          "400": { "$ref": "#/components/responses/RoomPluginError" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       },
       "delete": {
         "operationId": "deleteRoomPagePluginBinding",
-        "summary": "Remove a disabled plugin binding",
+        "summary": "Remove a plugin binding and stop its future execution",
         "security": [{ "RoomPageToken": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": {
           "type": "object", "additionalProperties": false, "required": ["expectedRevision"],
@@ -649,11 +649,11 @@
               "properties": { "ok": { "const": true }, "revision": { "type": "integer", "minimum": 0 } }
             } } }
           },
-          "400": { "description": "Invalid expected revision" },
-          "401": { "description": "Page session is missing or expired" },
-          "403": { "description": "Origin or current page manager authority forbids the write" },
-          "404": { "$ref": "#/components/responses/PageAccessDenied" },
-          "409": { "description": "Stale revision or the binding is still enabled" },
+          "400": { "$ref": "#/components/responses/RoomPluginError" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
       }
@@ -1029,6 +1029,27 @@
           }
         } } }
       },
+      "RoomControlError": {
+        "description": "Control command rejected; the error code distinguishes invalid input, expired access, policy, missing target and revision conflicts",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } }
+      },
+      "RoomPluginError": {
+        "description": "Plugin request rejected; error is a stable machine-readable code and reason is optional",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["error"],
+          "properties": { "error": { "type": "string" }, "reason": { "type": "string" } }
+        } } }
+      },
+      "RoomPluginNotFound": {
+        "description": "The room is hidden or the requested plugin package does not exist",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["error"],
+          "properties": { "error": { "enum": ["room_not_found", "plugin_package_not_found"] } }
+        } } }
+      },
       "PageAccessDenied": {
         "description": "Missing room or current access not proven",
         "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
@@ -1106,7 +1127,7 @@
         "properties": {
           "packageId": { "type": "string", "format": "uuid" },
           "pluginId": { "type": "string", "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$" },
-          "version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+          "version": { "type": "string", "maxLength": 32, "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
           "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "byteLength": { "type": "integer", "minimum": 1, "maximum": 1048576 },
           "manifest": { "type": "object", "description": "Validated plugin manifest, including requested capabilities and config schema" },
@@ -1122,7 +1143,7 @@
           "bindingId": { "type": "string", "format": "uuid" },
           "packageId": { "type": "string", "format": "uuid" },
           "pluginId": { "type": "string" },
-          "version": { "type": "string" },
+          "version": { "type": "string", "maxLength": 32, "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
           "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "enabled": { "type": "boolean" },
           "generation": { "type": "integer", "minimum": 0 },
@@ -1147,7 +1168,7 @@
         "properties": {
           "expectedRevision": { "type": "integer", "minimum": 0 },
           "packageId": { "type": "string", "format": "uuid" },
-          "version": { "type": "string" },
+          "version": { "type": "string", "maxLength": 32, "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
           "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "enabled": { "type": "boolean" },
           "config": { "type": "object" },
@@ -1223,7 +1244,7 @@
       },
       "CatalogSceneChoice": {
         "type": "object", "additionalProperties": false, "required": ["source", "bundleId", "version"],
-        "properties": { "source": { "const": "catalog" }, "bundleId": { "type": "string" },
+        "properties": { "source": { "const": "catalog" }, "bundleId": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" },
           "version": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" } }
       },
       "ActiveRoomScene": { "oneOf": [

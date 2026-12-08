@@ -193,10 +193,10 @@ curl -sS -X PATCH -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: appli
 - `GET /admin/plugins/packages` возвращает `revision`, `packages` и `bindings`. У пакета указаны `packageId`, `pluginId`, `version`, `artifactSha256`, `byteLength`, `manifest`, `state`, `uploadSettled` и `createdAt`; у привязки — `bindingId`, `generation`, точные версия и хеш, `enabled`, `bindingRevision`, `config` и `approvedCapabilities`.
 - `POST /admin/plugins/packages` принимает до 1 МиБ байтов одного `.vrata-plugin.json` с `Content-Type: application/octet-stream`. Ответ `201` содержит сохранённый пакет. Загрузка не включает плагин. Повтор тех же байтов возвращает существующую запись; другие байты той же версии дают `409 plugin_version_conflict`, повторная загрузка удалённой версии — `409 plugin_invalid_transition`.
 - `PUT /admin/plugins/bindings/{pluginId}` подключает, отключает или меняет настройки по `expectedRevision`, `packageId`, `version` и `artifactSha256`. Для включения передайте `enabled: true`, настройки и явно принятые `approvedCapabilities`. Если версия добавляет возможности к уже разрешённым, нужен `capabilityApproval` с хешем этих же байтов и полным подтверждённым списком; без него сервер возвращает `403 plugin_capability_approval_required`. Ответ `200` содержит новую `revision`.
-- `DELETE /admin/plugins/bindings/{pluginId}` с JSON `expectedRevision` убирает отключённую привязку. Для временного прекращения работы используйте `PUT` с `enabled: false`, сохраняя остальные поля.
-- `DELETE /admin/plugins/packages/{packageId}` убирает неиспользуемую версию. Подключённый пакет получает `409 plugin_package_bound`; сначала отключите его и удалите привязку.
+- `DELETE /admin/plugins/bindings/{pluginId}` с JSON `expectedRevision` убирает привязку целиком, в том числе включённую: участники прекращают её выполнение после следующего обновления. Для временного прекращения работы с сохранением привязки используйте `PUT` с `enabled: false`, сохраняя остальные поля.
+- `DELETE /admin/plugins/packages/{packageId}` убирает неиспользуемую версию. Пакет, оставшийся в привязке, получает `409 plugin_package_bound`; сначала удалите привязку.
 
-При `409 plugin_revision_conflict` или `409 plugin_binding_changed` перечитайте библиотеку и проверьте черновик перед повтором. Другие ошибки включают `400` для неверного пакета или настроек, `401` для недействительного сеанса, `403 plugin_author_forbidden` для отсутствия права автора, `404` для утраченного доступа к странице, `409 plugin_quota_exceeded` и `plugin_history_quota_exceeded`, `413 plugin_body_too_large`, `503` для неподтверждённого результата. Все ответы без кеширования.
+При `409 plugin_revision_conflict` или `409 plugin_binding_changed` перечитайте библиотеку и проверьте черновик перед повтором. Другие ошибки включают `400` для неверного пакета или настроек, `401 identity_required` для отозванного сеанса и `401 identity_session_expired` для истёкшего; `403 plugin_author_forbidden` означает отсутствие права автора, а `403 plugin_request_forbidden` — недопустимый браузерный Origin. `404 room_not_found` скрывает комнату без доступа, `404 plugin_package_not_found` означает отсутствие выбранного пакета. Также возможны `409 plugin_quota_exceeded` и `plugin_history_quota_exceeded`, `413 plugin_body_too_large`, `503` для неподтверждённого результата. Все ответы без кеширования.
 
 ```sh
 BASE="https://space.example/api/v1/rooms/$ROOM_ID"
@@ -237,14 +237,30 @@ curl -i -X PUT -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: applicat
 | `names:read` | Имена в `/presence-summary` и в `/page` с `page:read`, если карточка публичная и показ имён включён. |
 | `monitor:read` | Технический отчёт `/monitor`, в том числе для закрытой карточки. Само право не даёт ни числа, ни имён. |
 
-```sh
+Пример для Bash с `curl` и `jq`; `ROOM_ID` — идентификатор комнаты, `PAGE_TOKEN` — сеанс страницы её владельца.
+
+```bash
 BASE="https://space.example/api/v1/rooms/$ROOM_ID"
-curl -i -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: application/json' \
-  --data '{"scopes":["count:read"],"expiresInSeconds":86400}' "$BASE/admin/read-keys"
+COUNT_KEY_JSON="$(curl -fsS -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"scopes":["count:read"],"expiresInSeconds":86400}' "$BASE/admin/read-keys")"
+KEY_ID="$(jq -r .id <<<"$COUNT_KEY_JSON")"
+ROOM_READ_KEY="$(jq -r .token <<<"$COUNT_KEY_JSON")"
+MONITOR_KEY_JSON="$(curl -fsS -H "Authorization: Bearer $PAGE_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"scopes":["monitor:read"],"expiresInSeconds":86400}' "$BASE/admin/read-keys")"
+MONITOR_KEY="$(jq -r .token <<<"$MONITOR_KEY_JSON")"
+
+# 200: count:read даёт только разрешённое число; monitor:read не добавляет его в отчёт.
 curl -i -H "Authorization: Bearer $ROOM_READ_KEY" "$BASE/presence-summary"
 curl -i -H "Authorization: Bearer $MONITOR_KEY" "$BASE/monitor"
+# Действующий ключ без нужной области получает 403 {"error":"room_read_scope_forbidden"}.
+curl -i -H "Authorization: Bearer $ROOM_READ_KEY" "$BASE/monitor"
 curl -i -H "Authorization: Bearer $PAGE_TOKEN" "$BASE/admin/read-keys"
+
+# Оба удаления возвращают 204; следующий запрос со старым ключом — 401
+# {"error":"room_read_unauthorized"} и WWW-Authenticate: Bearer.
 curl -i -X DELETE -H "Authorization: Bearer $PAGE_TOKEN" "$BASE/admin/read-keys/$KEY_ID"
+curl -i -X DELETE -H "Authorization: Bearer $PAGE_TOKEN" "$BASE/admin/read-keys/$KEY_ID"
+curl -i -H "Authorization: Bearer $ROOM_READ_KEY" "$BASE/presence-summary"
 ```
 
 - Передавайте ключ только в заголовке `Authorization` по HTTPS; cookies не нужны. При предъявлении ключа ответ ограничен его правами, даже если без заголовка карточка публична. Когда поле выключено, оно исчезает. При закрытии аудитории доступ по ключу к `/page`, снимкам и `/presence-summary` прекращается с очередного запроса.

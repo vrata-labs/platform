@@ -106,6 +106,12 @@ const ROUTES: Route[] = [
     { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "closed",
       body: f => ({ identityCredential: f.hostIdentityCredential }) },
     { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "telemetry" }] },
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/admin\/plugins(?:\/(.*))?$`, probes: [
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/packages`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/packages`, body: () => ({}), policy: "closed" },
+    { method: "PUT", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/bindings/matrix-plugin`, body: () => ({}), policy: "closed" },
+    { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/bindings/matrix-plugin`, body: () => ({ expectedRevision: 0 }), policy: "closed" },
+    { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/packages/${randomUUID()}`, policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/export$`, probes: [{ method: "GET", path: room("/notes/export"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/(shared|private)$`, probes: [
     { method: "GET", path: room("/notes/shared"), policy: "room" },
