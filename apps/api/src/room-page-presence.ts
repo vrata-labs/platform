@@ -7,6 +7,9 @@ export const ROOM_PRESENCE_TTL_MS = Number.isSafeInteger(configuredTtl) && confi
 const POLL_AFTER_MS = Math.min(5_000, Math.max(1, Math.floor(ROOM_PRESENCE_TTL_MS / 2)));
 const MAX_NAMES = 200;
 const MAX_CONNECTIONS_PER_PARTICIPANT = 16;
+// A departed tab keeps its tombstone until its session ends, so a delayed heartbeat never brings it back. Past this
+// many tombstones the participant opens no new tab until older ones expire; none is evicted early.
+const MAX_DEPARTED_PER_PARTICIPANT = 256;
 
 export type RoomPresenceMark = {
   participantId: string;
@@ -77,8 +80,16 @@ export function createMemoryPagePresence(now: () => number) {
         return true;
       }
       const previous = leases.get(key);
-      if (!previous && (left || [...leases.values()].filter(lease => lease.participantId === mark.participantId)
-        .length >= MAX_CONNECTIONS_PER_PARTICIPANT)) return false;
+      if (!previous) {
+        if (left) return false;
+        let active = 0, departed = 0;
+        for (const lease of leases.values()) {
+          if (lease.participantId !== mark.participantId) continue;
+          if (lease.left) departed++;
+          else active++;
+        }
+        if (active >= MAX_CONNECTIONS_PER_PARTICIPANT || departed >= MAX_DEPARTED_PER_PARTICIPANT) return false;
+      }
       const sameGeneration = previous && previous.authEpoch === mark.authEpoch;
       if (previous?.left && sameGeneration && !left) return false;
       const deadline = left ? mark.sessionDeadlineMs : Math.min(mark.sessionDeadlineMs, at + ROOM_PRESENCE_TTL_MS);
@@ -126,8 +137,8 @@ export async function writePostgresPagePresence(client: PoolClient, roomId: stri
      where $7::timestamptz > statement_timestamp()
        and (exists (select 1 from room_page_presence where room_id=$1 and participant_id=$2 and connection_id=$3
          and expires_at > statement_timestamp())
-         or (not $8 and (select count(*) from room_page_presence
-           where room_id=$1 and participant_id=$2 and expires_at > statement_timestamp()) < $10))
+         or (not $8 and (select count(*) filter (where not departed) < $10 and count(*) filter (where departed) < $11
+           from room_page_presence where room_id=$1 and participant_id=$2 and expires_at > statement_timestamp())))
     on conflict (room_id, participant_id, connection_id) do update
     set identity_id=excluded.identity_id, auth_epoch=excluded.auth_epoch, display_name=excluded.display_name,
         expires_at=case when room_page_presence.auth_epoch is not distinct from excluded.auth_epoch
@@ -136,7 +147,8 @@ export async function writePostgresPagePresence(client: PoolClient, roomId: stri
      where not room_page_presence.departed or excluded.departed or room_page_presence.expires_at <= statement_timestamp()
         or room_page_presence.auth_epoch is distinct from excluded.auth_epoch`,
    [roomId, mark.participantId, mark.connectionId, mark.identityId, mark.authEpoch, mark.displayName,
-     new Date(mark.sessionDeadlineMs), left, ROOM_PRESENCE_TTL_MS, MAX_CONNECTIONS_PER_PARTICIPANT]);
+     new Date(mark.sessionDeadlineMs), left, ROOM_PRESENCE_TTL_MS, MAX_CONNECTIONS_PER_PARTICIPANT,
+     MAX_DEPARTED_PER_PARTICIPANT]);
   return result.rowCount === 1;
 }
 

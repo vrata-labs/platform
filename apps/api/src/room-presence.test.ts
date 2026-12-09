@@ -229,6 +229,8 @@ test("one runtime tab leaving keeps the other pose and ignores a delayed heartbe
   presence.updateConnection("room", first, firstPose);
   presence.updateConnection("room", second, secondPose);
   assert.deepEqual(presence.getPresence("room"), [secondPose]);
+  assert.equal(presence.hasConnection("room", second), true);
+  assert.equal(presence.hasConnection("room", { ...second, connectionId: "tab:unknown" }), false);
   presence.updateConnection("room", second, null);
   presence.updateConnection("room", second, secondPose);
   assert.deepEqual(presence.getPresence("room"), [firstPose]);

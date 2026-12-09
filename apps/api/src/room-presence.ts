@@ -64,6 +64,11 @@ export function createRoomPresence(presenceByRoom: Map<string, Map<string, Prese
     cleanupPresence(roomId);
   }
 
+  /** Whether this API still holds the tab locally, e.g. after its shared mark could not be stored. */
+  function hasConnection(roomId: string, mark: RoomPresenceMark): boolean {
+    return connections.get(roomId)?.get(mark.participantId)?.has(mark.connectionId) ?? false;
+  }
+
   function cleanupPresence(roomId: string): void {
     if (connections.has(roomId)) projectConnections(roomId, Date.now());
     const roomPresence = presenceByRoom.get(roomId);
@@ -112,5 +117,5 @@ export function createRoomPresence(presenceByRoom: Map<string, Map<string, Prese
     return total;
   }
 
-  return { getPresence, upsertPresence, updateConnection, deletePresence, clearRoom, cleanupAllPresence, activeParticipantCount };
+  return { getPresence, upsertPresence, updateConnection, hasConnection, deletePresence, clearRoom, cleanupAllPresence, activeParticipantCount };
 }

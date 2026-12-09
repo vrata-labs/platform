@@ -1007,8 +1007,24 @@ test("memory presence uses the configured TTL and does not recreate a departed t
   assert.deepEqual(empty.names, []);
   const unknown = { ...mark, connectionId: "tab:unregistered-00" };
   assert.equal(presence.write(room, unknown, true), false);
-  for (let i = 0; i < 15; i++) assert.equal(presence.write(room, { ...mark, connectionId: `tab:registered-${i}` }, false), true);
+  // The departed first tab no longer takes one of the sixteen active places.
+  for (let i = 0; i < 16; i++) assert.equal(presence.write(room, { ...mark, connectionId: `tab:registered-${i}` }, false), true);
   assert.equal(presence.write(room, unknown, false), false);
+  const cycles = "reloaded";
+  const tab = (id: string) => ({ ...mark, connectionId: `tab:reloaded-${id}` });
+  for (let i = 0; i < 255; i++) {
+    assert.equal(presence.write(cycles, tab(String(i).padStart(4, "0")), false), true);
+    assert.equal(presence.write(cycles, tab(String(i).padStart(4, "0")), true), true);
+  }
+  for (const id of ["0000", "0254"]) assert.equal(presence.write(cycles, tab(id), false), false, `departed ${id} stays departed`);
+  assert.equal(presence.write(cycles, tab("last"), false), true, "departed tabs do not use the tab limit");
+  const reloaded = presence.read(cycles, flags, isCurrent);
+  assert.equal(reloaded.state === "fresh" && reloaded.count, 1);
+  assert.equal(presence.write(cycles, tab("last"), true), true);
+  assert.equal(presence.write(cycles, tab("over"), false), false, "a full set of tombstones refuses a new tab instead of evicting one");
+  now = mark.sessionDeadlineMs;
+  assert.equal(presence.write(cycles, { ...tab("over"), sessionDeadlineMs: now + ROOM_PRESENCE_TTL_MS }, false), true,
+    "tombstones free their places when their session ends");
   assert.equal(publicDisplayName(" participant-1 ", mark.participantId), null);
   assert.equal(publicDisplayName("identity-1", mark.participantId, mark.identityId!), null);
   assert.equal(publicDisplayName(`\u0000${"Ж".repeat(90)}`, mark.participantId), "Ж".repeat(80));
@@ -1087,6 +1103,28 @@ test("presence summary projects only published fields, shares leases across repl
   assert.equal((await heartbeat(api, first, undefined, "PUT", token)).status, 200, "a late update must not restore a departed tab");
   await project({ count: 2, names: ["<Same name>", "<Same name>"] });
   assert.equal((await heartbeat(api, first, anotherTab, "DELETE", token)).status, 200);
+  await project({ count: 1, names: ["<Same name>"] }, api);
+  for (let i = 0; i < 20; i++) {
+    const tab = `reloaded-tab-${String(i).padStart(4, "0")}`;
+    assert.equal((await heartbeat(api, first, tab, "PUT", token)).status, 200);
+    assert.equal((await heartbeat(replica, first, tab, "DELETE", token)).status, 200);
+  }
+  assert.equal((await heartbeat(api, first, "reloaded-tab-0000", "PUT", token)).status, 200);
+  await project({ count: 1, names: ["<Same name>"] }, api);
+  const reloaded = "reloaded-tab-next";
+  assert.equal((await heartbeat(api, first, reloaded, "PUT", token)).status, 200);
+  await project({ count: 2, names: ["<Same name>", "<Same name>"] }, api);
+  assert.equal((await heartbeat(replica, first, reloaded, "DELETE", token)).status, 200);
+  await project({ count: 1, names: ["<Same name>"] }, api);
+  // Fill the remaining tombstone places of the first participant without 256 round trips.
+  await pool.query(`insert into room_page_presence
+    (room_id, participant_id, connection_id, identity_id, auth_epoch, display_name, expires_at, departed)
+    select room_id, participant_id, 'tab:filler-' || n, identity_id, auth_epoch, null, expires_at, true
+      from room_page_presence cross join generate_series(1, 256 - (select count(*)::integer from room_page_presence
+        where room_id=$1 and participant_id=$2 and departed)) n
+     where room_id=$1 and participant_id=$2 and connection_id=$3`,
+  [roomId, first.participantId, `tab:${reloaded}`]);
+  assert.equal((await heartbeat(api, first, "reloaded-tab-over", "PUT", token)).status, 200);
   await project({ count: 1, names: ["<Same name>"] }, api);
   await storage.roomIdentities.revoke(scope, second.identityId, second.authEpoch);
   await project({ count: 0, names: [] });

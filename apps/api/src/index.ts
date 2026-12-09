@@ -315,7 +315,7 @@ const legacyIdentityBoundary = createLegacyIdentityBoundary(storagePromise);
 const requiredProductionApiEnvVars = ["CONTROL_PLANE_ADMIN_TOKEN", "ROOM_STATE_PUBLIC_URL", "RUNTIME_BASE_URL", "STATE_TOKEN_SECRET", "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"] as const;
 
 const presenceByRoom = new Map<string, Map<string, PresenceRecord>>();
-const { getPresence, updateConnection, deletePresence, clearRoom: clearRoomPresence, cleanupAllPresence, activeParticipantCount } =
+const { getPresence, updateConnection, hasConnection: hasPresenceConnection, deletePresence, clearRoom: clearRoomPresence, cleanupAllPresence, activeParticipantCount } =
   createRoomPresence(presenceByRoom, presenceTtlMs);
 // Missing-room (virtual) live state never shares a map with a persisted room's.
 const virtualPresenceByRoom = new Map<string, Map<string, PresenceRecord>>();
@@ -4413,7 +4413,8 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     // Map removal happens only in the release of the fence matching the room's namespace.
     const mark = roomPresenceMark(url, session.payload);
     const leave = async (scoped: RoomIdentityEffectStorage) => {
-      if (await scoped.recordRoomPagePresence(roomId, mark, true)) {
+      // A tab registered locally while the shared mark was unavailable still leaves this API's map.
+      if (await scoped.recordRoomPagePresence(roomId, mark, true) || hasPresenceConnection(roomId, mark)) {
         scoped.releaseResponse(() => { updateConnection(roomId, mark, null); });
       }
     };
