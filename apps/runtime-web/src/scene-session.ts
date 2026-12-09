@@ -9,6 +9,8 @@ import type { RoomSceneFileFetch } from "./room-scene-source.js";
 import type { RoomTemplateSurface, SceneBundleIntegrity } from "@vrata/shared-types";
 import { assertTemplateSceneSurfaces } from "./template-layout.js";
 
+type SceneBinding = Pick<Parameters<typeof loadSceneBundle>[0], "bundleUrl" | "roomFile" | "integrity">;
+
 export interface SceneSessionResult {
   effects?: import("./scene-effects.js").SceneEffects;
   activeSceneBundleRoot: THREE.Object3D | null;
@@ -34,6 +36,7 @@ export async function startSceneBundleSession(input: {
   bundleUrl: string;
   privateFile?: PrivateSceneFileFetch;
   roomFile?: RoomSceneFileFetch;
+  refreshRoomBinding?(): Promise<SceneBinding | null>;
   integrity?: SceneBundleIntegrity;
   requiredSurfaces?: RoomTemplateSurface[];
   requestedCleanSceneMode: boolean;
@@ -50,12 +53,13 @@ export async function startSceneBundleSession(input: {
   loadSceneBundleImpl?: typeof loadSceneBundle;
 }): Promise<SceneSessionResult> {
   let candidateSceneRoot: THREE.Group | null = null;
+  let binding: SceneBinding = input;
   try {
-    const loadedScene = await (input.loadSceneBundleImpl ?? loadSceneBundle)({
-      bundleUrl: input.bundleUrl,
+    const load = (selected: SceneBinding) => (input.loadSceneBundleImpl ?? loadSceneBundle)({
+      bundleUrl: selected.bundleUrl,
       ...(input.privateFile ? {privateFile:input.privateFile} : {}),
-      ...(input.roomFile ? { roomFile: input.roomFile } : {}),
-      ...(input.integrity ? { integrity: input.integrity } : {}),
+      roomFile: selected.roomFile,
+      integrity: selected.integrity,
       renderer: input.renderer,
       onLoadStage(stage) {
         input.previousSceneDebug.loadStage = stage;
@@ -66,6 +70,14 @@ export async function startSceneBundleSession(input: {
         input.previousSceneDebug.assetBytesExpected = expected;
         input.onAssetProgress?.(loaded, expected);
       }
+    });
+    const loadedScene = await load(binding).catch(async error => {
+      if (!binding.roomFile || !input.refreshRoomBinding ||
+          !/^failed_to_load_scene_(bundle_manifest|asset):404$/.test(getFailureReason(error))) throw error;
+      const current = await input.refreshRoomBinding();
+      if (!current || current.bundleUrl === binding.bundleUrl) throw error;
+      binding = current;
+      return load(current);
     });
     candidateSceneRoot = loadedScene.group;
     if (input.requiredSurfaces) assertTemplateSceneSurfaces(input.requiredSurfaces, loadedScene.manifest.mediaSurfaces);
@@ -92,7 +104,7 @@ export async function startSceneBundleSession(input: {
       camera: input.camera,
       previous: {
         ...input.previousSceneDebug,
-        bundleUrl: input.bundleUrl,
+        bundleUrl: binding.bundleUrl,
         state: "loaded",
         failureReason: null,
         loadStage: "loaded",
@@ -144,7 +156,7 @@ export async function startSceneBundleSession(input: {
       sceneBundleState: "failed",
       sceneDebug: {
         ...input.previousSceneDebug,
-        bundleUrl: input.bundleUrl,
+        bundleUrl: binding.bundleUrl,
         state: "failed",
         failureReason: reason,
         loadStage: input.previousSceneDebug.loadStage,

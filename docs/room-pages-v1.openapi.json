@@ -271,7 +271,8 @@
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IssuedRoomReadKey" } } }
           },
           "400": { "$ref": "#/components/responses/InvalidRoomReadKey" },
-          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "401": { "description": "Page session expired during the write (identity_session_expired)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden) or delivery expired during the write (room_blocked)" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
           "409": { "description": "Room already has 16 active keys", "content": {
             "application/json": { "schema": { "type": "object", "required": ["error"],
@@ -295,7 +296,8 @@
             "Cache-Control": { "$ref": "#/components/headers/NoStore" }
           } },
           "400": { "$ref": "#/components/responses/InvalidRoomReadKey" },
-          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "401": { "description": "Page session expired during the write (identity_session_expired)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden) or delivery expired during the write (room_blocked)" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
           "503": { "$ref": "#/components/responses/PageUnavailable" }
         }
@@ -380,8 +382,8 @@
     "/api/v1/rooms/{roomId}/page-entry": {
       "post": {
         "operationId": "getPortalPageEntry",
-        "summary": "Resolve the configured portal admission route for the current managed room page session",
-        "security": [{ "RoomPageToken": [] }],
+        "summary": "Resolve the portal admission route from a public or authorized managed room page",
+        "security": [{}, { "RoomPageToken": [] }],
         "parameters": [
           { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "lang", "in": "query", "schema": { "enum": ["ru", "en"], "default": "en" } }
@@ -541,10 +543,12 @@
             "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomPluginAuthorLibrary" } } }
           },
+          "400": { "$ref": "#/components/responses/RoomPluginError", "description": "Unexpected query parameters (plugin_invalid_request)" },
           "401": { "$ref": "#/components/responses/RoomPluginError" },
           "403": { "$ref": "#/components/responses/RoomPluginError" },
           "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
-          "503": { "$ref": "#/components/responses/PageUnavailable" }
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
         }
       },
       "post": {
@@ -569,9 +573,10 @@
           "401": { "$ref": "#/components/responses/RoomPluginError" },
           "403": { "$ref": "#/components/responses/RoomPluginError" },
           "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "408": { "$ref": "#/components/responses/RoomPluginError" },
           "409": { "$ref": "#/components/responses/RoomPluginError" },
           "413": { "$ref": "#/components/responses/RoomPluginError" },
-          "503": { "$ref": "#/components/responses/PageUnavailable" }
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
         }
       }
     },
@@ -593,11 +598,12 @@
               "properties": { "deleted": { "const": true }, "packageId": { "type": "string", "format": "uuid" } }
             } } }
           },
+          "400": { "$ref": "#/components/responses/RoomPluginError", "description": "Invalid package UUID or unexpected query parameters (plugin_invalid_request)" },
           "401": { "$ref": "#/components/responses/RoomPluginError" },
           "403": { "$ref": "#/components/responses/RoomPluginError" },
           "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
           "409": { "$ref": "#/components/responses/RoomPluginError" },
-          "503": { "$ref": "#/components/responses/PageUnavailable" }
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
         }
       }
     },
@@ -628,8 +634,10 @@
           "401": { "$ref": "#/components/responses/RoomPluginError" },
           "403": { "$ref": "#/components/responses/RoomPluginError" },
           "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "408": { "$ref": "#/components/responses/RoomPluginError" },
           "409": { "$ref": "#/components/responses/RoomPluginError" },
-          "503": { "$ref": "#/components/responses/PageUnavailable" }
+          "413": { "$ref": "#/components/responses/RoomPluginError" },
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
         }
       },
       "delete": {
@@ -653,8 +661,10 @@
           "401": { "$ref": "#/components/responses/RoomPluginError" },
           "403": { "$ref": "#/components/responses/RoomPluginError" },
           "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "408": { "$ref": "#/components/responses/RoomPluginError" },
           "409": { "$ref": "#/components/responses/RoomPluginError" },
-          "503": { "$ref": "#/components/responses/PageUnavailable" }
+          "413": { "$ref": "#/components/responses/RoomPluginError" },
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
         }
       }
     },
@@ -694,7 +704,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "Raw ZIP (not multipart). Up to 50 MiB compressed and unpacked; root scene.json and a self-contained GLB.",
+          "description": "Raw Store or Deflate ZIP without ZIP64, up to 50 MiB compressed and unpacked. Root scene.json and a self-contained GLB. Paths use up to 240 ASCII letters, digits, dots, underscores, hyphens and separators, in at most eight components. Up to 64 entries; custom deliveries allow at most six and no directory entries.",
           "content": {
             "application/zip": { "schema": { "type": "string", "format": "binary" } },
             "application/x-zip-compressed": { "schema": { "type": "string", "format": "binary" } }
@@ -816,7 +826,8 @@
           },
           "400": { "description": "Invalid room page settings (invalid_room_page_settings)",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
-          "403": { "description": "Origin rejected (page_origin_forbidden) or public mode forbidden (room_page_publication_forbidden)" },
+          "401": { "description": "Page session expired during the write (identity_session_expired)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden), public mode forbidden (room_page_publication_forbidden), or delivery expired during the write (room_blocked)" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
           "409": { "description": "Read the current settings before retrying (room_page_revision_conflict)",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
@@ -849,7 +860,8 @@
           "201": { "$ref": "#/components/responses/PageImageUploadReceipt" },
           "400": { "description": "Invalid revision (invalid_room_page_settings) or interrupted upload (incomplete_room_page_image)",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
-          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "401": { "description": "Page session expired during the write (identity_session_expired)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden) or delivery expired during the write (room_blocked)" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
           "408": { "description": "Upload deadline exceeded (room_page_image_timeout)",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
@@ -1326,7 +1338,7 @@
       },
       "RoomMonitor": {
         "type": "object", "additionalProperties": false,
-        "required": ["version", "roomId", "checkedAt", "admission", "configuration", "presence", "lastChange"],
+        "required": ["version", "roomId", "checkedAt", "admission", "dependencies", "configuration", "presence", "lastChange"],
         "properties": {
           "version": { "const": 1 },
           "roomId": { "type": "string" },
@@ -1335,12 +1347,16 @@
             "source": { "const": "stored-policy" },
             "status": { "enum": ["ready", "restricted", "unavailable", "ended"] }
           } },
+          "dependencies": { "type": "object", "additionalProperties": false, "required": ["roomState", "media"], "properties": {
+            "roomState": { "$ref": "#/components/schemas/RoomMonitorDependency" },
+            "media": { "$ref": "#/components/schemas/RoomMonitorDependency" }
+          } },
           "configuration": { "type": "object", "additionalProperties": false, "required": ["sceneVersion", "enabledPluginCount"], "properties": {
             "sceneVersion": { "type": ["string", "null"] },
             "enabledPluginCount": { "type": ["integer", "null"], "minimum": 0 }
           } },
           "lastChange": { "type": ["object", "null"], "additionalProperties": false, "required": ["operation", "result", "at"], "properties": {
-            "operation": { "enum": ["page-settings", "page-image"] },
+            "operation": { "enum": ["page-settings", "page-image", "room-controls", "scene-version", "scene-binding", "room-plugin"] },
             "result": { "enum": ["updated", "unchanged", "conflict", "rejected"] },
             "at": { "type": "string", "format": "date-time" }
           } },
@@ -1357,6 +1373,16 @@
           ] }
         }
       },
+      "RoomMonitorDependency": { "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["state"], "properties": {
+          "state": { "enum": ["unknown", "disabled"] }
+        } },
+        { "type": "object", "additionalProperties": false, "required": ["state", "measuredAt", "freshForMs"], "properties": {
+          "state": { "enum": ["reachable", "unreachable"] },
+          "measuredAt": { "type": "string", "format": "date-time" },
+          "freshForMs": { "type": "integer", "minimum": 1 }
+        } }
+      ] },
       "PageSettings": {
         "type": "object",
         "required": ["visibility", "description", "showCount", "showNames", "revision"],

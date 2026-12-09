@@ -111,11 +111,12 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
       } catch (error) { throw new RoomPluginHttpOperationPending(error); }
       return publish(author, ticket, blobs);
     },
-    async deletePackage(author: RoomPluginAuthorAccess, packageId: string): Promise<void> {
+    async deletePackage(author: RoomPluginAuthorAccess, packageId: string): Promise<Readonly<RoomPluginPackage>> {
       await author.authorize();
       const ticket = await author.beginPackageDeletion(packageId);
       try { await cleanup(ticket); }
       catch (error) { throw new RoomPluginHttpOperationPending(error); }
+      return ticket.package;
     },
     async releaseContent(runtime: RoomPluginRuntimeAccess, packageId: string,
       send: (bytes: Uint8Array, value: Readonly<RoomPluginPackage>) => undefined): Promise<void> {

@@ -28,6 +28,7 @@ const admin = element<HTMLAnchorElement>("about-admin");
 const portalEntry = element<HTMLButtonElement>("about-portal-entry");
 const portalLogin = element<HTMLButtonElement>("about-portal-login");
 const localLogin = element<HTMLButtonElement>("about-local-login");
+const signOut = element<HTMLButtonElement>("about-sign-out");
 const recovery = element<HTMLFormElement>("about-recovery");
 const recoveryCode = element<HTMLInputElement>("about-recovery-code");
 const recoveryButton = recovery.querySelector("button")!;
@@ -92,6 +93,7 @@ function render(): void {
   portalEntry.hidden = !card?.portalEntryAvailable;
   portalLogin.hidden = Boolean(card) || login !== "portal";
   localLogin.hidden = login !== "local" || Boolean(tab.session()) || !tab.hasIdentity();
+  signOut.hidden = !tab.session();
   recovery.hidden = Boolean(card) || login !== "local" || canManage;
   admin.hidden = !canManage;
   admin.href = `${roomPath}/admin`;
@@ -149,6 +151,7 @@ async function loadCard(): Promise<void> {
     if (generation !== loadGeneration) return;
     login = response.headers.get("x-vrata-page-login");
     card = current;
+    if (!tab.session()) canManage = false;
     window.clearTimeout(presenceExpiry);
     if (card?.presence?.state === "fresh") {
       presenceDeadline = startedAt + card.presence.freshForMs;
@@ -168,7 +171,7 @@ async function loadCard(): Promise<void> {
     }
     render();
     if (tab.session()) {
-      const access = await request(`${api}/admin`).catch(() => null);
+      const access = await request(`${api}/admin`, "HEAD").catch(() => null);
       if (generation !== loadGeneration) return;
       canManage = access?.ok ?? false;
       if (response.status === 404 && access?.status === 404) tab.forget();
@@ -206,6 +209,15 @@ portalLogin.addEventListener("click", () => void runAction(portalLogin, "about.e
 }));
 localLogin.addEventListener("click", () => void runAction(localLogin, "about.hidden", async () => {
   await tab.signIn();
+  await loadCard();
+}));
+signOut.addEventListener("click", () => void runAction(signOut, "about.signOutError", async () => {
+  await tab.signOut();
+  card = null;
+  canManage = false;
+  showImages(undefined);
+  pageMessage = "about.loading";
+  render();
   await loadCard();
 }));
 portalEntry.addEventListener("click", () => void runAction(portalEntry, "about.portalEntryUnavailable", async () => {

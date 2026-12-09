@@ -212,6 +212,7 @@ export interface RoomPageSource {
   roomType: string | null;
   roomVisibility: string | null;
   managed: boolean;
+  publicationOptIn?: boolean;
   guestAllowed: boolean;
   disabled: boolean;
   identityBound: boolean;
@@ -606,11 +607,13 @@ export interface Storage extends IntegrationStore {
   transitionReferenceTemplateCatalog(target: ReferenceCatalogState): Promise<TemplateCatalogPointer[]>;
   getTemplateVersion(templateId: string, version?: string): Promise<RoomTemplateVersionSnapshotV1 | null>;
   listAssets(): Promise<AssetRecord[]>;
-  listRooms(options?: { hideAuthenticatedPages: true; currentRoomId?: string }): Promise<RoomRecord[]>;
+  listRooms(options?: { hideAuthenticatedPages: true; currentRoomId?: string }): Promise<(RoomRecord & {
+    listedPageVisibility?: RoomPageVisibility;
+  })[]>;
   getRoom(roomId: string): Promise<RoomRecord | null>;
   readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
   readPublicRoomPage(roomId: string, withPresence: boolean, release: (room: RoomPageSource) => void): Promise<void>;
-  recordRoomPagePresence(roomId: string, mark: import("./room-page-presence.js").RoomPresenceMark, left: boolean): Promise<void>;
+  recordRoomPagePresence(roomId: string, mark: import("./room-page-presence.js").RoomPresenceMark, left: boolean): Promise<boolean>;
   pruneRoomPagePresence(): Promise<void>;
   readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
   readonly roomPageSessions: import("./storage-room-page-sessions.js").RoomPageSessions;

@@ -10,6 +10,10 @@ export function portalGuest(identity: RoomIdentityRecord): boolean {
 }
 export const validCounter = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 2_147_483_647;
 
+export function allowsAnonymousRoomAdmission(room: { roomType?: string | null; visibility?: string | null; guestAllowed?: boolean }): boolean {
+  return room.roomType !== "personal" && (room.visibility === "public" || room.visibility === "unlisted") && room.guestAllowed === true;
+}
+
 export function supportsStandardRoomOwner(room: { roomId: string; roomType?: string | null }, managed: boolean): boolean {
   return room.roomType === "standard" && !managed && room.roomId !== "demo-room" && room.roomId !== "avatar-fitting-room";
 }

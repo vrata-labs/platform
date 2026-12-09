@@ -10,7 +10,6 @@ export type SceneUploadResult =
 
 export interface RoomSceneLibraryStorage {
   listRoomSceneVersions(roomId: string, tenantId: string): Promise<StoredRoomSceneVersion[]>;
-  readRoomSceneArchive(roomId: string, tenantId: string, archiveSha256: string): Promise<Buffer | null>;
   roomSceneRevision(roomId: string): Promise<string>;
   saveRoomSceneVersion(roomId: string, tenantId: string, version: StoredRoomSceneVersion, archive: Buffer,
     assertCurrent: () => void): Promise<SceneUploadResult>;
@@ -39,7 +38,7 @@ export function createMemoryRoomSceneLibrary() {
     async listRoomSceneVersions(roomId, tenantId) {
       return items(roomId, tenantId).map(({ metadata }) => metadata);
     },
-    async readRoomSceneArchive(roomId, tenantId, archiveSha256) {
+    async readRoomSceneArchive(roomId: string, tenantId: string, archiveSha256: string) {
       return items(roomId, tenantId).find(item => item.metadata.archiveSha256 === archiveSha256)?.archive ?? null;
     },
     versionOf(roomId: string, tenantId: string, archiveSha256: string): string | null {
@@ -66,6 +65,7 @@ export function createMemoryRoomSceneLibrary() {
       revisions.delete(roomId);
     }
   } satisfies Omit<RoomSceneLibraryStorage, "roomSceneRevision"> & {
+    readRoomSceneArchive(roomId: string, tenantId: string, archiveSha256: string): Promise<Buffer | null>;
     roomSceneRevision(roomId: string): string;
     deleteRoom(roomId: string): void;
     changeBinding(roomId: string): void;
@@ -89,7 +89,6 @@ export function postgresRoomSceneLibrary(client: PoolClient): RoomSceneLibrarySt
   }
   return {
     listRoomSceneVersions,
-    readRoomSceneArchive: (roomId, tenantId, hash) => readPostgresRoomSceneArchive(client, roomId, tenantId, hash),
     async roomSceneRevision(roomId) {
       const result = await client.query<{ revision: string }>("select scene_binding_revision as revision from rooms where room_id=$1", [roomId]);
       return result.rows[0]!.revision;

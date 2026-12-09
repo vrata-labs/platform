@@ -59,6 +59,7 @@ docker compose --env-file infra/docker/.env.selfhost.example -f infra/docker/com
 - `docs/architecture.md` - layer map.
 - `docs/scene-bundle-contract.md` - scene bundle runtime contract.
 - `docs/api-contracts.md` - API contracts.
+- `docs/room-pages-api.md` - visitor cards, room administration, monitoring, and the embedded panel contract.
 - `docs/runtime.md` - room controls, including administrator assignments in the People panel.
 - `docs/integration-api.md` - portal integration, including administration of addressed custom rooms.
 - `docs/security.md` and `SECURITY.md` - security baseline and reporting policy.

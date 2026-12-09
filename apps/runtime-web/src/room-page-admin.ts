@@ -24,7 +24,7 @@ export class RoomPageAdminError extends Error {
 }
 
 export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdminClient,
-  options: { locale: RuntimeLocale; onAccessChange: (allowed: boolean) => void }) {
+  options: { locale: RuntimeLocale; onAccessChange?: (allowed: boolean) => void }) {
   const root = container.ownerDocument.createElement("section");
   root.className = "room-page-admin";
   root.innerHTML = `
@@ -169,7 +169,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
       || sceneRoot.contains(active) || pluginRoot.contains(active));
     setRoom(null);
     message = lost ? "pageAdmin.accessLost" : "pageAdmin.denied";
-    options.onAccessChange(false);
+    options.onAccessChange?.(false);
   }
 
   function protectedAccessDenied(): void {
@@ -191,7 +191,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     try {
       const current = await client.read();
       if (attempt !== generation) return;
-      options.onAccessChange(true);
+      options.onAccessChange?.(true);
       if (silent && room && Boolean(editablePage(room)) === Boolean(editablePage(current))) {
         room = { ...room, capabilities: current.capabilities, roomControls: current.roomControls };
         controls.setView(current.roomControls ?? null);

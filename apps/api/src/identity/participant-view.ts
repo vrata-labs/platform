@@ -15,9 +15,10 @@ export function projectParticipantView(state: IdentityTransaction, proof: RoomId
   };
   const role = state.authority.hostIdentityId === identity.identityId ? "host"
     : state.authority.presenterIdentityId === identity.identityId ? "presenter" : identity.baseRole;
-  const roomAdministratorAssignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
+  const assignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
+  const roomAdministratorAssignmentId = state.room.roomType === "personal" ? assignmentId : undefined;
   const isOwner = isRuntimeOwner(state, identity.identityId);
-  const removeProtectedParticipantIds = !isOwner && (role === "host" || roomAdministratorAssignmentId)
+  const removeProtectedParticipantIds = state.room.roomType === "personal" && !isOwner && (role === "host" || roomAdministratorAssignmentId)
     ? [...state.identities.values()].filter(target => target !== identity
       && state.roomAdministratorAssignments?.has(target.identityId) && identityIsActive(state, target)).map(target => target.participantId)
     : undefined;
@@ -26,6 +27,7 @@ export function projectParticipantView(state: IdentityTransaction, proof: RoomId
     ...(removeProtectedParticipantIds?.length ? { removeProtectedParticipantIds } : {}),
     ...(state.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: state.roomAdministratorRevision }),
     ...(roomAdministratorAssignmentId ? { roomAdministratorAssignmentId } : {}),
+    ...(assignmentId && !roomAdministratorAssignmentId ? { isRoomPageAdministrator: true } : {}),
     slots: { host: slot(state.authority.hostIdentityId), presenter: slot(state.authority.presenterIdentityId),
       owner: state.room.roomType === "personal" ? slot(state.authority.ownerIdentityId) : null } };
 }

@@ -42,7 +42,7 @@ export function createRoomPageTab(roomId: string) {
     const body = (raw ? data : data ? JSON.stringify(data) : undefined) as BodyInit | undefined;
     if (!raw && typeof body === "string" && !headers.has("content-type")) headers.set("content-type", "application/json");
     return fetch(path, { method, headers, body, credentials: "omit",
-      cache: "no-store", referrerPolicy: "no-referrer", signal: signal ?? AbortSignal.timeout(body instanceof Blob ? 25_000 : 10_000) });
+      cache: "no-store", redirect: "error", referrerPolicy: "no-referrer", signal: signal ?? AbortSignal.timeout(body instanceof Blob ? 25_000 : 10_000) });
   }
 
   async function exchange(response: Response): Promise<void> {
@@ -62,9 +62,16 @@ export function createRoomPageTab(roomId: string) {
 
   return {
     api, request, signIn,
-    session: () => session,
+    session: () => validSession(session) ? session : null,
     hasIdentity: () => Boolean(identity.identityCredential()),
     forget: () => remember(null),
+    async signOut(): Promise<void> {
+      const current = session;
+      if (validSession(current) && !(await request(`${api}/page-session`, "DELETE")).ok) {
+        throw new Error("page_session_revoke_failed");
+      }
+      if (session === current) remember(null);
+    },
     async recover(recoveryCredential: string): Promise<void> {
       const response = await request(`${api}/page-session`, "POST", { recoveryCredential });
       if (!response.ok) throw new Error("identity_recovery_denied");

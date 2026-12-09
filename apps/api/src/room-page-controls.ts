@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { isRoomAdministratorAssignmentId, ROOM_PAGE_FEATURE_FLAGS as FEATURE_KEYS, ROOM_PAGE_AVATAR_FLAGS as AVATAR_KEYS,
-  ROOM_PAGE_SESSION_ACTIONS as SESSION_ACTIONS, type RoomPageControls, type RoomPageFlag, type RoomPageControlRequest } from "@vrata/shared-types";
+  ROOM_PAGE_SESSION_ACTIONS as SESSION_ACTIONS, type RoomMonitorChange, type RoomPageControls, type RoomPageFlag, type RoomPageControlRequest } from "@vrata/shared-types";
 import { referenceTemplateContract } from "@vrata/templates";
 import { isHostControlsEnabled, isRoomAccessPolicyEnabled } from "./feature-flags.js";
 import { fail, validAccountSubject, validCounter, validId } from "./identity/authority.js";
@@ -72,6 +72,7 @@ export interface PageControlStorage extends Pick<Storage, "getRoom" | "roomAdmin
   pageParticipants(roomId: string): Promise<RoomPageControls["participants"]>;
   updatePageRoom(room: RoomRecord, patch: Partial<RoomRecord>): Promise<RoomRecord>;
   createPageInvite(input: LocalInvite): Promise<RoomInviteRecord | null>;
+  recordPageChange(roomId: string, operation: RoomMonitorChange["operation"], result: RoomMonitorChange["result"]): Promise<void>;
   managed?: {
     roster(command: ManagedRosterCommand): ReturnType<typeof import("./storage-managed-room-administrators.js").executeManagedOwnerRoster>;
     updateGuest(revision: number, value: PrivateRoomGuestAccess, operationId: string): ReturnType<Storage["updateManagedRoomAccess"]>;

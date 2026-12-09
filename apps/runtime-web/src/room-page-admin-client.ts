@@ -15,9 +15,8 @@ export interface RoomPageAdminTransport {
   request(path: string, init?: RoomPageAdminTransportRequest): Promise<Response>;
 }
 
-export function createRoomPageAdminClient(roomId: string, transport: RoomPageAdminTransport, options: {
-  meetingUrl(managed: boolean): string;
-  openMeeting?(managed: boolean): void;
+export function createRoomPageAdminClient(transport: RoomPageAdminTransport, options: {
+  meeting: RoomPageAdminClient["meeting"];
   onReadResponse?(response: Response): void;
 }): RoomPageAdminClient {
   const call = (path: string, method: RoomPageAdminMethod = "GET", body?: BodyInit | object,
@@ -25,20 +24,12 @@ export function createRoomPageAdminClient(roomId: string, transport: RoomPageAdm
     transport.request(path, { method, body, headers, onUploadProgress, signal });
 
   const pluginHttp = createRoomPluginAuthorHttp({
-    apiBaseUrl: "http://room-page-transport.invalid", roomId, basePath: `/admin/plugins/`, credentialsMode: "transport",
-    fetch: async (input, init) => {
-      const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
-      const headers: Record<string, string> = {};
-      new Headers(init?.headers).forEach((value, key) => { headers[key] = value; });
-      return call(`${url.pathname}${url.search}`, (init?.method ?? "GET") as RoomPageAdminMethod,
-        init?.body ?? undefined, headers, undefined, init?.signal ?? undefined);
-    }
+    request: (path, init) => transport.request(`/admin/plugins/${path}`, init)
   });
 
   return {
     plugins: pluginHttp,
-    meetingUrl: options.meetingUrl,
-    ...(options.openMeeting ? { openMeeting: options.openMeeting } : {}),
+    meeting: options.meeting,
     async read() {
       const response = await call(`/admin`);
       options.onReadResponse?.(response);

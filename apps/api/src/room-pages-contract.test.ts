@@ -434,6 +434,19 @@ test("room pages contract: documented HTTP DTOs, errors and key examples match a
   });
   assert.equal(packageDelete.status, 200, packageDelete.text);
   checkDocumentedResponse(document, packageDelete, "DELETE", pluginPackagePath, 200);
+  const afterPlugin = await curl(api.baseUrl, `${roomPath}/monitor`, { token: pageToken });
+  assert.equal(afterPlugin.status, 200, afterPlugin.text);
+  const recordedPlugin = checkDocumentedResponse(document, afterPlugin, "GET", monitorPath, 200)!;
+  assert.equal(recordedPlugin.lastChange.operation, "room-plugin");
+  assert.equal(recordedPlugin.lastChange.result, "updated");
+  const expectedActor = (await storage.roomIdentities.authority({ tenantId, roomId }))?.ownerIdentityId;
+  assert.ok(expectedActor);
+  const audit = api.logs().split("\n").filter(line => line.includes('"event":"room_page_plugin_changed"'))
+    .map(line => JSON.parse(line)).filter(event => event.artifactSha256 === pkg.artifactSha256);
+  assert.deepEqual(audit.map(({ action, result, roomId, actorId, version }) => ({ action, result, roomId, actorId, version })),
+    ["upload", "save-binding", "delete-binding", "delete-package"].map((action, index) => ({
+      action, result: ["recorded", "saved", "deleted", "deleted"][index], roomId, actorId: expectedActor, version: pkg.version
+    })));
   const missingPackage = await curl(api.baseUrl, `${roomPath}/admin/plugins/packages/${randomUUID()}`, {
     method: "DELETE", token: pageToken
   });

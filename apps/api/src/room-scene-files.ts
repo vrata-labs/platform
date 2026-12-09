@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname } from "node:path";
+import { finished } from "node:stream/promises";
 import { readRoomSceneFile } from "@vrata/asset-pipeline";
 import { roomSceneHashFromManifestPath } from "@vrata/shared-types";
 import { referenceTemplateContract } from "@vrata/templates";
@@ -54,7 +55,10 @@ export async function serveRoomSceneFile(request: IncomingMessage, response: Ser
     if (await storage.identityProtocol.minimum() !== 2) return deny();
     const session = await resolveRoomRequestV2({ storage, secret, token, expectedRoomId: roomId });
     if (!session || !session.permissions.includes("room.join") || !active(session.room)) return deny();
-    if (inFlight >= 4) return json(response, 503, { error: "room_scene_unavailable" });
+    if (inFlight >= 4) {
+      response.setHeader("retry-after", "1");
+      return json(response, 503, { error: "room_scene_unavailable" });
+    }
     inFlight++;
     try {
       const archive = await readVerifiedSceneArchive(storage, session.room, hash);
@@ -71,7 +75,16 @@ export async function serveRoomSceneFile(request: IncomingMessage, response: Ser
             response.end(request.method === "HEAD" ? undefined : bytes);
           });
         });
-    } finally { inFlight--; }
+    } finally {
+      // The identity fence covers queuing the response, not the lifetime of its socket buffer.
+      if (response.writableEnded && !response.writableFinished && !response.destroyed) {
+        const deadline = setTimeout(() => response.destroy(), 30_000);
+        try { await finished(response, { cleanup: true }); }
+        catch { /* The transfer was interrupted; response bytes can no longer be written. */ }
+        finally { clearTimeout(deadline); }
+      }
+      inFlight--;
+    }
   } catch (error) {
     if (response.headersSent) return;
     if (error instanceof IdentityStorageError || error instanceof IdentityBoundaryError || error instanceof ManagedRoomAccessBlocked) return deny();

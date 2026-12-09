@@ -1,3 +1,4 @@
+/// <reference path="./gltf-validator.d.ts" />
 import { constants as fsConstants } from "node:fs";
 import { createHash } from "node:crypto";
 import { isFloorPoint, isSceneFloorAreas, isSceneFloorLinks, isWalkablePoint } from "@vrata/shared-types";
@@ -6,6 +7,7 @@ import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { crc32, inflateRawSync } from "node:zlib";
+import { validateBytes } from "gltf-validator";
 import type { RoomTemplateSceneContract } from "@vrata/shared-types";
 import { validateTemplateScenePair } from "./template-scene-validator.js";
 
@@ -256,7 +258,6 @@ function parseGlbJson(buffer: Buffer, validateChunks = false): unknown {
 
 async function validateBakedPbrAsset(repositoryPath: string, readAsset: () => Promise<Buffer>,
   hasAsset: (path: string) => boolean | Promise<boolean>): Promise<SceneBundleValidationIssue[]> {
-  const issues: SceneBundleValidationIssue[] = [];
   const extension = extname(repositoryPath).toLowerCase();
   if (extension === ".fbx") {
     return [issue("error", repositoryPath, "unsupported_baked_pbr_asset", "baked-pbr-v1 requires a .glb or .gltf asset.")];
@@ -273,7 +274,12 @@ async function validateBakedPbrAsset(repositoryPath: string, readAsset: () => Pr
   if (!isRecord(gltf)) {
     return [issue("error", repositoryPath, "invalid_baked_pbr_scene_asset", "baked-pbr-v1 asset must contain a glTF JSON object.")];
   }
+  return checkBakedPbrAsset(repositoryPath, gltf, hasAsset);
+}
 
+async function checkBakedPbrAsset(repositoryPath: string, gltf: Record<string, unknown>,
+  hasAsset?: (path: string) => boolean | Promise<boolean>): Promise<SceneBundleValidationIssue[]> {
+  const issues: SceneBundleValidationIssue[] = [];
   const scenes = Array.isArray(gltf.scenes) ? gltf.scenes : [];
   const nodes = Array.isArray(gltf.nodes) ? gltf.nodes : [];
   const meshes = Array.isArray(gltf.meshes) ? gltf.meshes : [];
@@ -393,7 +399,7 @@ async function validateBakedPbrAsset(repositoryPath: string, readAsset: () => Pr
     });
   }
   for (const uri of externalLightmapUris) {
-    if (!await hasAsset(uri)) {
+    if (!hasAsset || !await hasAsset(uri)) {
       issues.push(issue("error", `${repositoryPath}:${uri}`, "missing_baked_lightmap_image", "The baked emissive texture references a missing image."));
     }
   }
@@ -849,8 +855,32 @@ export function readRoomSceneFile(zip: Buffer, path: string): Buffer | undefined
   return readRoomSceneZip(zip, false, path).get(path);
 }
 
+export function catalogSceneModelPath(manifest: unknown): string | null {
+  const issues: SceneBundleValidationIssue[] = [];
+  const { glbPath } = validateManifestShape(manifest, issues);
+  return issues.some(entry => entry.severity === "error") ? null : glbPath;
+}
+
+export async function isCatalogSceneModel(path: string, bytes: Buffer,
+  readResource: (uri: string) => Promise<Uint8Array>): Promise<boolean> {
+  try {
+    const extension = extname(path).toLowerCase();
+    if (extension === ".fbx") {
+      const header = bytes.subarray(0, 64).toString("ascii");
+      return header.startsWith("Kaydara FBX Binary  \0\x1a\0") || /^;\s*FBX\s+[\d.]+\s+project file/i.test(header);
+    }
+    const format = extension === ".glb" ? "glb" : "gltf";
+    if (format === "glb") parseGlbJson(bytes, true);
+    const result = await validateBytes(bytes, { format, externalResourceFunction: readResource });
+    return result.issues.numErrors === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Untrusted room uploads reuse the scene manifest and baked GLB checks without extracting to disk. */
-export async function inspectRoomSceneZip(zip: Buffer, custom: boolean): Promise<SceneBundleValidationIssue[]> {
+export async function inspectRoomSceneZip(zip: Buffer, custom: boolean,
+  validateImage: (path: string, bytes: Buffer) => Promise<void>): Promise<SceneBundleValidationIssue[]> {
   const issues: SceneBundleValidationIssue[] = [];
   try {
     const files = readRoomSceneZip(zip, custom);
@@ -868,6 +898,7 @@ export async function inspectRoomSceneZip(zip: Buffer, custom: boolean): Promise
     const expected = new Set(["scene.json", glbPath, ...images, ...audio.keys()]);
     if (files.size !== expected.size || [...expected].some(path => !files.has(path))) throw new Error("unexpected_or_missing_scene_file");
     if (images.some(path => !supportedPreviewExtensions.has(extname(path).toLowerCase()))) throw new Error("unsupported_scene_image");
+    for (const path of new Set(images)) await validateImage(path, files.get(path)!);
     for (const [path, hash] of audio) {
       const bytes = files.get(path)!;
       if (bytes.length > SCENE_AUDIO_MAX_BYTES || !validSceneAudio(bytes, hash)) throw new Error("invalid_scene_audio");
@@ -880,9 +911,10 @@ export async function inspectRoomSceneZip(zip: Buffer, custom: boolean): Promise
         Array.isArray(list) && list.every(entry => isRecord(entry) && entry.uri === undefined))) {
       throw new Error("room_scene_requires_embedded_glb_resources");
     }
+    const validation = await validateBytes(model, { format: "glb" });
+    if (validation.issues.numErrors > 0) throw new Error("invalid_room_scene_gltf");
     if (manifest.renderProfile === "baked-pbr-v1") {
-      issues.push(...await validateBakedPbrAsset(glbPath, async () => model,
-        path => roomScenePath(path) && files.has(join(dirname(glbPath), path))));
+      issues.push(...await checkBakedPbrAsset(glbPath, gltf));
     }
   } catch (error) {
     const code = error instanceof Error && /^(?:[a-z][a-z0-9_]{2,80})$/.test(error.message)

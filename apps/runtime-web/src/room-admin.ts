@@ -13,6 +13,7 @@ const language = element<HTMLSelectElement>("admin-language");
 const back = element<HTMLAnchorElement>("admin-back");
 const portalLogin = element<HTMLButtonElement>("admin-portal-login");
 const localLogin = element<HTMLButtonElement>("admin-local-login");
+const signOut = element<HTMLButtonElement>("admin-sign-out");
 const recovery = element<HTMLFormElement>("admin-recovery");
 const recoveryCode = element<HTMLInputElement>("admin-recovery-code");
 const recoveryButton = recovery.querySelector("button")!;
@@ -28,7 +29,8 @@ function renderLogin(): void {
   portalLogin.hidden = !needsLogin || login !== "portal";
   localLogin.hidden = !needsLogin || login !== "local" || !tab.hasIdentity();
   recovery.hidden = !needsLogin || login !== "local";
-  portalLogin.disabled = localLogin.disabled = recoveryButton.disabled = busy;
+  signOut.hidden = !tab.session();
+  portalLogin.disabled = localLogin.disabled = recoveryButton.disabled = signOut.disabled = busy;
   loginStatus.textContent = loginMessage ? t(loginMessage) : "";
 }
 
@@ -65,14 +67,14 @@ function uploadWithProgress(path: string, init: RoomPageAdminTransportRequest): 
   });
 }
 
-const client = createRoomPageAdminClient(roomId, {
+const client = createRoomPageAdminClient({
   request(path, init = {}) {
     const fullPath = `${tab.api}${path}`;
     return init.onUploadProgress ? uploadWithProgress(fullPath, init)
       : tab.request(fullPath, init.method, init.body, init.headers, init.signal);
   }
 }, {
-  meetingUrl: managed => managed ? back.href : `/rooms/${encodeURIComponent(roomId)}?${new URLSearchParams({ lang: currentLocale() })}`,
+  meeting: { href: managed => managed ? back.href : `/rooms/${encodeURIComponent(roomId)}?${new URLSearchParams({ lang: currentLocale() })}` },
   onReadResponse(response) { login = response.headers.get("x-vrata-page-login"); }
 });
 
@@ -110,6 +112,11 @@ localLogin.addEventListener("click", () => void signIn(async () => {
   await tab.signIn();
   await panel.load();
 }, "pageAdmin.denied"));
+signOut.addEventListener("click", () => void signIn(async () => {
+  await tab.signOut();
+  panel.clear();
+  await panel.load();
+}, "about.signOutError"));
 recovery.addEventListener("submit", event => {
   event.preventDefault();
   const code = recoveryCode.value.trim();
@@ -127,7 +134,7 @@ void restored.finally(() => panel.load());
 
 function recheck(): void { if (!document.hidden) void panel.load(true); }
 const check = window.setInterval(recheck, 10_000);
-document.addEventListener("visibilitychange", recheck);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) void panel.load(true, true); });
 window.addEventListener("pagehide", event => {
   if (event.persisted) panel.clear();
   else {

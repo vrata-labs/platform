@@ -1,5 +1,8 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -12,6 +15,28 @@ import { startReferenceTemplateFixture } from "./reference-template-fixture";
 type RoomLinks = { roomId: string; roomLink: string; aboutUrl: string };
 let fixture: Awaited<ReturnType<typeof startReferenceTemplateFixture>>;
 let editableRoom: RoomLinks;
+
+function compressedSceneWithTexture() {
+  const directory = mkdtempSync(resolve(tmpdir(), "vrata-room-scene-"));
+  const texture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4E+oCRwzEcQBM8hZRYJzH5wAAAABJRU5ErkJggg==", "base64");
+  try {
+    mkdirSync(resolve(directory, "textures"));
+    writeFileSync(resolve(directory, "textures/wall.png"), texture);
+    writeFileSync(resolve(directory, "scene.glb"), roomSceneModel(2));
+    writeFileSync(resolve(directory, "scene.json"), JSON.stringify({
+      schemaVersion: 1, sceneId: "textured-room", label: "Second triangle", source: "fixture", glbPath: "scene.glb",
+      spawnPoints: [{ id: "entry", position: { x: 0, y: 1.6, z: 2 } }],
+      materialOverrides: [{ match: "*", mapPath: "textures/wall.png" }]
+    }));
+    execFileSync("zip", ["-q", "-9", "bundle.zip", "scene.json", "scene.glb", "textures/wall.png"], { cwd: directory });
+    const archive = readFileSync(resolve(directory, "bundle.zip"));
+    // Require an actual Deflate entry so that the fixture cannot silently test only stored ZIP entries.
+    expect(archive.readUInt16LE(8)).toBe(8);
+    return { archive, texture };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
 
 test.use({ trace: "off", screenshot: "off", video: "off", deviceScaleFactor: 0.25 });
 test.describe.configure({ timeout: 120_000 });
@@ -298,7 +323,11 @@ test("a personal owner can recover and read a closed card without starting VR", 
   await page.reload();
   await expect(page.getByRole("heading", { name: room.name })).toBeVisible();
   expect(pageSessionWrites).toBe(2);
-  await page.evaluate(roomId => sessionStorage.removeItem(`vrata.room-page-session.${encodeURIComponent(roomId)}`), room.roomId);
+  const revoked = page.waitForResponse(response => response.request().method() === "DELETE"
+    && new URL(response.url()).pathname.endsWith("/page-session"));
+  await page.getByRole("button", { name: "Sign out of space pages" }).click();
+  expect((await revoked).status()).toBe(204);
+  await expect(page.getByText(neutral)).toBeVisible();
   await page.reload();
   await expect(page.getByText(neutral)).toBeVisible();
   const savedLogin = page.getByRole("button", { name: "Sign in with saved access" });
@@ -315,6 +344,10 @@ test("a personal owner can recover and read a closed card without starting VR", 
   await expect(page.getByRole("button", { name: "Activate scene version" })).toBeHidden();
   await page.getByRole("link", { name: "Back to space page" }).click();
   await expect(page.getByRole("heading", { name: room.name })).toBeVisible();
+  await page.getByRole("link", { name: "Manage space" }).click();
+  await expect(page.getByRole("heading", { name: room.name })).toBeVisible();
+  await page.getByRole("button", { name: "Sign out of space pages" }).click();
+  await expect(page.getByRole("heading", { name: room.name })).toBeHidden();
   expect(entryRequests).toEqual([]);
 
   const ownerEntry = page.waitForResponse(response => new URL(response.url()).pathname === "/api/tokens/state" && response.ok());
@@ -415,7 +448,7 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await expect(model.getByRole("listitem")).toHaveCount(1);
     expect(await manifestScene()).toEqual(activeScene);
 
-    const archiveB = roomScenePackage("Second triangle", undefined, 2);
+    const { archive: archiveB, texture } = compressedSceneWithTexture();
     const hashB = createHash("sha256").update(archiveB).digest("hex");
     await model.getByLabel("Version number").fill("v2");
     await zip.setInputFiles({ ...modelFile, buffer: archiveB });
@@ -433,16 +466,23 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
       await expect(model.getByText(`Active scene: ${version}`)).toBeVisible();
       await expect(model.getByText("The selected scene will load on the next entry or reload.")).toBeVisible();
     };
-    const load = async (sha: string, modelBytes: Buffer) => {
+    const load = async (sha: string, modelBytes: Buffer, textureBytes?: Buffer) => {
       const visitor = await other.newPage();
       try {
         const checkModel = await observeSceneBytes(visitor, `**/api/rooms/${roomId}/scene-files/${sha}/scene.glb`, modelBytes);
+        const checkTexture = textureBytes && await observeSceneBytes(visitor, `**/api/rooms/${roomId}/scene-files/${sha}/textures/wall.png`, textureBytes);
         await visitor.goto(`${roomLink}?lang=en`);
         await completeGuestEntry(visitor, "Scene visitor");
         await checkModel();
+        if (checkTexture) await checkTexture();
         await expect.poll(() => visitor.evaluate(() =>
           (window as Window & { __VRATA_DEBUG__?: { sceneBundleState?: string } }).__VRATA_DEBUG__?.sceneBundleState),
         { timeout: 20_000 }).toBe("loaded");
+        if (textureBytes) {
+          const missingAssets = await visitor.evaluate(() =>
+            (window as Window & { __VRATA_DEBUG__?: { sceneDebug?: { missingAssets?: string[] } } }).__VRATA_DEBUG__?.sceneDebug?.missingAssets);
+          expect(missingAssets).toEqual([]);
+        }
       } finally { await visitor.close(); }
     };
     await activate("v1");
@@ -450,7 +490,7 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await expect(delegatedModel.getByText("The active scene changed. Refresh scene versions before trying again.")).toBeVisible();
     await load(hash, roomSceneModel());
     await activate("v2");
-    await load(hashB, roomSceneModel(2));
+    await load(hashB, roomSceneModel(2), texture);
     await activate("v1");
     await load(hash, roomSceneModel());
 
@@ -559,6 +599,10 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await page.getByLabel("Show participant names").check();
     await save.click();
     await expect(page.getByText("Settings saved.")).toBeVisible();
+    const roster = controls.getByRole("group", { name: "Administrators" });
+    const rosterDraft = roster.getByLabel("Room participant ID", { exact: true });
+    await page.bringToFront();
+    await rosterDraft.fill("preserve-this-draft");
     const guest = await other.newPage();
     const heartbeat = guest.waitForResponse(response => {
       const url = new URL(response.url());
@@ -569,6 +613,11 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     const guestName = "Visitor <present>";
     await completeGuestEntry(guest, guestName);
     await heartbeat;
+    await page.bringToFront();
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(roster.getByRole("combobox", { name: "Participant in the room", exact: true }).locator("option").filter({ hasText: guestName })).toHaveCount(1);
+    await expect(rosterDraft).toHaveValue("preserve-this-draft");
+    await expect(rosterDraft).toBeFocused();
     await anonymousCard.bringToFront();
     const names = anonymousCard.locator("#about-presence-names");
     const count = anonymousCard.getByText("People present: 1");

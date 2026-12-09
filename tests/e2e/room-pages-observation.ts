@@ -6,7 +6,7 @@ export async function observeSceneBytes(page: Page, url: string, model: Buffer) 
   let observed: { status: number; hash: string } | undefined;
   await page.route(url, async route => {
     // Capture the real response before Chromium can evict it from the inspector buffer.
-    const response = await route.fetch();
+    const response = await route.fetch({ maxRedirects: 0 });
     observed = { status: response.status(), hash: hash(await response.body()) };
     await route.fulfill({ response });
   });

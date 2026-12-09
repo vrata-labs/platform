@@ -1,13 +1,13 @@
 import { createStoredZip } from "../stored-zip.js";
 
 /** A self-contained GLB with one triangle, with optional negative-test input. */
-export function roomSceneModel(width = 1, assetUri?: string): Buffer {
+export function roomSceneModel(width = 1, assetUri?: string, meshIndex = 0): Buffer {
   const points = [0, 0, 0, width, 0, 0, 0, 1, 0];
   const binary = Buffer.alloc(points.length * 4);
   points.forEach((value, index) => binary.writeFloatLE(value, index * 4));
   const gltf = JSON.stringify({
     asset: { version: "2.0" },
-    scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
+    scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: meshIndex }],
     meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
     buffers: [{ byteLength: binary.length, uri: assetUri }],
     bufferViews: [{ buffer: 0, byteLength: binary.length, target: 34962 }],
@@ -26,12 +26,12 @@ export function roomSceneModel(width = 1, assetUri?: string): Buffer {
   return Buffer.concat([header, json, binHeader, binary]);
 }
 
-export function roomScenePackage(label = "Test triangle", assetUri?: string, width = 1): Buffer {
+export function roomScenePackage(label = "Test triangle", assetUri?: string, width = 1, meshIndex = 0): Buffer {
   return createStoredZip([
     { name: "scene.json", content: JSON.stringify({
       schemaVersion: 1, sceneId: "test-triangle", label, source: "fixture", glbPath: "scene.glb",
       spawnPoints: [{ id: "entry", position: { x: 0, y: 1.6, z: 2 } }]
     }) },
-    { name: "scene.glb", content: roomSceneModel(width, assetUri) }
+    { name: "scene.glb", content: roomSceneModel(width, assetUri, meshIndex) }
   ]);
 }

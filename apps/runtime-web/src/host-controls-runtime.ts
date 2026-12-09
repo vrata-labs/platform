@@ -78,6 +78,7 @@ export function createHostControlsRuntime(context: HostControlsContext) {
   let latestAccessAdministratorRevision: number | null = null;
   let isRoomAdministrator = false;
   let isRoomOwner = false;
+  let isRoomPageAdministrator = false;
   let rosterAvailable = false;
   let administratorRoster: RuntimeRoomAdministratorRoster | null = null;
   let rosterRefreshInFlight = false;
@@ -338,6 +339,7 @@ export function createHostControlsRuntime(context: HostControlsContext) {
     latestAccessKey = key;
     isRoomAdministrator = projection.isRoomAdministrator;
     isRoomOwner = projection.isRoomPageOwner;
+    isRoomPageAdministrator = projection.isRoomPageAdministrator;
     return changed;
   }
 
@@ -426,19 +428,20 @@ export function createHostControlsRuntime(context: HostControlsContext) {
 
   function observeAdmissionRevision(revision: unknown, source: {
     participantId?: string; access: RoomAccessDebugState; isOwner?: boolean; isRoomPageOwner?: boolean; guestWhiteboardDraw?: boolean;
-    isRoomAdministrator?: boolean; roomAdministratorRevision?: number;
+    isRoomAdministrator?: boolean; isRoomPageAdministrator?: boolean; roomAdministratorRevision?: number;
   }): RoomAccessDebugState | undefined {
     const parsed = parseAuthorityRevision(revision);
     if (parsed === null || !source.access.role) return;
     return acceptRenewedAuthority({ participantId: source.participantId, role: source.access.role,
       permissions: source.access.permissions, guestWhiteboardDraw: source.guestWhiteboardDraw,
       isOwner: source.isOwner === true, isRoomPageOwner: source.isRoomPageOwner === true, isRoomAdministrator: source.isRoomAdministrator,
+      isRoomPageAdministrator: source.isRoomPageAdministrator,
       roomAdministratorRevision: source.roomAdministratorRevision, authorityRevision: parsed }) ?? undefined;
   }
 
   function acceptRenewedAuthority(value: { participantId?: string; role: RoomRole; permissions: RoomPermission[];
     isOwner?: boolean; isRoomPageOwner?: boolean; authorityRevision?: number; guestWhiteboardDraw?: boolean;
-    isRoomAdministrator?: boolean; roomAdministratorRevision?: number }): RoomAccessDebugState | null {
+    isRoomAdministrator?: boolean; isRoomPageAdministrator?: boolean; roomAdministratorRevision?: number }): RoomAccessDebugState | null {
     if (context.activeIdentityProtocolVersion !== 2 || context.sessionControlBlocked) return null;
     const projection = parseParticipantAuthority({ ...value, status: "active" }, value.authorityRevision, context.participantId);
     const administratorRevision = parseAuthorityRevision(value.roomAdministratorRevision);
@@ -457,6 +460,7 @@ export function createHostControlsRuntime(context: HostControlsContext) {
     commandSnapshot, participantCommands, offlinePresenter, beginFallbackPresence, observeRealtimePresence, resetCommandPresence,
     isRoomAdministrator: () => isRoomAdministrator,
     isRoomOwner: () => isRoomOwner,
+    isRoomPageAdministrator: () => isRoomPageAdministrator,
     roomAdministratorAuthorityKey: () => isRoomAdministrator ? latestAdministratorRevision : null,
     roomAdministrators: () => currentRoster()?.items ?? [],
     participantLabel: (participantId: string) => participantName(participantId, currentVisibleParticipants()),

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { extname } from "node:path";
 
 import { inspectRoomSceneZip } from "@vrata/asset-pipeline";
 import { MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
+import sharp from "sharp";
 
 import { json } from "./http-responses.js";
 import { readBoundedUpload } from "./request-body.js";
@@ -17,6 +19,18 @@ const MAX_PARALLEL_UPLOADS = 2;
 const UPLOAD_TIMEOUT_MS = 90_000;
 let uploads = 0;
 export type SceneLibraryAuthority = <T>(write: boolean, effect: PageControlEffect<T>) => Promise<T | null>;
+
+async function validateSceneImage(path: string, bytes: Buffer): Promise<void> {
+  try {
+    const source = sharp(bytes, { limitInputPixels: 16_000_000, failOn: "warning" });
+    const { format, pages } = await source.metadata();
+    const extension = extname(path).slice(1).toLowerCase();
+    if (format !== (extension === "jpg" ? "jpeg" : extension) || (pages ?? 1) !== 1) throw new Error("invalid_image_format");
+    await source.stats();
+  } catch {
+    throw new Error("invalid_room_scene_image");
+  }
+}
 
 function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | null) {
   const custom = room?.managed?.kind === "custom";
@@ -70,7 +84,7 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
     // Repeats, conflicts and full libraries never require decompression. The
     // decision is recalculated under the write lock against the current library.
     const previous = existingSceneUpload(access.items, item);
-    const issues = previous ? [] : await inspectRoomSceneZip(archive, access.custom);
+    const issues = previous ? [] : await inspectRoomSceneZip(archive, access.custom, validateSceneImage);
     const errors = issues.filter(entry => entry.severity === "error");
     if (errors.length > 0) {
       return json(response, 422, { error: "room_scene_validation_failed", issues: [...new Set(errors.map(entry => entry.code))].slice(0, 20) });
@@ -85,6 +99,8 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
         ? existingSceneUpload(await storage.listRoomSceneVersions(roomId, page.tenantId), item) ?? { kind: "conflict" } as const
         : await storage.saveRoomSceneVersion(roomId, page.tenantId, { ...item, warnings }, archive, assertCurrent);
       const version = "version" in outcome ? publicVersion(outcome.version, room, await publishedPrivateScene(storage, room)) : null;
+      await storage.recordPageChange(roomId, "scene-version", outcome.kind === "created" ? "updated"
+        : outcome.kind === "conflict" ? "conflict" : outcome.kind === "quota" ? "rejected" : "unchanged");
       return { outcome, version, actorId: "proof" in actor ? actor.proof.identityId : actor.accountSubject };
     });
     if (!result) return;

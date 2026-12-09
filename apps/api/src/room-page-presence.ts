@@ -6,6 +6,7 @@ const configuredTtl = Number.parseInt(process.env.PRESENCE_TTL_MS ?? "15000", 10
 export const ROOM_PRESENCE_TTL_MS = Number.isSafeInteger(configuredTtl) && configuredTtl > 0 ? configuredTtl : 15_000;
 const POLL_AFTER_MS = Math.min(5_000, Math.max(1, Math.floor(ROOM_PRESENCE_TTL_MS / 2)));
 const MAX_NAMES = 200;
+const MAX_CONNECTIONS_PER_PARTICIPANT = 16;
 
 export type RoomPresenceMark = {
   participantId: string;
@@ -65,23 +66,26 @@ export function createMemoryPagePresence(now: () => number) {
     return participants;
   }
   return {
-    write(roomId: string, mark: RoomPresenceMark, left: boolean): void {
+    write(roomId: string, mark: RoomPresenceMark, left: boolean): boolean {
       const at = now();
-      if (mark.sessionDeadlineMs <= at) return;
+      if (mark.sessionDeadlineMs <= at) return false;
       prune(roomId, at);
       const leases = rooms.get(roomId) ?? new Map<string, Lease>();
       const key = JSON.stringify([mark.participantId, mark.connectionId]);
       if (left && mark.connectionId.startsWith("session:")) {
         leases.delete(key);
-        return;
+        return true;
       }
       const previous = leases.get(key);
-      const sameGeneration = previous?.authEpoch === mark.authEpoch;
-      if (previous?.left && sameGeneration && !left) return;
+      if (!previous && (left || [...leases.values()].filter(lease => lease.participantId === mark.participantId)
+        .length >= MAX_CONNECTIONS_PER_PARTICIPANT)) return false;
+      const sameGeneration = previous && previous.authEpoch === mark.authEpoch;
+      if (previous?.left && sameGeneration && !left) return false;
       const deadline = left ? mark.sessionDeadlineMs : Math.min(mark.sessionDeadlineMs, at + ROOM_PRESENCE_TTL_MS);
       const expiresAtMs = sameGeneration ? Math.max(previous.expiresAtMs, deadline) : deadline;
       leases.set(key, { ...mark, displayName: left ? null : mark.displayName, left, expiresAtMs });
       rooms.set(roomId, leases);
+      return true;
     },
     read(roomId: string, settings: Presences, isCurrent: (mark: RoomPresenceMark) => boolean): RoomPresenceSummary {
       const at = now();
@@ -106,26 +110,34 @@ export function createMemoryPagePresence(now: () => number) {
   };
 }
 
-export async function writePostgresPagePresence(client: Pool | PoolClient, roomId: string, mark: RoomPresenceMark, left: boolean): Promise<void> {
+export async function writePostgresPagePresence(client: PoolClient, roomId: string, mark: RoomPresenceMark, left: boolean): Promise<boolean> {
+  // The caller already owns the room fence; serialize registration only for this participant.
+  await client.query("select pg_advisory_xact_lock(hashtext('room-page-presence:' || $1),hashtext($2))",
+    [roomId, mark.participantId]);
   if (left && mark.connectionId.startsWith("session:")) {
     await client.query("delete from room_page_presence where room_id=$1 and participant_id=$2 and connection_id=$3",
       [roomId, mark.participantId, mark.connectionId]);
-    return;
+    return true;
   }
-  await client.query(`insert into room_page_presence
+  const result = await client.query(`insert into room_page_presence
     (room_id, participant_id, connection_id, identity_id, auth_epoch, display_name, expires_at, departed)
     select $1, $2, $3, $4, $5, case when $8 then null else $6 end,
            case when $8 then $7 else least($7, statement_timestamp() + $9 * interval '1 millisecond') end, $8
-    where $7::timestamptz > statement_timestamp()
+     where $7::timestamptz > statement_timestamp()
+       and (exists (select 1 from room_page_presence where room_id=$1 and participant_id=$2 and connection_id=$3
+         and expires_at > statement_timestamp())
+         or (not $8 and (select count(*) from room_page_presence
+           where room_id=$1 and participant_id=$2 and expires_at > statement_timestamp()) < $10))
     on conflict (room_id, participant_id, connection_id) do update
     set identity_id=excluded.identity_id, auth_epoch=excluded.auth_epoch, display_name=excluded.display_name,
         expires_at=case when room_page_presence.auth_epoch is not distinct from excluded.auth_epoch
                         then greatest(room_page_presence.expires_at, excluded.expires_at) else excluded.expires_at end,
         departed=excluded.departed
-    where not room_page_presence.departed or excluded.departed
-       or room_page_presence.auth_epoch is distinct from excluded.auth_epoch`,
-  [roomId, mark.participantId, mark.connectionId, mark.identityId, mark.authEpoch, mark.displayName,
-    new Date(mark.sessionDeadlineMs), left, ROOM_PRESENCE_TTL_MS]);
+     where not room_page_presence.departed or excluded.departed or room_page_presence.expires_at <= statement_timestamp()
+        or room_page_presence.auth_epoch is distinct from excluded.auth_epoch`,
+   [roomId, mark.participantId, mark.connectionId, mark.identityId, mark.authEpoch, mark.displayName,
+     new Date(mark.sessionDeadlineMs), left, ROOM_PRESENCE_TTL_MS, MAX_CONNECTIONS_PER_PARTICIPANT]);
+  return result.rowCount === 1;
 }
 
 const ACTIVE_PRESENCE_SQL = `

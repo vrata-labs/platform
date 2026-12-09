@@ -59,7 +59,6 @@ export function mountRoomPagePlugins(root: HTMLElement, http: RoomPluginAuthorHt
 
   return {
     heading: find<HTMLHeadingElement>("h2"),
-    sync,
     refresh: () => session.refresh(),
     setAccess(next: boolean) {
       allowed = next;

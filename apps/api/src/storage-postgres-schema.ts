@@ -107,13 +107,30 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
     );
     create table if not exists room_monitor_changes (
       room_id text primary key references rooms(room_id) on delete cascade,
-      operation text not null check (operation in ('page-settings','page-image')),
+      operation text not null constraint room_monitor_operation_v2
+        check (operation in ('page-settings','page-image','room-controls','scene-version','scene-binding','room-plugin')),
       result text not null check (result in ('updated','unchanged','conflict','rejected')),
       at timestamptz not null
     );
+    do $page$ begin
+      if exists (select 1 from pg_constraint where conrelid='room_monitor_changes'::regclass and conname='room_monitor_changes_operation_check') then
+        alter table room_monitor_changes drop constraint room_monitor_changes_operation_check,
+          add constraint room_monitor_operation_v2
+          check (operation in ('page-settings','page-image','room-controls','scene-version','scene-binding','room-plugin'));
+      end if;
+    end $page$;
     create or replace function discard_room_read_keys() returns trigger language plpgsql as $page$
     begin
       delete from room_read_keys where room_id=old.room_id;
+      if tg_table_name = 'room_identity_authority_v2' then
+        if old.owner_identity_id is distinct from new.owner_identity_id then
+          delete from room_page_sessions where room_id=old.room_id and identity_id=old.owner_identity_id and role='owner';
+        end if;
+      elsif tg_table_name = 'integration_rooms' then
+        if old.owner_subject is distinct from new.owner_subject then
+          delete from managed_room_page_credentials where room_id=old.room_id and subject=old.owner_subject and role='owner';
+        end if;
+      end if;
       return null;
     end; $page$;
     drop trigger if exists discard_room_read_keys_on_authority_change on room_identity_authority_v2;

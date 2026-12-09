@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startReferenceTemplateFixture } from "./reference-template-fixture";
@@ -31,7 +31,8 @@ test.beforeAll(async ({ request }) => {
       RUNTIME_BASE_URL: appOrigin, VRATA_PORTAL_MANAGED: "true", VRATA_ADHOC_ROOMS: "false",
       VRATA_INTEGRATION_KEYS: assertions.integrationKeysEnv([signer]),
       VRATA_ROOM_PAGE_SCOPES: JSON.stringify({ [signer.kid]: ["issueRoomPageCode"] }),
-      VRATA_PORTAL_PAGE_LOGIN_URL: "https://portal.example.test/login/space"
+      VRATA_PORTAL_PAGE_LOGIN_URL: "https://portal.example.test/login/space",
+      VRATA_PORTAL_PAGE_ENTRY_URL: "https://portal.example.test/meeting/enter"
     })
   });
   const integration = async (method: "PUT" | "POST", path: string, body: unknown) => {
@@ -62,21 +63,35 @@ test.afterAll(async () => {
 });
 
 async function standaloneAdmin(page: Page, targetRoomId = roomId): Promise<void> {
-  const verifier = randomBytes(32).toString("base64url");
-  const response = await page.request.post(`${fixture.origin}/integration/v1/tenants/${tenantId}/rooms/${targetRoomId}/page-codes`, {
-    headers: { authorization: `Bearer ${assertions.signIntegrationAssertion(signer, {
-      sub: ownerSubject, roomPage: { version: "room-pages-v1", tenantId, roomId: targetRoomId, returnTarget: "admin",
-        audience: "manager", challenge: createHash("sha256").update(verifier).digest("base64url") }
-    })}`, "idempotency-key": randomUUID() },
-    data: {}
+  await page.route(url => url.origin === "https://portal.example.test" && url.pathname === "/login/space", async route => {
+    const query = new URL(route.request().url()).searchParams;
+    expect(query.get("roomId")).toBe(targetRoomId);
+    const returnTarget = query.get("returnTarget");
+    const response = await page.request.post(`${fixture.origin}/integration/v1/tenants/${tenantId}/rooms/${targetRoomId}/page-codes`, {
+      headers: { authorization: `Bearer ${assertions.signIntegrationAssertion(signer, {
+        sub: ownerSubject, roomPage: { version: "room-pages-v1", tenantId, roomId: targetRoomId, returnTarget,
+          audience: "manager", challenge: query.get("challenge") }
+      })}`, "idempotency-key": randomUUID() },
+      data: {}
+    });
+    expect(response.status()).toBe(201);
+    await route.fulfill({ contentType: "text/html", body: `<script>location.replace(${JSON.stringify((await response.json()).returnUrl)})</script>` });
   });
-  expect(response.status()).toBe(201);
-  await page.addInitScript(({ targetRoomId, verifier }) => {
-    if (location.hash.startsWith("#pageCode=")) sessionStorage.setItem(`vrata.page-verifier.${targetRoomId}.admin`, verifier);
-  }, { targetRoomId, verifier });
-  await page.goto("about:blank");
-  await page.goto((await response.json()).returnUrl);
+  let entries = 0;
+  await page.route(url => url.origin === "https://portal.example.test" && url.pathname === "/meeting/enter", async route => {
+    expect(new URL(route.request().url()).searchParams.get("roomId")).toBe(targetRoomId);
+    entries++;
+    await route.fulfill({ contentType: "text/plain", body: "Portal admission" });
+  });
+  await page.goto(`${appOrigin}/rooms/${targetRoomId}/about`);
+  await page.locator("#about-portal-login").click();
+  await expect(page.locator("#about-portal-entry")).toBeVisible();
   await expect.poll(() => new URL(page.url()).hash === "").toBe(true);
+  expect(entries).toBe(0);
+  await page.locator("#about-portal-entry").click();
+  await expect(page.getByText("Portal admission")).toBeVisible();
+  expect(entries).toBe(1);
+  await page.goto(`${appOrigin}/rooms/${targetRoomId}/admin`);
   await expect(page.getByLabel("Description")).toBeVisible();
 }
 
@@ -116,7 +131,13 @@ test("the pinned admin module and standalone panel share reads, writes and uploa
 
   await page.route(`${appOrigin}/**`, async route => {
     const { pathname, search } = new URL(route.request().url());
-    await route.fulfill({ response: await route.fetch({ url: `${fixture.origin}${pathname}${search}` }) });
+    const response = await route.fetch({ url: `${fixture.origin}${pathname}${search}`, maxRedirects: 0 });
+    if (pathname.endsWith("/page-login")) {
+      expect(response.status()).toBe(303);
+      // Playwright routes only the first URL in an HTTP redirect chain. Turn
+      // this fixture redirect into a new navigation so both origins are routed.
+      await route.fulfill({ contentType: "text/html", body: `<script>location.replace(${JSON.stringify(response.headers().location)})</script>` });
+    } else await route.fulfill({ response });
   });
   await standaloneAdmin(page);
   await expect(page.getByRole("heading", { name: "Embedded owner space", exact: true })).toBeVisible();
@@ -153,14 +174,21 @@ test("the pinned admin module and standalone panel share reads, writes and uploa
     await page.getByRole("button", { name: "Reload settings" }).click();
     await expect(page.getByLabel("Screenshot 2 caption")).toBeVisible();
 
-    await embedded.getByRole("button", { name: "Mount second panel" }).click();
+    await embedded.evaluate(room => (window as Window & { cabinet: { mountSecond(room: string): void } }).cabinet.mountSecond(room), otherRoomId);
     await expect(embedded.locator(".room-page-admin")).toHaveCount(2);
-    await expect(embedded.locator(".room-page-admin h1")).toHaveText(["Embedded owner space", "Embedded owner space"]);
+    await expect(embedded.locator(".room-page-admin h1")).toHaveText(["Embedded owner space", "Second cabinet space"]);
+    await expect(embedded.locator("#room-panel").getByLabel("Description")).toHaveValue("Saved from embedded");
+    await expect(embedded.locator("#secondary-panel").getByLabel("Description")).toHaveValue("");
     const duplicateIds = await embedded.evaluate(() => {
       const ids = Array.from(document.querySelectorAll("[id]"), element => element.id);
       return ids.filter((id, index) => id && ids.indexOf(id) !== index);
     });
     expect(duplicateIds).toEqual([]);
+    await embedded.evaluate(() => (window as Window & { cabinet: { unmountPrimary(): void } }).cabinet.unmountPrimary());
+    await expect(embedded.locator("#room-panel .room-page-admin")).toHaveCount(0);
+    await expect(embedded.locator("#secondary-panel .room-page-admin")).toHaveCount(1);
+    await embedded.waitForRequest(item => new URL(item.url()).pathname === `/cabinet/rooms/${otherRoomId}/page-api/admin`,
+      { timeout: 15_000 });
     await embedded.getByRole("button", { name: "Unmount panel" }).click();
     await expect(embedded.locator(".room-page-admin")).toHaveCount(0);
     await embedded.waitForTimeout(500);

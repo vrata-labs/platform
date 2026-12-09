@@ -239,7 +239,15 @@ test("@staging room model activates A, B and A again with the corresponding runt
     const upload = async (version: string, archive: Buffer) => {
       await model.getByLabel("Version number").fill(version);
       await model.getByLabel("Scene ZIP file").setInputFiles({ name: `${version}.zip`, mimeType: "application/zip", buffer: archive });
+      const uploaded = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return response.request().method() === "POST" && url.pathname === `/api/v1/rooms/${room.roomId}/admin/scene-versions`
+          && url.searchParams.get("version") === version;
+      });
       await model.getByRole("button", { name: "Upload scene version" }).click();
+      const response = await uploaded;
+      expect([200, 201]).toContain(response.status());
+      expect(await response.json()).toMatchObject({ version, archiveSha256: archiveHash(archive) });
       await expect(model.getByText(archiveHash(archive), { exact: true })).toBeVisible({ timeout: 30_000 });
     };
     const activate = async (version: "a" | "b") => {

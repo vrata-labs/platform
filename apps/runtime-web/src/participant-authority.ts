@@ -13,6 +13,7 @@ export interface ParticipantAuthorityProjection {
   access: RoomAccessDebugState;
   isOwner: boolean;
   isRoomPageOwner: boolean;
+  isRoomPageAdministrator: boolean;
   isRoomAdministrator: boolean;
 }
 
@@ -36,7 +37,7 @@ export function parseParticipantAuthority(value: unknown, revision: unknown, exp
   const isRoomAdministrator = value.isRoomAdministrator === true;
   const permissions = value.permissions as RoomPermission[];
   return { revision: version, participantId: value.participantId, isOwner: value.isOwner,
-    isRoomPageOwner: value.isRoomPageOwner === true, isRoomAdministrator,
+    isRoomPageOwner: value.isRoomPageOwner === true, isRoomPageAdministrator: value.isRoomPageAdministrator === true, isRoomAdministrator,
     access: createRoomAccessFromPermissions(value.role, isRoomAdministrator ? [...permissions, ...roomAdministratorResourcePermissions] : permissions) };
 }
 
@@ -57,5 +58,5 @@ export function parseAuthoritySlots(value: unknown): AuthoritySlots | null | und
 /** Observation-cache key only, never an authority or an admission proof. */
 export function participantAuthorityKey(projection: ParticipantAuthorityProjection): string {
   return JSON.stringify([projection.participantId, projection.access.role, [...projection.access.permissions].sort(), projection.isOwner,
-    projection.isRoomPageOwner, projection.isRoomAdministrator]);
+    projection.isRoomPageOwner, projection.isRoomPageAdministrator, projection.isRoomAdministrator]);
 }

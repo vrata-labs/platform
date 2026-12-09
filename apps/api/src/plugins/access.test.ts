@@ -219,8 +219,13 @@ for (const engine of ["Memory", "Postgres"] as const) {
       await f.storage.roomAdministrators.execute(actor(f, owner), {
         type: "revoke", assignmentId: assigned.assignment.assignmentId, expectedRevision: 1
       });
-      await assert.rejects(f.storage.roomPluginAccess.continuation.settleUpload(reserved, "acked"), code("identity_not_active"));
+      const continuation = f.storage.roomPluginAccess.continuation;
+      assert.equal(await continuation.settleUpload(reserved, "acked"), null);
       await assert.rejects(administrator.publishPackage(reserved), code("identity_not_active"));
+      const cleanup = await continuation.abandonUnpublished(reserved);
+      assert.ok(cleanup?.package.uploadSettled);
+      await continuation.confirmDeletion(cleanup);
+      assert.equal((await f.storage.roomPlugins.listPackages(scope)).length, 0);
       await f.storage.roomPageSessions.revoke(scope.roomId, "page-owner");
       await assert.rejects(ownerAuthor.reservePackage(artifact("page-after-logout"), fingerprint), code("identity_not_active"));
     });

@@ -1,4 +1,5 @@
 import type { RoomPermission, RoomRole } from "@vrata/shared-types";
+import type { RoomPresenceMark } from "./room-page-presence.js";
 
 export interface PresenceRecord {
   participantId: string;
@@ -20,7 +21,51 @@ export interface PresenceRecord {
 }
 
 export function createRoomPresence(presenceByRoom: Map<string, Map<string, PresenceRecord>>, presenceTtlMs: number) {
+  type Connection = { authEpoch: number | null; expiresAt: number; record: PresenceRecord | null };
+  const connections = new Map<string, Map<string, Map<string, Connection>>>();
+
+  function projectConnections(roomId: string, at: number): void {
+    const participants = connections.get(roomId);
+    if (!participants) return;
+    for (const [id, tabs] of participants) {
+      let latest: PresenceRecord | null = null;
+      for (const [key, tab] of tabs) {
+        if (tab.expiresAt <= at) tabs.delete(key);
+        else if (tab.record && (!latest || tab.record.updatedAt >= latest.updatedAt)) latest = tab.record;
+      }
+      if (latest) {
+        const room = presenceByRoom.get(roomId) ?? new Map<string, PresenceRecord>();
+        room.set(id, latest);
+        presenceByRoom.set(roomId, room);
+      } else {
+        presenceByRoom.get(roomId)?.delete(id);
+      }
+      if (!tabs.size) participants.delete(id);
+    }
+    if (!participants.size) connections.delete(roomId);
+  }
+
+  function updateConnection(roomId: string, mark: RoomPresenceMark, record: PresenceRecord | null): void {
+    const now = Date.now();
+    if (mark.sessionDeadlineMs <= now) return;
+    const participants = connections.get(roomId) ?? new Map<string, Map<string, Connection>>();
+    const tabs = participants.get(mark.participantId) ?? new Map<string, Connection>();
+    const previous = tabs.get(mark.connectionId);
+    const sameGeneration = previous?.authEpoch === mark.authEpoch;
+    if (record && sameGeneration && previous.record === null && previous.expiresAt > now) return;
+    if (!record && mark.connectionId.startsWith("session:")) tabs.delete(mark.connectionId);
+    else {
+      const deadline = record ? Math.min(mark.sessionDeadlineMs, now + presenceTtlMs) : mark.sessionDeadlineMs;
+      tabs.set(mark.connectionId, { authEpoch: mark.authEpoch, record,
+        expiresAt: sameGeneration ? Math.max(deadline, previous.expiresAt) : deadline });
+    }
+    participants.set(mark.participantId, tabs);
+    connections.set(roomId, participants);
+    cleanupPresence(roomId);
+  }
+
   function cleanupPresence(roomId: string): void {
+    if (connections.has(roomId)) projectConnections(roomId, Date.now());
     const roomPresence = presenceByRoom.get(roomId);
     if (!roomPresence) return;
     const now = Date.now();
@@ -44,10 +89,16 @@ export function createRoomPresence(presenceByRoom: Map<string, Map<string, Prese
 
   function deletePresence(roomId: string, participantId: string): void {
     presenceByRoom.get(roomId)?.delete(participantId);
+    connections.get(roomId)?.delete(participantId);
+  }
+
+  function clearRoom(roomId: string): void {
+    presenceByRoom.delete(roomId);
+    connections.delete(roomId);
   }
 
   function cleanupAllPresence(): void {
-    for (const roomId of Array.from(presenceByRoom.keys())) {
+    for (const roomId of new Set([...presenceByRoom.keys(), ...connections.keys()])) {
       cleanupPresence(roomId);
     }
   }
@@ -61,5 +112,5 @@ export function createRoomPresence(presenceByRoom: Map<string, Map<string, Prese
     return total;
   }
 
-  return { getPresence, upsertPresence, deletePresence, cleanupAllPresence, activeParticipantCount };
+  return { getPresence, upsertPresence, updateConnection, deletePresence, clearRoom, cleanupAllPresence, activeParticipantCount };
 }

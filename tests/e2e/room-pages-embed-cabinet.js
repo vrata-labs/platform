@@ -1,13 +1,13 @@
 import { mount } from "./room-page-admin-v1.js";
 
 const roomId = document.querySelector('meta[name="cabinet-room-id"]').content;
-function request(path, init = {}) {
+function request(targetRoom, path, init = {}) {
   const headers = { ...(init.headers ?? {}), "x-cabinet-request": "room-pages-v1" };
   for (const name of Object.keys(headers)) if (name.toLowerCase() === "authorization") delete headers[name];
   const raw = typeof init.body === "string" || init.body instanceof Blob || init.body instanceof ArrayBuffer || ArrayBuffer.isView(init.body);
   const body = init.body && !raw ? JSON.stringify(init.body) : init.body;
   if (init.body && !raw && !headers["content-type"]) headers["content-type"] = "application/json";
-  const url = `/cabinet/rooms/${encodeURIComponent(roomId)}/page-api${path}`;
+  const url = `/cabinet/rooms/${encodeURIComponent(targetRoom)}/page-api${path}`;
   if (!init.onUploadProgress) {
     return fetch(url, { method: init.method ?? "GET", headers, body, credentials: "same-origin", cache: "no-store",
       redirect: "error", signal: init.signal });
@@ -29,18 +29,25 @@ function request(path, init = {}) {
     xhr.send(body);
   });
 }
-const panels = [];
-function mountPanel(selector) {
-  const panel = mount(document.querySelector(selector), { roomId, locale: "en", client: { request }, navigate(target) {
+const panels = new Map();
+function unmountPanel(selector) {
+  panels.get(selector)?.unmount();
+  panels.delete(selector);
+}
+function mountPanel(selector, targetRoom) {
+  unmountPanel(selector);
+  const panel = mount(document.querySelector(selector), { roomId: targetRoom, locale: "en",
+    client: { request: (path, init) => request(targetRoom, path, init) }, navigate(target) {
     location.assign(`/cabinet/rooms/${encodeURIComponent(target.roomId)}/${target.target === "about" ? "about" : "enter"}`);
   } });
-  panels.push(panel);
+  panels.set(selector, panel);
   return panel;
 }
 window.cabinet = {
-  mountSecond: () => mountPanel("#secondary-panel"),
-  unmount() { for (const panel of panels.splice(0)) panel.unmount(); }
+  mountSecond: (targetRoom = roomId) => mountPanel("#secondary-panel", targetRoom),
+  unmountPrimary: () => unmountPanel("#room-panel"),
+  unmount() { for (const selector of panels.keys()) unmountPanel(selector); }
 };
-mountPanel("#room-panel");
+mountPanel("#room-panel", roomId);
 document.querySelector("#mount-second").addEventListener("click", () => window.cabinet.mountSecond());
 document.querySelector("#unmount-panel").addEventListener("click", () => window.cabinet.unmount());

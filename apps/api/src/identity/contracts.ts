@@ -46,6 +46,7 @@ export interface RoomIdentityView {
   role: RoomRole;
   permissions: RoomPermission[];
   isOwner: boolean;
+  isRoomPageAdministrator?: boolean;
   roomAdministratorAssignmentId?: string;
   roomAdministratorRevision?: number;
   removeProtectedParticipantIds?: string[];

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { normalizeSceneBundleRelativePath, readRoomSceneFile } from "@vrata/asset-pipeline";
+import { catalogSceneModelPath, isCatalogSceneModel, readRoomSceneFile } from "@vrata/asset-pipeline";
 import {
   ROOM_SCENE_HASH_PATTERN, ROOM_SCENE_VERSION_PATTERN, roomSceneManifestPath,
   type ActiveRoomScene, type ChangeRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneVersion
@@ -107,23 +107,49 @@ function selectedCatalog(records: SceneBundleRecord[], choice: Extract<RoomScene
   return records.find(item => item.bundleId === choice.bundleId && item.version === choice.version && item.status !== "cleanup-ready");
 }
 
+const MAX_CATALOG_MODEL_BYTES = 128 * 1024 * 1024;
+let checkingCatalogModel = false;
+
 async function catalogReadable(request: IncomingMessage, entry: SceneBundleRecord): Promise<boolean> {
   const url = resolveSceneMediaSurfaceUrl(entry.publicUrl, `http://127.0.0.1:${request.socket.localPort}`);
   if (!(url instanceof URL) || !["http:", "https:"].includes(url.protocol) || url.username || url.password) return false;
-  const read = await fetchSceneManifest(url, (input, options) => fetch(input, { ...options, redirect: "error" }));
-  if (read.kind !== "loaded" || typeof read.manifest.glbPath !== "string") return false;
-  const path = normalizeSceneBundleRelativePath(read.manifest.glbPath);
-  if (!path || !/\.(glb|gltf|fbx)$/i.test(path)) return false;
-  const base = new URL("./", url).href;
+  if (checkingCatalogModel) return false;
+  checkingCatalogModel = true;
   try {
+    const deadline = AbortSignal.timeout(15_000);
+    const read = await fetchSceneManifest(url, (input, options) => fetch(input, { ...options, redirect: "error" }));
+    const path = read.kind === "loaded" ? catalogSceneModelPath(read.manifest) : null;
+    if (!path) return false;
+    const base = new URL("./", url).href;
     const assetUrl = new URL(path, base);
-    if (!assetUrl.href.startsWith(base) || assetUrl.search || assetUrl.hash) return false;
-    const asset = await fetch(assetUrl, {
-      headers: { range: "bytes=0-0" }, redirect: "error", signal: AbortSignal.timeout(2000)
-    });
-    await asset.body?.cancel();
-    return asset.status === 200 || asset.status === 206;
+    let remainingBytes = MAX_CATALOG_MODEL_BYTES;
+    let remainingFiles = 64;
+    const readAsset = async (target: URL): Promise<Buffer> => {
+      if (!target.href.startsWith(base) || target.search || target.hash || remainingFiles-- <= 0) throw new Error("invalid_catalog_resource");
+      const asset = await fetch(target, { redirect: "error", signal: deadline });
+      if (asset.status !== 200 || !asset.body || Number(asset.headers.get("content-length")) > remainingBytes) {
+        await asset.body?.cancel();
+        throw new Error("catalog_resource_unavailable");
+      }
+      const reader = asset.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+          size += chunk.value.byteLength;
+          remainingBytes -= chunk.value.byteLength;
+          if (remainingBytes < 0) {
+            await reader.cancel();
+            throw new Error("catalog_resource_too_large");
+          }
+          chunks.push(chunk.value);
+        }
+      } finally { reader.releaseLock(); }
+      return Buffer.concat(chunks, size);
+    };
+    return await isCatalogSceneModel(path, await readAsset(assetUrl), uri => readAsset(new URL(uri, assetUrl)));
   } catch { return false; }
+  finally { checkingCatalogModel = false; }
 }
 
 class PrivateSceneConflict extends Error {}
@@ -146,6 +172,14 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
     binding.revision === expectedRevision && JSON.stringify(binding.active) === JSON.stringify(expectedActive);
   const denied = (status: number, error: string) => ({ status, error });
   const notApproved = () => denied(403, "room_scene_approval_required");
+  const reject = async ({ status, error }: ReturnType<typeof denied>) => {
+    const recorded = await authorize(true, async (storage, _page, _actor, assertCurrent) => {
+      assertCurrent();
+      await storage.recordPageChange(roomId, "scene-binding", status === 409 ? "conflict" : "rejected");
+      return true;
+    });
+    if (recorded) json(response, status, { error });
+  };
 
   const selection = await authorize(false, async (storage, page, _actor, assertCurrent) => {
     const room = await storage.getRoom(roomId);
@@ -162,16 +196,16 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
     return { room, catalog, approval };
   });
   if (!selection) return;
-  if ("error" in selection) return json(response, selection.status, { error: selection.error });
+  if ("error" in selection) return reject(selection);
   const { room, catalog, approval } = selection;
   // Read bytes outside the authority lock; the write phase reacquires the lock and compares both preconditions.
   const archive = target.source === "library" ? await readVerifiedSceneArchive(store, room, target.archiveSha256) : null;
   if (target.source === "library" && (!archive || (!approval && !readRoomSceneFile(archive, "scene.json")))) {
-    return json(response, 422, { error: "room_scene_version_unavailable" });
+    return reject(denied(422, "room_scene_version_unavailable"));
   }
-  if (catalog && !await catalogReadable(request, catalog)) return json(response, 503, { error: "room_scene_unavailable" });
+  if (catalog && !await catalogReadable(request, catalog)) return reject(denied(503, "room_scene_unavailable"));
   const prepared = approval && archive ? await prepareRoomPrivateScene(approval, archive).catch(() => null) : null;
-  if (approval && !prepared) return json(response, 503, { error: "room_scene_unavailable" });
+  if (approval && !prepared) return reject(denied(503, "room_scene_unavailable"));
   const nextUrl = target.source === "library" ? roomSceneManifestPath(roomId, target.archiveSha256) : catalog!.publicUrl;
   const outcome = await authorize(true, async (storage, page, actor, assertCurrent) => {
     const current = await storage.getRoom(roomId);
@@ -186,7 +220,10 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
       if (!item) return notApproved();
       const currentApproval = matchingApproval(current, privateScene, item);
       if (!currentApproval || !matchesPrivateSceneRelease(currentApproval, prepared)) return notApproved();
-      if (isPrivateSceneItem(privateScene, item)) return { binding, actorId, changed: false };
+      if (isPrivateSceneItem(privateScene, item)) {
+        await storage.recordPageChange(roomId, "scene-binding", "unchanged");
+        return { binding, actorId, changed: false };
+      }
       const version = await storage.registerPrivateSceneVersion(prepared);
       assertCurrent();
       if (!version || !matchesPrivateSceneRelease(currentApproval, version) ||
@@ -194,6 +231,7 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
         // A failed publish must roll back a new version registration with the binding update.
         throw new PrivateSceneConflict();
       }
+      await storage.recordPageChange(roomId, "scene-binding", "updated");
       return { binding: { ...binding, active: target, revision: await storage.roomSceneRevision(roomId) }, actorId, changed: true };
     }
     if (privateScene || prepared) return denied(409, "room_scene_binding_conflict");
@@ -206,6 +244,7 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
     const changed = current.sceneBundleUrl !== nextUrl;
     const updated = await storage.setRoomSceneBundleUrl(current.tenantId, roomId, nextUrl, { revision: expectedRevision, assertCurrent });
     if (!updated) return denied(409, "room_scene_binding_conflict");
+    await storage.recordPageChange(roomId, "scene-binding", changed ? "updated" : "unchanged");
     return { binding: { ...binding, active: target, revision: await storage.roomSceneRevision(roomId) }, actorId, changed };
   }).catch(error => {
     if (error instanceof PrivateSceneConflict || (prepared && error?.code === "23505")) {
@@ -214,7 +253,7 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
     throw error;
   });
   if (!outcome) return;
-  if ("error" in outcome) return json(response, outcome.status, { error: outcome.error });
+  if ("error" in outcome) return reject(outcome);
   logEvent({ service: "api", event: "room_scene_binding", roomId, actorId: outcome.actorId, target,
     result: outcome.changed ? "updated" : "unchanged" });
   json(response, 200, outcome.binding);

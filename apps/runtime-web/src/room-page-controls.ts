@@ -4,8 +4,7 @@ import { t, type MessageKey, type RuntimeLocale } from "./i18n/i18n.js";
 type Reply = { inviteLink: string; expiresAt: string } | null;
 export interface RoomPageControlsClient {
   runControl(command: RoomPageControlRequest): Promise<Reply>;
-  meetingUrl(managed: boolean): string;
-  openMeeting?(managed: boolean): void;
+  meeting: { href(managed: boolean): string } | { open(managed: boolean): void };
 }
 
 export function mountRoomPageControls(root: HTMLElement, client: RoomPageControlsClient, locale: () => RuntimeLocale,
@@ -170,6 +169,8 @@ export function mountRoomPageControls(root: HTMLElement, client: RoomPageControl
       { value: "guest", text: label("roomControls.guestRole") }, { value: "member", text: label("roomControls.memberRole") }
     ]) : null;
     const waitingRoom = view.capabilities.localInvites ? checkbox(groupElement, label("roomControls.waitBeforeJoin"), false) : null;
+    if (role) role.dataset.draft = "invite-role";
+    if (waitingRoom) waitingRoom.dataset.draft = "invite-waiting";
     button(groupElement, label("roomControls.createInvite"), () => {
       const selectedRole = role?.value === "member" ? "member" : "guest";
       const requiresWaiting = waitingRoom?.checked === true;
@@ -197,11 +198,12 @@ export function mountRoomPageControls(root: HTMLElement, client: RoomPageControl
   function renderSession(view: RoomPageControls) {
     const session = group(content, label("roomControls.session"));
     if (view.capabilities.liveMeeting) {
-      if (client.openMeeting) {
-        button(session, label("roomControls.liveTools"), () => client.openMeeting!(view.settings.managed !== null));
+      const { meeting } = client;
+      if ("open" in meeting) {
+        button(session, label("roomControls.liveTools"), () => meeting.open(view.settings.managed !== null));
       } else {
         const link = doc.createElement("a");
-        link.href = client.meetingUrl(view.settings.managed !== null);
+        link.href = meeting.href(view.settings.managed !== null);
         link.textContent = label("roomControls.liveTools");
         session.append(link);
       }
@@ -226,12 +228,15 @@ export function mountRoomPageControls(root: HTMLElement, client: RoomPageControl
       return;
     }
     const participant = select(session, label("roomControls.participant"),
-      view.participants.map(item => ({ value: item.participantId, text: item.displayName ?? item.participantId })));
+      [{ value: "", text: "—" }, ...view.participants.map(item => ({ value: item.participantId, text: item.displayName ?? item.participantId }))]);
+    participant.dataset.draft = "session-target";
     for (const action of ["grant-presenter", "transfer-host", "transfer-owner", "remove"] as const) {
       if (!view.capabilities.sessionActions.includes(action)) continue;
       const title = label(`roomControls.action.${action}`);
-      button(session, title, () => void run({ type: "session", action, target: participant.value, expectedRevision: revision },
-        `${title}: ${participant.selectedOptions[0]?.textContent ?? ""}`));
+      button(session, title, () => {
+        if (participant.value) void run({ type: "session", action, target: participant.value, expectedRevision: revision },
+          `${title}: ${participant.selectedOptions[0]?.textContent ?? ""}`);
+      });
     }
   }
 
@@ -243,11 +248,13 @@ export function mountRoomPageControls(root: HTMLElement, client: RoomPageControl
     field.textContent = label(view.settings.managed ? "roomControls.account" : "roomControls.participantId");
     const target = doc.createElement("input");
     target.maxLength = 128;
+    target.dataset.draft = view.settings.managed ? "administrator-account" : "administrator-participant";
     field.append(target);
     roster.append(field);
     if (!view.settings.managed && view.participants.length) {
       const recent = select(roster, label("roomControls.participant"), [{ value: "", text: "—" },
         ...view.participants.map(item => ({ value: item.participantId, text: item.displayName ?? item.participantId }))]);
+      recent.dataset.draft = "administrator-recent";
       recent.addEventListener("change", () => { target.value = recent.value; });
     }
     button(roster, label("roomControls.assign"), () => {
@@ -260,6 +267,8 @@ export function mountRoomPageControls(root: HTMLElement, client: RoomPageControl
   }
 
   function render() {
+    const focused = doc.activeElement;
+    const drafts = state ? Array.from(content.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-draft]")) : [];
     renderStatus();
     root.hidden = !state;
     content.replaceChildren();
@@ -268,6 +277,20 @@ export function mountRoomPageControls(root: HTMLElement, client: RoomPageControl
     renderInvites(state);
     renderSession(state);
     renderRoster(state);
+    for (const previous of drafts) {
+      const current = content.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-draft="${previous.dataset.draft}"]`);
+      if (!current) continue;
+      if (current instanceof HTMLSelectElement) {
+        if (Array.from(current.options).some(option => option.value === previous.value)) current.value = previous.value;
+      } else if (previous instanceof HTMLInputElement) {
+        if (current.type === "checkbox") current.checked = previous.checked;
+        else {
+          current.value = previous.value;
+          current.setSelectionRange(previous.selectionStart, previous.selectionEnd, previous.selectionDirection ?? undefined);
+        }
+      }
+      if (previous === focused && !busy) current.focus({ preventScroll: true });
+    }
     if (busy) content.querySelectorAll("fieldset").forEach(group => { group.disabled = true; });
   }
 

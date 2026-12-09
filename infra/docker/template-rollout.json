@@ -8,5 +8,6 @@
   "mediaIdentityCodec": 2,
   "mediaScreenReconciler": 2,
   "mediaCodecBoundary": 3,
-  "mediaNamespaceRotation": 1
+  "mediaNamespaceRotation": 1,
+  "roomPagesPolicy": 1
 }

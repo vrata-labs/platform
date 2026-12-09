@@ -12,12 +12,6 @@ export default defineConfig({
       formats: ["es"],
       fileName: () => "room-page-admin-v1.js",
       cssFileName: "room-page-admin-v1"
-    },
-    rollupOptions: {
-      output: {
-        entryFileNames: "room-page-admin-v1.js",
-        assetFileNames: asset => asset.names.some(name => name.endsWith(".css")) ? "room-page-admin-v1.css" : "assets/[name]-[hash][extname]"
-      }
     }
   }
 });

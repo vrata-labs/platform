@@ -2,7 +2,6 @@ import { t, type RuntimeLocale } from "./i18n/i18n.js";
 import { mountRoomPageAdmin } from "./room-page-admin.js";
 import { createRoomPageAdminClient, type RoomPageAdminTransport } from "./room-page-admin-client.js";
 
-export const ROOM_PAGE_ADMIN_ASSET_VERSION = "room-pages-v1";
 export type RoomPageAdminClient = RoomPageAdminTransport;
 export type RoomPageAdminNavigation = {
   target: "about" | "meeting";
@@ -31,16 +30,16 @@ export function mount(container: HTMLElement, options: RoomPageAdminMountOptions
   shell.append(back, root);
   container.replaceChildren(shell);
 
-  const client = createRoomPageAdminClient(options.roomId, options.client, {
-    meetingUrl: () => "",
-    openMeeting: managed => options.navigate({ target: "meeting", roomId: options.roomId, managed })
+  const client = createRoomPageAdminClient(options.client, {
+    meeting: { open: managed => options.navigate({ target: "meeting", roomId: options.roomId, managed }) }
   });
-  const panel = mountRoomPageAdmin(root, client, { locale: options.locale, onAccessChange: () => {} });
+  const panel = mountRoomPageAdmin(root, client, { locale: options.locale });
   let mounted = true;
   const recheck = () => { if (mounted && !document.hidden) void panel.load(true); };
+  const recheckOnReturn = () => { if (mounted && !document.hidden) void panel.load(true, true); };
   const view = document.defaultView;
   const check = view?.setInterval(recheck, 10_000);
-  document.addEventListener("visibilitychange", recheck);
+  document.addEventListener("visibilitychange", recheckOnReturn);
   void panel.load();
 
   return {
@@ -48,7 +47,7 @@ export function mount(container: HTMLElement, options: RoomPageAdminMountOptions
       if (!mounted) return;
       mounted = false;
       if (check !== undefined) view?.clearInterval(check);
-      document.removeEventListener("visibilitychange", recheck);
+      document.removeEventListener("visibilitychange", recheckOnReturn);
       panel.unmount();
       shell.remove();
     }

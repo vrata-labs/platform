@@ -142,7 +142,7 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   const roomAdministratorAssignments = selectedAdministrators ?? (((selection.roomAdministrators || selection.pageAdministrators) && personalV2
     || standardPageRoster || assignmentOnly) && identities.size
     ? await loadAssignments(client, scope, [...identities.keys()]) : undefined);
-  const roomAdministratorRevision = selection.roomAdministratorRevision && personalV2
+  const roomAdministratorRevision = selection.roomAdministratorRevision && (personalV2 || standardPageRoster)
     ? (managedCustom
       ? await client.query<{ revision: number }>("select coalesce(max(revision),0) as revision from integration_room_administrators where room_id=$1", [scope.roomId])
       : await client.query<{ revision: number }>("select coalesce(max(revision),0) as revision from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2",

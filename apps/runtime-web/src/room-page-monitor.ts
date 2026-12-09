@@ -58,14 +58,25 @@ export function mountRoomPageMonitor(root: HTMLElement, client: RoomPageMonitorC
   let reading = false;
   let keysBusy = false;
   let snapshot: RoomMonitor | null = null;
+  let snapshotRequestedAt = 0;
   let freshnessTimer: ReturnType<typeof setTimeout> | undefined;
-  let fresh = false;
   let keys: RoomReadKey[] = [];
   let monitorMessage: MessageKey | null = null;
   let keysMessage: MessageKey | null = null;
 
   const text = (key: MessageKey, params: Record<string, string | number> = {}) => t(key, params, locale());
   const time = (value: string) => new Date(value).toLocaleString(locale());
+  function expiresIn(observation: { measuredAt: string; freshForMs: number }): number {
+    return Date.parse(observation.measuredAt) + observation.freshForMs - Date.parse(snapshot!.checkedAt)
+      - (Date.now() - snapshotRequestedAt);
+  }
+  function scheduleFreshness(): void {
+    clearTimeout(freshnessTimer);
+    if (!snapshot) return;
+    const samples = [snapshot.presence, ...Object.values(snapshot.dependencies ?? {})];
+    const nextExpiry = Math.min(...samples.flatMap(sample => "measuredAt" in sample && expiresIn(sample) > 0 ? [expiresIn(sample)] : []));
+    if (Number.isFinite(nextExpiry)) freshnessTimer = setTimeout(() => { render(); scheduleFreshness(); }, Math.ceil(nextExpiry));
+  }
   function render(): void {
     root.hidden = !canMonitor;
     keysPanel.hidden = !canManageKeys;
@@ -86,9 +97,15 @@ export function mountRoomPageMonitor(root: HTMLElement, client: RoomPageMonitorC
     const { presence, lastChange } = snapshot;
     add("pageMonitor.checked", time(snapshot.checkedAt));
     add("pageMonitor.admission", text(`about.${snapshot.admission.status}`));
+    for (const name of ["roomState", "media"] as const) {
+      const sample = snapshot.dependencies?.[name];
+      add(`pageMonitor.${name}`, sample?.state === "disabled" ? text("pageMonitor.disabled")
+        : sample && "measuredAt" in sample && expiresIn(sample) > 0
+          ? `${text(`pageMonitor.${sample.state}`)} · ${time(sample.measuredAt)}` : missing);
+    }
     add("pageMonitor.scene", snapshot.configuration.sceneVersion ?? missing);
     add("pageMonitor.plugins", snapshot.configuration.enabledPluginCount?.toString() ?? missing);
-    add("pageMonitor.presence", presence.state === "fresh" && fresh
+    add("pageMonitor.presence", presence.state === "fresh" && expiresIn(presence) > 0
       ? text("pageMonitor.count", { count: presence.count, at: time(presence.measuredAt) })
       : text("about.presenceUnknown"));
     add("pageMonitor.lastChange", lastChange
@@ -126,13 +143,9 @@ export function mountRoomPageMonitor(root: HTMLElement, client: RoomPageMonitorC
       const current = await client.readMonitor();
       if (attempt !== monitorGeneration) return;
       snapshot = current;
+      snapshotRequestedAt = started;
       monitorMessage = null;
-      clearTimeout(freshnessTimer);
-      const expiresIn = current.presence.state === "fresh"
-        ? Date.parse(current.presence.measuredAt) + current.presence.freshForMs - Date.parse(current.checkedAt) - (Date.now() - started)
-        : 0;
-      fresh = expiresIn > 0;
-      if (fresh) freshnessTimer = setTimeout(() => { fresh = false; render(); }, expiresIn);
+      scheduleFreshness();
     } catch (error) {
       if (attempt !== monitorGeneration) return;
       snapshot = null;

@@ -6,6 +6,7 @@ import { assertManagedAccessWindow } from "../identity/authority.js";
 import type { RoomPageSource } from "../storage-contracts.js";
 import { assertPostgresRoomPagePluginAuthor, type RoomPagePluginAccess } from "../storage-room-page-sessions.js";
 import { assertPostgresManagedRoomPagePluginAuthor } from "../storage-managed-room-page-sessions.js";
+import { saveMonitorChange } from "../storage-room-monitor.js";
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginPackageState, type RoomPluginScope,
   type RoomPluginRepository, type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
 import { createRoomPluginStorage } from "./storage.js";
@@ -107,6 +108,13 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
       };
       const tx: RoomPluginTransaction = {
         state,
+        actorId: pageAccess?.actorId ?? (actor?.actorType === "room-session" ? actor.proof.identityId : undefined),
+        ...((pageAccess || options?.pageDeletion) && !options?.readOnly ? {
+          async recordPageChange(result) {
+            checkAccess();
+            await saveMonitorChange(client, scope.roomId, { operation: "room-plugin", result, at: new Date(now()).toISOString() });
+          }
+        } : {}),
         checkAccess,
         async saveState() { await write("update room_plugin_state set revision=$3,deleting=$4,deletion_id=$5,cleanup_package_ids=$6::jsonb where tenant_id=$1 and room_id=$2",
           [state.revision, state.deleting, state.deletionId, JSON.stringify(state.cleanupPackageIds)]); },

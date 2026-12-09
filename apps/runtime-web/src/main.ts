@@ -150,6 +150,7 @@ import { captureCanvasDiagnostics, inspectSceneObject } from "./scene-debug.js";
 import { loadSceneBundle } from "./scene-loader.js";
 import { privateSceneSource } from "./private-scene-source.js";
 import { roomSceneSource } from "./room-scene-source.js";
+import { refreshRuntimeSceneBinding } from "./index.js";
 import { createSceneLoadingStatus } from "./scene-loading-status.js";
 import { startSceneBundleSession } from "./scene-session.js";
 import { createSceneFrameReadiness } from "./scene-frame-readiness.js";
@@ -1531,6 +1532,7 @@ let runtimeFlags = {
   personalRoomsEnabled: true,
   remoteBrowserEnabled: false,
   remoteBrowserExperimental: true,
+  roomPageAdminLoginAvailable: false,
   ...createInitialAvatarRuntimeFlags(),
   avatarFallbackCapsulesEnabled: true
 };
@@ -1570,7 +1572,7 @@ let roomPluginAuthorReady = false;
 let hostBindings: ReturnType<typeof bindHostControls> | undefined;
 const { renderHostControls, refreshSessionControl, runHostControlAction, canManageHostControls, authorityRevision,
   observeAdmissionRevision, acceptRenewedAuthority, peopleAuthority, participantLabel, refreshDiagnostics,
-  isRoomAdministrator, isRoomOwner, roomAdministratorAuthorityKey, roomAdministrators, commandSnapshot, participantCommands,
+  isRoomAdministrator, isRoomOwner, isRoomPageAdministrator, roomAdministratorAuthorityKey, roomAdministrators, commandSnapshot, participantCommands,
   offlinePresenter, beginFallbackPresence, observeRealtimePresence, resetCommandPresence } = createHostControlsRuntime({
   apiBaseUrl, roomId,
   get participantId() { return participantId; },
@@ -1595,7 +1597,8 @@ const { renderHostControls, refreshSessionControl, runHostControlAction, canMana
   onPluginBindingsRevision: revision => { roomPluginRuntime.observeRevisionHint(revision); if (roomPluginAuthorReady) roomPluginAuthor.observeRevision(revision); }
 });
 function hasRoomPageManagement(): boolean {
-  return activeIdentityProtocolVersion === 2 && (isRoomOwner() || isRoomAdministrator());
+  return activeIdentityProtocolVersion === 2 && runtimeFlags.roomPageAdminLoginAvailable
+    && (isRoomOwner() || isRoomAdministrator() || isRoomPageAdministrator());
 }
 function syncRoomSpaceAdminAccess(): void {
   const allowed = hasRoomPageManagement() && runtimeBootReady && !sessionControlBlocked && !runtimeSessionGate.reason;
@@ -4644,7 +4647,8 @@ const roomPluginAuthorPanel = createRoomPluginAuthorPanel({ document,
 const roomPluginAuthor = new RoomPluginAuthorSession({
   http: createRoomPluginAuthorHttp({ apiBaseUrl, roomId, token: () => roomStateAccessToken || null }),
   context: () => ({ eligible: activeIdentityProtocolVersion === 2 && runtimeBootReady && !sessionControlBlocked && !runtimeSessionGate.reason
-    && debugState.access.role === "host" && !hasRoomPageManagement(), online: navigator.onLine }),
+    && (debugState.access.role === "host" || debugState.personalRoom.isOwner || isRoomAdministrator())
+    && !hasRoomPageManagement(), online: navigator.onLine }),
   render: state => roomPluginAuthorPanel.render(state),
   changed: () => roomPluginRuntime.kick()
 });
@@ -8763,6 +8767,7 @@ async function main(): Promise<void> {
     personalRoomsEnabled: boot.envFlags.personalRoomsEnabled,
     remoteBrowserEnabled: boot.envFlags.remoteBrowserEnabled,
     remoteBrowserExperimental: boot.envFlags.remoteBrowserExperimental,
+    roomPageAdminLoginAvailable: boot.envFlags.roomPageAdminLoginAvailable,
     spatialAudio: spatialAudioServerEnabled && spatialAudioRoomEnabled && spatialAudioQueryEnabled,
     ...resolveAvatarRuntimeFlags(boot)
   };
@@ -8788,6 +8793,7 @@ async function main(): Promise<void> {
   };
   const verifiedAccess = observeAdmissionRevision(boot.authorityRevision, { participantId: boot.participantId, access: boot.access,
     isOwner: boot.isOwner, isRoomPageOwner: boot.isRoomPageOwner, guestWhiteboardDraw: boot.guestWhiteboardDraw,
+    isRoomPageAdministrator: boot.isRoomPageAdministrator,
     isRoomAdministrator: boot.isRoomAdministrator, roomAdministratorRevision: boot.roomAdministratorRevision });
   if (verifiedAccess) Object.assign(debugState.access, verifiedAccess);
   initializeMeetingTools();
@@ -8919,7 +8925,16 @@ async function main(): Promise<void> {
       renderer,
       bundleUrl: boot.sceneBundleUrl,
       ...(boot.privateScene ? {privateFile:privateSceneSource(boot.sceneBundleUrl,boot.roomId,boot.privateScene,()=>roomStateAccessToken)} : {}),
-      ...(boot.roomSceneFiles ? { roomFile: roomSceneSource(boot.sceneBundleUrl, () => roomStateAccessToken) } : {}),
+      ...(boot.roomSceneFiles ? {
+        roomFile: roomSceneSource(boot.sceneBundleUrl, () => roomStateAccessToken),
+        async refreshRoomBinding() {
+          const binding = await refreshRuntimeSceneBinding(apiBaseUrl, boot.roomId, roomStateAccessToken);
+          return binding && {
+            bundleUrl: binding.bundleUrl, integrity: binding.integrity,
+            roomFile: binding.roomSceneFiles ? roomSceneSource(binding.bundleUrl, () => roomStateAccessToken) : undefined
+          };
+        }
+      } : {}),
       integrity: boot.sceneIntegrity,
       requiredSurfaces: boot.templateSurfaces,
       requestedCleanSceneMode,

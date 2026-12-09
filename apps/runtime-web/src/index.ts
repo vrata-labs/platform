@@ -68,6 +68,7 @@ interface StateTokenResponse {
   waitingCredential?: string;
   isOwner?: boolean;
   isRoomPageOwner?: boolean;
+  isRoomPageAdministrator?: boolean;
   isRoomAdministrator?: boolean;
   roomAdministratorRevision?: number;
   authorityRevision?: number;
@@ -104,6 +105,8 @@ interface RuntimeHealthResponse {
     personalRoomsEnabled?: boolean;
     remoteBrowserEnabled?: boolean;
     remoteBrowserExperimental?: boolean;
+    portalManaged?: boolean;
+    roomPageAdminLoginAvailable?: boolean;
   };
 }
 
@@ -389,6 +392,7 @@ export interface RuntimeBootResult {
   identityCredential?: string;
   isOwner?: boolean;
   isRoomPageOwner?: boolean;
+  isRoomPageAdministrator?: boolean;
   isRoomAdministrator?: boolean;
   roomAdministratorRevision?: number;
   authorityRevision?: number;
@@ -450,6 +454,7 @@ export interface RuntimeBootResult {
     personalRoomsEnabled: boolean;
     remoteBrowserEnabled: boolean;
     remoteBrowserExperimental: boolean;
+    roomPageAdminLoginAvailable: boolean;
   };
 }
 
@@ -517,6 +522,7 @@ export interface RuntimeSessionControlResponse {
     guestWhiteboardDraw?: boolean;
     isOwner?: boolean;
     isRoomPageOwner?: boolean;
+    isRoomPageAdministrator?: boolean;
     isRoomAdministrator?: boolean;
     access?: RoomAccessDebugState;
     status: "active" | "blocked";
@@ -555,6 +561,25 @@ export async function fetchRuntimeHealth(apiBaseUrl: string, options: { required
   return (await response.json()) as RuntimeHealthResponse;
 }
 
+function roomScenePathFromManifest(manifest: RoomManifest, roomId: string): string | undefined {
+  const archive = manifest.sceneBundle?.roomArchiveSha256;
+  if (!archive) return undefined;
+  const path = ROOM_SCENE_HASH_PATTERN.test(archive) ? roomSceneManifestPath(roomId, archive) : undefined;
+  if (!path || path !== manifest.sceneBundle?.url || manifest.privateScene) throw new Error("invalid_room_scene_binding");
+  return path;
+}
+
+export async function refreshRuntimeSceneBinding(apiBaseUrl: string, roomId: string, sessionToken: string) {
+  const manifest = await fetchRoomManifest(apiBaseUrl, roomId, sessionToken);
+  if (manifest.privateScene || !manifest.sceneBundle) return null;
+  const path = roomScenePathFromManifest(manifest, roomId);
+  return {
+    bundleUrl: path ? new URL(path, apiBaseUrl).href : manifest.sceneBundle.url,
+    integrity: manifest.sceneBundle.integrity,
+    roomSceneFiles: Boolean(path)
+  };
+}
+
 export async function bootRuntime(
   apiBaseUrl: string,
   roomId: string,
@@ -567,12 +592,7 @@ export async function bootRuntime(
     { ...accessRequest, identityProtocolVersion: healthFeatures.identityProtocolVersion === 2 ? 2 : undefined }) : null;
   const accessDebug = accessResponse?.access ?? createRoomAccessDebugState("guest");
   const manifest = await fetchRoomManifest(apiBaseUrl, roomId, accessResponse?.token);
-  const roomArchiveSha256 = manifest.sceneBundle?.roomArchiveSha256;
-  const roomScenePath = roomArchiveSha256 && ROOM_SCENE_HASH_PATTERN.test(roomArchiveSha256)
-    ? roomSceneManifestPath(roomId, roomArchiveSha256) : undefined;
-  if (roomArchiveSha256 && (!roomScenePath || roomScenePath !== manifest.sceneBundle?.url || manifest.privateScene)) {
-    throw new Error("invalid_room_scene_binding");
-  }
+  const roomScenePath = roomScenePathFromManifest(manifest, roomId);
   if (manifest.templateSnapshot?.defaults) {
     const lock = manifest.templateSnapshot.assetLock;
     const integrity = manifest.sceneBundle?.integrity;
@@ -594,6 +614,7 @@ export async function bootRuntime(
       identityCredential: accessResponse.identityCredential,
       isOwner: accessResponse.isOwner === true,
       isRoomPageOwner: accessResponse.isRoomPageOwner === true,
+      isRoomPageAdministrator: accessResponse.isRoomPageAdministrator,
       isRoomAdministrator: accessResponse.isRoomAdministrator,
       roomAdministratorRevision: accessResponse.roomAdministratorRevision,
       authorityRevision: accessResponse.authorityRevision,
@@ -651,7 +672,8 @@ export async function bootRuntime(
       notesEnabled: healthFeatures.notesEnabled ?? true,
       personalRoomsEnabled: healthFeatures.personalRoomsEnabled ?? true,
       remoteBrowserEnabled: healthFeatures.remoteBrowserEnabled ?? false,
-      remoteBrowserExperimental: healthFeatures.remoteBrowserExperimental ?? true
+      remoteBrowserExperimental: healthFeatures.remoteBrowserExperimental ?? true,
+      roomPageAdminLoginAvailable: healthFeatures.roomPageAdminLoginAvailable ?? !healthFeatures.portalManaged
     }
   };
 }

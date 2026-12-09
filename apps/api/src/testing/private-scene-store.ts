@@ -5,11 +5,12 @@ import type { AddressInfo } from "node:net";
 export async function startPrivateSceneStoreFixture() {
   const files = new Map<string, Buffer>();
   const server = createServer(async (req, res) => {
-    if (!req.headers.authorization?.startsWith("AWS4-HMAC-SHA256 Credential=fixture/")) {
+    const path = req.url!;
+    if (!req.headers.authorization?.startsWith("AWS4-HMAC-SHA256 Credential=fixture/")
+      && !(req.method === "GET" && path.startsWith("/public-fixture/"))) {
       res.writeHead(403).end();
       return;
     }
-    const path = req.url!;
     if (req.method === "PUT" && req.headers["if-none-match"] === "*") {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));

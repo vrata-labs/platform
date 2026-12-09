@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { getRoomPermissions, isRoomAdministratorAssignmentId } from "@vrata/shared-types";
 import type { RoomSessionControlState } from "../storage-contracts.js";
-import { activeIdentity, assertIdentityProofDeadline, assertRoomActive, bumpAuthority, checkRevision, fail, hostSlotIsPristine, identityIsActive, identityLifecycle, identityWasRemoved, isRuntimeOwner, markIdentityRevoked, portalGuest, supportsStandardRoomOwner, validAccountSubject, validCounter, validId } from "./authority.js";
+import { activeIdentity, allowsAnonymousRoomAdmission, assertIdentityProofDeadline, assertRoomActive, bumpAuthority, checkRevision, fail, hostSlotIsPristine, identityIsActive, identityLifecycle, identityWasRemoved, isRuntimeOwner, markIdentityRevoked, portalGuest, supportsStandardRoomOwner, validAccountSubject, validCounter, validId } from "./authority.js";
 import { transitionIdentityAuthority } from "./transition.js";
 import { roomIdentityCapacityAvailable, waitingRequestCapacityAvailable } from "./admission-limits.js";
 import { projectScreenSourceAuthority } from "./media-source-authority.js";
@@ -79,7 +79,8 @@ function validateAdmission(provenance: IdentityProvenance, baseRole: "guest" | "
 }
 
 function recoveryTargetIsCurrent(state: IdentityTransaction, target: { targetParticipantId: string; targetIdentityId: string | null; targetRole: "host" | "owner" }): boolean {
-  if (target.targetRole === "owner" && state.room.roomType !== "personal") return false;
+  if (target.targetRole === "owner" && state.room.roomType !== "personal" &&
+    (!target.targetIdentityId || !supportsStandardRoomOwner(state.room, state.roomManaged))) return false;
   const slot = target.targetRole === "owner" ? state.authority.ownerIdentityId : state.authority.hostIdentityId;
   if (target.targetIdentityId) {
     const identity = state.identities.get(target.targetIdentityId);
@@ -114,7 +115,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
           if (invitation.protocolVersion !== 2) fail("identity_forbidden");
           if (invitation.waitingRoomEnabled) fail("waiting_room_pending");
           if (!["guest", "member", "host", "presenter"].includes(invitation.role)) fail("identity_forbidden");
-        } else if (state.room.roomType === "personal" || !["public", "unlisted"].includes(state.room.visibility ?? "") || state.room.guestAllowed !== true) {
+        } else if (!allowsAnonymousRoomAdmission(state.room)) {
           fail("identity_forbidden");
         }
         const canClaimInitialHost = invitation?.role === "host" && state.room.roomType !== "personal"
@@ -313,7 +314,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
     async resolve(proof) {
       assertIdentityScope(proof);
       if (!validId(proof.identityId) || !validId(proof.participantId) || !validCounter(proof.authEpoch) || proof.authEpoch < 1) return null;
-      const state = await persistence.read(proof, { identityIds: [proof.identityId], roomAdministrators: true, roomAdministratorRevision: true });
+      const state = await persistence.read(proof, { identityIds: [proof.identityId], pageAdministrators: true, roomAdministratorRevision: true });
       if (!state) return null;
       try {
         assertRoomActive(state);
@@ -323,7 +324,8 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         const roomAdministratorAssignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
         return { identity, authority: state.authority, role, permissions: getRoomPermissions(role), isOwner: isRuntimeOwner(state, identity.identityId),
           ...(state.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: state.roomAdministratorRevision }),
-          ...(roomAdministratorAssignmentId ? { roomAdministratorAssignmentId } : {}) };
+          ...(roomAdministratorAssignmentId ? state.room.roomType === "personal" ? { roomAdministratorAssignmentId }
+            : { isRoomPageAdministrator: true } : {}) };
       } catch (error) {
         if (error instanceof IdentityStorageError) return null;
         throw error;
@@ -334,7 +336,8 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
       const proof = { tenantId, roomId, identityId, participantId, authEpoch };
       assertIdentityScope(proof);
       if (!validId(identityId) || !validId(participantId) || !validCounter(authEpoch) || authEpoch < 1) return null;
-      const state = await persistence.read(proof, { identityIds: [identityId], authoritySlots: true, administratorTargets: true, roomAdministratorRevision: true });
+      const state = await persistence.read(proof, { identityIds: [identityId], authoritySlots: true, administratorTargets: true,
+        pageAdministrators: true, roomAdministratorRevision: true });
       return state ? projectParticipantView(state, proof) : null;
     },
     async claimHost(input, expectedRevision) {
@@ -410,6 +413,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         identityIds: actor?.actorType === "room-session" ? [actor.proof.identityId] : [],
         participantId: command && "targetParticipantId" in command ? command.targetParticipantId : undefined,
         checkManagedAccess: actor?.actorType === "room-session",
+        pageAdministrators: actor?.actorType === "room-session" && command?.type === "remove",
         roomAdministrators: actor?.actorType === "room-session" && (actor.roomAdministratorAssignmentId !== undefined
           || command?.type === "grant-presenter" || command?.type === "transfer-host" || command?.type === "remove")
       }, state => {
@@ -476,11 +480,14 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
           state.identities.set(target.identityId, target);
         }
         if (!target) fail("recovery_invalid");
-        if (recovery.targetRole === "owner") {
+        if (recovery.targetRole === "owner" && state.room.roomType === "personal") {
           state.authority.ownerIdentityId = target.identityId;
           if (state.authority.hostIdentityId === null) state.authority.hostIdentityId = target.identityId;
-        } else state.authority.hostIdentityId = target.identityId;
-        bumpAuthority(state);
+          bumpAuthority(state);
+        } else if (recovery.targetRole === "host") {
+          state.authority.hostIdentityId = target.identityId;
+          bumpAuthority(state);
+        }
         recovery.consumedAt = consumedAt;
         return structuredClone(target);
       });

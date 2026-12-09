@@ -55,11 +55,13 @@ export interface RoomPluginRuntimeSnapshot extends RoomPluginBindings {
 
 export interface RoomPluginAuthorAccess {
   /** Admission before body buffering; mutations still revalidate independently. */
-  authorize(): Promise<void>;
+  authorize(): Promise<string | void>;
   reservePackage(bytes: Uint8Array, backendFingerprint: string): Promise<RoomPluginUploadTicket>;
   publishPackage(ticket: RoomPluginUploadTicket): Promise<RoomPluginPackage>;
   putBinding(pluginId: string, input: RoomPluginBindingInput, expectedRevision: number): Promise<RoomPluginBindings>;
-  removeBinding(pluginId: string, expectedRevision: number): Promise<RoomPluginBindings>;
+  removeBinding(pluginId: string, expectedRevision: number): Promise<RoomPluginBindings & {
+    previous?: Pick<StoredRoomPluginBinding, "version" | "artifactSha256">;
+  }>;
   beginPackageDeletion(packageId: string): Promise<RoomPluginCleanupTicket>;
   releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined): Promise<void>;
 }

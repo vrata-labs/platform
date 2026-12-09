@@ -8,7 +8,6 @@ RUN corepack enable
 RUN pnpm install --frozen-lockfile --config.node-linker=hoisted
 RUN pnpm --filter @vrata/shared-types build && pnpm --filter @vrata/templates build && pnpm --filter @vrata/asset-pipeline build && pnpm --filter @vrata/room-plugin-sdk build && pnpm --filter @vrata/runtime-web build && pnpm --filter @vrata/control-plane build && pnpm --filter @vrata/api build
 RUN node tools/plugin-runtime-assets.mjs --verify
-RUN node tools/room-page-admin-assets.mjs --verify
 RUN pnpm prune --prod --config.confirmModulesPurge=false --config.node-linker=hoisted
 
 FROM node:22-bookworm-slim AS runtime
@@ -46,6 +45,7 @@ COPY --from=build /app/packages/room-plugin-sdk/dist ./packages/room-plugin-sdk/
 COPY --from=build /app/packages/room-plugin-sdk/package.json ./node_modules/@vrata/room-plugin-sdk/package.json
 COPY --from=build /app/packages/room-plugin-sdk/dist ./node_modules/@vrata/room-plugin-sdk/dist
 COPY --from=build /app/apps/runtime-web/dist ./apps/runtime-web/dist
+RUN test -s apps/runtime-web/dist/room-page-admin-v1.js && test -s apps/runtime-web/dist/room-page-admin-v1.css
 COPY --from=build /app/apps/runtime-web/public ./apps/runtime-web/public
 COPY --from=build /app/apps/control-plane/dist ./apps/control-plane/dist
 

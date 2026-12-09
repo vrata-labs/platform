@@ -168,7 +168,7 @@ import {
 } from "./personal-room-rules.js";
 
 import { createRoomPresence, type PresenceRecord } from "./room-presence.js";
-import { publicDisplayName, type RoomPresenceMark } from "./room-page-presence.js";
+import { publicDisplayName, ROOM_PRESENCE_TTL_MS, type RoomPresenceMark } from "./room-page-presence.js";
 
 import { validateRoomAssetIds, validateAssetInput } from "./room-asset-validation.js";
 
@@ -309,13 +309,14 @@ const apiPort = Number.parseInt(process.env.API_PORT ?? "4000", 10);
 const runtimeStaticRoot = normalize(join(fileURLToPath(new URL("../../runtime-web/dist", import.meta.url))));
 const runtimePublicRoot = normalize(join(fileURLToPath(new URL("../../runtime-web/public", import.meta.url))));
 const controlPlaneStaticRoot = normalize(join(fileURLToPath(new URL("../../control-plane/dist", import.meta.url))));
-const presenceTtlMs = Number.parseInt(process.env.PRESENCE_TTL_MS ?? "15000", 10);
+const presenceTtlMs = ROOM_PRESENCE_TTL_MS;
 const storagePromise = createStorage();
 const legacyIdentityBoundary = createLegacyIdentityBoundary(storagePromise);
 const requiredProductionApiEnvVars = ["CONTROL_PLANE_ADMIN_TOKEN", "ROOM_STATE_PUBLIC_URL", "RUNTIME_BASE_URL", "STATE_TOKEN_SECRET", "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"] as const;
 
 const presenceByRoom = new Map<string, Map<string, PresenceRecord>>();
-const { getPresence, upsertPresence, deletePresence, cleanupAllPresence, activeParticipantCount } = createRoomPresence(presenceByRoom, presenceTtlMs);
+const { getPresence, updateConnection, deletePresence, clearRoom: clearRoomPresence, cleanupAllPresence, activeParticipantCount } =
+  createRoomPresence(presenceByRoom, presenceTtlMs);
 // Missing-room (virtual) live state never shares a map with a persisted room's.
 const virtualPresenceByRoom = new Map<string, Map<string, PresenceRecord>>();
 const virtualPresence = createRoomPresence(virtualPresenceByRoom, presenceTtlMs);
@@ -483,6 +484,12 @@ function createRoomLink(roomId: string, request?: IncomingMessage): string {
 function roomLinks(roomId: string, request?: IncomingMessage): { roomLink: string; aboutUrl: string } {
   const roomLink = createRoomLink(roomId, request);
   return { roomLink, aboutUrl: new URL(`/rooms/${encodeURIComponent(roomId)}/about`, roomLink).href };
+}
+
+function listedRoomLinks(room: Awaited<ReturnType<Storage["listRooms"]>>[number], request?: IncomingMessage) {
+  const { roomLink, aboutUrl } = roomLinks(room.roomId, request);
+  const hasLegacyCard = !room.managed && room.roomType === "standard" && room.visibility === "public" && room.guestAllowed === true;
+  return room.listedPageVisibility || hasLegacyCard ? { roomLink, aboutUrl } : { roomLink };
 }
 
 function createInviteLink(roomId: string, inviteToken: string, request?: IncomingMessage): string {
@@ -2299,13 +2306,13 @@ async function listRuntimeSpaces(storage: Awaited<typeof storagePromise>, roomId
     currentRoomId: request && v2SessionsByRequest.get(request)?.room.roomId === roomId ? roomId : undefined }))
     .filter((room) => room.tenantId === currentRoom.tenantId)
     .filter((room) => !isRoomDisabled(room))
-    .filter((room) => room.roomId === currentRoom.roomId || ((!isRoomAccessPolicyEnabled() || sanitizeRoomVisibility(room.visibility) === "public") && room.guestAllowed !== false))
+    .filter((room) => room.roomId === currentRoom.roomId || (sanitizeRoomVisibility(room.visibility) === "public" && room.guestAllowed !== false))
     .map((room) => ({
       roomId: room.roomId,
       tenantId: room.tenantId,
       name: room.name,
       templateId: room.templateId,
-      ...roomLinks(room.roomId, request)
+      ...listedRoomLinks(room, request)
     }));
 
   return rooms.sort((left, right) => {
@@ -2353,7 +2360,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     committed(roomId, command) {
       if (command.type === "session") {
         const action = command.action;
-        if (action.type === "end") presenceByRoom.delete(roomId);
+        if (action.type === "end") clearRoomPresence(roomId);
         if (action.type === "remove") deletePresence(roomId, action.targetParticipantId);
         mediaScreenService.invalidate(roomId);
         if (action.type === "remove" || action.type === "end") managedRoomEnforcer.kick();
@@ -2372,7 +2379,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   // floor 1 it denies before legacy actors, artifact buffering or blob IO.
   if (method !== "OPTIONS" && await handleRoomPluginHttp(request, response, url, {
     storage, getBlobs: () => configuredRoomPluginBlobStorage(runtimePublicRoot, request, publicBaseUrlFromRequest),
-    resolveActor: resolveRoomPluginActor
+    resolveActor: resolveRoomPluginActor, logEvent
   })) return;
 
   // Only v2 Bearers defer classification to handlers with body-bound identity.
@@ -2509,6 +2516,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
         postgresEnabled: Boolean(process.env.POSTGRES_URL),
         controlPlaneAuthEnabled: Boolean(getControlPlaneAdminToken()),
         portalManaged: isPortalManagedDeployment(),
+        roomPageAdminLoginAvailable: !isPortalManagedDeployment() || Boolean(portalPageLoginConfig()),
         adhocRoomsEnabled: isAdhocRoomsAllowed()
       },
       dependencies: {
@@ -2755,8 +2763,10 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     const canListPrivate = actorResult.ok && actorResult.actor.actorType === "admin-token";
     const listed = await storage.listRooms(canListPrivate ? undefined : { hideAuthenticatedPages: true });
     const hidden = canListPrivate ? new Set<string>() : await managedTenantIds(storage, listed.map((room) => room.tenantId));
-    const rooms = listed.filter((room) => canListPrivate || (!hidden.has(room.tenantId) && !isRoomDisabled(room) && (!isRoomAccessPolicyEnabled() || sanitizeRoomVisibility(room.visibility) === "public")));
-    json(response, 200, { items: rooms.map((room) => ({ ...roomResponseRecord(request, room), ...roomLinks(room.roomId, request) })) });
+    const rooms = listed.filter((room) => canListPrivate || (!hidden.has(room.tenantId) && !isRoomDisabled(room)
+      && sanitizeRoomVisibility(room.visibility) === "public"));
+    json(response, 200, { items: rooms.map(({ listedPageVisibility, ...room }) => ({ ...roomResponseRecord(request, room),
+      ...(canListPrivate ? roomLinks(room.roomId, request) : listedRoomLinks({ ...room, listedPageVisibility }, request)) })) });
     return;
   }
 
@@ -3690,7 +3700,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (!updated) return json(response, 404, { error: "room_not_found" });
     if (lifecycleAction === "disable") {
       metrics.roomsDisabledTotal += 1;
-      presenceByRoom.delete(roomId);
+      clearRoomPresence(roomId);
     }
     json(response, 200, { ...updated, ...roomLinks(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
     return;
@@ -4364,19 +4374,18 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (blockReason) {
       return json(response, sessionBlockStatusCode(blockReason), { error: "room_access_denied", reason: blockReason });
     }
-    const publish = (current: RoomEffectActor | null, upsert = upsertPresence) => {
-      upsert(roomId, participantId, {
-        ...payload,
-        participantId,
-        updatedAt: new Date().toISOString(),
-        role: current?.role ?? effectiveRole,
-        permissions: current?.permissions ?? getRoomPermissions(effectiveRole)
-      });
-    };
+    const presenceRecord = (current: RoomEffectActor | null): PresenceRecord => ({
+      ...payload,
+      participantId,
+      updatedAt: new Date().toISOString(),
+      role: current?.role ?? effectiveRole,
+      permissions: current?.permissions ?? getRoomPermissions(effectiveRole)
+    });
     const mark = roomPresenceMark(url, session.payload);
     const persist = async (scoped: RoomIdentityEffectStorage, current: RoomEffectActor | null) => {
-      await scoped.recordRoomPagePresence(roomId, mark, false);
-      scoped.releaseResponse(() => { publish(current); });
+      if (await scoped.recordRoomPagePresence(roomId, mark, false)) {
+        scoped.releaseResponse(() => { updateConnection(roomId, mark, presenceRecord(current)); });
+      }
     };
     if (session.payload.identityProtocolVersion === 2) {
       if (!room) return json(response, 404, { error: "room_not_found" });
@@ -4390,7 +4399,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     } else {
       // The original deadline is checked inside the fence; virtual rooms never contribute to a page.
       await runLegacyVirtualRoomEffect(storage, roomId, { expiresAtSeconds: session.payload.exp },
-        async scoped => { scoped.releaseResponse(() => { publish(null, virtualPresence.upsertPresence); }); });
+        async scoped => { scoped.releaseResponse(() => { virtualPresence.upsertPresence(roomId, participantId, presenceRecord(null)); }); });
     }
     return json(response, 200, { ok: true });
   }
@@ -4404,8 +4413,9 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     // Map removal happens only in the release of the fence matching the room's namespace.
     const mark = roomPresenceMark(url, session.payload);
     const leave = async (scoped: RoomIdentityEffectStorage) => {
-      await scoped.recordRoomPagePresence(roomId, mark, true);
-      scoped.releaseResponse(() => { deletePresence(roomId, participantId); });
+      if (await scoped.recordRoomPagePresence(roomId, mark, true)) {
+        scoped.releaseResponse(() => { updateConnection(roomId, mark, null); });
+      }
     };
     if (session.payload.identityProtocolVersion === 2) {
       if (!room) return json(response, 404, { error: "room_not_found" });

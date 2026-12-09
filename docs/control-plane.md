@@ -2,12 +2,9 @@
 
 ## Current baseline
 
-- In-memory backend CRUD exists for templates, tenants, rooms, and assets.
-- Control-plane client scaffolds can fetch templates, create rooms, and upload assets.
-- Room creation returns a generated room link and manifest.
+- The operator console at `/control-plane` requires operator credentials. It can list templates and rooms, create rooms, upload assets, manage invitations, and enable or disable rooms. Deployments can persist their data in PostgreSQL.
+- When creating a room, choose who can see its visitor page. Opening or copying the room link in the console points to `/rooms/{roomId}/about`. The API still returns a direct entry link as `roomLink`, alongside `aboutUrl`; existing invitations still open direct entry.
 
 ## Current limitations
 
-- No persistent storage yet.
-- No auth or role checks yet.
-- No real UI rendering yet; current layer is a typed client scaffold.
+- Room owners and delegated administrators manage their own space from `/rooms/{roomId}/admin`. Operator credentials do not open that room admin panel.

@@ -24,8 +24,7 @@ export function legacyPublicCard(room: RoomPageSource): boolean {
 }
 
 export function canReadRoomCard(room: RoomPageSource, verified: boolean): boolean {
-  if (room.managed && !verified) return false;
-  return room.settings ? canReadRoomPageImages(room, verified) : room.managed || legacyPublicCard(room);
+  return room.settings ? canReadRoomPageImages(room, verified) : room.managed ? verified : legacyPublicCard(room);
 }
 
 export function canEditRoomPage(roomId: string, room: RoomPageSource): boolean {
@@ -35,7 +34,12 @@ export function canEditRoomPage(roomId: string, room: RoomPageSource): boolean {
 }
 
 export function canPublishRoomPage(room: RoomPageSource): boolean {
-  return !room.managed && isPublicPageRoomEligible(room.roomType, room.roomVisibility);
+  return room.publicationOptIn === true || (!room.managed && isPublicPageRoomEligible(room.roomType, room.roomVisibility));
+}
+
+export function roomPagePublicationOptIn(tenantId: string, roomId: string): boolean {
+  const key = `${tenantId}/${roomId}`;
+  return (process.env.VRATA_PUBLIC_ROOM_PAGE_ALLOWLIST ?? "").split(",").some(value => value.trim() === key);
 }
 
 export function currentPageSettings(room: RoomPageSource): RoomPageSettings {

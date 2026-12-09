@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory() as directory:
         return dict(status)
     host.cli = cli
     host.run = lambda args: json.dumps(status)
+    host.assert_legacy_room_pages_compatible = lambda bound: None
     host.contract = lambda target: contract
     host.minimum_identity_protocol = lambda: 1
     host.media_codec = lambda: 2
@@ -245,6 +246,7 @@ with tempfile.TemporaryDirectory() as root:
     def api_down(*args, **kwargs): raise AssertionError("prepare must not require a running API")
     host.cli = api_down
     host.run = lambda args: '{"state":"wave2","referenceRoomCount":0}'
+    host.assert_legacy_room_pages_compatible = lambda bound: None
     host.validate_identity_database = lambda: None
     host.validate_identity_configuration = lambda: None
     host.minimum_identity_protocol = lambda: 1
@@ -325,6 +327,7 @@ with tempfile.TemporaryDirectory() as root:
     def api_down(*args, **kwargs): raise AssertionError("prepare must not require a running API")
     host.cli = api_down
     host.run = lambda args: '{"state":"wave2","referenceRoomCount":0}'
+    host.assert_legacy_room_pages_compatible = lambda bound: None
     host.validate_identity_database = lambda: None
     host.validate_identity_configuration = lambda: None
     host.minimum_identity_protocol = lambda: 1
@@ -518,4 +521,71 @@ print("catalog state assertions passed")
   assert(workflow.indexOf("- name: Read catalog state before rollout") < workflow.indexOf("- name: Roll out staging images"));
   assert.match(workflow, /staging-template-catalog\.py' catalog-state --root/);
   assert.match(workflow, /VRATA_REFERENCE_CATALOG_ACTIVE: \$\{\{ steps\.catalog\.outputs\.reference_active \}\}/);
+});
+test("room pages guard older rollback targets and preflight active catalog fixtures", () => {
+  execFileSync("python3", ["-B", "-c", `
+import importlib.util, tempfile
+spec = importlib.util.spec_from_file_location("catalog", ${JSON.stringify(fileURLToPath(new URL("./staging-template-catalog.py", import.meta.url)))})
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+def rejects(fn, code):
+    try: fn()
+    except ValueError as error: assert str(error) == code, str(error)
+    else: raise AssertionError("expected " + code)
+with tempfile.TemporaryDirectory() as root:
+    host = m.CatalogHost(root)
+    def responses(*values):
+        replies = iter(values)
+        host.run = lambda args: next(replies)
+    responses("f")
+    host.assert_legacy_room_pages_compatible(False)
+    responses("t")
+    rejects(lambda: host.assert_legacy_room_pages_compatible(True), "room_pages_rollback_requires_compatible_owner_policy")
+    responses("f", "t", "t")
+    rejects(lambda: host.assert_legacy_room_pages_compatible(True), "room_pages_rollback_requires_compatible_card_policy")
+    responses("f", "t", "f")
+    host.assert_legacy_room_pages_compatible(True)
+    host.contract = lambda target: {"roomPagesPolicy": 1}
+    host.catalog_state = lambda: {"state": "wave2"}
+    responses()
+    host.require_room_pages_model_fixture("a"*40)
+    host.catalog_state = lambda: {"state": "active"}
+    responses("f")
+    rejects(lambda: host.require_room_pages_model_fixture("a"*40), "room_pages_staging_requires_model_fixture_before_catalog_activation")
+    responses("t")
+    host.require_room_pages_model_fixture("a"*40)
+`], { encoding: "utf8" });
+});
+
+test("the rollback guard checks closed cards on public rooms even when guests cannot enter", {
+  skip: !process.env.VRATA_TEST_POSTGRES_URL && "VRATA_TEST_POSTGRES_URL is not set"
+}, () => {
+  execFileSync("python3", ["-B", "-c", `
+import importlib.util, os, subprocess, tempfile, uuid
+spec = importlib.util.spec_from_file_location("catalog", ${JSON.stringify(fileURLToPath(new URL("./staging-template-catalog.py", import.meta.url)))})
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+schema = "room_page_rollback_" + uuid.uuid4().hex
+def sql(query):
+    return subprocess.check_output(["psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+        os.environ["VRATA_TEST_POSTGRES_URL"], "-c", query],
+        env=dict(os.environ, PGOPTIONS="-c search_path=" + schema), text=True).strip()
+sql("create schema " + schema)
+try:
+    sql("""create table rooms (room_id text, tenant_id text, status text, disabled_at timestamptz, visibility text, guest_allowed boolean);
+           create table room_page_settings (room_id text, visibility text);
+           create table integration_tenants (tenant_id text);
+           insert into rooms values ('meeting','demo','active',null,'public',false);
+           insert into room_page_settings values ('meeting','authenticated');""")
+    with tempfile.TemporaryDirectory() as root:
+        host = m.CatalogHost(root)
+        host.run = lambda args: sql(args[-1])
+        for guest_allowed in (False, True):
+            sql("update rooms set guest_allowed=" + str(guest_allowed).lower())
+            try: host.assert_legacy_room_pages_compatible(False)
+            except ValueError as error: assert str(error) == "room_pages_rollback_requires_compatible_card_policy"
+            else: raise AssertionError("closed public room passed rollback")
+        sql("update rooms set visibility='private'")
+        host.assert_legacy_room_pages_compatible(False)
+finally:
+    sql("drop schema " + schema + " cascade")
+`], { encoding: "utf8" });
 });

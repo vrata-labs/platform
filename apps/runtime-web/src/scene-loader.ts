@@ -62,12 +62,14 @@ async function applyMaterialOverrides(input: {
   manifest: SceneBundleManifest;
   bundleUrl: string;
   roomFile?: RoomSceneFileFetch;
-}): Promise<void> {
+}): Promise<string[]> {
   if (!input.manifest.materialOverrides || input.manifest.materialOverrides.length === 0) {
-    return;
+    return [];
   }
   const textureLoader = new THREE.TextureLoader();
   const textureCache = new Map<string, Promise<THREE.Texture>>();
+  const missing: string[] = [];
+  let pendingRoomTexture = Promise.resolve();
   async function loadTexture(url: string): Promise<THREE.Texture> {
     if (!input.roomFile) return textureLoader.loadAsync(url);
     const response = await input.roomFile(url);
@@ -98,9 +100,14 @@ async function applyMaterialOverrides(input: {
         const mapMaterial = material as THREE.MeshBasicMaterial | THREE.MeshStandardMaterial | THREE.MeshPhongMaterial;
         const textureUrl = resolveSceneAssetUrl(input.bundleUrl, override.mapPath);
         if (!textureCache.has(textureUrl)) {
-          textureCache.set(textureUrl, loadTexture(textureUrl).then((texture) => {
+          const loaded = input.roomFile ? pendingRoomTexture.then(() => loadTexture(textureUrl)) : loadTexture(textureUrl);
+          if (input.roomFile) pendingRoomTexture = loaded.then(() => undefined, () => undefined);
+          textureCache.set(textureUrl, loaded.then((texture) => {
             texture.colorSpace = THREE.SRGBColorSpace;
             return texture;
+          }).catch(error => {
+            missing.push(textureUrl);
+            throw error;
           }));
         }
         textureCache.get(textureUrl)?.then((texture) => {
@@ -112,6 +119,7 @@ async function applyMaterialOverrides(input: {
   });
 
   await Promise.allSettled(Array.from(textureCache.values()));
+  return missing;
 }
 
 async function readSceneAsset(response: Response, onProgress?: (loaded: number, expected: number | null) => void): Promise<ArrayBuffer> {
@@ -244,12 +252,13 @@ export async function loadSceneBundle(input: {
     }
   }
   input.onLoadStage?.("asset_loaded");
-  await applyMaterialOverrides({
+  const missingTextures = await applyMaterialOverrides({
     root: group,
     manifest,
     bundleUrl: logicalBase,
     roomFile: input.roomFile
   });
+  for (const url of missingTextures) missingAssets.add(url);
   input.onLoadStage?.("material_overrides_applied");
 
   const spawnPoint = pickSceneSpawnPoint(manifest);

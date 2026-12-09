@@ -104,14 +104,14 @@ export async function assertPostgresManagedRoomPagePluginAuthor(client: PoolClie
     if (authority.paused || authority.cutoff.getTime() <= at) throw new IdentityStorageError("room_blocked");
   };
   assertCurrent();
-  return { assertCurrent };
+  return { actorId: session.accountSubject, assertCurrent };
 }
 
 export function createPostgresManagedRoomPageSessions(pool: Pool,
   source: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>, now: () => number,
   observePage: PostgresPageObserver, controls: (client: PoolClient, roomId: string, tenantId: string) => PageControlStorage): ManagedRoomPageSessions {
   function authorized<T>(roomId: string, tokenHash: string, origin: string, write: boolean,
-    effect: (client: PoolClient, room: RoomPageSource, session: Credential, checkAlive: () => void) => T | Promise<T>): Promise<T | null> {
+    effect: (client: PoolClient, room: RoomPageSource, session: Credential, checkAlive: () => void, cutoff: number) => T | Promise<T>): Promise<T | null> {
     return roomFenceTransaction(pool, {}, async (client, checkAlive) => {
       if (!await lockRoom(client, roomId, write)) return null;
       const session = await readCredential(client, roomId, tokenHash);
@@ -124,8 +124,15 @@ export function createPostgresManagedRoomPageSessions(pool: Pool,
       const at = now();
       if (!room?.managed || session.expiresAt.getTime() <= at) return null;
       const endedAccess = authority.cutoff.getTime() <= at;
-      return await effect(client,
-        { ...room, disabled: room.disabled || authority.paused, ended: room.ended || endedAccess, managedPageReadOnly: endedAccess }, session, checkAlive);
+      const result = await effect(client,
+        { ...room, disabled: room.disabled || authority.paused, ended: room.ended || endedAccess, managedPageReadOnly: endedAccess },
+        session, checkAlive, authority.cutoff.getTime());
+      if (write) {
+        const finishedAt = now();
+        if (session.expiresAt.getTime() <= finishedAt) fail("identity_session_expired");
+        if (!endedAccess && authority.cutoff.getTime() <= finishedAt) fail("room_blocked");
+      }
+      return result;
     });
   }
   return {
@@ -193,23 +200,18 @@ export function createPostgresManagedRoomPageSessions(pool: Pool,
       });
     },
     withControls(roomId, tokenHash, origin, write, effect) {
-      return authorized(roomId, tokenHash, origin, write, async (client, room, session, checkAlive) => {
+      return authorized(roomId, tokenHash, origin, write, async (client, room, session, checkAlive, cutoff) => {
         if (session.role === "viewer") return null;
         const protocol = await client.query("select minimum_protocol from room_identity_protocol_policy where singleton for share");
         if (protocol.rows[0]?.minimum_protocol !== 2) return null;
-        const cutoff = write
-          ? await client.query<{ cutoff: Date }>("select access_until + grace_seconds * interval '1 second' as cutoff from integration_rooms where room_id=$1", [roomId])
-          : null;
         const assertCurrent = () => {
           checkAlive();
           const at = now();
           if (session.expiresAt.getTime() <= at) fail("identity_session_expired");
-          if (write && (cutoff?.rows[0]?.cutoff.getTime() ?? 0) <= at) fail("room_blocked");
+          if (write && cutoff <= at) fail("room_blocked");
         };
         assertCurrent();
-        const result = await effect(controls(client, roomId, session.tenantId), room, { role: session.role, accountSubject: session.accountSubject }, assertCurrent);
-        if (write) assertCurrent();
-        return result;
+        return effect(controls(client, roomId, session.tenantId), room, { role: session.role, accountSubject: session.accountSubject }, assertCurrent);
       });
     },
     async revoke(roomId, tokenHash) {

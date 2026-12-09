@@ -111,7 +111,7 @@ async function serveExternalRoomRead(request: IncomingMessage, response: ServerR
   const result = await store.roomReadKeys.read(roomId, pageSecretHash(token), read, (room, selection, image) => {
     if (image) sendPageImage(request, response, image);
     else if (read.operation === "page") sendCard(response, roomId, room);
-    else if (read.operation === "monitor") json(response, 200, roomMonitor(roomId, room, selection.count));
+    else if (read.operation === "monitor") json(response, 200, roomMonitor(roomId, room, selection.count, !read.head));
     else json(response, 200, room.presence ?? {});
   });
   if (result === "unauthorized") readKeyUnauthorized(response);
@@ -299,7 +299,7 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
     } else if (monitorOperation) {
       if (!credential) readKeyUnauthorized(response);
       else if (roomId) await readPage(roomId, (room, role) => {
-        if (role !== "viewer") json(response, 200, roomMonitor(roomId, room, true));
+        if (role !== "viewer") json(response, 200, roomMonitor(roomId, room, true, request.method === "GET"));
       }, request.method === "GET" ? "monitor" : false);
     } else if (keysOperation && roomId && credential) {
       const command = await readKeyCommand(request, keyId);
@@ -329,15 +329,18 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
     } else if (roomId && sessionOperation) {
       await exchangePageSession(request, response, store, roomId, getSecret);
     } else if (roomId && entryOperation) {
-      const destination = portal && portalPageEntryUrl();
+      const destination = isPortalManagedDeployment() && portalPageEntryUrl();
       if (destination) {
-        await readPage(roomId, room => {
-          if (!room.managed || room.disabled || room.ended) return;
+        const releaseEntry = (room: RoomPageSource) => {
+          const status = entryStatus(room);
+          if (!room.managed || (status !== "ready" && status !== "restricted")) return;
           const lang = url.searchParams.get("lang") === "ru" ? "ru" : "en";
           // The portal resolves the account or guest itself and applies its ordinary admission policy.
           destination.search = new URLSearchParams({ version: ROOM_PAGES_EXTENSION, roomId, lang }).toString();
           json(response, 200, { entryUrl: destination.href });
-        });
+        };
+        await store.readPublicRoomPage(roomId, false, releaseEntry);
+        if (!response.headersSent) await readPage(roomId, releaseEntry);
       }
     } else if (roomId && (operation === "page" || operation === "presence-summary")) {
       const send = (room: RoomPageSource, verified: boolean) => {
@@ -382,8 +385,11 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
         json(response, 400, { error: "invalid_room_control" });
         return true;
       }
-      const result = await withControls(roomId, true, (scoped, page, actor, assertCurrent) =>
-        applyPageControls(scoped, roomId, page, actor, command, controls, assertCurrent));
+      const result = await withControls(roomId, true, async (scoped, page, actor, assertCurrent) => {
+        const outcome = await applyPageControls(scoped, roomId, page, actor, command, controls, assertCurrent);
+        if (outcome) await scoped.recordPageChange(roomId, "room-controls", "updated");
+        return outcome;
+      });
       if (result) {
         controls.committed(roomId, command);
         logEvent({ service: "api", event: "room_page_control", action: command.type, roomId, actorId: result.actorId, result: "allowed" });
@@ -442,7 +448,8 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
       json(response, 404, ROOM_NOT_FOUND);
     }
   } catch (error) {
-    const controlError = (controlOperation || sceneLibrary || sceneBinding || operation === "admin") && (lifecycleV2Error(error)
+    const controlError = (controlOperation || sceneLibrary || sceneBinding || settingsOperation || uploadOperation || keysOperation
+      || operation === "admin") && (lifecycleV2Error(error)
       || (error instanceof RoomAdministratorNotFound ? { status: 404, error: error.code } : null)
       || (error instanceof Error && error.message === "waiting_decision_finalized" ? { status: 409, error: error.message } : null));
     if (controlError && !response.headersSent && !response.destroyed) {
