@@ -19,7 +19,16 @@ const fileContentTypes: Record<string, string> = {
   ".glb": "model/gltf-binary", ".jpeg": "image/jpeg", ".jpg": "image/jpeg",
   ".png": "image/png", ".webp": "image/webp", ".wav": "audio/wav"
 };
+// Each slot keeps one decoded file in memory until its socket has drained.
+const MAX_IN_FLIGHT = 4;
+// A transfer may take 30 s plus the time to send its bytes at 256 KiB/s (about 2 Mbit/s).
+const TRANSFER_GRACE_MS = 30_000;
+const MIN_TRANSFER_BYTES_PER_SECOND = 256 * 1024;
 let inFlight = 0;
+
+export function roomSceneTransferDeadlineMs(bytes: number): number {
+  return TRANSFER_GRACE_MS + Math.ceil(bytes * 1000 / MIN_TRANSFER_BYTES_PER_SECOND);
+}
 
 export function activeRoomSceneHash(room: RoomRecord): string | null {
   return room.managed || referenceTemplateContract(room.templateSnapshot) ? null
@@ -55,11 +64,12 @@ export async function serveRoomSceneFile(request: IncomingMessage, response: Ser
     if (await storage.identityProtocol.minimum() !== 2) return deny();
     const session = await resolveRoomRequestV2({ storage, secret, token, expectedRoomId: roomId });
     if (!session || !session.permissions.includes("room.join") || !active(session.room)) return deny();
-    if (inFlight >= 4) {
+    if (inFlight >= MAX_IN_FLIGHT) {
       response.setHeader("retry-after", "1");
       return json(response, 503, { error: "room_scene_unavailable" });
     }
     inFlight++;
+    let sentBytes = 0;
     try {
       const archive = await readVerifiedSceneArchive(storage, session.room, hash);
       const bytes = archive && readRoomSceneFile(archive, path);
@@ -72,13 +82,15 @@ export async function serveRoomSceneFile(request: IncomingMessage, response: Ser
               "content-type": type, "content-length": bytes.length, "cache-control": "private, no-store",
               "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cross-origin-resource-policy": "same-origin"
             });
+            if (request.method !== "HEAD") sentBytes = bytes.length;
             response.end(request.method === "HEAD" ? undefined : bytes);
           });
         });
     } finally {
       // The identity fence covers queuing the response, not the lifetime of its socket buffer.
+      // The deadline grows with the file so that slower links can still finish a large model.
       if (response.writableEnded && !response.writableFinished && !response.destroyed) {
-        const deadline = setTimeout(() => response.destroy(), 30_000);
+        const deadline = setTimeout(() => response.destroy(), roomSceneTransferDeadlineMs(sentBytes));
         try { await finished(response, { cleanup: true }); }
         catch { /* The transfer was interrupted; response bytes can no longer be written. */ }
         finally { clearTimeout(deadline); }

@@ -307,9 +307,12 @@ test("a personal owner can recover and read a closed card without starting VR", 
   await page.goto(`${fixture.origin}/rooms/missing-page/about?lang=en`);
   const neutral = "This page is unavailable or requires verified access.";
   await expect(page.getByText(neutral)).toBeVisible();
+  // The hidden card offers the regular prejoin, identical for missing and hidden rooms.
+  await expect(page.getByRole("link", { name: "Enter space" })).toHaveAttribute("href", "/rooms/missing-page?onboard=1&lang=en");
   await page.goto(`${aboutUrl}?lang=en`);
   await expect(page.getByText(neutral)).toBeVisible();
   await expect(page.getByText(room.name)).toBeHidden();
+  await expect(page.getByRole("link", { name: "Enter space" })).toHaveAttribute("href", `/rooms/${room.roomId}?onboard=1&lang=en`);
   const recovery = await request.post(`${fixture.origin}/api/rooms/${room.roomId}/identity-recovery`, {
     headers: { "x-vrata-admin-token": fixture.adminToken },
     data: { participantId, role: "owner" }

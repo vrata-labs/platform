@@ -87,8 +87,10 @@ function render(): void {
   gallery.hidden = !card?.images;
   galleryEmpty.hidden = galleryImages.size > 0;
   // Only the canonical prejoin path is accepted here; never carry over the
-  // card's query, invitation or fragment to the runtime.
-  join.hidden = card?.joinUrl !== roomPath;
+  // card's query, invitation or fragment to the runtime. A hidden card does not
+  // close entry: outside the portal the neutral form offers the same prejoin link
+  // for hidden and missing rooms, and the runtime applies the admission rules.
+  join.hidden = card ? card.joinUrl !== roomPath : pageMessage !== "about.hidden" || login !== "local";
   join.href = `${roomPath}?${new URLSearchParams({ onboard: "1", lang: currentLocale() })}`;
   portalEntry.hidden = !card?.portalEntryAvailable;
   portalLogin.hidden = Boolean(card) || login !== "portal";
