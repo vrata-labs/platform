@@ -21,10 +21,22 @@ const fileContentTypes: Record<string, string> = {
 };
 // Each slot keeps one decoded file in memory until its socket has drained.
 const MAX_IN_FLIGHT = 4;
+// One participant or one room cannot hold every process slot with slow reads;
+// the client retries busy answers, so parallel texture requests still finish.
+const MAX_IN_FLIGHT_PER_PARTICIPANT = 2;
+const MAX_IN_FLIGHT_PER_ROOM = 3;
 // A transfer may take 30 s plus the time to send its bytes at 256 KiB/s (about 2 Mbit/s).
 const TRANSFER_GRACE_MS = 30_000;
 const MIN_TRANSFER_BYTES_PER_SECOND = 256 * 1024;
 let inFlight = 0;
+const roomTransfers = new Map<string, number>();
+const participantTransfers = new Map<string, number>();
+
+function adjust(counts: Map<string, number>, key: string, delta: number): void {
+  const next = (counts.get(key) ?? 0) + delta;
+  if (next > 0) counts.set(key, next);
+  else counts.delete(key);
+}
 
 export function roomSceneTransferDeadlineMs(bytes: number): number {
   return TRANSFER_GRACE_MS + Math.ceil(bytes * 1000 / MIN_TRANSFER_BYTES_PER_SECOND);
@@ -64,11 +76,16 @@ export async function serveRoomSceneFile(request: IncomingMessage, response: Ser
     if (await storage.identityProtocol.minimum() !== 2) return deny();
     const session = await resolveRoomRequestV2({ storage, secret, token, expectedRoomId: roomId });
     if (!session || !session.permissions.includes("room.join") || !active(session.room)) return deny();
-    if (inFlight >= MAX_IN_FLIGHT) {
+    const roomKey = session.room.roomId;
+    const participantKey = JSON.stringify([roomKey, session.identity.participantId]);
+    if (inFlight >= MAX_IN_FLIGHT || (roomTransfers.get(roomKey) ?? 0) >= MAX_IN_FLIGHT_PER_ROOM
+      || (participantTransfers.get(participantKey) ?? 0) >= MAX_IN_FLIGHT_PER_PARTICIPANT) {
       response.setHeader("retry-after", "1");
       return json(response, 503, { error: "room_scene_unavailable" });
     }
     inFlight++;
+    adjust(roomTransfers, roomKey, 1);
+    adjust(participantTransfers, participantKey, 1);
     let sentBytes = 0;
     try {
       const archive = await readVerifiedSceneArchive(storage, session.room, hash);
@@ -96,6 +113,8 @@ export async function serveRoomSceneFile(request: IncomingMessage, response: Ser
         finally { clearTimeout(deadline); }
       }
       inFlight--;
+      adjust(roomTransfers, roomKey, -1);
+      adjust(participantTransfers, participantKey, -1);
     }
   } catch (error) {
     if (response.headersSent) return;

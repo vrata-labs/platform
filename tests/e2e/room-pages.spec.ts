@@ -345,6 +345,9 @@ test("a personal owner can recover and read a closed card without starting VR", 
   await expect(page.getByText("This space cannot have a public page.")).toBeVisible();
   await expect(page.getByText("The reference template locks the scene version.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Activate scene version" })).toBeHidden();
+  // A locked scene cannot be bound, so the library also refuses uploads.
+  await expect(page.getByText("Scene uploads are unavailable under this space's policy.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Upload scene version" })).toBeHidden();
   await page.getByRole("link", { name: "Back to space page" }).click();
   await expect(page.getByRole("heading", { name: room.name })).toBeVisible();
   await page.getByRole("link", { name: "Manage space" }).click();
@@ -409,6 +412,20 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     const entryRequests = observeRoomEntry(page);
     await signIn(page, owner.identityCredential);
     await signIn(administrator, member.identityCredential);
+
+    // A readable card opened in a fresh tab still leads a manager to administration.
+    const freshCard = await other.newPage();
+    await freshCard.goto(`${aboutUrl}?lang=en`);
+    await expect(freshCard.getByLabel("Administrator recovery code")).toBeVisible();
+    await expect(freshCard.getByRole("link", { name: "Manage space" })).toBeHidden();
+    await freshCard.evaluate(({ roomId, identityCredential }) => {
+      sessionStorage.setItem(`vrata.identity.v2.${encodeURIComponent(roomId)}`, identityCredential);
+    }, { roomId, identityCredential: member.identityCredential });
+    await freshCard.reload();
+    await expect(freshCard.getByLabel("Administrator recovery code")).toBeHidden();
+    await freshCard.getByRole("button", { name: "Sign in with saved access" }).click();
+    await expect(freshCard.getByRole("link", { name: "Manage space" })).toHaveAttribute("href", `/rooms/${roomId}/admin`);
+    await freshCard.close();
 
     const model = page.locator(".room-page-scene-library");
     const modelPath = `${pageApi}/admin/scene-versions`;

@@ -4,6 +4,7 @@ import { extname } from "node:path";
 
 import { inspectRoomSceneZip } from "@vrata/asset-pipeline";
 import { MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
+import { referenceTemplateContract } from "@vrata/templates";
 import sharp from "sharp";
 
 import { json } from "./http-responses.js";
@@ -34,7 +35,10 @@ async function validateSceneImage(path: string, bytes: Buffer): Promise<void> {
 
 function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | null) {
   const custom = room?.managed?.kind === "custom";
-  return { custom, uploadAllowed: !!room && canEditRoomPage(roomId, page) && (!page.managed || custom) };
+  // A reference template locks the scene, so its library could never be bound;
+  // refusing uploads there keeps anonymous personal rooms from filling storage.
+  return { custom, uploadAllowed: !!room && !referenceTemplateContract(room.templateSnapshot)
+    && canEditRoomPage(roomId, page) && (!page.managed || custom) };
 }
 
 function publicVersion(item: StoredRoomSceneVersion, room: RoomRecord, active: PrivateSceneVersion | null): RoomSceneVersion {

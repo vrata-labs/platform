@@ -93,10 +93,14 @@ function render(): void {
   join.hidden = card ? card.joinUrl !== roomPath : pageMessage !== "about.hidden" || login !== "local";
   join.href = `${roomPath}?${new URLSearchParams({ onboard: "1", lang: currentLocale() })}`;
   portalEntry.hidden = !card?.portalEntryAvailable;
-  portalLogin.hidden = Boolean(card) || login !== "portal";
-  localLogin.hidden = login !== "local" || Boolean(tab.session()) || !tab.hasIdentity();
-  signOut.hidden = !tab.session();
-  recovery.hidden = Boolean(card) || login !== "local" || canManage;
+  // A readable card must still offer a manager in a fresh tab a way to sign in
+  // and reach administration; once a page session exists, only a hidden card
+  // keeps the login controls (for example to switch accounts).
+  const signedIn = Boolean(tab.session());
+  portalLogin.hidden = login !== "portal" || (Boolean(card) && signedIn);
+  localLogin.hidden = login !== "local" || signedIn || !tab.hasIdentity();
+  signOut.hidden = !signedIn;
+  recovery.hidden = login !== "local" || canManage || (Boolean(card) && (signedIn || tab.hasIdentity()));
   admin.hidden = !canManage;
   admin.href = `${roomPath}/admin`;
   actionStatus.textContent = actionMessage ? t(actionMessage) : "";

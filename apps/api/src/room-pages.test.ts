@@ -1716,6 +1716,34 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   assert.equal((await oldRead).status, 404, "A response already reading the previous version observes the new binding");
   const boundB = await second.json() as RoomSceneBinding;
   await checkActive(targetB, modelB, nextArchive);
+  // One participant cannot hold every process slot: its third parallel file waits for a retry.
+  let heldReads = 0;
+  let readsStarted!: () => void;
+  let releaseReads!: () => void;
+  const bothStarted = new Promise<void>(resolve => { readsStarted = resolve; });
+  const readsMayContinue = new Promise<void>(resolve => { releaseReads = resolve; });
+  const slowReads = t.mock.method(storage, "readRoomSceneArchive", async (...args: Parameters<typeof originalRead>) => {
+    const bytes = await originalRead(...args);
+    if (++heldReads === 2) readsStarted();
+    await readsMayContinue;
+    return bytes;
+  });
+  const fileUrl = `http://127.0.0.1:${address.port}${modelB}`;
+  const parallel = [fetch(fileUrl, { signal: AbortSignal.timeout(10_000) }), fetch(fileUrl, { signal: AbortSignal.timeout(10_000) })];
+  try {
+    await bothStarted;
+    const busy = await fetch(fileUrl, { signal: AbortSignal.timeout(10_000) });
+    assert.equal(busy.status, 503);
+    assert.equal(busy.headers.get("retry-after"), "1");
+  } finally {
+    releaseReads();
+    slowReads.mock.restore();
+  }
+  for (const item of await Promise.all(parallel)) {
+    assert.equal(item.status, 200);
+    assert.deepEqual(Buffer.from(await item.arrayBuffer()), readRoomSceneFile(nextArchive, "scene.json"));
+  }
+  assert.equal((await fetch(fileUrl, { signal: AbortSignal.timeout(10_000) })).status, 200);
   assert.equal((await sceneRead(modelA)).status, 404);
   assert.equal((await bind(boundB, targetA, replica)).status, 200);
   await checkActive(targetA, modelA, archive);
