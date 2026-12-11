@@ -12,7 +12,7 @@ import type { RoomEffectGuard } from "./identity/effect-write-guard.js";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
 import { ApiPostgresPool, withRoomSessionPollBudget } from "./room-session-poll-pool.js";
 
-test("v2 polls time out a new PostgreSQL connection and free the slot for the next poll", {
+test("v2 polls bound new PostgreSQL connections and yield when the idle client is already reserved", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 10_000
 }, async t => {
   assert.ok(process.env.VRATA_TEST_POSTGRES_URL);
@@ -40,7 +40,7 @@ test("v2 polls time out a new PostgreSQL connection and free the slot for the ne
   const connection = new URL(database);
   connection.hostname = address.address;
   connection.port = String(address.port);
-  const pool = new ApiPostgresPool({ connectionString: connection.href, max: 1 });
+  const pool = new ApiPostgresPool({ connectionString: connection.href, max: 3 });
   t.after(async () => {
     const drained = pool.end();
     for (const socket of sockets) socket.destroy();
@@ -56,6 +56,18 @@ test("v2 polls time out a new PostgreSQL connection and free the slot for the ne
 
   stallStartup = false;
   assert.equal((await withRoomSessionPollBudget(() => pool.query("select 1"))).rowCount, 1);
+  assert.equal(pool.idleCount, 1);
+
+  stallStartup = true;
+  const first = withRoomSessionPollBudget(() => pool.connect());
+  const second = assert.rejects(withRoomSessionPollBudget(() => pool.query("select 1")), RoomFenceUnavailable);
+  const reused = await first;
+  try {
+    await second;
+    assert.equal(pool.totalCount, 1, "the second poll must not start a deferred connection");
+  } finally {
+    reused.release();
+  }
 });
 
 test("guarded note writes and v2 revocation serialize on the same parent room", {

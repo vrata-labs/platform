@@ -13,7 +13,12 @@ export function roomSessionPollCapacityError(pool: Pool): RoomFenceUnavailable |
   const { totalCount, idleCount, waitingCount, options: { max } } = pool;
   const available = max - totalCount + idleCount - waitingCount;
   // Count queued checkouts against idle capacity and leave the last connection to other work.
-  if (available <= (max > 1 ? 1 : 0)) return new RoomFenceUnavailable(new Error("room_poll_pool_busy"));
+  const reservedIdle = idleCount > 0 && waitingCount >= idleCount;
+  // With any idle client, pg-pool queues connect() until the next tick. If older
+  // waiters need all idle clients, the poll could start an unbounded new connection then.
+  if (reservedIdle || available <= (max > 1 ? 1 : 0)) {
+    return new RoomFenceUnavailable(new Error("room_poll_pool_busy"));
+  }
 }
 
 type ConnectCallback = (err: Error | undefined, client: PoolClient | undefined, done: (release?: unknown) => void) => void;
@@ -32,7 +37,8 @@ export class ApiPostgresPool extends Pool {
       return;
     }
 
-    // pg-pool arms the checkout or new socket timer synchronously in connect.
+    // The admission check ensures pg-pool will either take an idle client or
+    // start a new connection synchronously. In both cases it arms the timeout here.
     // Restore the shared setting before any other caller can use it.
     const previousTimeout = this.options.connectionTimeoutMillis;
     this.options.connectionTimeoutMillis = previousTimeout
