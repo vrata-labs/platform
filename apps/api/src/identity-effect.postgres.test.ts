@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import { PostgresStorage } from "./storage.js";
 import { createRoomIdentityService } from "./identity/service.js";
 import { IdentityStorageError } from "./identity/contracts.js";
 import type { RoomEffectGuard } from "./identity/effect-write-guard.js";
+import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
 
 test("guarded note writes and v2 revocation serialize on the same parent room", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 90_000
@@ -93,6 +94,7 @@ test("guarded note writes and v2 revocation serialize on the same parent room", 
   })), (error: unknown) => error instanceof IdentityStorageError && error.code === "identity_not_active");
 
   const atomic = await createHost();
+  const pollGuard = { ...atomic.guard, permission: "room.join", pollingRead: true } as const;
   const singlePool = new Pool({ connectionString: connection.href, max: 1, connectionTimeoutMillis: 1000 });
   try {
     const singleStorage = new PostgresStorage(singlePool);
@@ -106,10 +108,31 @@ test("guarded note writes and v2 revocation serialize on the same parent room", 
       roomId: atomic.room.roomId, scope: "shared", content: "one connection suffices"
     }));
     assert.equal(saved.content, "one connection suffices");
+    const occupied = await singlePool.connect();
+    const queued = singlePool.query("select 1");
+    try {
+      assert.equal(singlePool.waitingCount, 1);
+      const read = singleStorage.withRoomIdentityEffect(pollGuard, async () => assert.fail("a poll must yield to queued work"));
+      const waitingAfterRead = singlePool.waitingCount;
+      await assert.rejects(read, RoomFenceUnavailable);
+      assert.equal(waitingAfterRead, 1, "the poll must not join the connection queue");
+    } finally {
+      occupied.release();
+      await queued;
+    }
+    assert.ok(await singleStorage.withRoomIdentityEffect(pollGuard, async scoped => scoped.resolveParticipantView?.()));
   } finally { await singlePool.end(); }
   const concurrentPool = new Pool({ connectionString: connection.href, max: 3, connectionTimeoutMillis: 1000 });
   try {
     const concurrentStorage = new PostgresStorage(concurrentPool);
+    const occupied: PoolClient[] = [];
+    try {
+      occupied.push(await concurrentPool.connect());
+      occupied.push(await concurrentPool.connect());
+      await assert.rejects(concurrentStorage.withRoomIdentityEffect(pollGuard, async () =>
+        assert.fail("a poll must leave the last connection to other work")), RoomFenceUnavailable);
+      assert.equal((await concurrentPool.query("select 1")).rowCount, 1);
+    } finally { occupied.forEach(client => client.release()); }
     const writes = await Promise.all(Array.from({ length: 6 }, (_, index) =>
       concurrentStorage.withRoomIdentityEffect(atomic.guard, scoped => scoped.upsertRoomNote({
         roomId: atomic.room.roomId, scope: "shared", content: `concurrent-${index}`

@@ -982,7 +982,7 @@ async function verifyRoomSessionRequest(
 
 async function runGuardedRoomEffect<T>(storage: Storage, actor: ControlPlaneActor, room: RoomRecord,
   permission: RoomPermission, effect: (scoped: RoomIdentityEffectStorage, current: RoomEffectActor | null) => Promise<T>,
-  options: { ownerOnly?: boolean; hostOrOwner?: boolean; roomWrite?: boolean } = {}): Promise<T> {
+  options: Pick<RoomEffectGuard, "ownerOnly" | "hostOrOwner" | "roomWrite" | "pollingRead"> = {}): Promise<T> {
   if (actor.actorType === "admin-token") {
     let active = true;
     const scoped = createRoomEffectFacade(storage, { roomWrite: true,
@@ -3884,7 +3884,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       };
       if (!view) {
         await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join",
-          scoped => releaseParticipantSessionViewV2(scoped, verified, send));
+          scoped => releaseParticipantSessionViewV2(scoped, verified, send), { pollingRead: true });
         return;
       }
       if (verified.identity.provenance.kind === "managed-room-administrator") {

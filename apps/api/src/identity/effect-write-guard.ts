@@ -12,6 +12,8 @@ export interface RoomEffectGuard extends RoomIdentityProof {
   hostOrOwner?: boolean;
   roomAdministratorAssignmentId?: string;
   roomWrite?: boolean;
+  /** Periodic read: skip a backed-up connection queue or a busy parent row. */
+  pollingRead?: boolean;
   /** Exact current role and ownership of the original proof, when set; false is enforced, never treated as unset. */
   expectedRole?: RoomRole;
   expectedIsOwner?: boolean;

@@ -111,7 +111,7 @@ import { isRoomDisabled, sanitizeSessionControlState } from "./room-session-cont
 import { createRoomEffectFacade } from "./identity/effect-facade.js";
 import { createMemoryTelemetryStage, type MemoryTelemetrySink } from "./identity/memory-telemetry-stage.js";
 import { assertVirtualRoomDeadline, captureVirtualRoomGuard, runVirtualRoomEffect } from "./identity/virtual-effect-facade.js";
-import { roomFenceTransaction, confirmedRoomWriteRejection, RoomFenceCommitUncertain } from "./identity/fence-transaction.js";
+import { roomFenceTransaction, confirmedRoomWriteRejection, RoomFenceCommitUncertain, RoomFenceUnavailable } from "./identity/fence-transaction.js";
 import { IdentityBoundaryError } from "./identity/legacy-boundary.js";
 import { installRoomIdentitySchema } from "./identity/postgres-schema.js";
 import { createPostgresRoomAdministrators } from "./identity/room-administrators-postgres.js";
@@ -1635,12 +1635,18 @@ export class PostgresStorage implements Storage {
     }, () => { assertLegacyControlLease(guard, this.identityNow()); return undefined; });
   }
   async withRoomIdentityEffect<T>(guard: RoomEffectGuard, effect: (scoped: RoomIdentityEffectStorage, current: RoomEffectActor) => Promise<T>): Promise<T> {
+    const pollingRead = guard.pollingRead && !guard.roomWrite;
+    if (pollingRead) {
+      const { totalCount, idleCount, waitingCount, options: { max } } = this.pool;
+      const available = max - totalCount + idleCount - waitingCount;
+      // Do not queue polls, and leave the last connection for other work in a multi-client pool.
+      if (available <= (max > 1 ? 1 : 0)) throw new RoomFenceUnavailable(new Error("room_poll_pool_busy"));
+    }
+    const lock = guard.roomWrite ? "for no key update" : pollingRead ? "for share nowait" : "for share";
     return roomFenceTransaction(this.pool, {}, async (client, checkAlive) => {
       // Every v2 transfer/revoke locks this parent room FOR UPDATE. Keep only
       // the DB mutation (never S3 or a room-state RPC) behind this short fence.
-      const room = await client.query(guard.roomWrite
-        ? "select 1 from rooms where tenant_id=$1 and room_id=$2 for no key update"
-        : "select 1 from rooms where tenant_id=$1 and room_id=$2 for share",
+      const room = await client.query(`select 1 from rooms where tenant_id=$1 and room_id=$2 ${lock}`,
         [guard.tenantId, guard.roomId]);
       if (!room.rowCount) throw new IdentityStorageError("room_not_found");
       if (guard.media) {

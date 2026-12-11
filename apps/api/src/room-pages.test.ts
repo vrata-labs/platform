@@ -779,35 +779,28 @@ test("operator assigns a standard room owner once; room pages use the same admin
   const scope = { tenantId, roomId };
   const beforeTransfer = await storage.roomIdentities.authority(scope);
   assert.equal(beforeTransfer?.hostIdentityId, host.identityId);
-  const whileControlWaits = async <T>(id: string, read: () => Promise<T>, change: (holder: PoolClient) => Promise<unknown>) => {
+  const changeWithControlContention = async (id: string, token: string, change: (holder: PoolClient) => Promise<unknown>) => {
     const holder = await pool.connect();
-    let inFlight: Promise<T> | undefined;
     try {
       await holder.query("begin");
       await holder.query("select 1 from rooms where tenant_id=$1 and room_id=$2 for update", [tenantId, id]);
-      const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() as pid");
-      inFlight = read();
-      void inFlight.catch(() => undefined);
-      const deadline = Date.now() + 4000;
-      let waiting = false;
-      do {
-        waiting = (await pool.query(`select exists(select 1 from pg_stat_activity where $1=any(pg_blocking_pids(pid))
-          and query ilike '%from rooms%for share%') as waiting`, [pid])).rows[0].waiting;
-        if (!waiting) await delay(20);
-      } while (!waiting && Date.now() < deadline);
-      assert.ok(waiting, "session control waits for the authority change");
       await change(holder);
+      const busy = await fetch(`${replica.baseUrl}/api/rooms/${id}/session-control`, {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(4000)
+      });
+      assert.equal(busy.status, 503, "the poll must yield without waiting for the authority mutation");
+      assert.equal((await busy.json()).error, "identity_authority_unavailable");
       await holder.query("commit");
-      return await inFlight;
     } finally {
       await holder.query("rollback");
       holder.release();
-      await inFlight?.catch(() => undefined);
     }
   };
-  const previousHost = await whileControlWaits(roomId, () => meetingView(replica), holder =>
+  await changeWithControlContention(roomId, stateTokens.sign(host), holder =>
     createPostgresRoomIdentities(pool, Date.now, holder).transition(scope, operator, beforeTransfer.revision,
       { type: "transfer-host", targetParticipantId: delegate.participantId }));
+  const previousHost = await meetingView(replica);
   assert.equal(previousHost.authorityRevision, beforeTransfer.revision + 1);
   assert.equal(previousHost.participant.role, "member");
   assert.equal(previousHost.removeOnlyProtectedParticipantIds, undefined);
@@ -816,7 +809,7 @@ test("operator assigns a standard room owner once; room pages use the same admin
   assert.ok(mediaStatus.state === "pending" || mediaStatus.state === "unavailable");
   assert.deepEqual(mediaStatus.desiredVersion, {
     authorityRevision: previousHost.authorityRevision,
-    roomActive: mediaStatus.state === "pending" ? true : null
+    roomActive: true
   });
   assert.equal(mediaStatus.observedAtMs, null);
   assert.equal(mediaStatus.nativeRoom, "unknown");
@@ -833,10 +826,11 @@ test("operator assigns a standard room owner once; room pages use the same admin
     return response.json();
   };
   assert.equal((await readOwnerHost()).removeOnlyProtectedParticipantIds, undefined);
-  const withFirstDelegate = await whileControlWaits(otherRoom.roomId, readOwnerHost, holder =>
+  await changeWithControlContention(otherRoom.roomId, ownerHostToken, holder =>
     createPostgresRoomAdministrators(pool, Date.now, holder).execute({
       actorType: "room-session", proof: foreign, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60
     }, { type: "assign", participantId: firstDelegate.participantId, expectedRevision: 0 }));
+  const withFirstDelegate = await readOwnerHost();
   assert.deepEqual(withFirstDelegate.removeOnlyProtectedParticipantIds, [firstDelegate.participantId]);
 });
 
