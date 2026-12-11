@@ -3875,9 +3875,16 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       const send = ({ removeProtectedParticipantIds, ...sessionView }: NonNullable<typeof view>) => {
         const protectedTargets = new Set(removeProtectedParticipantIds);
         const present = protectedTargets.size ? getPresence(roomId).map(item => item.participantId).filter(id => protectedTargets.has(id)) : [];
-        json(response, 200, { ...sessionView,
-          // The fenced read may have observed a transition after the media check.
-          ...(sessionView.authorityRevision === mediaRevision ? { mediaScreenReconciliation } : {}),
+        // A fenced read can advance the revision after the media check. An older observation cannot confirm it.
+        const mediaStatus = sessionView.authorityRevision === mediaRevision ? mediaScreenReconciliation : {
+          ...mediaScreenReconciliation,
+          state: mediaScreenReconciliation.state === "unavailable" ? "unavailable" : "pending",
+          desiredVersion: { authorityRevision: sessionView.authorityRevision,
+            roomActive: mediaScreenReconciliation.state === "unavailable" ? null : !sessionView.state.endedAt },
+          observedAtMs: null,
+          nativeRoom: "unknown"
+        };
+        json(response, 200, { ...sessionView, mediaScreenReconciliation: mediaStatus,
           ...(present.length ? { removeProtectedParticipantIds: present } : {}),
           ...(pluginBindingsRevision === undefined ? {} : { pluginBindingsRevision }) });
       };

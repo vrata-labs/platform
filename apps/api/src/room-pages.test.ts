@@ -811,6 +811,15 @@ test("operator assigns a standard room owner once; room pages use the same admin
   assert.equal(previousHost.authorityRevision, beforeTransfer.revision + 1);
   assert.equal(previousHost.participant.role, "member");
   assert.equal(previousHost.removeOnlyProtectedParticipantIds, undefined);
+  const mediaStatus = previousHost.mediaScreenReconciliation;
+  assert.ok(mediaStatus, "the fenced response still reports media synchronization");
+  assert.ok(mediaStatus.state === "pending" || mediaStatus.state === "unavailable");
+  assert.deepEqual(mediaStatus.desiredVersion, {
+    authorityRevision: previousHost.authorityRevision,
+    roomActive: mediaStatus.state === "pending" ? true : null
+  });
+  assert.equal(mediaStatus.observedAtMs, null);
+  assert.equal(mediaStatus.nativeRoom, "unknown");
   assert.deepEqual((await meetingView(replica, delegate)).removeOnlyProtectedParticipantIds, [owner.participantId]);
 
   const otherRoom = { tenantId, roomId: foreign.roomId };
