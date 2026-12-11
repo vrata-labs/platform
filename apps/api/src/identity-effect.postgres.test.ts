@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createConnection, createServer, type Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { Pool, type PoolClient } from "pg";
@@ -9,6 +11,52 @@ import { IdentityStorageError } from "./identity/contracts.js";
 import type { RoomEffectGuard } from "./identity/effect-write-guard.js";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
 import { ApiPostgresPool, withRoomSessionPollBudget } from "./room-session-poll-pool.js";
+
+test("v2 polls time out a new PostgreSQL connection and free the slot for the next poll", {
+  skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 10_000
+}, async t => {
+  assert.ok(process.env.VRATA_TEST_POSTGRES_URL);
+  const database = new URL(process.env.VRATA_TEST_POSTGRES_URL);
+  const sockets = new Set<Socket>();
+  let stallStartup = true;
+  const proxy = createServer(socket => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    if (stallStartup) {
+      socket.resume();
+      return;
+    }
+    const upstream = createConnection({ host: database.hostname, port: Number(database.port || 5432) });
+    upstream.on("error", () => socket.destroy());
+    socket.on("error", () => upstream.destroy());
+    socket.once("close", () => upstream.destroy());
+    upstream.once("close", () => socket.destroy());
+    socket.pipe(upstream).pipe(socket);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const address = proxy.address();
+  assert.ok(address && typeof address !== "string");
+  const connection = new URL(database);
+  connection.hostname = address.address;
+  connection.port = String(address.port);
+  const pool = new ApiPostgresPool({ connectionString: connection.href, max: 1 });
+  t.after(async () => {
+    const drained = pool.end();
+    for (const socket of sockets) socket.destroy();
+    await drained;
+    await new Promise<void>(resolve => proxy.close(() => resolve()));
+  });
+
+  await assert.rejects(withRoomSessionPollBudget(() => pool.connect()), RoomFenceUnavailable);
+  assert.equal(pool.totalCount, 0, "the failed socket must not retain its pool slot");
+  await assert.rejects(withRoomSessionPollBudget(() => pool.query("select 1")), RoomFenceUnavailable);
+  assert.equal(pool.totalCount, 0);
+  assert.equal(pool.options.connectionTimeoutMillis, undefined, "the normal pool timeout must be preserved");
+
+  stallStartup = false;
+  assert.equal((await withRoomSessionPollBudget(() => pool.query("select 1"))).rowCount, 1);
+});
 
 test("guarded note writes and v2 revocation serialize on the same parent room", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 90_000

@@ -3,6 +3,7 @@ import { Pool, type PoolClient } from "pg";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
 
 const pollingRoomSession = new AsyncLocalStorage<true>();
+const ROOM_SESSION_POLL_CHECKOUT_TIMEOUT_MS = 1_000;
 
 export function withRoomSessionPollBudget<T>(read: () => T): T {
   return pollingRoomSession.run(true, read);
@@ -22,12 +23,28 @@ export class ApiPostgresPool extends Pool {
   override connect(): Promise<PoolClient>;
   override connect(callback: ConnectCallback): void;
   override connect(callback?: ConnectCallback): Promise<PoolClient> | void {
-    const unavailable = pollingRoomSession.getStore() && roomSessionPollCapacityError(this);
+    if (!pollingRoomSession.getStore()) return callback ? super.connect(callback) : super.connect();
+
+    const unavailable = roomSessionPollCapacityError(this);
     if (unavailable) {
       if (!callback) return Promise.reject(unavailable);
       queueMicrotask(() => callback(unavailable, undefined, () => undefined));
       return;
     }
-    return callback ? super.connect(callback) : super.connect();
+
+    // pg-pool arms the checkout or new socket timer synchronously in connect.
+    // Restore the shared setting before any other caller can use it.
+    const previousTimeout = this.options.connectionTimeoutMillis;
+    this.options.connectionTimeoutMillis = previousTimeout
+      ? Math.min(previousTimeout, ROOM_SESSION_POLL_CHECKOUT_TIMEOUT_MS)
+      : ROOM_SESSION_POLL_CHECKOUT_TIMEOUT_MS;
+    try {
+      if (callback) return super.connect((error, client, release) => {
+        callback(error ? new RoomFenceUnavailable(error) : undefined, client, release);
+      });
+      return super.connect().catch(error => { throw new RoomFenceUnavailable(error); });
+    } finally {
+      this.options.connectionTimeoutMillis = previousTimeout;
+    }
   }
 }
