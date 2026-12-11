@@ -6,7 +6,8 @@ export type RoomPageAdminClient = RoomPageAdminTransport;
 export type RoomPageAdminNavigation = {
   target: "about" | "meeting";
   roomId: string;
-  managed: boolean;
+  /** Portal delivery of the room. `null` (only for "about") means the panel has no loaded room to tell. */
+  managed: boolean | null;
 };
 export interface RoomPageAdminMountOptions {
   roomId: string;
@@ -25,7 +26,7 @@ export function mount(container: HTMLElement, options: RoomPageAdminMountOptions
   back.type = "button";
   back.className = "room-page-admin-back";
   back.textContent = t("pageAdmin.back", {}, options.locale);
-  back.addEventListener("click", () => options.navigate({ target: "about", roomId: options.roomId, managed: false }));
+  back.addEventListener("click", () => options.navigate({ target: "about", roomId: options.roomId, managed: panel.managed() }));
   const root = document.createElement("div");
   shell.append(back, root);
   container.replaceChildren(shell);

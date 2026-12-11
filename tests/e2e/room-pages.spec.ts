@@ -270,6 +270,7 @@ test("the operator chooses the audience and a new visitor opens the listed card 
     await expect(guest.getByRole("heading", { name })).toBeVisible();
     await expect(guest.getByText("Скриншотов пока нет.")).toBeVisible();
     await expect(guest.getByRole("link", { name: "Управление пространством" })).toBeHidden();
+    await expect(guest.locator("#about-entry-note")).toBeHidden();
     expect(await guest.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
     expect(await guest.evaluate(() => document.documentElement.dataset.microphoneRequested)).toBeUndefined();
     expect(entryRequests).toEqual([]);
@@ -614,6 +615,8 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await expect(anonymousCard.locator("#about-images figcaption")).toHaveText(["green preview", "red preview"]);
     await expect(anonymousCard.getByRole("img", { name: "green preview" })).toHaveJSProperty("naturalWidth", 20);
     await expect(anonymousCard.getByRole("heading", { name: "In the space" })).toBeHidden();
+    await expect(anonymousCard.getByRole("link", { name: "Enter space" })).toBeVisible();
+    await expect(anonymousCard.locator("#about-entry-note")).toBeHidden();
 
     await page.getByLabel("Show participant count").check();
     await page.getByLabel("Show participant names").check();
@@ -697,6 +700,40 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
     await expect(adminMonitoring).toBeHidden();
     await expect(delegatedControls).toBeHidden();
     await expect(administrator.getByLabel("Description")).toHaveValue("");
+
+    // A session that expires during a write (401) ends access at once, without the background check.
+    await page.bringToFront();
+    const expiredWrite = async (path: string, action: () => Promise<void>) => {
+      let releaseReads!: () => void;
+      const readsHeld = new Promise<void>(resolve => { releaseReads = resolve; });
+      const adminRead = `${pageApi}/admin`;
+      await page.route(adminRead, async route => {
+        await readsHeld;
+        await route.continue().catch(() => undefined);
+      });
+      await page.route(url => url.pathname === new URL(`${pageApi}${path}`).pathname, route => route.fulfill({
+        status: 401, contentType: "application/json", json: { error: "identity_session_expired" }
+      }), { times: 1 });
+      await action();
+      await expect(page.getByText("You no longer have management access.")).toBeVisible();
+      await expect(page.getByLabel("Description")).toBeHidden();
+      await expect(page.getByLabel("Description")).toHaveValue("");
+      await expect(page.locator(".room-page-gallery li")).toHaveCount(0);
+      await expect(monitoring).toBeHidden();
+      await expect(controls).toBeHidden();
+      releaseReads();
+      await page.unroute(adminRead);
+      await page.getByRole("button", { name: "Sign in with saved access" }).click();
+      await expect(page.getByLabel("Description")).toHaveValue(description);
+    };
+    await expiredWrite("/admin/page", async () => {
+      await page.getByLabel("Description").fill("Draft after the session expired");
+      await save.click();
+    });
+    await expiredWrite("/admin/page/images", async () => {
+      await file.setInputFiles({ name: "late.png", mimeType: "image/png", buffer: Buffer.from("Not sent") });
+      await upload.click();
+    });
     expect(entryRequests).toEqual([]);
     expect(cardEntryRequests).toEqual([]);
   } finally {

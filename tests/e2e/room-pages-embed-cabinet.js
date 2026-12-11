@@ -38,7 +38,9 @@ function mountPanel(selector, targetRoom) {
   unmountPanel(selector);
   const panel = mount(document.querySelector(selector), { roomId: targetRoom, locale: "en",
     client: { request: (path, init) => request(targetRoom, path, init) }, navigate(target) {
-    location.assign(`/cabinet/rooms/${encodeURIComponent(target.roomId)}/${target.target === "about" ? "about" : "enter"}`);
+    // The query only lets the test observe what the panel reported; a real cabinet chooses its own route.
+    const managed = new URLSearchParams({ managed: String(target.managed) });
+    location.assign(`/cabinet/rooms/${encodeURIComponent(target.roomId)}/${target.target === "about" ? "about" : "enter"}?${managed}`);
   } });
   panels.set(selector, panel);
   return panel;

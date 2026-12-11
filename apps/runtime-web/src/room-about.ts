@@ -26,6 +26,7 @@ const presenceNames = element("about-presence-names");
 const join = element<HTMLAnchorElement>("about-join");
 const admin = element<HTMLAnchorElement>("about-admin");
 const portalEntry = element<HTMLButtonElement>("about-portal-entry");
+const entryNote = element("about-entry-note");
 const portalLogin = element<HTMLButtonElement>("about-portal-login");
 const localLogin = element<HTMLButtonElement>("about-local-login");
 const signOut = element<HTMLButtonElement>("about-sign-out");
@@ -93,6 +94,11 @@ function render(): void {
   join.hidden = card ? card.joinUrl !== roomPath : pageMessage !== "about.hidden" || login !== "local";
   join.href = `${roomPath}?${new URLSearchParams({ onboard: "1", lang: currentLocale() })}`;
   portalEntry.hidden = !card?.portalEntryAvailable;
+  // The card itself explains a missing entry route; it is not the outcome of a visitor's action.
+  // A local room always offers the prejoin link while it can be entered, so a readable card
+  // without both routes and without a final status belongs to a portal-managed room.
+  entryNote.hidden = !card || card.joinUrl !== null || Boolean(card.portalEntryAvailable)
+    || card.status === "ended" || card.status === "unavailable";
   // A readable card must still offer a manager in a fresh tab a way to sign in
   // and reach administration; once a page session exists, only a hidden card
   // keeps the login controls (for example to switch accounts).
@@ -164,13 +170,8 @@ async function loadCard(): Promise<void> {
       presenceExpiry = window.setTimeout(renderPresence, Math.max(0, Math.ceil(presenceDeadline - performance.now())));
     }
     showImages(card?.images);
-    if (card) {
-      pageMessage = card.status ? pageStatusKeys[card.status] : null;
-      if (tab.session()?.token.startsWith("rp1p.") && !card.joinUrl && !card.portalEntryAvailable
-        && card.status !== "ended" && card.status !== "unavailable") {
-        actionMessage = "about.portalEntryUnavailable";
-      }
-    } else {
+    if (card) pageMessage = card.status ? pageStatusKeys[card.status] : null;
+    else {
       canManage = false;
       pageMessage = response.status === 404 ? "about.hidden" : "about.error";
       if (response.status !== 404) login = null;

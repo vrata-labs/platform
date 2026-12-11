@@ -243,7 +243,8 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     } catch (error) {
       if (attempt !== generation) return;
       const code = error instanceof RoomPageAdminError ? error.status : null;
-      if (code === 404) accessDenied();
+      // 401: the page or cabinet session ended during the write; 404: management access is gone.
+      if (code === 401 || code === 404) accessDenied();
       else if (code === 409 || code === 403) {
         conflict = true;
         message = code === 409 ? "pageAdmin.conflict" : "pageAdmin.policyChanged";
@@ -293,9 +294,14 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     render();
   }
 
+  /** Whether the loaded room is delivered by the portal; null before a successful read or after access loss. */
+  function managed(): boolean | null {
+    return room?.roomControls ? room.roomControls.settings.managed !== null : null;
+  }
+
   setLocale(locale);
   return {
-    load, setLocale, clear,
+    load, setLocale, clear, managed,
     unmount() {
       clear();
       mounted = false;
