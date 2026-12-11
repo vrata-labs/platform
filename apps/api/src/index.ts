@@ -80,6 +80,7 @@ import type { Storage, RoomIdentityEffectStorage, VirtualRoomEffectStorage, Lega
 import { createRoomEffectFacade } from "./identity/effect-facade.js";
 import { assertParticipantViewDeadline, readParticipantSessionViewV2, releaseParticipantSessionViewV2 } from "./identity/participant-view-v2.js";
 import { identityFenceUnavailable, uncertainRoomCommit } from "./identity/fence-transaction.js";
+import { withRoomSessionPollBudget } from "./room-session-poll-pool.js";
 import { createFencedAudit, type FencedAudit, type FencedAuditResult } from "./fenced-audit.js";
 import { identityAdmissionOriginHash as hashAdmissionOrigin } from "./identity/admission-origin.js";
 import { adminRoomOwnership, currentRoomOwner } from "./identity/admin-room-projection.js";
@@ -2326,6 +2327,8 @@ async function listRuntimeSpaces(storage: Awaited<typeof storagePromise>, roomId
   });
 }
 
+const SESSION_CONTROL_ROUTE = /^\/api\/rooms\/([^/]+)\/session-control$/;
+
 async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const requestId = attachRequestId(request, response);
   metrics.requestsTotal += 1;
@@ -2373,6 +2376,17 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   if (isRoomReadKey) return json(response, 404, { error: "room_not_found" });
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
   if (method !== "OPTIONS") assertVirtualDataPath(url.pathname);
+  if (method === "GET" && SESSION_CONTROL_ROUTE.test(url.pathname) && getBearerToken(request)?.startsWith("rs2.")) {
+    try { return await withRoomSessionPollBudget(() => handleApiRequest(request, response, url, method, requestId)); }
+    catch (error) {
+      if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
+      throw error;
+    }
+  }
+  return handleApiRequest(request, response, url, method, requestId);
+}
+
+async function handleApiRequest(request: IncomingMessage, response: ServerResponse, url: URL, method: string, requestId: string): Promise<void> {
   const storage = await storagePromise;
 
   // This optional protocol family owns its admission/response boundary. At
@@ -3840,7 +3854,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
 
-  const sessionControlMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/session-control$/);
+  const sessionControlMatch = SESSION_CONTROL_ROUTE.exec(url.pathname);
   if (method === "GET" && sessionControlMatch) {
     const roomId = decodeURIComponent(sessionControlMatch[1]);
     const room = await storage.getRoom(roomId);

@@ -25,6 +25,7 @@ import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 import { createPostgresRoomIdentities } from "./identity/postgres.js";
 import { createPostgresRoomAdministrators } from "./identity/room-administrators-postgres.js";
 import { ROOM_ADMINISTRATOR_SCOPES, ROOM_PAGE_SCOPES } from "./integration-auth.js";
+import { until } from "./plugins/author-http.test-helper.js";
 import { pageVerifierChallenge, ROOM_PAGES_EXTENSION } from "./portal-page-login.js";
 import { createRoomDependencyObserver, entryStatus } from "./room-monitor.js";
 import { createMemoryPagePresence, publicDisplayName, ROOM_PRESENCE_TTL_MS, type RoomPresenceMark } from "./room-page-presence.js";
@@ -832,6 +833,50 @@ test("operator assigns a standard room owner once; room pages use the same admin
     }, { type: "assign", participantId: firstDelegate.participantId, expectedRevision: 0 }));
   const withFirstDelegate = await readOwnerHost();
   assert.deepEqual(withFirstDelegate.removeOnlyProtectedParticipantIds, [firstDelegate.participantId]);
+});
+
+test("v2 session-control yields before its first database read when the request pool is full", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
+}, async t => {
+  const { pool, storage, start } = await postgresFixture(t);
+  const internalToken = "room-page-test-internal";
+  const api = await start({ VRATA_INTERNAL_SERVICE_TOKEN: internalToken });
+  await storage.identityProtocol.raise(2);
+  const roomId = "room-poll-pool-busy";
+  await create(api, roomId);
+  const host = await storage.roomIdentities.admit({ tenantId, roomId, displayName: "Meeting host" });
+  const session = createRoomSessionV2Codec(secret).sign(host);
+  const poll = () => apiRequest(api, `/api/rooms/${roomId}/session-control`, "GET", undefined, session);
+  assert.equal((await poll()).status, 200);
+
+  const blocker = await pool.connect();
+  let pending: Promise<PromiseSettledResult<Response>[]> | undefined;
+  try {
+    await blocker.query("begin");
+    await blocker.query("lock table room_identity_authority_v2 in access exclusive mode");
+    // Both pools use the driver's default size. Hold all API connections in normal policy reads.
+    const capacity = pool.options.max;
+    pending = Promise.allSettled(Array.from({ length: capacity }, () => apiRequest(api,
+      `/api/internal/identity-policy?roomId=${roomId}`, "GET", undefined, undefined,
+      { "x-vrata-internal-token": internalToken })));
+    await until(async () => {
+      const result = await pool.query(`select count(*)::int as waiting from pg_locks
+        where relation='room_identity_authority_v2'::regclass and mode='AccessShareLock' and not granted`);
+      return result.rows[0].waiting === capacity;
+    }, "policy reads occupy every API connection");
+    const busy = await poll();
+    assert.equal(busy.status, 503);
+    assert.deepEqual(await busy.json(), { error: "identity_authority_unavailable", reason: "identity_authority_unavailable" });
+  } finally {
+    await blocker.query("rollback");
+    blocker.release();
+    for (const result of await pending ?? []) {
+      assert.equal(result.status, "fulfilled");
+      assert.equal(result.value.status, 200);
+      await result.value.json();
+    }
+  }
+  assert.equal((await poll()).status, 200);
 });
 
 test("standalone page sessions verify scope, viewer and manager rights and never enter a meeting", {

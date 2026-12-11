@@ -1,5 +1,5 @@
 import { initPostgresStorageWithRetry } from "./storage-init-retry.js";
-import { Pool, type PoolClient } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { RoomPluginStorageError } from "./plugins/contracts.js";
 import { expectedReferenceCatalog, getTemplateVersion as getSeedTemplateVersion, listReferenceTemplateVersionContracts, listTemplateDefinitions, planReferenceCatalogTransition, PRODUCT_ROOM_TEMPLATE_IDS, PRODUCT_ROOM_TEMPLATE_VERSION, type ReferenceCatalogState, type TemplateCatalogPointer } from "@vrata/templates";
 import { DEFAULT_PRIVATE_ROOM_MEDIA_MODES, roomSceneHashFromManifestPath, type RoomTemplateStatus, type RoomTemplateVersionSnapshotV1 } from "@vrata/shared-types";
@@ -111,7 +111,8 @@ import { isRoomDisabled, sanitizeSessionControlState } from "./room-session-cont
 import { createRoomEffectFacade } from "./identity/effect-facade.js";
 import { createMemoryTelemetryStage, type MemoryTelemetrySink } from "./identity/memory-telemetry-stage.js";
 import { assertVirtualRoomDeadline, captureVirtualRoomGuard, runVirtualRoomEffect } from "./identity/virtual-effect-facade.js";
-import { roomFenceTransaction, confirmedRoomWriteRejection, RoomFenceCommitUncertain, RoomFenceUnavailable } from "./identity/fence-transaction.js";
+import { roomFenceTransaction, confirmedRoomWriteRejection, RoomFenceCommitUncertain } from "./identity/fence-transaction.js";
+import { ApiPostgresPool, roomSessionPollCapacityError } from "./room-session-poll-pool.js";
 import { IdentityBoundaryError } from "./identity/legacy-boundary.js";
 import { installRoomIdentitySchema } from "./identity/postgres-schema.js";
 import { createPostgresRoomAdministrators } from "./identity/room-administrators-postgres.js";
@@ -1636,12 +1637,8 @@ export class PostgresStorage implements Storage {
   }
   async withRoomIdentityEffect<T>(guard: RoomEffectGuard, effect: (scoped: RoomIdentityEffectStorage, current: RoomEffectActor) => Promise<T>): Promise<T> {
     const pollingRead = guard.pollingRead && !guard.roomWrite;
-    if (pollingRead) {
-      const { totalCount, idleCount, waitingCount, options: { max } } = this.pool;
-      const available = max - totalCount + idleCount - waitingCount;
-      // Do not queue polls, and leave the last connection for other work in a multi-client pool.
-      if (available <= (max > 1 ? 1 : 0)) throw new RoomFenceUnavailable(new Error("room_poll_pool_busy"));
-    }
+    const unavailable = pollingRead && roomSessionPollCapacityError(this.pool);
+    if (unavailable) throw unavailable;
     const lock = guard.roomWrite ? "for no key update" : pollingRead ? "for share nowait" : "for share";
     return roomFenceTransaction(this.pool, {}, async (client, checkAlive) => {
       // Every v2 transfer/revoke locks this parent room FOR UPDATE. Keep only
@@ -3186,7 +3183,7 @@ export async function createStorage(): Promise<Storage> {
     return new MemoryStorage();
   }
 
-  const pool = new Pool({ connectionString: process.env.POSTGRES_URL });
+  const pool = new ApiPostgresPool({ connectionString: process.env.POSTGRES_URL });
   const storage = new PostgresStorage(pool);
   await initPostgresStorageWithRetry(storage, {
     onRetry: (error, attempt, maxAttempts, retryDelayMs) => {

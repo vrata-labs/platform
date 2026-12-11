@@ -8,6 +8,7 @@ import { createRoomIdentityService } from "./identity/service.js";
 import { IdentityStorageError } from "./identity/contracts.js";
 import type { RoomEffectGuard } from "./identity/effect-write-guard.js";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
+import { ApiPostgresPool, withRoomSessionPollBudget } from "./room-session-poll-pool.js";
 
 test("guarded note writes and v2 revocation serialize on the same parent room", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 90_000
@@ -95,7 +96,7 @@ test("guarded note writes and v2 revocation serialize on the same parent room", 
 
   const atomic = await createHost();
   const pollGuard = { ...atomic.guard, permission: "room.join", pollingRead: true } as const;
-  const singlePool = new Pool({ connectionString: connection.href, max: 1, connectionTimeoutMillis: 1000 });
+  const singlePool = new ApiPostgresPool({ connectionString: connection.href, max: 1, connectionTimeoutMillis: 1000 });
   try {
     const singleStorage = new PostgresStorage(singlePool);
     await assert.rejects(singleStorage.withRoomIdentityEffect(atomic.guard, async scoped => {
@@ -116,6 +117,15 @@ test("guarded note writes and v2 revocation serialize on the same parent room", 
       const waitingAfterRead = singlePool.waitingCount;
       await assert.rejects(read, RoomFenceUnavailable);
       assert.equal(waitingAfterRead, 1, "the poll must not join the connection queue");
+      const requestRead = withRoomSessionPollBudget(async () => {
+        await Promise.resolve();
+        const query = singlePool.query("select 1");
+        const checkout = singlePool.connect();
+        const waitingAfterRequest = singlePool.waitingCount;
+        await Promise.all([assert.rejects(query, RoomFenceUnavailable), assert.rejects(checkout, RoomFenceUnavailable)]);
+        assert.equal(waitingAfterRequest, 1, "both connection APIs must yield without queuing a poll");
+      });
+      await requestRead;
     } finally {
       occupied.release();
       await queued;
