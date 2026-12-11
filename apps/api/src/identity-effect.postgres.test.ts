@@ -12,7 +12,7 @@ import type { RoomEffectGuard } from "./identity/effect-write-guard.js";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
 import { ApiPostgresPool, ROOM_SESSION_POLL_LOCK_TIMEOUT_MS, withRoomSessionPollBudget } from "./room-session-poll-pool.js";
 
-test("v2 polls bound new PostgreSQL connections and yield when the idle client is already reserved", {
+test("v2 polls bound PostgreSQL checkout and connection setup without taking reserved clients", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 10_000
 }, async t => {
   assert.ok(process.env.VRATA_TEST_POSTGRES_URL);
@@ -70,6 +70,17 @@ test("v2 polls bound new PostgreSQL connections and yield when the idle client i
   } finally {
     reused.release();
   }
+  assert.equal((await pool.query("show lock_timeout")).rows[0].lock_timeout, "3s");
+
+  stallStartup = false;
+  for (const socket of sockets) socket.pause();
+  await assert.rejects(withRoomSessionPollBudget(() => pool.connect()), RoomFenceUnavailable);
+  assert.equal(pool.totalCount, 0, "a stuck poll configuration query must discard the connection");
+
+  await withRoomSessionPollBudget(() => pool.query("select 1"));
+  for (const socket of sockets) socket.pause();
+  await assert.rejects(pool.query("select 1"), /Query read timeout/);
+  assert.equal(pool.totalCount, 0, "a stuck reset query must discard the connection");
   assert.equal((await pool.query("show lock_timeout")).rows[0].lock_timeout, "3s");
 });
 
@@ -195,7 +206,7 @@ test("guarded note writes and v2 revocation serialize on the same parent room", 
     }
     assert.ok(await singleStorage.withRoomIdentityEffect(pollGuard, async scoped => scoped.resolveParticipantView?.()));
   } finally { await singlePool.end(); }
-  const concurrentPool = new Pool({ connectionString: connection.href, max: 3, connectionTimeoutMillis: 1000 });
+  const concurrentPool = new ApiPostgresPool({ connectionString: connection.href, max: 3, connectionTimeoutMillis: 1000 });
   try {
     const concurrentStorage = new PostgresStorage(concurrentPool);
     const occupied: PoolClient[] = [];
@@ -206,6 +217,20 @@ test("guarded note writes and v2 revocation serialize on the same parent room", 
         assert.fail("a poll must leave the last connection to other work")), RoomFenceUnavailable);
       assert.equal((await concurrentPool.query("select 1")).rowCount, 1);
     } finally { occupied.forEach(client => client.release()); }
+    const pluginLock = await pool.connect();
+    const occupiedByOtherWork = await concurrentPool.connect();
+    try {
+      await pluginLock.query("begin");
+      await pluginLock.query("lock table room_plugin_state in access exclusive mode");
+      await withRoomSessionPollBudget(async () => {
+        await assert.rejects(concurrentStorage.roomPlugins.readRevision(atomic.scope));
+        assert.ok(await concurrentStorage.withRoomIdentityEffect(pollGuard, async scoped => scoped.resolveParticipantView?.()),
+          "the optional hint must give up its slot before the mandatory read");
+      });
+    } finally {
+      occupiedByOtherWork.release();
+      await pluginLock.query("rollback").finally(() => pluginLock.release());
+    }
     const writes = await Promise.all(Array.from({ length: 6 }, (_, index) =>
       concurrentStorage.withRoomIdentityEffect(atomic.guard, scoped => scoped.upsertRoomNote({
         roomId: atomic.room.roomId, scope: "shared", content: `concurrent-${index}`

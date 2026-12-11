@@ -7,6 +7,7 @@ import type { RoomPageSource } from "../storage-contracts.js";
 import { assertPostgresRoomPagePluginAuthor, type RoomPagePluginAccess } from "../storage-room-page-sessions.js";
 import { assertPostgresManagedRoomPagePluginAuthor } from "../storage-managed-room-page-sessions.js";
 import { saveMonitorChange } from "../storage-room-monitor.js";
+import { ApiPostgresPool } from "../room-session-poll-pool.js";
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginPackageState, type RoomPluginScope,
   type RoomPluginRepository, type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
 import { createRoomPluginStorage } from "./storage.js";
@@ -42,7 +43,11 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
   const repository: RoomPluginRepository = {
     // No BEGIN or parent FOR SHARE: session-control polls this at 1 Hz per participant.
     async readRevision(scope) {
-      const row = (await pool.query("select revision from room_plugin_state where tenant_id=$1 and room_id=$2", [scope.tenantId, scope.roomId])).rows[0];
+      const text = "select revision from room_plugin_state where tenant_id=$1 and room_id=$2";
+      const values = [scope.tenantId, scope.roomId];
+      const { rows: [row] } = pool instanceof ApiPostgresPool
+        ? await pool.queryPollHint(text, values)
+        : await pool.query(text, values);
       return row ? number(row.revision) : 0;
     },
     transaction: (scope, operation, options) => roomFenceTransaction(pool, {}, async (client, checkAlive) => {

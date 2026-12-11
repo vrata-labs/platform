@@ -2,17 +2,22 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Pool, type PoolClient } from "pg";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
 
-const pollingRoomSession = new AsyncLocalStorage<true>();
+const pollingRoomSession = new AsyncLocalStorage<{ deadline?: number }>();
 const ROOM_SESSION_POLL_CHECKOUT_TIMEOUT_MS = 1_000;
+const ROOM_SESSION_POLL_HINT_TIMEOUT_MS = 150;
 // Polls can retry on the next tick of the one-second polling interval.
 export const ROOM_SESSION_POLL_LOCK_TIMEOUT_MS = 150;
 
 export function withRoomSessionPollBudget<T>(read: () => T): T {
-  return pollingRoomSession.run(true, read);
+  return pollingRoomSession.run({}, read);
 }
 
 export function isRoomSessionPoll(): boolean {
-  return pollingRoomSession.getStore() === true;
+  return pollingRoomSession.getStore() !== undefined;
+}
+
+function remainingMs(deadline: number): number {
+  return Math.ceil(deadline - performance.now());
 }
 
 export function roomSessionPollCapacityError(pool: Pool): RoomFenceUnavailable | undefined {
@@ -33,6 +38,29 @@ type ConnectCallback = (err: Error | undefined, client: PoolClient | undefined, 
 export class ApiPostgresPool extends Pool {
   private readonly previousLockTimeouts = new WeakMap<PoolClient, string>();
 
+  async queryPollHint(text: string, values: string[]) {
+    if (!isRoomSessionPoll()) return this.query(text, values);
+
+    // Unlike an HTTP timer, this budget also gives up the database slot before
+    // the required authority read tries to check out its own connection.
+    const deadline = performance.now() + ROOM_SESSION_POLL_HINT_TIMEOUT_MS;
+    const client = await pollingRoomSession.run({ deadline }, () => this.connect());
+    const onError = () => { /* The in-flight query also rejects on connection loss. */ };
+    client.on("error", onError);
+    let failed = true;
+    try {
+      const timeout = remainingMs(deadline);
+      if (timeout <= 0) throw new Error("room_poll_hint_timeout");
+      const query = { text, values, query_timeout: timeout };
+      const result = await client.query(query);
+      failed = false;
+      return result;
+    } finally {
+      client.release(failed);
+      client.off("error", onError);
+    }
+  }
+
   override connect(): Promise<PoolClient>;
   override connect(callback: ConnectCallback): void;
   override connect(callback?: ConnectCallback): Promise<PoolClient> | void {
@@ -46,30 +74,34 @@ export class ApiPostgresPool extends Pool {
   }
 
   private checkout(polling: boolean, done: ConnectCallback): void {
+    const previousTimeout = this.options.connectionTimeoutMillis;
+    const deadline = polling ? Math.min(
+      performance.now() + Math.min(previousTimeout || Infinity, ROOM_SESSION_POLL_CHECKOUT_TIMEOUT_MS),
+      pollingRoomSession.getStore()?.deadline ?? Infinity
+    ) : undefined;
     const acquired: ConnectCallback = (error, client, release) => {
       if (error || !client) return done(polling ? new RoomFenceUnavailable(error) : error, undefined, release);
-      const prepared = this.prepareClient(client, polling);
+      const prepared = this.prepareClient(client, polling, deadline);
       if (!(prepared instanceof Promise)) return done(undefined, prepared, release);
       void prepared.then(
         preparedClient => done(undefined, preparedClient, release),
         (error: Error) => done(polling ? new RoomFenceUnavailable(error) : error, undefined, release)
       );
     };
-    if (!polling) return super.connect(acquired);
+    if (deadline === undefined) return super.connect(acquired);
 
-    const unavailable = roomSessionPollCapacityError(this);
+    const timeout = remainingMs(deadline);
+    const unavailable = timeout <= 0
+      ? new RoomFenceUnavailable(new Error("room_poll_checkout_timeout"))
+      : roomSessionPollCapacityError(this);
     if (unavailable) {
       queueMicrotask(() => done(unavailable, undefined, () => undefined));
       return;
     }
 
-    // The admission check ensures pg-pool will either take an idle client or
-    // start a new connection synchronously. In both cases it arms the timeout here.
+    // pg-pool arms its idle-queue or connection timeout inside connect().
     // Restore the shared setting before any other caller can use it.
-    const previousTimeout = this.options.connectionTimeoutMillis;
-    this.options.connectionTimeoutMillis = previousTimeout
-      ? Math.min(previousTimeout, ROOM_SESSION_POLL_CHECKOUT_TIMEOUT_MS)
-      : ROOM_SESSION_POLL_CHECKOUT_TIMEOUT_MS;
+    this.options.connectionTimeoutMillis = timeout;
     try {
       return super.connect(acquired);
     } finally {
@@ -77,14 +109,21 @@ export class ApiPostgresPool extends Pool {
     }
   }
 
-  private prepareClient(client: PoolClient, polling: boolean): PoolClient | Promise<PoolClient> {
+  private prepareClient(client: PoolClient, polling: boolean,
+    deadline = performance.now() + ROOM_SESSION_POLL_CHECKOUT_TIMEOUT_MS): PoolClient | Promise<PoolClient> {
+    const timeout = remainingMs(deadline);
+    if (timeout <= 0) {
+      const error = new Error("room_poll_checkout_timeout");
+      client.release(error);
+      return Promise.reject(error);
+    }
     const previousTimeout = this.previousLockTimeouts.get(client);
     if (polling === (previousTimeout !== undefined)) return client;
     // Reconfigure only when a client switches between polls and other work.
     // The client is still checked out, so no other caller can see the wrong setting.
     const onError = () => { /* The in-flight query also rejects on connection loss. */ };
     client.on("error", onError);
-    return this.switchLockTimeout(client, previousTimeout).then(() => {
+    return this.switchLockTimeout(client, previousTimeout, timeout).then(() => {
       client.off("error", onError);
       return client;
     }, (error: Error) => {
@@ -94,19 +133,21 @@ export class ApiPostgresPool extends Pool {
     });
   }
 
-  private async switchLockTimeout(client: PoolClient, previousTimeout: string | undefined): Promise<void> {
+  private async switchLockTimeout(client: PoolClient, previousTimeout: string | undefined, timeout: number): Promise<void> {
     if (previousTimeout !== undefined) {
-      await client.query("select set_config('lock_timeout',$1,false)", [previousTimeout]);
+      const query = { text: "select set_config('lock_timeout',$1,false)", values: [previousTimeout], query_timeout: timeout };
+      await client.query(query);
       this.previousLockTimeouts.delete(client);
       return;
     }
 
     // Set a server-side limit even for the ordinary SELECTs before the room fence.
     // pg_settings reports milliseconds; zero means unlimited.
-    const { rows: [previous] } = await client.query<{ milliseconds: string }>(`
+    const query = { text: `
       with previous as materialized (select setting::int as milliseconds from pg_settings where name='lock_timeout')
       select milliseconds::text, set_config('lock_timeout',least(nullif(milliseconds,0),$1::int)::text,false)
-      from previous`, [ROOM_SESSION_POLL_LOCK_TIMEOUT_MS]);
+      from previous`, values: [ROOM_SESSION_POLL_LOCK_TIMEOUT_MS], query_timeout: timeout };
+    const { rows: [previous] } = await client.query<{ milliseconds: string }>(query);
     this.previousLockTimeouts.set(client, previous.milliseconds);
   }
 }

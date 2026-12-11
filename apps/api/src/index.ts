@@ -890,13 +890,6 @@ function writeSessionTokenError(response: ServerResponse, result: RoomSessionTok
 /** Floor-1 tenant scope of an unpersisted (virtual) room id. */
 const LEGACY_VIRTUAL_TENANT_ID = "demo-tenant";
 
-async function readPluginBindingsRevisionHint(storage: Storage, scope: { tenantId: string; roomId: string }): Promise<number | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const read = Promise.resolve().then(() => storage.roomPlugins.readRevision(scope)).catch(() => undefined);
-  const late = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 150); });
-  try { return await Promise.race([read, late]); } finally { clearTimeout(timer); }
-}
-
 function writeManagedResourceDenied(request: IncomingMessage, response: ServerResponse, objectType: "tenant" | "room", objectId: string): void {
   logEvent({ service: "api", event: "managed_resource_denied", requestId: getRequestId(request), method: request.method, objectType, objectId });
   json(response, 403, { error: "forbidden", reason: "managed_resource", requestId: getRequestId(request) });
@@ -3884,7 +3877,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       // For the fenced view, defer the revision comparison until its snapshot is available.
       const mediaScreenReconciliation = await mediaScreenService.status(roomId, view?.authorityRevision);
       // A change hint for the plugin runtime refresh, not plugin authority: omitted on a plugin storage failure or a slow read.
-      const pluginBindingsRevision = await readPluginBindingsRevisionHint(storage, { tenantId: room.tenantId, roomId });
+      const pluginBindingsRevision = await storage.roomPlugins.readRevision({ tenantId: room.tenantId, roomId }).catch(() => undefined);
       assertParticipantViewDeadline(expiresAtSeconds);
       const send = ({ removeProtectedParticipantIds, ...sessionView }: NonNullable<typeof view>) => {
         const protectedTargets = new Set(removeProtectedParticipantIds);
