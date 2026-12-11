@@ -24,6 +24,7 @@ export async function readParticipantSessionViewV2(storage: Pick<Storage, "roomI
   catch (error) { throw new IdentityBoundaryError(503, "identity_authority_unavailable", error); }
   assertParticipantViewDeadline(expiresAtSeconds, now);
   if (!view) throw new IdentityBoundaryError(409, "identity_recovery_required");
+  const protectedTargets = view.removeProtectedParticipantIds;
   return {
     authorityRevision: view.authority.revision,
     // Runtime viewers need current control state, not moderation/audit details
@@ -35,8 +36,9 @@ export async function readParticipantSessionViewV2(storage: Pick<Storage, "roomI
     slots: view.slots,
     ...(view.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: view.roomAdministratorRevision }),
     ...(view.roomAdministratorRevision !== undefined && view.isOwner && !verified.room.managed ? { canManageRoomAdministrators: true } : {}),
-    ...(view.removeProtectedParticipantIds ? { removeProtectedParticipantIds: view.removeProtectedParticipantIds,
-      roleProtectedParticipantIds: view.roleProtectedParticipantIds ?? [] } : {}),
+    // Older clients also use the personal-room list to hide role changes. Keep that field's scope unchanged.
+    removeProtectedParticipantIds: verified.room.roomType === "personal" ? protectedTargets : undefined,
+    removeOnlyProtectedParticipantIds: verified.room.roomType === "standard" ? protectedTargets : undefined,
     ...(verified.room.managed?.kind === "custom" ? { canTransferRoomOwnership: false } : {}),
     participant: { participantId: view.identity.participantId, role: view.role,
       isOwner: view.isOwner, isRoomPageOwner: view.authority.ownerIdentityId === view.identity.identityId,

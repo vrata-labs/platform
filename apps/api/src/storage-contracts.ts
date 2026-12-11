@@ -613,6 +613,7 @@ export interface Storage extends IntegrationStore {
   getRoom(roomId: string): Promise<RoomRecord | null>;
   readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
   readPublicRoomPage(roomId: string, withPresence: boolean, release: (room: RoomPageSource) => void): Promise<void>;
+  pageParticipants(roomId: string): Promise<import("@vrata/shared-types").RoomPageControls["participants"]>;
   recordRoomPagePresence(roomId: string, mark: import("./room-page-presence.js").RoomPresenceMark, left: boolean): Promise<boolean>;
   pruneRoomPagePresence(): Promise<void>;
   readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
@@ -678,12 +679,12 @@ export interface ExpectedRoomTemplateBinding {
   templateVersion: string;
 }
 
-/** Only DB-only mutations and the tombstone read belong inside a room fence. */
+/** Only database operations belong inside a room fence. */
 export type RoomEffectDatabase = Pick<Storage, "upsertRoomNote" | "deleteRoomNote" | "restoreRoomNoteVersion"
   | "createRoomDocument" | "markRoomDocumentDeleted" | "updateRoomDocumentSurface" | "applyDocumentSurfaceGuard" | "markSurfaceChanges" | "getRoomDocument"
   | "getPersonalRoomState" | "updatePersonalRoomState" | "setRoomSceneBundleUrl"
   | "listRoomInvites" | "revokeRoomInvite" | "listWaitingRoomRequests" | "updateWaitingRoomRequest" | "getRoom"
-  | "addDiagnostic" | "addXrTelemetry" | "recordRoomPagePresence">;
+  | "addDiagnostic" | "addXrTelemetry" | "pageParticipants" | "recordRoomPagePresence">;
 
 export type RoomIdentityEffectStorage = RoomEffectDatabase & { releaseResponse(send: () => void): void };
 export interface LegacyRoomEffectOptions { roomWrite?: boolean; lockTimeoutMs?: number; idleTimeoutMs?: number }

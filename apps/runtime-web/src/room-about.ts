@@ -109,6 +109,7 @@ function render(): void {
   recovery.hidden = login !== "local" || canManage || (Boolean(card) && (signedIn || tab.hasIdentity()));
   admin.hidden = !canManage;
   admin.href = `${roomPath}/admin`;
+  if (!card?.portalEntryAvailable && actionMessage === "about.portalEntryUnavailable") actionMessage = null;
   actionStatus.textContent = actionMessage ? t(actionMessage) : "";
 }
 

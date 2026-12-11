@@ -240,12 +240,13 @@ test("the pinned admin module and standalone panel share reads, writes and uploa
 test("the embedded panel reports only a known room kind and drops protected data when the cabinet session ends", async ({ browser }) => {
   const context = await browser.newContext({ deviceScaleFactor: 0.25 });
   const embedded = await context.newPage();
-  const adminRead = (url: URL) => url.pathname === `/cabinet/rooms/${roomId}/page-api/admin`;
+  const targetRoomId = otherRoomId;
+  const adminRead = (url: URL) => url.pathname === `/cabinet/rooms/${targetRoomId}/page-api/admin`;
   const back = async (managed: string) => {
     await embedded.getByRole("button", { name: "Back to space page" }).click();
     await expect(embedded.getByRole("heading", { name: "Cabinet card" })).toBeVisible();
     const target = new URL(embedded.url());
-    expect(target.pathname).toBe(`/cabinet/rooms/${roomId}/about`);
+    expect(target.pathname).toBe(`/cabinet/rooms/${targetRoomId}/about`);
     expect(target.searchParams.get("managed")).toBe(managed);
   };
   try {
@@ -256,15 +257,34 @@ test("the embedded panel reports only a known room kind and drops protected data
       await readHeld;
       await route.continue().catch(() => undefined);
     }, { times: 1 });
-    await cabinetRoom(embedded, "owner");
-    await expect(embedded.getByText("Loading settings…")).toBeVisible();
-    await back("null");
-    releaseRead();
+    try {
+      await cabinetRoom(embedded, "owner", targetRoomId);
+      await expect(embedded.getByText("Loading settings…")).toBeVisible();
+      await back("null");
+    } finally { releaseRead(); }
+
+    // The host can also embed a snapshot of an ordinary room.
+    await embedded.route(adminRead, async route => {
+      const response = await route.fetch();
+      const snapshot = await response.json();
+      snapshot.roomControls.settings.managed = null;
+      await route.fulfill({ response, json: snapshot });
+    });
+    try {
+      await cabinetRoom(embedded, "owner", targetRoomId);
+      await expect(embedded.getByLabel("Description")).toBeVisible();
+      await back("false");
+    } finally { await embedded.unroute(adminRead); }
+
+    await cabinetRoom(embedded, "owner", targetRoomId);
+    await uploadScreenshot(embedded, "purple");
+    await expect(embedded.getByLabel("Screenshot 1 caption")).toBeVisible();
 
     // An ended cabinet session answers a write with 401: the panel drops protected data at once.
     const signedOutWrite = async (action: () => Promise<void>) => {
-      await cabinetRoom(embedded, "owner");
+      await cabinetRoom(embedded, "owner", targetRoomId);
       await expect(embedded.getByLabel("Description")).toBeVisible();
+      await expect(embedded.getByLabel("Screenshot 1 caption")).toBeVisible();
       // Hold background permission reads so that only the write response can end access.
       let releaseReads!: () => void;
       const readsHeld = new Promise<void>(resolve => { releaseReads = resolve; });
@@ -272,17 +292,20 @@ test("the embedded panel reports only a known room kind and drops protected data
         await readsHeld;
         await route.continue().catch(() => undefined);
       });
-      await context.clearCookies();
-      const rejected = embedded.waitForResponse(response => response.request().method() !== "GET"
-        && new URL(response.url()).pathname.includes("/page-api/admin/page"));
-      await action();
-      expect((await rejected).status()).toBe(401);
-      await expect(embedded.getByText("You no longer have management access.")).toBeVisible();
-      await expect(embedded.getByLabel("Description")).toBeHidden();
-      await expect(embedded.getByLabel("Description")).toHaveValue("");
-      await expect(embedded.locator(".room-page-gallery li")).toHaveCount(0);
-      releaseReads();
-      await embedded.unroute(adminRead);
+      try {
+        await context.clearCookies();
+        const rejected = embedded.waitForResponse(response => response.request().method() !== "GET"
+          && new URL(response.url()).pathname.includes("/page-api/admin/page"));
+        await action();
+        expect((await rejected).status()).toBe(401);
+        await expect(embedded.getByText("You no longer have management access.")).toBeVisible();
+        await expect(embedded.getByLabel("Description")).toBeHidden();
+        await expect(embedded.getByLabel("Description")).toHaveValue("");
+        await expect(embedded.locator(".room-page-gallery li")).toHaveCount(0);
+      } finally {
+        releaseReads();
+        await embedded.unroute(adminRead);
+      }
     };
     await signedOutWrite(async () => {
       await embedded.getByLabel("Description").fill("Draft after the cabinet session ended");
@@ -290,7 +313,7 @@ test("the embedded panel reports only a known room kind and drops protected data
     });
     await expect(embedded.getByText("Draft after the cabinet session ended")).toHaveCount(0);
     // Without the cabinet session the host then redirects to its login; the panel reports an unknown room kind.
-    const lostBack = embedded.waitForRequest(item => new URL(item.url()).pathname === `/cabinet/rooms/${roomId}/about`);
+    const lostBack = embedded.waitForRequest(item => new URL(item.url()).pathname === `/cabinet/rooms/${targetRoomId}/about`);
     await embedded.getByRole("button", { name: "Back to space page" }).click();
     expect(new URL((await lostBack).url()).searchParams.get("managed")).toBe("null");
     await embedded.waitForURL(url => url.pathname === "/cabinet/login");
@@ -341,8 +364,15 @@ test("a portal-managed card explains a missing entry route to an anonymous visit
     await recheck({ ...open, portalEntryAvailable: true });
     await expect(portalEntry).toBeVisible();
     await expect(note).toBeHidden();
+    await visitor.route(url => url.pathname === `${pagePath}-entry`, route => route.fulfill({ status: 404 }), { times: 1 });
+    await portalEntry.click();
+    await expect(actionStatus).toHaveText(explanation);
     await recheck(open);
     await expect(note).toBeVisible();
+    await expect(actionStatus).toHaveText("");
+    await recheck({ ...open, portalEntryAvailable: true });
+    await expect(portalEntry).toBeVisible();
+    await expect(actionStatus).toHaveText("");
     await recheck({ ...open, status: "ended" });
     await expect(visitor.getByText("This session has ended.")).toBeVisible();
     await expect(note).toBeHidden();

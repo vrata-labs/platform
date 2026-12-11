@@ -3869,17 +3869,22 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       // A change hint for the plugin runtime refresh, not plugin authority: omitted on a plugin storage failure or a slow read.
       const pluginBindingsRevision = await readPluginBindingsRevisionHint(storage, { tenantId: room.tenantId, roomId });
       assertParticipantViewDeadline(expiresAtSeconds);
-      const send = () => {
-        const { removeProtectedParticipantIds, roleProtectedParticipantIds, ...sessionView } = view;
-        const presentIds = new Set(removeProtectedParticipantIds ? getPresence(roomId).map(item => item.participantId) : []);
-        const present = removeProtectedParticipantIds?.filter(id => presentIds.has(id));
+      const { removeProtectedParticipantIds, removeOnlyProtectedParticipantIds, ...sessionView } = view;
+      const send = (sharedPresence?: readonly { participantId: string }[]) => {
+        const protectedTargets = removeOnlyProtectedParticipantIds ?? removeProtectedParticipantIds;
+        const presence = sharedPresence ?? (protectedTargets ? getPresence(roomId) : []);
+        const presentIds = new Set(presence.map(item => item.participantId));
+        const present = protectedTargets?.filter(id => presentIds.has(id));
         json(response, 200, { ...sessionView, mediaScreenReconciliation,
-          ...(present?.length ? { removeProtectedParticipantIds: present,
-            roleProtectedParticipantIds: (roleProtectedParticipantIds ?? []).filter(id => presentIds.has(id)) } : {}),
+          ...(present?.length ? removeOnlyProtectedParticipantIds ? { removeOnlyProtectedParticipantIds: present }
+            : { removeProtectedParticipantIds: present } : {}),
           ...(pluginBindingsRevision === undefined ? {} : { pluginBindingsRevision }) });
       };
-      if (verified.identity.provenance.kind === "managed-room-administrator") {
-        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => { scoped.releaseResponse(send); });
+      if (removeOnlyProtectedParticipantIds || verified.identity.provenance.kind === "managed-room-administrator") {
+        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => {
+          const sharedPresence = removeOnlyProtectedParticipantIds ? await scoped.pageParticipants(roomId) : undefined;
+          scoped.releaseResponse(() => send(sharedPresence));
+        });
         return;
       }
       return send();

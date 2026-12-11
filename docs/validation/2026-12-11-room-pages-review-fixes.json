@@ -9,7 +9,7 @@
       "kind": "command",
       "required": true,
       "description": "Список защищённых участников соответствует полномочиям ведущего.",
-      "argv": ["bash", "-o", "pipefail", "-ec", "pnpm --filter '@vrata/api...' build && VRATA_DISABLE_AUTOSTART=1 node --test --test-concurrency=1 apps/api/dist/identity/participant-view-v2.test.js apps/api/dist/room-pages.test.js"],
+      "argv": ["bash", "-o", "pipefail", "-ec", ": \"${VRATA_TEST_POSTGRES_URL:?}\"; pnpm --filter '@vrata/api...' build && VRATA_DISABLE_AUTOSTART=1 node --test --test-concurrency=1 apps/api/dist/identity/participant-view-v2.test.js apps/api/dist/room-pages.test.js"],
       "timeout_seconds": 900
     },
     {
@@ -17,7 +17,7 @@
       "kind": "command",
       "required": true,
       "description": "Карточка и встроенная админка корректно показывают доступность входа и реагируют на потерю доступа.",
-      "argv": ["bash", "-o", "pipefail", "-ec", "pnpm build && pnpm exec playwright test --config playwright.gpu.config.ts --workers=1 tests/e2e/room-pages.spec.ts tests/e2e/room-pages-embed.spec.ts"],
+      "argv": ["bash", "-o", "pipefail", "-ec", ": \"${VRATA_TEST_POSTGRES_URL:?}\"; pnpm build && pnpm exec playwright test --config playwright.gpu.config.ts --workers=1 tests/e2e/room-pages.spec.ts tests/e2e/room-pages-embed.spec.ts"],
       "timeout_seconds": 1800
     },
     {
@@ -25,7 +25,7 @@
       "kind": "command",
       "required": true,
       "description": "Временная занятость не меняет модель и мониторинг; повтор после освобождения возможен.",
-      "argv": ["bash", "-o", "pipefail", "-ec", "pnpm --filter '@vrata/api...' build && VRATA_DISABLE_AUTOSTART=1 node --test --test-concurrency=1 apps/api/dist/room-pages.test.js apps/api/dist/room-pages-contract.test.js"],
+      "argv": ["bash", "-o", "pipefail", "-ec", ": \"${VRATA_TEST_POSTGRES_URL:?}\"; pnpm --filter '@vrata/api...' build && VRATA_DISABLE_AUTOSTART=1 node --test --test-concurrency=1 apps/api/dist/room-pages.test.js apps/api/dist/room-pages-contract.test.js"],
       "timeout_seconds": 900
     },
     {

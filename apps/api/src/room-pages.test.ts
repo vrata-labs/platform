@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createServer, get as getHttp } from "node:http";
 import { once } from "node:events";
@@ -8,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { setImmediate as afterProbe } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
+import { Ajv2020 } from "ajv/dist/2020.js";
 import { Pool } from "pg";
 import sharp from "sharp";
 import type { IssuedRoomReadKey, RoomMonitor, RoomPageControls, RoomPageControlRequest, RoomReadScope } from "@vrata/shared-types";
@@ -307,10 +309,18 @@ test("portal page codes for a verified viewer are scoped to one room, recipient 
   const session = await firstEntry.json();
   assert.equal(session.role, "host");
   assert.equal((await storage.getManagedRoomGrant(grantId))!.usedCount, 1);
+  assert.equal((await apiRequest(replica, `/api/rooms/${roomId}`, "GET", undefined, session.sessionToken)).status, 200);
+  const scope = { tenantId: tenant, roomId };
+  const authority = (await storage.roomIdentities.authority(scope))!;
+  await storage.roomIdentities.transition(scope, operator, authority.revision, { type: "end" });
+  assert.deepEqual(await (await apiRequest(replica, `${pagePath}/page`, "GET", undefined, token)).json(),
+    { name: "Portal meeting", joinUrl: null, status: "ended" });
+  await storage.updateRoom(roomId, { status: "disabled" });
+  assert.deepEqual(await (await apiRequest(replica, `${pagePath}/page`, "GET", undefined, token)).json(),
+    { name: "Portal meeting", joinUrl: null, status: "unavailable" });
   assert.equal((await apiRequest(api, `${pagePath}/page-session`, "DELETE", undefined, token)).status, 204);
   assert.equal((await apiRequest(replica, `${pagePath}/page`, "GET", undefined, token)).status, 404);
   assert.equal((await apiRequest(replica, `${pagePath}/page-entry`, "POST", undefined, token, browser)).status, 404);
-  assert.equal((await apiRequest(replica, `/api/rooms/${roomId}`, "GET", undefined, session.sessionToken)).status, 200);
 });
 
 test("portal page management rechecks the owner and exact administrator assignment at issuance, exchange and reads", {
@@ -688,6 +698,23 @@ test("operator assigns a standard room owner once; room pages use the same admin
   assert.deepEqual(await (await admission(delegate)).json().then(body => [body.isRoomPageAdministrator, body.isRoomAdministrator]), [true, undefined]);
   assert.deepEqual(await (await apiRequest(replica, `${path}/session-control`, "GET", undefined, stateTokens.sign(delegate)))
     .json().then(body => [body.participant.isRoomPageAdministrator, body.participant.isRoomAdministrator]), [true, undefined]);
+  const hostProtection = async (target: ApiProcess) => {
+    const response = await apiRequest(target, `${path}/session-control`, "GET", undefined, stateTokens.sign(host));
+    assert.equal(response.status, 200, await response.clone().text());
+    const { removeProtectedParticipantIds, removeOnlyProtectedParticipantIds } = await response.json();
+    assert.equal(removeProtectedParticipantIds, undefined, "older clients must retain meeting-role controls");
+    return removeOnlyProtectedParticipantIds?.sort();
+  };
+  const reportPresence = (identity: typeof owner, method: "PUT" | "DELETE") =>
+    apiRequest(api, `${path}/presence/${identity.participantId}?connection=${identity.participantId}`, method,
+      method === "PUT" ? { displayName: identity.displayName } : undefined, stateTokens.sign(identity));
+  assert.equal(await hostProtection(replica), undefined);
+  assert.equal((await reportPresence(owner, "PUT")).status, 200);
+  assert.deepEqual(await hostProtection(replica), [owner.participantId], "an administrator who has not joined stays out of the list");
+  assert.equal((await reportPresence(delegate, "PUT")).status, 200);
+  assert.deepEqual(await hostProtection(replica), [owner.participantId, delegate.participantId].sort());
+  assert.equal((await reportPresence(owner, "DELETE")).status, 200);
+  assert.deepEqual(await hostProtection(replica), [delegate.participantId]);
   const delegatedSession = await pageSession(delegate);
   await assertAdminView(await adminPage(delegatedSession), expectedAdmin("administrator", settings("public", 2, description)));
   const currentAuthority = await storage.roomIdentities.authority({ tenantId, roomId });
@@ -1447,10 +1474,11 @@ async function assertStandardHostRemovalPolicy(storage: MemoryStorage | Postgres
   await storage.roomIdentities.transition(scope, operator, 2, { type: "remove", targetParticipantId: removedAdministrator.participantId });
   const protectedFor = async (record: typeof owner) => {
     const view = await storage.roomIdentities.resolveView(record);
-    return { remove: view?.removeProtectedParticipantIds && [...view.removeProtectedParticipantIds].sort(), role: view?.roleProtectedParticipantIds };
+    assert.ok(view);
+    return view.removeProtectedParticipantIds?.sort();
   };
-  assert.deepEqual(await protectedFor(host), { remove: [administrator.participantId, owner.participantId].sort(), role: [] });
-  for (const viewer of [owner, administrator, member]) assert.deepEqual(await protectedFor(viewer), { remove: undefined, role: undefined });
+  assert.deepEqual(await protectedFor(host), [administrator.participantId, owner.participantId].sort());
+  for (const viewer of [owner, administrator, member]) assert.equal(await protectedFor(viewer), undefined);
 
   const forbidden = (error: unknown) => (error as { code?: string }).code === "identity_forbidden";
   for (const target of [owner, administrator]) {
@@ -1460,7 +1488,7 @@ async function assertStandardHostRemovalPolicy(storage: MemoryStorage | Postgres
   await storage.roomIdentities.transition(scope, session(host), 3, { type: "grant-presenter", targetParticipantId: administrator.participantId });
   await storage.roomIdentities.transition(scope, session(host), 4, { type: "grant-presenter", targetParticipantId: owner.participantId });
   await storage.roomIdentities.transition(scope, session(host), 5, { type: "remove", targetParticipantId: member.participantId });
-  assert.deepEqual(await protectedFor(host), { remove: [administrator.participantId, owner.participantId].sort(), role: [] });
+  assert.deepEqual(await protectedFor(host), [administrator.participantId, owner.participantId].sort());
 }
 
 test("memory standard host sees the owner and administrators it cannot remove", async () => {
@@ -1728,7 +1756,18 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
 
   await pool.query("update room_scene_versions set archive=$3 where room_id=$1 and archive_sha256=$2",
     [roomId, hashB, Buffer.alloc(nextArchive.length)]);
-  assert.equal((await bind(boundA, targetB)).status, 503);
+  const openapi = JSON.parse(await readFile(new URL("../../../docs/room-pages-v1.openapi.json", import.meta.url), "utf8"));
+  const responseRef = openapi.paths["/api/v1/rooms/{roomId}/admin/scene-binding"].patch.responses["503"].$ref as string;
+  const bindingUnavailable = openapi.components.responses[responseRef.replace("#/components/responses/", "")];
+  const validateUnavailable = new Ajv2020().compile(bindingUnavailable.content["application/json"].schema);
+  const assertUnavailable = async (response: Response, error: string, retryAfter: string | null = null) => {
+    assert.equal(response.status, 503, await response.clone().text());
+    const body = await response.json();
+    assert.ok(validateUnavailable(body), JSON.stringify(validateUnavailable.errors));
+    assert.deepEqual(body, { error });
+    assert.equal(response.headers.get("retry-after"), retryAfter);
+  };
+  await assertUnavailable(await bind(boundA, targetB), "room_page_unavailable");
   await checkActive(targetA, modelA, archive);
   await pool.query("update room_scene_versions set archive=$3 where room_id=$1 and archive_sha256=$2", [roomId, hashB, nextArchive]);
   let archiveLoaded!: () => void;
@@ -1845,7 +1884,7 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   }
   const catalog = { source: "catalog", bundleId: "test-catalog", version: "good" } as const;
   const beforeCatalog = (await library()).binding;
-  assert.equal((await bind(beforeCatalog, { ...catalog, version: "missing" })).status, 503);
+  await assertUnavailable(await bind(beforeCatalog, { ...catalog, version: "missing" }), "room_scene_unavailable");
   assert.equal((await bind(beforeCatalog, { ...catalog, version: "broken" })).status, 503);
   assert.equal((await bind(beforeCatalog, { ...catalog, version: "missing-buffer" })).status, 503);
   assert.equal(missingBufferLookups, 1);
@@ -1877,10 +1916,7 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const pending = bind(beforeCatalog, catalog, replica, delegatedToken);
   try {
     await Promise.race([requested, pending.then(response => { throw new Error(`Catalog read did not start: ${response.status}`); })]);
-    const busy = await otherBind();
-    assert.equal(busy.status, 503);
-    assert.equal(busy.headers.get("retry-after"), "5");
-    assert.deepEqual(await busy.json(), { error: "room_scene_check_busy" });
+    await assertUnavailable(await otherBind(), "room_scene_check_busy", "5");
     assert.deepEqual(await otherMonitorRows(), [], "a busy check is not a rejected scene change");
     await storage.roomAdministrators.execute(ownerActor, {
       type: "revoke", assignmentId: assigned.assignment.assignmentId, expectedRevision: 1

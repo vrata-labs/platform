@@ -35,6 +35,7 @@ export function createRoomEffectFacade(database: RoomEffectDatabase, options: {
     updateWaitingRoomRequest: (...args) => invoke(() => database.updateWaitingRoomRequest(...args)),
     addDiagnostic: (...args) => invoke(() => telemetry.addDiagnostic(...args)),
     addXrTelemetry: (...args) => invoke(() => telemetry.addXrTelemetry(...args)),
+    pageParticipants: (...args) => invoke(() => database.pageParticipants(...args)),
     recordRoomPagePresence: (...args) => invoke(() => database.recordRoomPagePresence(...args)),
     releaseResponse: send => invoke(() => { released = true; send(); })
   };

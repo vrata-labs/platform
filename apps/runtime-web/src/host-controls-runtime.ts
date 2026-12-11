@@ -66,7 +66,7 @@ export function createHostControlsRuntime(context: HostControlsContext) {
   // state stays live through context getters, including across awaits.
   let latestSessionControl: RuntimeSessionControlResponse["state"] | null = null;
   let removeProtectedTargets = new Set<string>();
-  let roleProtectedTargets = new Set<string>();
+  let protectsMeetingRoles = false;
   let ownerTransferAvailable = true;
   let hostControlActionInFlight = false;
   let sessionControlRefreshInFlight = false;
@@ -193,7 +193,7 @@ export function createHostControlsRuntime(context: HostControlsContext) {
     const self = context.participantId;
     const present = target !== null && presenceSource(target) !== null;
     const mayGiveRole = !(target && !context.debugState.personalRoom.isOwner
-      && (roleProtectedTargets.has(target) || isRoomAdministrator && target === self));
+      && (protectsMeetingRoles && removeProtectedTargets.has(target) || isRoomAdministrator && target === self));
     switch (action) {
       case "lock": return !state.lockedAt;
       case "unlock": return Boolean(state.lockedAt);
@@ -309,9 +309,10 @@ export function createHostControlsRuntime(context: HostControlsContext) {
     if (slots) latestAuthoritySlots = slots;
     projectOwner(payload, projection ?? undefined);
     if (projection) {
-      removeProtectedTargets = new Set(Array.isArray(payload.removeProtectedParticipantIds) ? payload.removeProtectedParticipantIds : []);
-      // An API without the separate role list protected the same targets from removal and role changes.
-      roleProtectedTargets = Array.isArray(payload.roleProtectedParticipantIds) ? new Set(payload.roleProtectedParticipantIds) : removeProtectedTargets;
+      const removeOnly = Array.isArray(payload.removeOnlyProtectedParticipantIds) ? payload.removeOnlyProtectedParticipantIds : undefined;
+      const removeAndRoles = Array.isArray(payload.removeProtectedParticipantIds) ? payload.removeProtectedParticipantIds : [];
+      removeProtectedTargets = new Set(removeOnly ?? removeAndRoles);
+      protectsMeetingRoles = removeOnly === undefined;
       ownerTransferAvailable = payload.canTransferRoomOwnership !== false;
       const changed = acceptAccess(projection, administratorRevision);
       rosterAvailable = payload.canManageRoomAdministrators === true && projection.isOwner && administratorRevision !== null;

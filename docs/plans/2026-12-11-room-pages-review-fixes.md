@@ -12,7 +12,7 @@
 
 ## Validation Commands
 
-Среда запуска предоставляет Node 22, pnpm, локальную PostgreSQL и сборки отката. Для браузерных сценариев использовать один воркер и `BASE_URL`, указывающий на выделенный API Playwright; обвязка запуска предоставляет отдельные порты и настройки.
+Среда запуска предоставляет Node 22, pnpm, локальную PostgreSQL и сборки отката. Для проверок идентичности, интерфейса и смены модели обязательна `VRATA_TEST_POSTGRES_URL`: пропуск сценариев с PostgreSQL не засчитывается. Для браузерных сценариев использовать один воркер и `BASE_URL`, указывающий на выделенный API Playwright; обвязка запуска предоставляет отдельные порты и настройки.
 
 - **Идентичность:** `pnpm --filter '@vrata/api...' build && VRATA_DISABLE_AUTOSTART=1 node --test --test-concurrency=1 apps/api/dist/identity/participant-view-v2.test.js apps/api/dist/room-pages.test.js`.
 - **Карточка и админка:** `pnpm build && pnpm exec playwright test --config playwright.gpu.config.ts --workers=1 tests/e2e/room-pages.spec.ts tests/e2e/room-pages-embed.spec.ts`.

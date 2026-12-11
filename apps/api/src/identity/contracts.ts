@@ -49,10 +49,8 @@ export interface RoomIdentityView {
   isRoomPageAdministrator?: boolean;
   roomAdministratorAssignmentId?: string;
   roomAdministratorRevision?: number;
-  /** Present targets the caller cannot remove; set together with `roleProtectedParticipantIds`. */
+  /** Active identities the caller cannot remove, before filtering by presence. */
   removeProtectedParticipantIds?: string[];
-  /** Targets that cannot receive host or presenter from the caller: a subset of `removeProtectedParticipantIds`, possibly empty. */
-  roleProtectedParticipantIds?: string[];
   slots: { host: RoomAuthorityParticipant | null; presenter: RoomAuthorityParticipant | null; owner: RoomAuthorityParticipant | null };
 }
 

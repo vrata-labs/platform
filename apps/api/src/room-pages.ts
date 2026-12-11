@@ -77,7 +77,8 @@ function sendCard(response: ServerResponse, roomId: string, room: RoomPageSource
   const canEnter = status === "ready" || status === "restricted";
   const portalEntry = room.managed && canEnter && portalPageEntryUrl() ? { portalEntryAvailable: true } : {};
   if (!room.settings) {
-    json(response, 200, { name: room.name, joinUrl: room.managed ? null : joinUrl, ...portalEntry });
+    json(response, 200, { name: room.name, joinUrl: room.managed ? null : joinUrl, ...portalEntry,
+      ...(room.managed && !canEnter ? { status } : {}) });
     return;
   }
   json(response, 200, {

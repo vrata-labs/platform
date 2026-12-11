@@ -66,7 +66,7 @@ test("view storage failures and invalid clocks become a fixed unavailable bounda
   assert.throws(() => assertParticipantViewDeadline(100, () => NaN), error => error instanceof IdentityBoundaryError && error.status === 503);
 });
 
-test("v2 view sends removal and role protection separately to a standard host and keeps personal and managed rooms unchanged", async () => {
+test("v2 view sends removal-only protection to a standard host and keeps personal and managed rooms unchanged", async () => {
   const storage = new MemoryStorage();
   await storage.identityProtocol.raise(2);
   const secret = "owned-participant-view-signing-secret-32-bytes";
@@ -80,7 +80,7 @@ test("v2 view sends removal and role protection separately to a standard host an
     const issued = await createRoomIdentityService(storage.roomIdentities, secret).issueSession(codec.sign(record), room);
     const verified = (await resolveRoomRequestV2({ storage, secret, token: issued.sessionToken, expectedRoomId: room.roomId }))!;
     const payload = await readParticipantSessionViewV2(storage, verified);
-    return { remove: payload.removeProtectedParticipantIds, role: payload.roleProtectedParticipantIds };
+    return { remove: payload.removeProtectedParticipantIds, removeOnly: payload.removeOnlyProtectedParticipantIds?.sort() };
   };
 
   const standard = await storage.createAdministrativeRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Standard view" });
@@ -88,7 +88,7 @@ test("v2 view sends removal and role protection separately to a standard host an
   await storage.roomIdentities.assignFirstOwner(standard, admin, owner.participantId, 0);
   await storage.roomAdministrators.execute(session(owner, standard), { type: "assign", participantId: administrator.participantId, expectedRevision: 0 });
   await storage.roomIdentities.transition(standard, admin, 1, { type: "transfer-host", targetParticipantId: host.participantId });
-  assert.deepEqual(await payloadFor(host, standard), { remove: [administrator.participantId, owner.participantId], role: [] });
+  assert.deepEqual(await payloadFor(host, standard), { remove: undefined, removeOnly: [administrator.participantId, owner.participantId].sort() });
 
   const personal = await storage.createPersonalOwnedRoom({ tenantId: "demo-tenant", templateId: "personal-workspace-basic", name: "Personal view", displayName: "Owner" });
   const [personalAdministrator, personalHost] = await Promise.all(["Administrator", "Host"].map(name => create(personal.room, name)));
@@ -97,11 +97,11 @@ test("v2 view sends removal and role protection separately to a standard host an
   const personalRevision = (await storage.roomIdentities.resolveView(personal.identity))!.authority.revision;
   await storage.roomIdentities.transition(personal.room, admin, personalRevision, { type: "transfer-host", targetParticipantId: personalHost.participantId });
   assert.deepEqual(await payloadFor(personalHost, personal.room),
-    { remove: [personalAdministrator.participantId], role: [personalAdministrator.participantId] });
+    { remove: [personalAdministrator.participantId], removeOnly: undefined });
 
   const managed = await storage.createManagedRoom({ roomId: randomUUID(), tenantId: "pt_01JBQ7Z8K3M4N5P6Q7R8S9T0VW", name: "Managed view" }, {
     managedBy: "portal:stage", kind: "reference", accessUntil: new Date(Date.now() + 3_600_000).toISOString(), graceSeconds: 0, operationId: randomUUID() });
   const [managedHost] = await Promise.all(["Host", "Member"].map(name => create(managed, name)));
   await storage.roomIdentities.transition(managed, admin, 0, { type: "transfer-host", targetParticipantId: managedHost.participantId });
-  assert.deepEqual(await payloadFor(managedHost, managed), { remove: undefined, role: undefined });
+  assert.deepEqual(await payloadFor(managedHost, managed), { remove: undefined, removeOnly: undefined });
 });

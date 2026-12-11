@@ -52,17 +52,17 @@ test("standard host cannot remove the page owner or administrator but may still 
   const participant = { participantId: "self", role: "host" as const, isOwner: false, permissions: getRoomPermissions("host"),
     status: "active" as const };
   await h.respond({ authorityRevision: 3, ownerParticipantId: null, state: { hostParticipantId: "self" }, participant,
-    removeProtectedParticipantIds: ["page-admin", "page-owner"], roleProtectedParticipantIds: [] });
+    removeOnlyProtectedParticipantIds: ["page-admin", "page-owner"] });
   for (const target of ["page-owner", "page-admin"]) {
     assert.equal(h.runtime.commandSnapshot("remove-participant", target), null);
     for (const action of ["transfer-host", "grant-presenter"] as const) assert.ok(h.runtime.commandSnapshot(action, target));
   }
   assert.ok(h.runtime.commandSnapshot("remove-participant", "guest"));
 
-  // A previous API without the role list protected the same targets from both actions.
+  // A previous API sends no protection field in a standard room.
   await h.respond({ authorityRevision: 4, ownerParticipantId: null, state: { hostParticipantId: "self" },
-    participant, removeProtectedParticipantIds: ["page-admin"] });
-  assert.equal(h.runtime.commandSnapshot("grant-presenter", "page-admin"), null);
+    participant });
+  assert.ok(h.runtime.commandSnapshot("grant-presenter", "page-admin"));
   assert.ok(h.runtime.commandSnapshot("remove-participant", "page-owner"));
 });
 

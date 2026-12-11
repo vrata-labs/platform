@@ -345,19 +345,14 @@ def main():
     print(json.dumps(result, sort_keys=True))
 
 
-def exit_message(error):
-    """Expose known diagnostic codes; any other failure text may carry host details and stays generic."""
-    message = str(error)
-    if message.startswith(("staging_", "accepted_", "template_")) or message in catalog.ROOM_PAGES_REFUSALS:
-        return message
-    return "staging_release_operation_failed"
-
-
 def run_cli():
     try:
         main()
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
-        raise SystemExit(exit_message(error)) from None
+        message = str(error)
+        if not message.startswith(("staging_", "accepted_", "template_")) and message not in catalog.ROOM_PAGES_REFUSALS:
+            message = "staging_release_operation_failed"
+        raise SystemExit(message) from None
 
 
 if __name__ == "__main__":
