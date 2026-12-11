@@ -510,6 +510,7 @@ export interface RuntimeSessionControlResponse {
   canManageRoomAdministrators?: boolean;
   canTransferRoomOwnership?: boolean;
   removeProtectedParticipantIds?: string[];
+  roleProtectedParticipantIds?: string[];
   slots?: AuthoritySlots;
   mediaScreenReconciliation?: {
     state: "pending" | "observed" | "unavailable";

@@ -111,7 +111,7 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     && supportsStandardRoomOwner({ roomId: scope.roomId, roomType: room.room_type }, room.managed);
   const managedCustom = personalV2 && room.managed_custom;
   const loadAssignments = managedCustom ? loadManagedRoomAdministratorAssignments : loadPostgresRoomAdministratorAssignments;
-  const selectedAdministrators = (selection.screenPublishers || selection.administratorTargets) && personalV2
+  const selectedAdministrators = (selection.screenPublishers && personalV2) || (selection.administratorTargets && (personalV2 || standardPageRoster))
     ? await loadAssignments(client, scope, null) : undefined;
   const ids = [...(selection.identityIds ?? []), ...(recovery?.targetIdentityId ? [recovery.targetIdentityId] : []),
     ...(selectedAdministrators?.keys() ?? []),

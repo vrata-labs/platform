@@ -1427,6 +1427,54 @@ test("memory standard ownership and administrator assignments grant page roles o
   assert.equal((await storage.roomIdentities.resolve(administrator))?.roomAdministratorAssignmentId, undefined);
 });
 
+async function assertStandardHostRemovalPolicy(storage: MemoryStorage | PostgresStorage) {
+  await storage.identityProtocol.raise(2);
+  const room = await storage.createAdministrativeRoom({ tenantId, templateId: "meeting-room-basic", name: "Standard moderation" });
+  const scope = { tenantId, roomId: room.roomId };
+  const identity = (displayName: string) => storage.roomIdentities.create({
+    ...scope, displayName, baseRole: "member", provenance: { kind: "invite", inviteId: randomUUID(), role: "member" }
+  });
+  const [owner, administrator, removedAdministrator, host, member] = await Promise.all(
+    ["Owner", "Administrator", "Removed administrator", "Host", "Member"].map(identity));
+  const codec = createRoomIdentityCodec(secret);
+  const session = (record: typeof owner) => ({ actorType: "room-session" as const, proof: record,
+    expiresAtSeconds: codec.verify(codec.sign(record), room)!.expiresAtSeconds });
+  await storage.roomIdentities.assignFirstOwner(room, operator, owner.participantId, 0);
+  for (const [revision, target] of [[0, administrator], [1, removedAdministrator]] as const) {
+    await storage.roomAdministrators.execute(session(owner), { type: "assign", participantId: target.participantId, expectedRevision: revision });
+  }
+  await storage.roomIdentities.transition(scope, operator, 1, { type: "transfer-host", targetParticipantId: host.participantId });
+  await storage.roomIdentities.transition(scope, operator, 2, { type: "remove", targetParticipantId: removedAdministrator.participantId });
+  const protectedFor = async (record: typeof owner) => {
+    const view = await storage.roomIdentities.resolveView(record);
+    return { remove: view?.removeProtectedParticipantIds && [...view.removeProtectedParticipantIds].sort(), role: view?.roleProtectedParticipantIds };
+  };
+  assert.deepEqual(await protectedFor(host), { remove: [administrator.participantId, owner.participantId].sort(), role: [] });
+  for (const viewer of [owner, administrator, member]) assert.deepEqual(await protectedFor(viewer), { remove: undefined, role: undefined });
+
+  const forbidden = (error: unknown) => (error as { code?: string }).code === "identity_forbidden";
+  for (const target of [owner, administrator]) {
+    await assert.rejects(storage.roomIdentities.transition(scope, session(host), 3, { type: "remove", targetParticipantId: target.participantId }), forbidden);
+  }
+  // Page roles grant no meeting protection beyond removal: both may still present.
+  await storage.roomIdentities.transition(scope, session(host), 3, { type: "grant-presenter", targetParticipantId: administrator.participantId });
+  await storage.roomIdentities.transition(scope, session(host), 4, { type: "grant-presenter", targetParticipantId: owner.participantId });
+  await storage.roomIdentities.transition(scope, session(host), 5, { type: "remove", targetParticipantId: member.participantId });
+  assert.deepEqual(await protectedFor(host), { remove: [administrator.participantId, owner.participantId].sort(), role: [] });
+}
+
+test("memory standard host sees the owner and administrators it cannot remove", async () => {
+  await assertStandardHostRemovalPolicy(new MemoryStorage());
+});
+
+test("PostgreSQL standard host sees the owner and administrators it cannot remove", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 60_000
+}, async t => {
+  const { storage } = await postgresFixture(t);
+  await storage.init();
+  await assertStandardHostRemovalPolicy(storage);
+});
+
 test("gallery writes and thumbnails share the live room policy and revision across PostgreSQL replicas", {
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 240_000
 }, async t => {

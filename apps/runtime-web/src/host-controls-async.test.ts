@@ -43,6 +43,29 @@ test("administrator revocation supersedes old renewal without removing independe
   assert.equal(h.runtime.peopleAuthority().selfIsRoomAdministrator, false);
 });
 
+test("standard host cannot remove the page owner or administrator but may still give them meeting roles", async t => {
+  const h = createHostControlsHarness(t);
+  h.state.activeIdentityProtocolVersion = 2;
+  h.state.debugState.access = createRoomAccessDebugState("host");
+  h.hooks.access = access => { h.state.debugState.access = access; };
+  h.realtime([makeHostParticipant("page-owner", "Owner"), makeHostParticipant("page-admin", "Administrator"), makeHostParticipant("guest", "Guest")]);
+  const participant = { participantId: "self", role: "host" as const, isOwner: false, permissions: getRoomPermissions("host"),
+    status: "active" as const };
+  await h.respond({ authorityRevision: 3, ownerParticipantId: null, state: { hostParticipantId: "self" }, participant,
+    removeProtectedParticipantIds: ["page-admin", "page-owner"], roleProtectedParticipantIds: [] });
+  for (const target of ["page-owner", "page-admin"]) {
+    assert.equal(h.runtime.commandSnapshot("remove-participant", target), null);
+    for (const action of ["transfer-host", "grant-presenter"] as const) assert.ok(h.runtime.commandSnapshot(action, target));
+  }
+  assert.ok(h.runtime.commandSnapshot("remove-participant", "guest"));
+
+  // A previous API without the role list protected the same targets from both actions.
+  await h.respond({ authorityRevision: 4, ownerParticipantId: null, state: { hostParticipantId: "self" },
+    participant, removeProtectedParticipantIds: ["page-admin"] });
+  assert.equal(h.runtime.commandSnapshot("grant-presenter", "page-admin"), null);
+  assert.ok(h.runtime.commandSnapshot("remove-participant", "page-owner"));
+});
+
 test("refresh preserves feature/token gates, the 1000 ms boundary, and force semantics", async (t) => {
   const h = createHostControlsHarness(t); let now = 5000;
   t.mock.method(Date, "now", () => now);

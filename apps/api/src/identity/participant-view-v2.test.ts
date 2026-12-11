@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MemoryStorage } from "../storage.js";
@@ -63,4 +64,44 @@ test("view storage failures and invalid clocks become a fixed unavailable bounda
   await assert.rejects(readParticipantSessionViewV2(f.storage, f.verified, f.now), error => error instanceof IdentityBoundaryError
     && error.status === 503 && error.reason === "identity_authority_unavailable");
   assert.throws(() => assertParticipantViewDeadline(100, () => NaN), error => error instanceof IdentityBoundaryError && error.status === 503);
+});
+
+test("v2 view sends removal and role protection separately to a standard host and keeps personal and managed rooms unchanged", async () => {
+  const storage = new MemoryStorage();
+  await storage.identityProtocol.raise(2);
+  const secret = "owned-participant-view-signing-secret-32-bytes";
+  const admin = { actorType: "admin-token", actorId: "owned-admin", role: "admin" } as const;
+  const codec = createRoomIdentityCodec(secret);
+  const create = (room: { tenantId: string; roomId: string }, displayName: string) => storage.roomIdentities.create({ ...room, displayName,
+    baseRole: "member", provenance: { kind: "invite", inviteId: randomUUID(), role: "member" } });
+  const session = (record: Awaited<ReturnType<typeof create>>, room: { tenantId: string; roomId: string }) => ({ actorType: "room-session" as const,
+    proof: record, expiresAtSeconds: codec.verify(codec.sign(record), room)!.expiresAtSeconds });
+  const payloadFor = async (record: Awaited<ReturnType<typeof create>>, room: { tenantId: string; roomId: string }) => {
+    const issued = await createRoomIdentityService(storage.roomIdentities, secret).issueSession(codec.sign(record), room);
+    const verified = (await resolveRoomRequestV2({ storage, secret, token: issued.sessionToken, expectedRoomId: room.roomId }))!;
+    const payload = await readParticipantSessionViewV2(storage, verified);
+    return { remove: payload.removeProtectedParticipantIds, role: payload.roleProtectedParticipantIds };
+  };
+
+  const standard = await storage.createAdministrativeRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Standard view" });
+  const [owner, administrator, host] = await Promise.all(["Owner", "Administrator", "Host"].map(name => create(standard, name)));
+  await storage.roomIdentities.assignFirstOwner(standard, admin, owner.participantId, 0);
+  await storage.roomAdministrators.execute(session(owner, standard), { type: "assign", participantId: administrator.participantId, expectedRevision: 0 });
+  await storage.roomIdentities.transition(standard, admin, 1, { type: "transfer-host", targetParticipantId: host.participantId });
+  assert.deepEqual(await payloadFor(host, standard), { remove: [administrator.participantId, owner.participantId], role: [] });
+
+  const personal = await storage.createPersonalOwnedRoom({ tenantId: "demo-tenant", templateId: "personal-workspace-basic", name: "Personal view", displayName: "Owner" });
+  const [personalAdministrator, personalHost] = await Promise.all(["Administrator", "Host"].map(name => create(personal.room, name)));
+  await storage.roomAdministrators.execute(session(personal.identity, personal.room),
+    { type: "assign", participantId: personalAdministrator.participantId, expectedRevision: 0 });
+  const personalRevision = (await storage.roomIdentities.resolveView(personal.identity))!.authority.revision;
+  await storage.roomIdentities.transition(personal.room, admin, personalRevision, { type: "transfer-host", targetParticipantId: personalHost.participantId });
+  assert.deepEqual(await payloadFor(personalHost, personal.room),
+    { remove: [personalAdministrator.participantId], role: [personalAdministrator.participantId] });
+
+  const managed = await storage.createManagedRoom({ roomId: randomUUID(), tenantId: "pt_01JBQ7Z8K3M4N5P6Q7R8S9T0VW", name: "Managed view" }, {
+    managedBy: "portal:stage", kind: "reference", accessUntil: new Date(Date.now() + 3_600_000).toISOString(), graceSeconds: 0, operationId: randomUUID() });
+  const [managedHost] = await Promise.all(["Host", "Member"].map(name => create(managed, name)));
+  await storage.roomIdentities.transition(managed, admin, 0, { type: "transfer-host", targetParticipantId: managedHost.participantId });
+  assert.deepEqual(await payloadFor(managedHost, managed), { remove: undefined, role: undefined });
 });

@@ -3870,11 +3870,12 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       const pluginBindingsRevision = await readPluginBindingsRevisionHint(storage, { tenantId: room.tenantId, roomId });
       assertParticipantViewDeadline(expiresAtSeconds);
       const send = () => {
-        const { removeProtectedParticipantIds, ...sessionView } = view;
-        const protectedTargets = removeProtectedParticipantIds && new Set(removeProtectedParticipantIds);
-        const present = protectedTargets && getPresence(roomId).map(item => item.participantId).filter(id => protectedTargets.has(id));
+        const { removeProtectedParticipantIds, roleProtectedParticipantIds, ...sessionView } = view;
+        const presentIds = new Set(removeProtectedParticipantIds ? getPresence(roomId).map(item => item.participantId) : []);
+        const present = removeProtectedParticipantIds?.filter(id => presentIds.has(id));
         json(response, 200, { ...sessionView, mediaScreenReconciliation,
-          ...(present?.length ? { removeProtectedParticipantIds: present } : {}),
+          ...(present?.length ? { removeProtectedParticipantIds: present,
+            roleProtectedParticipantIds: (roleProtectedParticipantIds ?? []).filter(id => presentIds.has(id)) } : {}),
           ...(pluginBindingsRevision === undefined ? {} : { pluginBindingsRevision }) });
       };
       if (verified.identity.provenance.kind === "managed-room-administrator") {
