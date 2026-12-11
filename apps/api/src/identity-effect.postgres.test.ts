@@ -10,7 +10,7 @@ import { createRoomIdentityService } from "./identity/service.js";
 import { IdentityStorageError } from "./identity/contracts.js";
 import type { RoomEffectGuard } from "./identity/effect-write-guard.js";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
-import { ApiPostgresPool, withRoomSessionPollBudget } from "./room-session-poll-pool.js";
+import { ApiPostgresPool, ROOM_SESSION_POLL_LOCK_TIMEOUT_MS, withRoomSessionPollBudget } from "./room-session-poll-pool.js";
 
 test("v2 polls bound new PostgreSQL connections and yield when the idle client is already reserved", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 10_000
@@ -40,6 +40,7 @@ test("v2 polls bound new PostgreSQL connections and yield when the idle client i
   const connection = new URL(database);
   connection.hostname = address.address;
   connection.port = String(address.port);
+  connection.searchParams.set("options", "-c lock_timeout=3s");
   const pool = new ApiPostgresPool({ connectionString: connection.href, max: 3 });
   t.after(async () => {
     const drained = pool.end();
@@ -55,7 +56,8 @@ test("v2 polls bound new PostgreSQL connections and yield when the idle client i
   assert.equal(pool.options.connectionTimeoutMillis, undefined, "the normal pool timeout must be preserved");
 
   stallStartup = false;
-  assert.equal((await withRoomSessionPollBudget(() => pool.query("select 1"))).rowCount, 1);
+  const pollTimeout = await withRoomSessionPollBudget(() => pool.query("show lock_timeout"));
+  assert.equal(pollTimeout.rows[0].lock_timeout, `${ROOM_SESSION_POLL_LOCK_TIMEOUT_MS}ms`);
   assert.equal(pool.idleCount, 1);
 
   stallStartup = true;
@@ -68,6 +70,7 @@ test("v2 polls bound new PostgreSQL connections and yield when the idle client i
   } finally {
     reused.release();
   }
+  assert.equal((await pool.query("show lock_timeout")).rows[0].lock_timeout, "3s");
 });
 
 test("guarded note writes and v2 revocation serialize on the same parent room", {

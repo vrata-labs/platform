@@ -835,7 +835,7 @@ test("operator assigns a standard room owner once; room pages use the same admin
   assert.deepEqual(withFirstDelegate.removeOnlyProtectedParticipantIds, [firstDelegate.participantId]);
 });
 
-test("v2 session-control yields before its first database read when the request pool is full", {
+test("v2 session-control yields when its initial read is locked or the request pool is full", {
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
 }, async t => {
   const { pool, storage, start } = await postgresFixture(t);
@@ -847,6 +847,11 @@ test("v2 session-control yields before its first database read when the request 
   const host = await storage.roomIdentities.admit({ tenantId, roomId, displayName: "Meeting host" });
   const session = createRoomSessionV2Codec(secret).sign(host);
   const poll = () => apiRequest(api, `/api/rooms/${roomId}/session-control`, "GET", undefined, session);
+  const assertPollUnavailable = async () => {
+    const busy = await poll();
+    assert.equal(busy.status, 503);
+    assert.deepEqual(await busy.json(), { error: "identity_authority_unavailable", reason: "identity_authority_unavailable" });
+  };
   assert.equal((await poll()).status, 200);
 
   const blocker = await pool.connect();
@@ -854,6 +859,8 @@ test("v2 session-control yields before its first database read when the request 
   try {
     await blocker.query("begin");
     await blocker.query("lock table room_identity_authority_v2 in access exclusive mode");
+    // The pool still has free connections, but a normal SELECT must wait for this table lock.
+    await assertPollUnavailable();
     // Both pools use the driver's default size. Hold all API connections in normal policy reads.
     const capacity = pool.options.max;
     pending = Promise.allSettled(Array.from({ length: capacity }, () => apiRequest(api,
@@ -864,9 +871,7 @@ test("v2 session-control yields before its first database read when the request 
         where relation='room_identity_authority_v2'::regclass and mode='AccessShareLock' and not granted`);
       return result.rows[0].waiting === capacity;
     }, "policy reads occupy every API connection");
-    const busy = await poll();
-    assert.equal(busy.status, 503);
-    assert.deepEqual(await busy.json(), { error: "identity_authority_unavailable", reason: "identity_authority_unavailable" });
+    await assertPollUnavailable();
   } finally {
     await blocker.query("rollback");
     blocker.release();

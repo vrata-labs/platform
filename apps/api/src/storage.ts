@@ -112,7 +112,7 @@ import { createRoomEffectFacade } from "./identity/effect-facade.js";
 import { createMemoryTelemetryStage, type MemoryTelemetrySink } from "./identity/memory-telemetry-stage.js";
 import { assertVirtualRoomDeadline, captureVirtualRoomGuard, runVirtualRoomEffect } from "./identity/virtual-effect-facade.js";
 import { roomFenceTransaction, confirmedRoomWriteRejection, RoomFenceCommitUncertain } from "./identity/fence-transaction.js";
-import { ApiPostgresPool, roomSessionPollCapacityError } from "./room-session-poll-pool.js";
+import { ApiPostgresPool, isRoomSessionPoll, ROOM_SESSION_POLL_LOCK_TIMEOUT_MS, roomSessionPollCapacityError } from "./room-session-poll-pool.js";
 import { IdentityBoundaryError } from "./identity/legacy-boundary.js";
 import { installRoomIdentitySchema } from "./identity/postgres-schema.js";
 import { createPostgresRoomAdministrators } from "./identity/room-administrators-postgres.js";
@@ -1636,11 +1636,11 @@ export class PostgresStorage implements Storage {
     }, () => { assertLegacyControlLease(guard, this.identityNow()); return undefined; });
   }
   async withRoomIdentityEffect<T>(guard: RoomEffectGuard, effect: (scoped: RoomIdentityEffectStorage, current: RoomEffectActor) => Promise<T>): Promise<T> {
-    const pollingRead = guard.pollingRead && !guard.roomWrite;
+    const pollingRead = !guard.roomWrite && (guard.pollingRead === true || isRoomSessionPoll());
     const unavailable = pollingRead && roomSessionPollCapacityError(this.pool);
     if (unavailable) throw unavailable;
     const lock = guard.roomWrite ? "for no key update" : pollingRead ? "for share nowait" : "for share";
-    return roomFenceTransaction(this.pool, {}, async (client, checkAlive) => {
+    return roomFenceTransaction(this.pool, { lockTimeoutMs: pollingRead ? ROOM_SESSION_POLL_LOCK_TIMEOUT_MS : undefined }, async (client, checkAlive) => {
       // Every v2 transfer/revoke locks this parent room FOR UPDATE. Keep only
       // the DB mutation (never S3 or a room-state RPC) behind this short fence.
       const room = await client.query(`select 1 from rooms where tenant_id=$1 and room_id=$2 ${lock}`,
@@ -1654,7 +1654,7 @@ export class PostgresStorage implements Storage {
         assertMediaGrantPin(guard.media, { codec: policy?.media_codec, namespace: policy?.media_namespace, incarnation,
           accessEpoch: await this.lockedAccessEpoch(client, guard.roomId) });
       }
-      const current = await assertPostgresEffect(client, guard, this.identityNow);
+      const current = await assertPostgresEffect(client, guard, this.identityNow, pollingRead);
       // The parent lock pins role/epoch, but awaited SQL can outlive the original
       // session deadline: recheck it before each operation and before COMMIT.
       const check = () => { checkAlive(); assertCurrentEffect(guard, current, this.identityNow()); };
