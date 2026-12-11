@@ -22,6 +22,7 @@ import {
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
+import { createPostgresRoomIdentities } from "./identity/postgres.js";
 import { ROOM_ADMINISTRATOR_SCOPES, ROOM_PAGE_SCOPES } from "./integration-auth.js";
 import { pageVerifierChallenge, ROOM_PAGES_EXTENSION } from "./portal-page-login.js";
 import { createRoomDependencyObserver, entryStatus } from "./room-monitor.js";
@@ -587,7 +588,7 @@ test("portal page management rechecks the owner and exact administrator assignme
 test("operator assigns a standard room owner once; room pages use the same administrator generations", {
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 240_000
 }, async t => {
-  const { storage, start } = await postgresFixture(t);
+  const { pool, storage, start } = await postgresFixture(t);
   const api = await start();
   await storage.identityProtocol.raise(2);
   const roomId = "standard-owner-room";
@@ -698,23 +699,31 @@ test("operator assigns a standard room owner once; room pages use the same admin
   assert.deepEqual(await (await admission(delegate)).json().then(body => [body.isRoomPageAdministrator, body.isRoomAdministrator]), [true, undefined]);
   assert.deepEqual(await (await apiRequest(replica, `${path}/session-control`, "GET", undefined, stateTokens.sign(delegate)))
     .json().then(body => [body.participant.isRoomPageAdministrator, body.participant.isRoomAdministrator]), [true, undefined]);
-  const hostProtection = async (target: ApiProcess) => {
-    const response = await apiRequest(target, `${path}/session-control`, "GET", undefined, stateTokens.sign(host));
+  const meetingView = async (target: ApiProcess, viewer = host) => {
+    const response = await apiRequest(target, `${path}/session-control`, "GET", undefined, stateTokens.sign(viewer));
     assert.equal(response.status, 200, await response.clone().text());
-    const { removeProtectedParticipantIds, removeOnlyProtectedParticipantIds } = await response.json();
-    assert.equal(removeProtectedParticipantIds, undefined, "older clients must retain meeting-role controls");
-    return removeOnlyProtectedParticipantIds?.sort();
+    const view = await response.json();
+    assert.equal(view.removeProtectedParticipantIds, undefined, "older clients must retain meeting-role controls");
+    return view;
   };
-  const reportPresence = (identity: typeof owner, method: "PUT" | "DELETE") =>
-    apiRequest(api, `${path}/presence/${identity.participantId}?connection=${identity.participantId}`, method,
-      method === "PUT" ? { displayName: identity.displayName } : undefined, stateTokens.sign(identity));
-  assert.equal(await hostProtection(replica), undefined);
-  assert.equal((await reportPresence(owner, "PUT")).status, 200);
-  assert.deepEqual(await hostProtection(replica), [owner.participantId], "an administrator who has not joined stays out of the list");
-  assert.equal((await reportPresence(delegate, "PUT")).status, 200);
-  assert.deepEqual(await hostProtection(replica), [owner.participantId, delegate.participantId].sort());
-  assert.equal((await reportPresence(owner, "DELETE")).status, 200);
-  assert.deepEqual(await hostProtection(replica), [delegate.participantId]);
+  const protectedIds = [owner.participantId, delegate.participantId].sort();
+  assert.deepEqual((await meetingView(replica)).removeOnlyProtectedParticipantIds.sort(), protectedIds);
+  assert.equal((await meetingView(replica, delegate)).removeOnlyProtectedParticipantIds, undefined);
+  await pool.query(`alter table room_page_presence rename to unavailable_page_presence;
+    create view room_page_presence as select null::text as room_id`);
+  try {
+    const heartbeat = await apiRequest(api, `${path}/presence/${owner.participantId}`, "PUT",
+      { displayName: owner.displayName }, ownerToken);
+    assert.equal(heartbeat.status, 200);
+    const localPresence = await apiRequest(api, `${path}/presence`, "GET", undefined, stateTokens.sign(host));
+    assert.equal(localPresence.status, 200);
+    assert.ok((await localPresence.json()).items.some((item: { participantId: string }) => item.participantId === owner.participantId));
+    for (const target of [api, replica]) {
+      assert.deepEqual((await meetingView(target)).removeOnlyProtectedParticipantIds.sort(), protectedIds);
+    }
+  } finally {
+    await pool.query("drop view room_page_presence; alter table unavailable_page_presence rename to room_page_presence");
+  }
   const delegatedSession = await pageSession(delegate);
   await assertAdminView(await adminPage(delegatedSession), expectedAdmin("administrator", settings("public", 2, description)));
   const currentAuthority = await storage.roomIdentities.authority({ tenantId, roomId });
@@ -766,7 +775,38 @@ test("operator assigns a standard room owner once; room pages use the same admin
   assert.equal(sessionFromRecovery.status, 201);
   assert.equal((await adminPage((await sessionFromRecovery.json()).token)).status, 200);
   assert.equal((await adminPage(ownerPageToken)).status, 404);
-  assert.equal((await storage.roomIdentities.authority({ tenantId, roomId }))?.hostIdentityId, host.identityId);
+  const scope = { tenantId, roomId };
+  const beforeTransfer = await storage.roomIdentities.authority(scope);
+  assert.equal(beforeTransfer?.hostIdentityId, host.identityId);
+  const holder = await pool.connect();
+  let inFlight: ReturnType<typeof meetingView> | undefined;
+  try {
+    await holder.query("begin");
+    await holder.query("select 1 from rooms where tenant_id=$1 and room_id=$2 for update", [tenantId, roomId]);
+    const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() as pid");
+    inFlight = meetingView(replica);
+    void inFlight.catch(() => undefined);
+    const deadline = Date.now() + 4000;
+    let waiting = false;
+    do {
+      waiting = (await pool.query(`select exists(select 1 from pg_stat_activity where $1=any(pg_blocking_pids(pid))
+        and query ilike '%from rooms%for share%') as waiting`, [pid])).rows[0].waiting;
+      if (!waiting) await delay(20);
+    } while (!waiting && Date.now() < deadline);
+    assert.ok(waiting, "the release fence waits after reading the former host's view");
+    const transferred = await createPostgresRoomIdentities(pool, Date.now, holder).transition(scope, operator, beforeTransfer.revision,
+      { type: "transfer-host", targetParticipantId: delegate.participantId });
+    await holder.query("commit");
+    const previousHost = await inFlight;
+    assert.equal(previousHost.authorityRevision, transferred.revision);
+    assert.equal(previousHost.participant.role, "member");
+    assert.equal(previousHost.removeOnlyProtectedParticipantIds, undefined);
+    assert.deepEqual((await meetingView(replica, delegate)).removeOnlyProtectedParticipantIds, [owner.participantId]);
+  } finally {
+    await holder.query("rollback");
+    holder.release();
+    await inFlight?.catch(() => undefined);
+  }
 });
 
 test("standalone page sessions verify scope, viewer and manager rights and never enter a meeting", {

@@ -684,9 +684,13 @@ export type RoomEffectDatabase = Pick<Storage, "upsertRoomNote" | "deleteRoomNot
   | "createRoomDocument" | "markRoomDocumentDeleted" | "updateRoomDocumentSurface" | "applyDocumentSurfaceGuard" | "markSurfaceChanges" | "getRoomDocument"
   | "getPersonalRoomState" | "updatePersonalRoomState" | "setRoomSceneBundleUrl"
   | "listRoomInvites" | "revokeRoomInvite" | "listWaitingRoomRequests" | "updateWaitingRoomRequest" | "getRoom"
-  | "addDiagnostic" | "addXrTelemetry" | "pageParticipants" | "recordRoomPagePresence">;
+  | "addDiagnostic" | "addXrTelemetry" | "recordRoomPagePresence">;
 
-export type RoomIdentityEffectStorage = RoomEffectDatabase & { releaseResponse(send: () => void): void };
+export type RoomIdentityEffectStorage = RoomEffectDatabase & {
+  /** Available only inside a v2 identity fence. */
+  roomIdentities?: Pick<Storage["roomIdentities"], "resolveView">;
+  releaseResponse(send: () => void): void;
+};
 export interface LegacyRoomEffectOptions { roomWrite?: boolean; lockTimeoutMs?: number; idleTimeoutMs?: number }
 export interface LegacyRoomCredentialSelector {
   readonly tenantId: string;

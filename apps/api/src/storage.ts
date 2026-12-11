@@ -470,7 +470,8 @@ export class MemoryStorage implements Storage {
     };
     const stage = createMemoryTelemetryStage(guard.roomId);
     try {
-      const result = await effect(createRoomEffectFacade(this, { roomWrite: guard.roomWrite, check, telemetry: stage.database }), current);
+      const result = await effect(createRoomEffectFacade(this, { roomWrite: guard.roomWrite, check, telemetry: stage.database,
+        roomIdentities: this.roomIdentities }), current);
       stage.commit(check, this.telemetrySink);
       return result;
     } finally { active = false; }
@@ -1453,7 +1454,7 @@ export class PostgresStorage implements Storage {
     this.reserveIdentityAdmission = createPostgresAdmissionBudget(pool, identityNow);
     this.integrationOperations = new PostgresIntegrationOperations(pool);
     this.managedRooms = new PostgresManagedRooms(pool, roomId => this.getRoom(roomId));
-    this.roomIdentities = createPostgresRoomIdentities(pool, identityNow);
+    this.roomIdentities = createPostgresRoomIdentities(pool, identityNow, effectClient);
     const source = (client: PoolClient, roomId: string) => this.readRoomPageSourceFrom(client, roomId);
     const observePage = (client: PoolClient, roomId: string, room: RoomPageSource, observation: PageObservation) =>
       this.observeRoomPage(client, roomId, room, pagePresenceFields(room, observation), observation === "monitor");
@@ -1461,7 +1462,6 @@ export class PostgresStorage implements Storage {
       postgresRoomSceneLibrary(client), {
         recordPageChange: (roomId: string, operation: RoomMonitorChange["operation"], result: RoomMonitorChange["result"]) =>
           saveMonitorChange(client, roomId, { operation, result, at: new Date(identityNow()).toISOString() }),
-        roomIdentities: createPostgresRoomIdentities(pool, identityNow, client),
         roomAdministrators: createPostgresRoomAdministrators(pool, identityNow, client)
       });
     this.roomPageSessions = createPostgresRoomPageSessions(pool, source, identityNow, observePage, pageStorage);
@@ -1655,8 +1655,8 @@ export class PostgresStorage implements Storage {
       // The parent lock pins role/epoch, but awaited SQL can outlive the original
       // session deadline: recheck it before each operation and before COMMIT.
       const check = () => { checkAlive(); assertCurrentEffect(guard, current, this.identityNow()); };
-      const scoped = createRoomEffectFacade(new PostgresStorage(this.pool, this.identityNow, client, guard.roomWrite === true),
-        { roomWrite: guard.roomWrite, check });
+      const database = new PostgresStorage(this.pool, this.identityNow, client, guard.roomWrite === true);
+      const scoped = createRoomEffectFacade(database, { roomWrite: guard.roomWrite, check, roomIdentities: database.roomIdentities });
       let released = false;
       const result = await effect({ ...scoped, releaseResponse: send => scoped.releaseResponse(() => { released = true; send(); }) }, current);
       // A released response was the final authorized operation; the facade rejects any later one.

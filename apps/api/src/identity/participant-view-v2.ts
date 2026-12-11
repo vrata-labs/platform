@@ -1,5 +1,5 @@
 import { participantAccessProjection } from "../private-room-guest-access.js";
-import type { Storage } from "../storage-contracts.js";
+import type { RoomIdentityStorage } from "./contracts.js";
 import { IdentityBoundaryError } from "./legacy-boundary.js";
 import type { VerifiedRoomRequestV2 } from "./http-authority.js";
 
@@ -14,7 +14,7 @@ export function assertParticipantViewDeadline(expiresAtSeconds: number, now: () 
 
 /** MAC-verified subject and deadline are lookup pins; current rights and all
  * displayed authority slots come from one read-only persistence snapshot. */
-export async function readParticipantSessionViewV2(storage: Pick<Storage, "roomIdentities">,
+export async function readParticipantSessionViewV2(storage: { roomIdentities: Pick<RoomIdentityStorage, "resolveView"> },
   verified: VerifiedRoomRequestV2, now: () => number = Date.now) {
   const { tenantId, roomId, identityId, participantId, authEpoch } = verified.identity;
   const expiresAtSeconds = verified.expiresAtSeconds;

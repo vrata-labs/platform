@@ -48,11 +48,12 @@ test("standard host cannot remove the page owner or administrator but may still 
   h.state.activeIdentityProtocolVersion = 2;
   h.state.debugState.access = createRoomAccessDebugState("host");
   h.hooks.access = access => { h.state.debugState.access = access; };
-  h.realtime([makeHostParticipant("page-owner", "Owner"), makeHostParticipant("page-admin", "Administrator"), makeHostParticipant("guest", "Guest")]);
   const participant = { participantId: "self", role: "host" as const, isOwner: false, permissions: getRoomPermissions("host"),
     status: "active" as const };
   await h.respond({ authorityRevision: 3, ownerParticipantId: null, state: { hostParticipantId: "self" }, participant,
     removeOnlyProtectedParticipantIds: ["page-admin", "page-owner"] });
+  assert.equal(h.runtime.commandSnapshot("transfer-host", "page-owner"), null, "protection does not mark a participant present");
+  h.realtime([makeHostParticipant("page-owner", "Owner"), makeHostParticipant("page-admin", "Administrator"), makeHostParticipant("guest", "Guest")]);
   for (const target of ["page-owner", "page-admin"]) {
     assert.equal(h.runtime.commandSnapshot("remove-participant", target), null);
     for (const action of ["transfer-host", "grant-presenter"] as const) assert.ok(h.runtime.commandSnapshot(action, target));
