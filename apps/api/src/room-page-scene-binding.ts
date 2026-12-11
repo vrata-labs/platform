@@ -108,18 +108,22 @@ function selectedCatalog(records: SceneBundleRecord[], choice: Extract<RoomScene
 }
 
 const MAX_CATALOG_MODEL_BYTES = 128 * 1024 * 1024;
+// One catalog model check runs per API process; a concurrent request is told to retry after this many seconds.
+const CATALOG_CHECK_RETRY_AFTER_SECONDS = 5;
 let checkingCatalogModel = false;
 
-async function catalogReadable(request: IncomingMessage, entry: SceneBundleRecord): Promise<boolean> {
+type CatalogCheck = "readable" | "unavailable" | "busy";
+
+async function checkCatalogModel(request: IncomingMessage, entry: SceneBundleRecord): Promise<CatalogCheck> {
   const url = resolveSceneMediaSurfaceUrl(entry.publicUrl, `http://127.0.0.1:${request.socket.localPort}`);
-  if (!(url instanceof URL) || !["http:", "https:"].includes(url.protocol) || url.username || url.password) return false;
-  if (checkingCatalogModel) return false;
+  if (!(url instanceof URL) || !["http:", "https:"].includes(url.protocol) || url.username || url.password) return "unavailable";
+  if (checkingCatalogModel) return "busy";
   checkingCatalogModel = true;
   try {
     const deadline = AbortSignal.timeout(15_000);
     const read = await fetchSceneManifest(url, (input, options) => fetch(input, { ...options, redirect: "error" }));
     const path = read.kind === "loaded" ? catalogSceneModelPath(read.manifest) : null;
-    if (!path) return false;
+    if (!path) return "unavailable";
     const base = new URL("./", url).href;
     const assetUrl = new URL(path, base);
     let remainingBytes = MAX_CATALOG_MODEL_BYTES;
@@ -147,8 +151,9 @@ async function catalogReadable(request: IncomingMessage, entry: SceneBundleRecor
       } finally { reader.releaseLock(); }
       return Buffer.concat(chunks, size);
     };
-    return await isCatalogSceneModel(path, await readAsset(assetUrl), uri => readAsset(new URL(uri, assetUrl)));
-  } catch { return false; }
+    return await isCatalogSceneModel(path, await readAsset(assetUrl), uri => readAsset(new URL(uri, assetUrl)))
+      ? "readable" : "unavailable";
+  } catch { return "unavailable"; }
   finally { checkingCatalogModel = false; }
 }
 
@@ -203,7 +208,13 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
   if (target.source === "library" && (!archive || (!approval && !readRoomSceneFile(archive, "scene.json")))) {
     return reject(denied(422, "room_scene_version_unavailable"));
   }
-  if (catalog && !await catalogReadable(request, catalog)) return reject(denied(503, "room_scene_unavailable"));
+  const catalogCheck = catalog && await checkCatalogModel(request, catalog);
+  if (catalogCheck === "busy") {
+    // Another request holds the shared check: this change was not judged, so the monitor keeps its last outcome.
+    response.setHeader("retry-after", String(CATALOG_CHECK_RETRY_AFTER_SECONDS));
+    return json(response, 503, { error: "room_scene_check_busy" });
+  }
+  if (catalogCheck === "unavailable") return reject(denied(503, "room_scene_unavailable"));
   const prepared = approval && archive ? await prepareRoomPrivateScene(approval, archive).catch(() => null) : null;
   if (approval && !prepared) return reject(denied(503, "room_scene_unavailable"));
   const nextUrl = target.source === "library" ? roomSceneManifestPath(roomId, target.archiveSha256) : catalog!.publicUrl;

@@ -1854,14 +1854,43 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   assert.equal(lastChange?.operation, "scene-binding");
   assert.equal(lastChange?.result, "rejected");
   assert.deepEqual((await library()).binding, beforeCatalog);
+
+  // The other tenant's owner shares the replica's single catalog check with the held request below.
+  const otherOwner = await storage.roomIdentities.create({
+    tenantId: otherTenant, roomId: otherRoom, displayName: "Other scene owner", baseRole: "member",
+    provenance: { kind: "invite", inviteId: randomUUID(), role: "member" }
+  });
+  await storage.roomIdentities.assignFirstOwner({ tenantId: otherTenant, roomId: otherRoom }, operator, otherOwner.participantId, 0);
+  const otherPath = `/api/v1/rooms/${otherRoom}`;
+  const otherLogin = await apiRequest(api, `${otherPath}/page-session`, "POST", { identityCredential: codec.sign(otherOwner) });
+  assert.equal(otherLogin.status, 201);
+  const { token: otherToken } = await otherLogin.json() as { token: string };
+  const otherLibrary = await apiRequest(replica, `${otherPath}/admin/scene-versions`, "GET", undefined, otherToken);
+  assert.equal(otherLibrary.status, 200);
+  const otherBefore = (await otherLibrary.json() as RoomSceneLibrary).binding;
+  const otherBind = () => apiRequest(replica, `${otherPath}/admin/scene-binding`, "PATCH", {
+    expectedRevision: otherBefore.revision, expectedActive: otherBefore.active, target: catalog
+  }, otherToken);
+  const otherMonitorRows = async () =>
+    (await pool.query("select operation,result from room_monitor_changes where room_id=$1", [otherRoom])).rows;
+
   const pending = bind(beforeCatalog, catalog, replica, delegatedToken);
   try {
     await Promise.race([requested, pending.then(response => { throw new Error(`Catalog read did not start: ${response.status}`); })]);
+    const busy = await otherBind();
+    assert.equal(busy.status, 503);
+    assert.equal(busy.headers.get("retry-after"), "5");
+    assert.deepEqual(await busy.json(), { error: "room_scene_check_busy" });
+    assert.deepEqual(await otherMonitorRows(), [], "a busy check is not a rejected scene change");
     await storage.roomAdministrators.execute(ownerActor, {
       type: "revoke", assignmentId: assigned.assignment.assignmentId, expectedRevision: 1
     });
   } finally { releaseCatalog(); }
   assert.equal((await pending).status, 404);
+  const otherRetry = await otherBind();
+  assert.equal(otherRetry.status, 200, await otherRetry.clone().text());
+  assert.deepEqual((await otherRetry.json() as RoomSceneBinding).active, catalog);
+  assert.deepEqual(await otherMonitorRows(), [{ operation: "scene-binding", result: "updated" }]);
   await checkActive(targetA, modelA, archive);
   const catalogBound = await bind(beforeCatalog, catalog);
   assert.equal(catalogBound.status, 200, await catalogBound.clone().text());
