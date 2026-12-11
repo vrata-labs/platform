@@ -297,3 +297,36 @@ print("identity activation assertions passed")
 `], { encoding: "utf8" });
   assert.match(output, /identity activation assertions passed/);
 });
+
+test("the CLI reports room pages refusals verbatim and keeps arbitrary failures generic", () => {
+  const file = fileURLToPath(new URL("./staging-remote-release.py", import.meta.url));
+  const output = execFileSync("python3", ["-B", "-c", `
+import importlib.util,json,subprocess
+spec=importlib.util.spec_from_file_location("remote",${JSON.stringify(file)})
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+def exit_text(error):
+    def failing():raise error
+    m.main=failing
+    try:m.run_cli()
+    except SystemExit as stop:return stop.code
+    raise AssertionError("CLI did not stop")
+codes=["room_pages_rollback_requires_compatible_owner_policy","room_pages_rollback_requires_compatible_card_policy",
+       "room_pages_staging_requires_model_fixture_before_catalog_activation"]
+assert sorted(codes)==sorted(m.catalog.ROOM_PAGES_REFUSALS)
+print(json.dumps({"codes":[exit_text(ValueError(code)) for code in codes],
+    "prefixed":exit_text(RuntimeError("template_rollout_postgres_not_running")),
+    "arbitrary":[exit_text(error) for error in (ValueError("psql: password authentication failed for user vrata"),
+        ValueError("room_pages_rollback_requires_compatible_owner_policy: rooms r-1"),
+        OSError("/opt/vrata/infra/docker/.env.staging: permission denied"),
+        subprocess.TimeoutExpired(["docker","compose"],5))]}))
+`], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(output), {
+    codes: [
+      "room_pages_rollback_requires_compatible_owner_policy",
+      "room_pages_rollback_requires_compatible_card_policy",
+      "room_pages_staging_requires_model_fixture_before_catalog_activation"
+    ],
+    prefixed: "template_rollout_postgres_not_running",
+    arbitrary: Array(4).fill("staging_release_operation_failed")
+  });
+});
