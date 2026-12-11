@@ -3867,23 +3867,17 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       // Revision zero already means the standard-room roster is supported, even before the first assignment.
       const standardRoomRoster = room.roomType === "standard" && verified.roomAdministratorRevision !== undefined;
       const view = standardRoomRoster ? null : await readParticipantSessionViewV2(storage, verified);
-      const mediaRevision = view?.authorityRevision ?? verified.authority.revision;
-      const mediaScreenReconciliation = await mediaScreenService.status(roomId, mediaRevision);
+      // For the fenced view, defer the revision comparison until its snapshot is available.
+      const mediaScreenReconciliation = await mediaScreenService.status(roomId, view?.authorityRevision);
       // A change hint for the plugin runtime refresh, not plugin authority: omitted on a plugin storage failure or a slow read.
       const pluginBindingsRevision = await readPluginBindingsRevisionHint(storage, { tenantId: room.tenantId, roomId });
       assertParticipantViewDeadline(expiresAtSeconds);
       const send = ({ removeProtectedParticipantIds, ...sessionView }: NonNullable<typeof view>) => {
         const protectedTargets = new Set(removeProtectedParticipantIds);
         const present = protectedTargets.size ? getPresence(roomId).map(item => item.participantId).filter(id => protectedTargets.has(id)) : [];
-        // A fenced read can advance the revision after the media check. An older observation cannot confirm it.
-        const mediaStatus = sessionView.authorityRevision === mediaRevision ? mediaScreenReconciliation : {
-          ...mediaScreenReconciliation,
-          state: mediaScreenReconciliation.state === "unavailable" ? "unavailable" : "pending",
-          desiredVersion: { authorityRevision: sessionView.authorityRevision,
-            roomActive: mediaScreenReconciliation.state === "unavailable" ? null : !sessionView.state.endedAt },
-          observedAtMs: null,
-          nativeRoom: "unknown"
-        };
+        const mediaStatus = standardRoomRoster
+          ? mediaScreenService.statusForActiveSession(mediaScreenReconciliation, sessionView.authorityRevision)
+          : mediaScreenReconciliation;
         json(response, 200, { ...sessionView, mediaScreenReconciliation: mediaStatus,
           ...(present.length ? { removeProtectedParticipantIds: present } : {}),
           ...(pluginBindingsRevision === undefined ? {} : { pluginBindingsRevision }) });

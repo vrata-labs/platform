@@ -39,6 +39,11 @@ export async function readMediaScreenAuthority(storage: Storage, roomId: string,
     accessEpoch: room.managed?.accessEpoch ?? null };
 }
 
+function unconfirmedStatus(status: MediaScreenReconciliationStatus, desiredVersion = status.desiredVersion): MediaScreenReconciliationStatus {
+  return { ...status, desiredVersion, state: status.state === "unavailable" ? "unavailable" : "pending",
+    observedAtMs: null, nativeRoom: "unknown" };
+}
+
 /** Main-path API lifecycle owner. No HTTP role command awaits a native media RPC. */
 export function createMediaScreenService(storagePromise: Promise<Storage>, options: {
   env?: NodeJS.ProcessEnv;
@@ -77,18 +82,23 @@ export function createMediaScreenService(storagePromise: Promise<Storage>, optio
     start: reconciler.start,
     stop: reconciler.stop,
     invalidate: reconciler.invalidate,
-    async status(roomId: string, expectedRevision: number): Promise<MediaScreenReconciliationStatus> {
+    async status(roomId: string, expectedRevision?: number): Promise<MediaScreenReconciliationStatus> {
       try {
         const storage = await storagePromise;
         const desired = await readAuthority(roomId), boundary = await storage.identityProtocol.mediaBoundary();
         const status = reconciler.status(roomId, desired, boundary);
-        return status.desiredVersion.authorityRevision === expectedRevision ? status
-          : { ...status, state: status.state === "unavailable" ? "unavailable" : "pending", observedAtMs: null, nativeRoom: "unknown" };
+        return expectedRevision === undefined || status.desiredVersion.authorityRevision === expectedRevision
+          ? status : unconfirmedStatus(status);
       } catch {
         return { enforcementVersion: MEDIA_RECONCILIATION_VERSION,
-          state: "unavailable", desiredVersion: { authorityRevision: expectedRevision, roomActive: null },
+          state: "unavailable", desiredVersion: { authorityRevision: expectedRevision ?? null, roomActive: null },
           observedAtMs: null, nativeRoom: "unknown" };
       }
+    },
+    /** A fenced participant view is only released for an active room. */
+    statusForActiveSession(status: MediaScreenReconciliationStatus, authorityRevision: number): MediaScreenReconciliationStatus {
+      if (status.desiredVersion.authorityRevision === authorityRevision && status.desiredVersion.roomActive === true) return status;
+      return unconfirmedStatus(status, { authorityRevision, roomActive: status.state === "unavailable" ? null : true });
     },
     committed(room: RoomRecord, revision: number, state: RoomSessionControlState): MediaScreenReconciliationStatus {
       reconciler.invalidate(room.roomId);

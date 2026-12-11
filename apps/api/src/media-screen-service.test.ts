@@ -23,8 +23,10 @@ test("a process without an SFU URL never polls storage or consumes a media-names
 test("a failed reconciliation status read cannot turn authenticated session control into an error or invent room activity", async () => {
   const storage = { async getRoom() { throw new Error("private-storage-message"); } } as unknown as Storage;
   const service = createMediaScreenService(Promise.resolve(storage), { env: { NODE_ENV: "test" } });
-  assert.deepEqual(await service.status("room", 7), { enforcementVersion: 6, state: "unavailable", desiredVersion: { authorityRevision: 7, roomActive: null },
-    observedAtMs: null, nativeRoom: "unknown" });
+  const unavailable = { enforcementVersion: 6, state: "unavailable", desiredVersion: { authorityRevision: 7, roomActive: null },
+    observedAtMs: null, nativeRoom: "unknown" };
+  assert.deepEqual(await service.status("room", 7), unavailable);
+  assert.deepEqual(service.statusForActiveSession(await service.status("room"), 7), unavailable);
 });
 
 test("an observation cannot acknowledge a different outer session-control revision", { timeout: 10_000 }, async t => {
@@ -48,6 +50,18 @@ test("an observation cannot acknowledge a different outer session-control revisi
     assert.equal(JSON.stringify(current).includes("private-"), false, "cache tokens and participant sets are not status DTO fields");
     const mismatched = await service.status("room", 3);
     assert.equal(mismatched.state, "pending"); assert.equal(mismatched.observedAtMs, null);
+    // The media snapshot can already see a transition committed after session verification.
+    const snapshot = await service.status("room");
+    assert.deepEqual(service.statusForActiveSession(snapshot, 4), current);
+    assert.deepEqual(service.statusForActiveSession(snapshot, 5), {
+      enforcementVersion: 6, state: "pending", desiredVersion: { authorityRevision: 5, roomActive: true },
+      observedAtMs: null, nativeRoom: "unknown"
+    });
+    const inactiveSnapshot = { ...snapshot, desiredVersion: { authorityRevision: 4, roomActive: false } };
+    assert.deepEqual(service.statusForActiveSession(inactiveSnapshot, 4), {
+      enforcementVersion: 6, state: "pending", desiredVersion: { authorityRevision: 4, roomActive: true },
+      observedAtMs: null, nativeRoom: "unknown"
+    });
   } finally { service.stop(); }
 });
 
