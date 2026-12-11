@@ -6,6 +6,7 @@ import { mapRoomInviteRow, mapWaitingRoomRequestRow } from "../storage-row-mappe
 import { assertMemoryEffect, type RoomEffectGuard, type RoomEffectActor } from "./effect-write-guard.js";
 import { resolveRoomPageAuthority } from "../room-page-authority.js";
 import { supportsStandardRoomOwner } from "./authority.js";
+import { RoomFenceUnavailable } from "./fence-transaction.js";
 
 /** Caller holds the parent room fence. */
 export async function loadPostgresRoomPageAuthority(client: PoolClient, proof: RoomIdentityProof) {
@@ -235,6 +236,10 @@ export function createPostgresRoomIdentities(pool: Pool, now = Date.now, fencedC
       return result;
     }
     const client = await pool.connect();
+    let failedConnection: Error | undefined;
+    // pg emits connection errors separately from rejecting the active query.
+    const onError = (error: Error) => { failedConnection ??= error; };
+    client.on("error", onError);
     try {
       await client.query(apply ? "begin" : "begin isolation level repeatable read read only");
       // Every writer locks the parent room first. Role transfer, recovery,
@@ -246,10 +251,17 @@ export function createPostgresRoomIdentities(pool: Pool, now = Date.now, fencedC
       await client.query("commit");
       return result;
     } catch (error) {
-      await client.query("rollback");
+      if (!failedConnection) await client.query("rollback").catch(onError);
+      if (failedConnection) {
+        if (!apply) throw new RoomFenceUnavailable(failedConnection);
+        throw failedConnection;
+      }
       if ((error as { code?: string })?.code === "23505") throw new IdentityStorageError("identity_conflict");
       throw error;
-    } finally { client.release(); }
+    } finally {
+      client.release(failedConnection);
+      client.off("error", onError);
+    }
   }
   const persistence: IdentityPersistence = {
     read: (scope, selection) => transaction(scope, selection),

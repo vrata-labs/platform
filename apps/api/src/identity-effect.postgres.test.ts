@@ -82,6 +82,24 @@ test("v2 polls bound PostgreSQL checkout and connection setup without taking res
   await assert.rejects(pool.query("select 1"), /Query read timeout/);
   assert.equal(pool.totalCount, 0, "a stuck reset query must discard the connection");
   assert.equal((await pool.query("show lock_timeout")).rows[0].lock_timeout, "3s");
+
+  await withRoomSessionPollBudget(() => pool.query("select 1"));
+  const activeSocket = [...sockets].at(-1);
+  assert.ok(activeSocket);
+  activeSocket.once("data", () => activeSocket.destroy());
+  const storage = new PostgresStorage(pool);
+  await assert.rejects(withRoomSessionPollBudget(() =>
+    storage.roomIdentities.authority({ tenantId: "demo-tenant", roomId: "connection-loss" })), RoomFenceUnavailable);
+  assert.equal(pool.totalCount, 0, "a disconnected identity transaction must discard the connection");
+
+  assert.equal((await pool.query("select 1")).rowCount, 1);
+  const idleSocket = [...sockets].at(-1);
+  assert.ok(idleSocket);
+  const removed = new Promise<void>(resolve => pool.once("remove", () => resolve()));
+  idleSocket.destroy();
+  await removed;
+  assert.equal(pool.totalCount, 0, "an idle disconnection must also discard the connection");
+  assert.equal((await pool.query("select 1")).rowCount, 1);
 });
 
 test("guarded note writes and v2 revocation serialize on the same parent room", {

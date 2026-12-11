@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { Pool, type PoolClient } from "pg";
+import { Pool, type PoolClient, type PoolConfig } from "pg";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
 
 const pollingRoomSession = new AsyncLocalStorage<{ deadline?: number }>();
@@ -37,6 +37,12 @@ type ConnectCallback = (err: Error | undefined, client: PoolClient | undefined, 
 /** Guard each checkout, including Pool.query(), without changing how other work uses the shared pool. */
 export class ApiPostgresPool extends Pool {
   private readonly previousLockTimeouts = new WeakMap<PoolClient, string>();
+
+  constructor(config: PoolConfig) {
+    super(config);
+    // pg-pool has already discarded the idle client when it emits this error.
+    this.on("error", error => console.warn(`postgres idle connection lost: ${error.message}`));
+  }
 
   async queryPollHint(text: string, values: string[]) {
     if (!isRoomSessionPoll()) return this.query(text, values);
