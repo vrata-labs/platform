@@ -7,6 +7,7 @@ import { admissionWindows, assertAdmissionLimitInput, type AdmissionLimitInput }
 import { assertMemoryEffect, type RoomEffectGuard } from "./effect-write-guard.js";
 import { assertActorSession, fail, identityIsActive, isRuntimeOwner, supportsStandardRoomOwner } from "./authority.js";
 import { assertPersonalOwnerResponse } from "./personal-owner-response.js";
+import { participantViewSelection, projectParticipantView } from "./participant-view.js";
 import type { RoomIdentityCredential } from "@vrata/shared-types/identity-credential";
 import { resolveRoomPageAuthority } from "../room-page-authority.js";
 import type { RoomIdentityProof } from "./contracts.js";
@@ -153,6 +154,10 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
     },
     assertPersonalOwnerResponse(proof: RoomIdentityCredential) {
       return assertPersonalOwnerResponse(snapshot(proof, { identityIds: [proof.identityId] }), proof, now());
+    },
+    resolveParticipantView(proof: RoomIdentityProof) {
+      const state = snapshot(proof, participantViewSelection(proof.identityId));
+      return state ? projectParticipantView(state, proof) : null;
     },
     assertCurrentEffect(guard: RoomEffectGuard) {
       const room = getRoom(guard.roomId);

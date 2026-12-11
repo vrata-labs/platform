@@ -1,6 +1,10 @@
 import { getRoomPermissions, type RoomRole } from "@vrata/shared-types";
 import { activeIdentity, assertRoomActive, identityIsActive, identityWasRemoved, isRuntimeOwner, supportsStandardRoomOwner } from "./authority.js";
-import { IdentityAuthorityViewUnavailable, IdentityStorageError, type IdentityTransaction, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityView } from "./contracts.js";
+import { IdentityAuthorityViewUnavailable, IdentityStorageError, type IdentitySelection, type IdentityTransaction, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityView } from "./contracts.js";
+
+export function participantViewSelection(identityId: string): IdentitySelection {
+  return { identityIds: [identityId], authoritySlots: true, administratorTargets: true, pageAdministrators: true, roomAdministratorRevision: true };
+}
 
 export function projectParticipantView(state: IdentityTransaction, proof: RoomIdentityProof): RoomIdentityView | null {
   let identity: RoomIdentityView["identity"];

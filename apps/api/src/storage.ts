@@ -471,7 +471,7 @@ export class MemoryStorage implements Storage {
     const stage = createMemoryTelemetryStage(guard.roomId);
     try {
       const result = await effect(createRoomEffectFacade(this, { roomWrite: guard.roomWrite, check, telemetry: stage.database,
-        roomIdentities: this.roomIdentities }), current);
+        resolveParticipantView: () => this.identityAdapter.resolveParticipantView(current.identity) }), current);
       stage.commit(check, this.telemetrySink);
       return result;
     } finally { active = false; }
@@ -1656,7 +1656,8 @@ export class PostgresStorage implements Storage {
       // session deadline: recheck it before each operation and before COMMIT.
       const check = () => { checkAlive(); assertCurrentEffect(guard, current, this.identityNow()); };
       const database = new PostgresStorage(this.pool, this.identityNow, client, guard.roomWrite === true);
-      const scoped = createRoomEffectFacade(database, { roomWrite: guard.roomWrite, check, roomIdentities: database.roomIdentities });
+      const scoped = createRoomEffectFacade(database, { roomWrite: guard.roomWrite, check,
+        resolveParticipantView: () => database.roomIdentities.resolveView(current.identity) });
       let released = false;
       const result = await effect({ ...scoped, releaseResponse: send => scoped.releaseResponse(() => { released = true; send(); }) }, current);
       // A released response was the final authorized operation; the facade rejects any later one.

@@ -78,7 +78,7 @@ import { MediaBoundaryChanged, type MediaGrantPin, type RoomEffectGuard, type Ro
 import type { Storage, RoomIdentityEffectStorage, VirtualRoomEffectStorage, LegacyRoomCredentialSelector, LegacyRoomCredentialSnapshot,
   LegacyAdmissionWriteInput, LegacyAdmissionWriteReceipt, LegacyRoomControlReceipt } from "./storage-contracts.js";
 import { createRoomEffectFacade } from "./identity/effect-facade.js";
-import { assertParticipantViewDeadline, readParticipantSessionViewV2 } from "./identity/participant-view-v2.js";
+import { assertParticipantViewDeadline, readParticipantSessionViewV2, releaseParticipantSessionViewV2 } from "./identity/participant-view-v2.js";
 import { identityFenceUnavailable, uncertainRoomCommit } from "./identity/fence-transaction.js";
 import { createFencedAudit, type FencedAudit, type FencedAuditResult } from "./fenced-audit.js";
 import { identityAdmissionOriginHash as hashAdmissionOrigin } from "./identity/admission-origin.js";
@@ -3864,32 +3864,30 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       const managedBlock = getManagedAccessBlockReason(room);
       if (managedBlock) return json(response, sessionBlockStatusCode(managedBlock), { error: "room_access_denied", reason: managedBlock, requestId });
       const expiresAtSeconds = verified.expiresAtSeconds;
-      const view = await readParticipantSessionViewV2(storage, verified);
-      const mediaScreenReconciliation = await mediaScreenService.status(roomId, view.authorityRevision);
+      // Revision zero already means the standard-room roster is supported, even before the first assignment.
+      const standardRoomRoster = room.roomType === "standard" && verified.roomAdministratorRevision !== undefined;
+      const view = standardRoomRoster ? null : await readParticipantSessionViewV2(storage, verified);
+      const mediaRevision = view?.authorityRevision ?? verified.authority.revision;
+      const mediaScreenReconciliation = await mediaScreenService.status(roomId, mediaRevision);
       // A change hint for the plugin runtime refresh, not plugin authority: omitted on a plugin storage failure or a slow read.
       const pluginBindingsRevision = await readPluginBindingsRevisionHint(storage, { tenantId: room.tenantId, roomId });
       assertParticipantViewDeadline(expiresAtSeconds);
-      const send = ({ removeProtectedParticipantIds, ...sessionView }: typeof view) => {
+      const send = ({ removeProtectedParticipantIds, ...sessionView }: NonNullable<typeof view>) => {
         const protectedTargets = new Set(removeProtectedParticipantIds);
         const present = protectedTargets.size ? getPresence(roomId).map(item => item.participantId).filter(id => protectedTargets.has(id)) : [];
         json(response, 200, { ...sessionView,
           // The fenced read may have observed a transition after the media check.
-          ...(sessionView.authorityRevision === view.authorityRevision ? { mediaScreenReconciliation } : {}),
+          ...(sessionView.authorityRevision === mediaRevision ? { mediaScreenReconciliation } : {}),
           ...(present.length ? { removeProtectedParticipantIds: present } : {}),
           ...(pluginBindingsRevision === undefined ? {} : { pluginBindingsRevision }) });
       };
-      if (view.removeOnlyProtectedParticipantIds || verified.identity.provenance.kind === "managed-room-administrator") {
-        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => {
-          let currentView = view;
-          // Protect the standard-room roster at release. Presence belongs to the client:
-          // its meeting roster also includes participants seen only through realtime state.
-          if (view.removeOnlyProtectedParticipantIds) {
-            const { roomIdentities } = scoped;
-            if (!roomIdentities) throw new IdentityBoundaryError(503, "identity_authority_unavailable");
-            currentView = await readParticipantSessionViewV2({ roomIdentities }, verified);
-          }
-          scoped.releaseResponse(() => send(currentView));
-        });
+      if (!view) {
+        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join",
+          scoped => releaseParticipantSessionViewV2(scoped, verified, send));
+        return;
+      }
+      if (verified.identity.provenance.kind === "managed-room-administrator") {
+        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => { scoped.releaseResponse(() => send(view)); });
         return;
       }
       return send(view);

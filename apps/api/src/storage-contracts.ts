@@ -687,8 +687,9 @@ export type RoomEffectDatabase = Pick<Storage, "upsertRoomNote" | "deleteRoomNot
   | "addDiagnostic" | "addXrTelemetry" | "recordRoomPagePresence">;
 
 export type RoomIdentityEffectStorage = RoomEffectDatabase & {
-  /** Available only inside a v2 identity fence. */
-  roomIdentities?: Pick<Storage["roomIdentities"], "resolveView">;
+  /** Reads the fenced actor only. A synchronous result must be released without yielding. */
+  resolveParticipantView?(): import("./identity/contracts.js").RoomIdentityView | null
+    | ReturnType<Storage["roomIdentities"]["resolveView"]>;
   releaseResponse(send: () => void): void;
 };
 export interface LegacyRoomEffectOptions { roomWrite?: boolean; lockTimeoutMs?: number; idleTimeoutMs?: number }

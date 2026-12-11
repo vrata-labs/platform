@@ -10,7 +10,7 @@ import { setImmediate as afterProbe } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import sharp from "sharp";
 import type { IssuedRoomReadKey, RoomMonitor, RoomPageControls, RoomPageControlRequest, RoomReadScope } from "@vrata/shared-types";
 import { readRoomSceneFile } from "@vrata/asset-pipeline";
@@ -23,6 +23,7 @@ import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
 import { createPostgresRoomIdentities } from "./identity/postgres.js";
+import { createPostgresRoomAdministrators } from "./identity/room-administrators-postgres.js";
 import { ROOM_ADMINISTRATOR_SCOPES, ROOM_PAGE_SCOPES } from "./integration-auth.js";
 import { pageVerifierChallenge, ROOM_PAGES_EXTENSION } from "./portal-page-login.js";
 import { createRoomDependencyObserver, entryStatus } from "./room-monitor.js";
@@ -778,35 +779,56 @@ test("operator assigns a standard room owner once; room pages use the same admin
   const scope = { tenantId, roomId };
   const beforeTransfer = await storage.roomIdentities.authority(scope);
   assert.equal(beforeTransfer?.hostIdentityId, host.identityId);
-  const holder = await pool.connect();
-  let inFlight: ReturnType<typeof meetingView> | undefined;
-  try {
-    await holder.query("begin");
-    await holder.query("select 1 from rooms where tenant_id=$1 and room_id=$2 for update", [tenantId, roomId]);
-    const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() as pid");
-    inFlight = meetingView(replica);
-    void inFlight.catch(() => undefined);
-    const deadline = Date.now() + 4000;
-    let waiting = false;
-    do {
-      waiting = (await pool.query(`select exists(select 1 from pg_stat_activity where $1=any(pg_blocking_pids(pid))
-        and query ilike '%from rooms%for share%') as waiting`, [pid])).rows[0].waiting;
-      if (!waiting) await delay(20);
-    } while (!waiting && Date.now() < deadline);
-    assert.ok(waiting, "the release fence waits after reading the former host's view");
-    const transferred = await createPostgresRoomIdentities(pool, Date.now, holder).transition(scope, operator, beforeTransfer.revision,
-      { type: "transfer-host", targetParticipantId: delegate.participantId });
-    await holder.query("commit");
-    const previousHost = await inFlight;
-    assert.equal(previousHost.authorityRevision, transferred.revision);
-    assert.equal(previousHost.participant.role, "member");
-    assert.equal(previousHost.removeOnlyProtectedParticipantIds, undefined);
-    assert.deepEqual((await meetingView(replica, delegate)).removeOnlyProtectedParticipantIds, [owner.participantId]);
-  } finally {
-    await holder.query("rollback");
-    holder.release();
-    await inFlight?.catch(() => undefined);
-  }
+  const whileControlWaits = async <T>(id: string, read: () => Promise<T>, change: (holder: PoolClient) => Promise<unknown>) => {
+    const holder = await pool.connect();
+    let inFlight: Promise<T> | undefined;
+    try {
+      await holder.query("begin");
+      await holder.query("select 1 from rooms where tenant_id=$1 and room_id=$2 for update", [tenantId, id]);
+      const { rows: [{ pid }] } = await holder.query("select pg_backend_pid() as pid");
+      inFlight = read();
+      void inFlight.catch(() => undefined);
+      const deadline = Date.now() + 4000;
+      let waiting = false;
+      do {
+        waiting = (await pool.query(`select exists(select 1 from pg_stat_activity where $1=any(pg_blocking_pids(pid))
+          and query ilike '%from rooms%for share%') as waiting`, [pid])).rows[0].waiting;
+        if (!waiting) await delay(20);
+      } while (!waiting && Date.now() < deadline);
+      assert.ok(waiting, "session control waits for the authority change");
+      await change(holder);
+      await holder.query("commit");
+      return await inFlight;
+    } finally {
+      await holder.query("rollback");
+      holder.release();
+      await inFlight?.catch(() => undefined);
+    }
+  };
+  const previousHost = await whileControlWaits(roomId, () => meetingView(replica), holder =>
+    createPostgresRoomIdentities(pool, Date.now, holder).transition(scope, operator, beforeTransfer.revision,
+      { type: "transfer-host", targetParticipantId: delegate.participantId }));
+  assert.equal(previousHost.authorityRevision, beforeTransfer.revision + 1);
+  assert.equal(previousHost.participant.role, "member");
+  assert.equal(previousHost.removeOnlyProtectedParticipantIds, undefined);
+  assert.deepEqual((await meetingView(replica, delegate)).removeOnlyProtectedParticipantIds, [owner.participantId]);
+
+  const otherRoom = { tenantId, roomId: foreign.roomId };
+  const firstDelegate = await invited("member", "First administrator", otherRoom.roomId);
+  const otherOwner = await storage.roomIdentities.assignFirstOwner(otherRoom, operator, foreign.participantId, 0);
+  await storage.roomIdentities.transition(otherRoom, operator, otherOwner.revision, { type: "transfer-host", targetParticipantId: foreign.participantId });
+  const ownerHostToken = stateTokens.sign(foreign);
+  const readOwnerHost = async () => {
+    const response = await apiRequest(replica, `/api/rooms/${otherRoom.roomId}/session-control`, "GET", undefined, ownerHostToken);
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  };
+  assert.equal((await readOwnerHost()).removeOnlyProtectedParticipantIds, undefined);
+  const withFirstDelegate = await whileControlWaits(otherRoom.roomId, readOwnerHost, holder =>
+    createPostgresRoomAdministrators(pool, Date.now, holder).execute({
+      actorType: "room-session", proof: foreign, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60
+    }, { type: "assign", participantId: firstDelegate.participantId, expectedRevision: 0 }));
+  assert.deepEqual(withFirstDelegate.removeOnlyProtectedParticipantIds, [firstDelegate.participantId]);
 });
 
 test("standalone page sessions verify scope, viewer and manager rights and never enter a meeting", {

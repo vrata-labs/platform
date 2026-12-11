@@ -7,7 +7,7 @@ import { createRoomIdentityService } from "./service.js";
 import { resolveRoomRequestV2 } from "./http-authority.js";
 import { IdentityBoundaryError } from "./legacy-boundary.js";
 import type { RoomIdentityProof } from "./contracts.js";
-import { assertParticipantViewDeadline, readParticipantSessionViewV2 } from "./participant-view-v2.js";
+import { assertParticipantViewDeadline, readParticipantSessionViewV2, releaseParticipantSessionViewV2 } from "./participant-view-v2.js";
 
 async function fixture() {
   let at = Date.now(); const now = () => at;
@@ -21,10 +21,12 @@ async function fixture() {
   const admin = { actorType: "admin-token", actorId: "owned-admin", role: "admin" } as const;
   await storage.roomIdentities.transition(scope, admin, 0, { type: "transfer-host", targetParticipantId: host.participantId });
   const secret = "owned-participant-view-signing-secret-32-bytes";
-  const credential = createRoomIdentityCodec(secret).sign(member, { nowSeconds: Math.floor(now() / 1000) });
-  const issued = await createRoomIdentityService(storage.roomIdentities, secret, now).issueSession(credential, scope);
-  const verified = (await resolveRoomRequestV2({ storage, secret, token: issued.sessionToken, expectedRoomId: room.roomId, now }))!;
-  return { storage, room, scope, host, member, admin, verified, now, setTime: (next: number) => { at = next; } };
+  const verify = async (viewer: typeof member) => {
+    const credential = createRoomIdentityCodec(secret).sign(viewer, { nowSeconds: Math.floor(now() / 1000) });
+    const issued = await createRoomIdentityService(storage.roomIdentities, secret, now).issueSession(credential, scope);
+    return (await resolveRoomRequestV2({ storage, secret, token: issued.sessionToken, expectedRoomId: room.roomId, now }))!;
+  };
+  return { storage, room, scope, host, member, admin, verify, verified: await verify(member), now, setTime: (next: number) => { at = next; } };
 }
 
 test("v2 GET projection reads fresh coherent rights instead of its entry-time cached role and mints no credential", async () => {
@@ -64,6 +66,30 @@ test("view storage failures and invalid clocks become a fixed unavailable bounda
   await assert.rejects(readParticipantSessionViewV2(f.storage, f.verified, f.now), error => error instanceof IdentityBoundaryError
     && error.status === 503 && error.reason === "identity_authority_unavailable");
   assert.throws(() => assertParticipantViewDeadline(100, () => NaN), error => error instanceof IdentityBoundaryError && error.status === 503);
+});
+
+test("memory releases a standard host's protected roster in the same turn as its authority read", async () => {
+  const f = await fixture();
+  await f.storage.roomIdentities.assignFirstOwner(f.scope, f.admin, f.member.participantId, 1);
+  const verified = await f.verify(f.host);
+  const guard = { ...verified.identity, expiresAtSeconds: verified.expiresAtSeconds, permission: "room.join" } as const;
+  await f.storage.withRoomIdentityEffect(guard, async scoped => {
+    const events: string[] = [];
+    const transfer = Promise.resolve().then(() => {
+      events.push("transfer");
+      return f.storage.roomIdentities.transition(f.scope, f.admin, 2, { type: "transfer-host", targetParticipantId: f.member.participantId });
+    });
+    const release = releaseParticipantSessionViewV2(scoped, verified, view => {
+      assert.deepEqual(view.removeOnlyProtectedParticipantIds, [f.member.participantId]);
+      events.push("release");
+    });
+    await Promise.all([transfer, release]);
+    assert.deepEqual(events, ["release", "transfer"]);
+  });
+  await f.storage.withRoomIdentityEffect(guard, scoped => releaseParticipantSessionViewV2(scoped, verified, view => {
+    assert.equal(view.participant.role, "member");
+    assert.equal(view.removeOnlyProtectedParticipantIds, undefined);
+  }));
 });
 
 test("v2 view sends removal-only protection to a standard host and keeps personal and managed rooms unchanged", async () => {
