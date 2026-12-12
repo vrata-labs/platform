@@ -1,15 +1,24 @@
 import type { Pool, PoolClient } from "pg";
-import { IdentityStorageError, type IdentityPersistence, type IdentitySelection, type IdentityTransaction, type RoomIdentityPending, type RoomIdentityRecord, type RoomIdentityRecovery, type RoomIdentityScope } from "./contracts.js";
+import { IdentityStorageError, type IdentityPersistence, type IdentitySelection, type IdentityTransaction, type RoomIdentityPending, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityRecovery, type RoomIdentityScope } from "./contracts.js";
 import { createRoomIdentityStorage, emptyIdentityAuthority, revokeIdentityInTransaction } from "./store.js";
 import { defaultSessionControl } from "../storage-room-records.js";
 import { mapRoomInviteRow, mapWaitingRoomRequestRow } from "../storage-row-mappers.js";
 import { assertMemoryEffect, type RoomEffectGuard, type RoomEffectActor } from "./effect-write-guard.js";
+import { resolveRoomPageAuthority } from "../room-page-authority.js";
+import { supportsStandardRoomOwner } from "./authority.js";
+import { RoomFenceUnavailable } from "./fence-transaction.js";
+
+/** Caller holds the parent room fence. */
+export async function loadPostgresRoomPageAuthority(client: PoolClient, proof: RoomIdentityProof) {
+  return resolveRoomPageAuthority(await load(client, proof,
+    { identityIds: [proof.identityId], pageAdministrators: true }, false, new Date().toISOString()), proof);
+}
 
 const iso = (date: Date | string) => new Date(date).toISOString();
 const nullableIso = (date: Date | string | null) => date === null ? null : iso(date);
 
 /** Caller holds the parent-room share lock. No second pool client is acquired. */
-export function loadPostgresPersonalOwner(client: PoolClient, proof: RoomIdentityScope & { identityId: string }, participantId?: string): Promise<IdentityTransaction | null> {
+export function loadPostgresRoomOwner(client: PoolClient, proof: RoomIdentityScope & { identityId: string }, participantId?: string): Promise<IdentityTransaction | null> {
   return load(client, proof, { identityIds: [proof.identityId], participantId }, false, new Date().toISOString());
 }
 
@@ -52,9 +61,11 @@ export async function revokeManagedAdministratorIdentities(client: PoolClient, s
 }
 
 /** Caller already holds the room fence on this same connection. The clock is read after the awaited load. */
-export async function assertPostgresEffect(client: PoolClient, guard: RoomEffectGuard, now: () => number = Date.now): Promise<RoomEffectActor> {
+export async function assertPostgresEffect(client: PoolClient, guard: RoomEffectGuard, now: () => number = Date.now,
+  pollingRead = false): Promise<RoomEffectActor> {
   const state = await load(client, guard, { identityIds: [guard.identityId],
-    roomAdministrators: guard.roomAdministratorAssignmentId !== undefined, checkManagedAccess: true }, false, new Date().toISOString());
+    roomAdministrators: guard.roomAdministratorAssignmentId !== undefined,
+    checkManagedAccess: pollingRead ? "nowait" : true }, false, new Date().toISOString());
   if (!state || state.minimumProtocol < 2) throw new IdentityStorageError("room_not_found");
   return assertMemoryEffect(state, guard, now());
 }
@@ -62,6 +73,8 @@ export async function assertPostgresEffect(client: PoolClient, guard: RoomEffect
 async function load(client: PoolClient, scope: RoomIdentityScope, selection: IdentitySelection, lock: boolean, currentAt: string): Promise<IdentityTransaction | null> {
   const binding = await client.query(`select r.tenant_id, r.room_id, room_type, owner_participant_id, visibility, guest_allowed, r.status, disabled_at, session_control,
     r.xmin::text as media_observation_version, media_incarnation,
+    (exists (select 1 from integration_rooms m where m.room_id=r.room_id)
+      or (r.room_type='standard' and exists (select 1 from integration_tenants t where t.tenant_id=r.tenant_id))) as managed,
     exists (select 1 from integration_rooms m where m.room_id=r.room_id and m.tenant_id=r.tenant_id and m.kind='custom'
       and m.owner_subject is not null) as managed_custom
     from rooms r where r.tenant_id = $1 and r.room_id = $2 ${lock ? "for update of r" : ""}`, [scope.tenantId, scope.roomId]);
@@ -97,9 +110,11 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     secretHash: raw.secret_hash, issuedBy: raw.issued_by, createdAt: iso(raw.created_at), expiresAt: iso(raw.expires_at), consumedAt: nullableIso(raw.consumed_at)
   } : null;
   const personalV2 = protocol.minimum_protocol >= 2 && room.room_type === "personal";
+  const standardPageRoster = selection.pageAdministrators && protocol.minimum_protocol >= 2
+    && supportsStandardRoomOwner({ roomId: scope.roomId, roomType: room.room_type }, room.managed);
   const managedCustom = personalV2 && room.managed_custom;
   const loadAssignments = managedCustom ? loadManagedRoomAdministratorAssignments : loadPostgresRoomAdministratorAssignments;
-  const selectedAdministrators = (selection.screenPublishers || selection.administratorTargets) && personalV2
+  const selectedAdministrators = (selection.screenPublishers && personalV2) || (selection.administratorTargets && (personalV2 || standardPageRoster))
     ? await loadAssignments(client, scope, null) : undefined;
   const ids = [...(selection.identityIds ?? []), ...(recovery?.targetIdentityId ? [recovery.targetIdentityId] : []),
     ...(selectedAdministrators?.keys() ?? []),
@@ -121,15 +136,17 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   const assignmentOnly = managedCustom && [...identities.values()].some(identity => identity.provenance.kind === "managed-room-administrator");
   // Effects already hold a parent-room lock; transitions acquire it in load.
   // Access settings can change independently of that lock.
-  const checkManagedAccess = managedCustom && selection.checkManagedAccess && (selection.roomAdministrators || assignmentOnly);
+  const checkManagedAccess = managedCustom && (selection.roomAdministrators || assignmentOnly) && selection.checkManagedAccess;
   const managedAccess = checkManagedAccess
     ? (await client.query<{ status: string; cutoff: Date; owner_subject: string | null }>(`select status, owner_subject, access_until + grace_seconds * interval '1 second' as cutoff
-        from integration_rooms where room_id=$1 and tenant_id=$2 for share`, [scope.roomId, scope.tenantId])).rows[0]
+        from integration_rooms where room_id=$1 and tenant_id=$2 for share${checkManagedAccess === "nowait" ? " nowait" : ""}`,
+      [scope.roomId, scope.tenantId])).rows[0]
     : undefined;
   if (checkManagedAccess && !managedAccess) throw new IdentityStorageError("room_blocked");
-  const roomAdministratorAssignments = selectedAdministrators ?? ((selection.roomAdministrators && personalV2 || assignmentOnly) && identities.size
+  const roomAdministratorAssignments = selectedAdministrators ?? (((selection.roomAdministrators || selection.pageAdministrators) && personalV2
+    || standardPageRoster || assignmentOnly) && identities.size
     ? await loadAssignments(client, scope, [...identities.keys()]) : undefined);
-  const roomAdministratorRevision = selection.roomAdministratorRevision && personalV2
+  const roomAdministratorRevision = selection.roomAdministratorRevision && (personalV2 || standardPageRoster)
     ? (managedCustom
       ? await client.query<{ revision: number }>("select coalesce(max(revision),0) as revision from integration_room_administrators where room_id=$1", [scope.roomId])
       : await client.query<{ revision: number }>("select coalesce(max(revision),0) as revision from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2",
@@ -147,6 +164,7 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     roomObservationVersion: `pg:${room.media_observation_version}`,
     mediaIncarnation: room.media_incarnation,
     minimumProtocol: protocol.minimum_protocol,
+    roomManaged: room.managed,
     room: { tenantId: room.tenant_id, roomId: room.room_id, roomType: room.room_type, ownerParticipantId: room.owner_participant_id,
       visibility: room.visibility, guestAllowed: room.guest_allowed,
       status: room.status, disabledAt: nullableIso(room.disabled_at), sessionControl: room.session_control },
@@ -205,11 +223,23 @@ async function save(client: PoolClient, state: IdentityTransaction): Promise<voi
     pending.displayName, pending.secretHash, pending.createdAt, pending.expiresAt, pending.activatedAt]);
 }
 
-export function createPostgresRoomIdentities(pool: Pool, now = Date.now) {
+export function createPostgresRoomIdentities(pool: Pool, now = Date.now, fencedClient?: PoolClient) {
   async function transaction(scope: RoomIdentityScope, selection: IdentitySelection): Promise<IdentityTransaction | null>;
   async function transaction<T>(scope: RoomIdentityScope, selection: IdentitySelection, apply: (state: IdentityTransaction) => T): Promise<T>;
   async function transaction<T>(scope: RoomIdentityScope, selection: IdentitySelection, apply?: (state: IdentityTransaction) => T): Promise<T | IdentityTransaction | null> {
+    if (fencedClient) {
+      const state = await load(fencedClient, scope, selection, false, new Date(now()).toISOString());
+      if (!apply) return state;
+      if (!state) throw new IdentityStorageError("room_not_found");
+      const result = apply(state);
+      await save(fencedClient, state);
+      return result;
+    }
     const client = await pool.connect();
+    let failedConnection: Error | undefined;
+    // pg emits connection errors separately from rejecting the active query.
+    const onError = (error: Error) => { failedConnection ??= error; };
+    client.on("error", onError);
     try {
       await client.query(apply ? "begin" : "begin isolation level repeatable read read only");
       // Every writer locks the parent room first. Role transfer, recovery,
@@ -221,10 +251,17 @@ export function createPostgresRoomIdentities(pool: Pool, now = Date.now) {
       await client.query("commit");
       return result;
     } catch (error) {
-      await client.query("rollback");
+      if (!failedConnection) await client.query("rollback").catch(onError);
+      if (failedConnection) {
+        if (!apply) throw new RoomFenceUnavailable(failedConnection);
+        throw failedConnection;
+      }
       if ((error as { code?: string })?.code === "23505") throw new IdentityStorageError("identity_conflict");
       throw error;
-    } finally { client.release(); }
+    } finally {
+      client.release(failedConnection);
+      client.off("error", onError);
+    }
   }
   const persistence: IdentityPersistence = {
     read: (scope, selection) => transaction(scope, selection),

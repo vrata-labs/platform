@@ -45,6 +45,7 @@ COPY --from=build /app/packages/room-plugin-sdk/dist ./packages/room-plugin-sdk/
 COPY --from=build /app/packages/room-plugin-sdk/package.json ./node_modules/@vrata/room-plugin-sdk/package.json
 COPY --from=build /app/packages/room-plugin-sdk/dist ./node_modules/@vrata/room-plugin-sdk/dist
 COPY --from=build /app/apps/runtime-web/dist ./apps/runtime-web/dist
+RUN test -s apps/runtime-web/dist/room-page-admin-v1.js && test -s apps/runtime-web/dist/room-page-admin-v1.css
 COPY --from=build /app/apps/runtime-web/public ./apps/runtime-web/public
 COPY --from=build /app/apps/control-plane/dist ./apps/control-plane/dist
 

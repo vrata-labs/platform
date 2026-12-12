@@ -1,4 +1,5 @@
 import {
+  assignFirstRoomOwner,
   createSceneBundleVersion,
   bindRoomSceneBundle,
   createTenant,
@@ -54,6 +55,10 @@ const form = mustElement<HTMLFormElement>("#room-form");
 const assetForm = mustElement<HTMLFormElement>("#asset-form");
 const tenantForm = mustElement<HTMLFormElement>("#tenant-form");
 const createRoomButton = mustElement<HTMLButtonElement>("#create-room");
+const pageVisibilityField = mustElement<HTMLLabelElement>("#page-visibility-field");
+const pageVisibilitySelect = mustElement<HTMLSelectElement>("#page-visibility-select");
+const pageVisibilityHint = mustElement<HTMLElement>("#page-visibility-hint");
+let draftPageVisibility = "public";
 const adminTokenInput = mustElement<HTMLInputElement>("#admin-token-input");
 const applyAdminTokenButton = mustElement<HTMLButtonElement>("#apply-admin-token");
 const dashboardAuthStatus = mustElement<HTMLDivElement>("#dashboard-auth-status");
@@ -77,6 +82,9 @@ const templateCards = mustElement<HTMLDivElement>("#template-cards");
 const templateSummary = mustElement<HTMLDivElement>("#template-summary");
 const roomOwnerField = mustElement<HTMLLabelElement>("#room-owner-field");
 const roomOwnerInput = mustElement<HTMLInputElement>("#room-owner-input");
+const standardOwnerForm = mustElement<HTMLFormElement>("#standard-owner-form");
+const standardOwnerInput = mustElement<HTMLInputElement>("#standard-owner-input");
+const createOwnerInviteButton = mustElement<HTMLButtonElement>("#create-owner-invite");
 const newRoomButton = mustElement<HTMLButtonElement>("#new-room");
 const roomSlugInput = mustElement<HTMLInputElement>("#room-slug-input");
 const roomValidationMessage = mustElement<HTMLDivElement>("#room-validation-message");
@@ -139,6 +147,7 @@ let roomMetadataReadSequence = 0;
 let appliedRoomMetadataReadSequence = 0;
 let selectedInviteId: string | undefined;
 let initializedForm: { generation: number; roomId: string } | undefined;
+let ownerAssignmentInFlight = false;
 
 function identityFloor(): 1 | 2 {
   return controlPlaneIdentityFloor(state.controlPlaneSession);
@@ -190,12 +199,24 @@ function syncTemplateForm(): void {
   templateGallery.disabled = Boolean(state.selectedRoom);
   templateSelect.disabled = Boolean(state.selectedRoom);
   createRoomButton.disabled = Boolean(state.selectedRoom) || !state.selectedTemplate;
+  const privatePageRequired = personal || roomVisibilitySelect.value === "private";
+  pageVisibilityField.hidden = Boolean(state.selectedRoom);
+  pageVisibilitySelect.disabled = Boolean(state.selectedRoom) || privatePageRequired;
+  pageVisibilitySelect.value = privatePageRequired ? "authenticated" : draftPageVisibility;
+  pageVisibilityHint.textContent = privatePageRequired
+    ? "This room requires sign-in to view its page."
+    : "The page audience does not change who can enter the room.";
+  createRoomButton.textContent = pageVisibilitySelect.value === "public" ? "Create with open page" : "Create with sign-in required";
   updateRoomButton.disabled = !selectedRoomFormReady();
   roomSlugInput.readOnly = Boolean(state.selectedRoom);
   roomOwnerField.hidden = !personal;
   roomOwnerInput.required = Boolean(personal && !state.selectedRoom && !v2PersonalDraft);
   roomOwnerInput.readOnly = Boolean(state.selectedRoom) || v2PersonalDraft;
   roomOwnerInput.placeholder = unownedPersonal ? personalOwnerHandoffHint : "Required for a personal workspace";
+  standardOwnerForm.hidden = !state.adminAuthorized || !selectedRoomFormReady() || state.selectedRoom?.ownerAssignmentRevision === undefined;
+  for (const control of Array.from(standardOwnerForm.elements)) {
+    if (control instanceof HTMLInputElement || control instanceof HTMLButtonElement) control.disabled = ownerAssignmentInFlight;
+  }
   for (const control of [roomNameInput, assetSelect, primaryColorInput, accentColorInput, featureVoiceInput, featureSpatialInput,
     featureShareInput, avatarEnabledInput, avatarCatalogUrlInput, avatarQualitySelect, avatarFallbackInput, avatarSeatsInput]) control.disabled = hydrating;
   roomVisibilitySelect.disabled = Boolean(personal) || hydrating;
@@ -218,6 +239,8 @@ function beginRoomDraft(): void {
   templateSelect.value = state.selectedTemplate?.templateId ?? "";
   roomNameInput.value = "New room"; roomSlugInput.value = "new-room"; roomSlugTouched = false;
   roomOwnerInput.value = "";
+  standardOwnerInput.value = "";
+  draftPageVisibility = "public";
   applySelectedTemplateDefaults();
   render();
 }
@@ -324,8 +347,9 @@ function render(): void {
   renderAuthorizationState();
   syncTemplateForm();
   publishStatus.textContent = state.statusMessage ?? state.publishStatus;
-  roomLink.href = state.roomLink ?? "#";
-  roomLink.textContent = state.roomLink ?? "";
+  const selectedRoomUrl = state.selectedRoom?.aboutUrl ?? state.selectedRoom?.roomLink;
+  roomLink.href = selectedRoomUrl ?? "#";
+  roomLink.textContent = selectedRoomUrl ?? "";
   templateDetail.textContent = state.selectedTemplate
     ? JSON.stringify(state.selectedTemplate, null, 2)
     : "Select a template to inspect details";
@@ -342,7 +366,7 @@ function render(): void {
         void selectRoom(room);
       });
       const openLink = document.createElement("a");
-      openLink.href = room.roomLink;
+      openLink.href = room.aboutUrl ?? room.roomLink;
       openLink.textContent = "open";
       openLink.target = "_blank";
       openLink.rel = "noreferrer";
@@ -486,6 +510,7 @@ async function selectRoom(room: typeof state.selectedRoom, preserveDraft = false
   if (state.selectedRoom?.roomId !== roomId) {
     state.selectedRoomInvites = []; state.selectedWaitingRoomRequests = []; selectedInviteId = undefined;
     state.selectedRoomManifest = undefined; state.selectedRoomDiagnostics = [];
+    standardOwnerInput.value = "";
   }
   state.selectedRoom = room;
   if (!preserveDraft) render();
@@ -652,10 +677,10 @@ async function verifyControlPlaneSession(options: { optimistic?: boolean } = {})
   try {
     const session = await fetchControlPlaneSession(apiBaseUrl, currentAuth());
     if (verificationSeq !== authVerificationSeq) return;
-    state.controlPlaneSession = session;
-    state.adminAuthorized = true;
     const rooms = await listRooms(apiBaseUrl, currentAuth());
     if (verificationSeq !== authVerificationSeq) return;
+    state.controlPlaneSession = session;
+    state.adminAuthorized = true;
     state.rooms = rooms;
     state.statusMessage = "admin-dashboard-authorized";
   } catch (error) {
@@ -835,7 +860,13 @@ tenantSelect.addEventListener("change", () => {
 });
 
 roomVisibilitySelect.addEventListener("change", () => {
+  syncTemplateForm();
   renderRoomPreview();
+});
+
+pageVisibilitySelect.addEventListener("change", () => {
+  draftPageVisibility = pageVisibilitySelect.value;
+  syncTemplateForm();
 });
 
 guestAccessInput.addEventListener("change", () => {
@@ -874,6 +905,7 @@ form.addEventListener("submit", (event) => {
     ...(!state.selectedTemplate?.defaults ? { sceneBundleUrl: selectedSceneBundlePublicUrl() } : {}),
     assetIds: Array.from(assetSelect.selectedOptions).map((option) => option.value),
     visibility: roomVisibilitySelect.value as "public" | "unlisted" | "private",
+    pageVisibility: pageVisibilitySelect.value === "public" ? "public" : "authenticated",
     guestAllowed: guestAccessInput.checked,
     avatarConfig: collectAvatarConfig(),
     theme: {
@@ -889,7 +921,6 @@ form.addEventListener("submit", (event) => {
     .then(async (room) => {
       state.publishStatus = "published";
       state.statusMessage = "published";
-      state.roomLink = room.roomLink;
       state.rooms = [room, ...state.rooms];
       try {
         await selectRoom(room);
@@ -929,7 +960,7 @@ form.addEventListener("submit", (event) => {
 });
 
 copyRoomLinkButton.addEventListener("click", () => {
-  const url = state.roomLink || (state.selectedRoom ? createRoomUrl(apiBaseUrl, state.selectedRoom.roomId) : "");
+  const url = state.selectedRoom?.aboutUrl ?? state.selectedRoom?.roomLink;
   if (!url) {
     state.publishStatus = "failed";
     state.statusMessage = "failed:missing_room_url";
@@ -1140,7 +1171,33 @@ refreshRoomDetailButton.addEventListener("click", () => {
   void selectRoom(state.selectedRoom);
 });
 
-createInviteButton.addEventListener("click", () => {
+standardOwnerForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const room = state.selectedRoom;
+  const participantId = standardOwnerInput.value.trim();
+  if (!room || room.ownerAssignmentRevision === undefined || !participantId || standardOwnerForm.hidden || ownerAssignmentInFlight) return;
+  const generation = roomSelectionGeneration;
+  ownerAssignmentInFlight = true;
+  render();
+  try {
+    const result = await assignFirstRoomOwner(apiBaseUrl, room.roomId, participantId, room.ownerAssignmentRevision, currentAuth());
+    if (!selectionCurrent(generation, room.roomId)) return;
+    appliedRoomMetadataReadSequence = ++roomMetadataReadSequence;
+    state.selectedRoom = { ...state.selectedRoom!, currentOwnerParticipantId: result.ownerParticipantId, ownerAssignmentRevision: undefined };
+    standardOwnerInput.value = "";
+    state.statusMessage = `Space owner assigned: ${result.ownerParticipantId}`;
+  } catch (error) {
+    if (!selectionCurrent(generation, room.roomId)) return;
+    const reason = error instanceof Error ? error.message : "unknown";
+    state.statusMessage = reason === "authority_conflict" ? "Room authority changed. Review the current owner before retrying." : `Owner assignment failed: ${reason}`;
+    if (reason === "authority_conflict") await selectRoom(state.selectedRoom, true).catch(() => {});
+  } finally {
+    ownerAssignmentInFlight = false;
+    render();
+  }
+});
+
+function createSelectedRoomInvite(forOwner = false): void {
   if (!state.selectedRoom) {
     return;
   }
@@ -1151,7 +1208,7 @@ createInviteButton.addEventListener("click", () => {
   void refreshSelectedRoomForInvite(roomId).then(room => createRoomInvite(apiBaseUrl, roomId, {
     expiresInSeconds: Number.parseInt(inviteTtlInput.value, 10) || 3600,
     waitingRoomEnabled: inviteWaitingRoomInput.checked,
-    ...personalRoomInviteFields(room)
+    ...(forOwner ? { role: "member" } : personalRoomInviteFields(room))
   }, currentAuth()))
     .then(async (invite) => {
       state.publishStatus = "published";
@@ -1168,7 +1225,10 @@ createInviteButton.addEventListener("click", () => {
       state.statusMessage = error instanceof Error ? `failed:${error.message}` : "failed";
       render();
     });
-});
+}
+
+createInviteButton.addEventListener("click", () => createSelectedRoomInvite());
+createOwnerInviteButton.addEventListener("click", () => createSelectedRoomInvite(true));
 
 revokeInviteButton.addEventListener("click", () => {
   const roomId = state.selectedRoom?.roomId, inviteId = inviteSelect.value;
@@ -1311,7 +1371,6 @@ function setSelectedRoomDisabled(disabled: boolean): void {
     .then(async (room) => {
       state.publishStatus = "published";
       state.statusMessage = disabled ? "room-disabled" : "room-enabled";
-      state.roomLink = room.roomLink;
       state.rooms = state.rooms.map((item) => item.roomId === room.roomId ? room : item);
       await selectRoom(room);
     })
@@ -1342,7 +1401,6 @@ deleteRoomButton.addEventListener("click", () => {
     .then(() => {
       state.publishStatus = "published";
       state.statusMessage = "deleted";
-      state.roomLink = undefined;
       state.rooms = state.rooms.filter((room) => room.roomId !== roomId);
       roomSelectionGeneration++;
       state.selectedRoom = undefined;
@@ -1386,7 +1444,6 @@ updateRoomButton.addEventListener("click", () => {
     .then(async (room) => {
       state.publishStatus = "published";
       state.statusMessage = "updated";
-      state.roomLink = room.roomLink;
       state.rooms = state.rooms.map((item) => item.roomId === room.roomId ? room : item);
       if (selectionCurrent(generation, room.roomId)) await selectRoom(room);
       else render();

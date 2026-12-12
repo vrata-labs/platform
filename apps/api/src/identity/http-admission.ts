@@ -94,6 +94,8 @@ export async function admitV2RoomSession(input: {
       identityProtocolVersion: 2, participantId: issued.identity.participantId,
       identityCredential: issued.credential, token: session.sessionToken, sessionId: session.sessionId,
       expiresInSeconds: session.expiresInSeconds, role: session.role, isOwner: session.isOwner,
+      isRoomPageOwner: session.authority.ownerIdentityId === session.identity.identityId,
+      ...(session.isRoomPageAdministrator ? { isRoomPageAdministrator: true } : {}),
       ...(session.roomAdministratorAssignmentId ? { isRoomAdministrator: true } : {}),
       ...(session.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: session.roomAdministratorRevision }),
       authorityRevision: session.authority.revision,

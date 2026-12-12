@@ -37,6 +37,7 @@ type ReferenceTemplateFixtureOptions = {
   identityProtocol?: 1 | 2;
   /** More API and room-state environment, built from the API origin (for example a portal-managed deployment). */
   extraEnv?: (origin: string) => Record<string, string>;
+  beforeCatalogActivation?: (origin: string, adminToken: string) => Promise<void>;
 };
 
 export async function startReferenceTemplateFixture(postgresUrl: string, options: ReferenceTemplateFixtureOptions = {}) {
@@ -160,6 +161,7 @@ export async function startReferenceTemplateFixture(postgresUrl: string, options
     await ready(`${origin}/health`, apiChild); await ready(`${stateOrigin}/health`, roomStateChild);
     const { seedStagingTemplateFixtures } = await import(pathToFileURL(resolve("tools/seed-staging-template-fixtures.mjs")).href);
     await seedStagingTemplateFixtures(origin, adminToken);
+    await options.beforeCatalogActivation?.(origin, adminToken);
     await storage.transitionReferenceTemplateCatalog("active");
     if (floor === 2) {
       assert.match(schema, /^template_e2e_[0-9a-f]{32}$/);

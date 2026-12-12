@@ -1,0 +1,1513 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Vrata Room Pages API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/integration/v1/extensions": {
+      "get": {
+        "operationId": "getIntegrationExtensions",
+        "summary": "Discover extensions on the internal integration API (scope getRoom)",
+        "security": [{ "IntegrationAssertion": [] }],
+        "responses": {
+          "200": {
+            "description": "Supported extensions",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["contract", "extensions"],
+              "properties": {
+                "contract": { "const": "platform-integration-v1" },
+                "extensions": { "type": "array", "items": { "type": "string" }, "example": ["room-pages-v1"] }
+              }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/IntegrationError" },
+          "403": { "$ref": "#/components/responses/IntegrationError" },
+          "503": { "$ref": "#/components/responses/IntegrationError" }
+        }
+      }
+    },
+    "/integration/v1/tenants/{tenantId}/rooms/{roomId}/page-codes": {
+      "post": {
+        "operationId": "issueRoomPageCode",
+        "summary": "Issue a one-time managed room page code (internal scope issueRoomPageCode)",
+        "description": "The signed assertion contains sub and roomPage (version, tenantId, roomId, audience, returnTarget, challenge and optional assignmentId). No request body or idempotency key.",
+        "security": [{ "IntegrationAssertion": [] }],
+        "parameters": [
+          { "name": "tenantId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "201": {
+            "description": "Two-minute code in a fixed page's fragment, or the bare code for an embedded server exchange",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["expiresAt"],
+              "properties": {
+                "expiresAt": { "type": "string", "format": "date-time" },
+                "code": { "$ref": "#/components/schemas/PortalPageCode" },
+                "returnUrl": { "type": "string", "format": "uri" }
+              },
+              "oneOf": [{ "required": ["code"] }, { "required": ["returnUrl"] }]
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/IntegrationError" },
+          "401": { "$ref": "#/components/responses/IntegrationError" },
+          "403": { "$ref": "#/components/responses/IntegrationError" },
+          "404": { "$ref": "#/components/responses/IntegrationError" },
+          "503": { "$ref": "#/components/responses/IntegrationError" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page-login": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "returnTarget", "in": "query", "required": true, "schema": { "enum": ["about", "admin"] } },
+        { "name": "challenge", "in": "query", "required": true, "schema": { "$ref": "#/components/schemas/PageVerifier" } }
+      ],
+      "get": {
+        "operationId": "startPortalPageLogin",
+        "summary": "Redirect to the configured portal login without checking whether the room exists",
+        "responses": {
+          "303": { "$ref": "#/components/responses/PortalLoginRedirect" },
+          "400": { "$ref": "#/components/responses/InvalidPageSessionRequest" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headPortalPageLogin",
+        "responses": {
+          "303": { "$ref": "#/components/responses/PortalLoginRedirect" },
+          "400": { "description": "Invalid challenge or return target" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "getRoomPage",
+        "summary": "Read the visible card of a persisted room",
+        "security": [{}, { "RoomPageToken": [] }, { "RoomReadKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Visible room card",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "X-Vrata-Page-Login": { "$ref": "#/components/headers/PageLoginMode" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    { "$ref": "#/components/schemas/LegacyCard" },
+                    { "$ref": "#/components/schemas/PublishedCard" }
+                  ]
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/RoomReadUnauthorized" },
+          "403": { "$ref": "#/components/responses/RoomReadScopeForbidden" },
+          "404": {
+            "description": "Missing or non-visible room card",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "X-Vrata-Page-Login": { "$ref": "#/components/headers/PageLoginMode" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RoomNotFound" }
+              }
+            }
+          },
+          "429": { "$ref": "#/components/responses/RoomReadRateLimited" },
+          "503": {
+            "description": "Room card could not be read",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "Retry-After": { "$ref": "#/components/headers/RetryAfter" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RoomPageUnavailable" }
+              }
+            }
+          }
+        }
+      },
+      "head": {
+        "operationId": "headRoomPage",
+        "summary": "Read the room card status and headers without a body",
+        "security": [{}, { "RoomPageToken": [] }, { "RoomReadKey": [] }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/VisibleCardHead" },
+          "401": { "$ref": "#/components/responses/RoomReadUnauthorizedHead" },
+          "403": { "description": "Key lacks page:read, without a body" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "429": { "$ref": "#/components/responses/RoomReadRateLimitedHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/presence-summary": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "getRoomPagePresence",
+        "summary": "Read the presence fields enabled on a visible card",
+        "security": [{}, { "RoomPageToken": [] }, { "RoomReadKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Presence on the card, or an empty object when both fields are disabled",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+            },
+            "content": { "application/json": { "schema": { "oneOf": [
+              { "$ref": "#/components/schemas/PagePresence" },
+              { "type": "object", "maxProperties": 0 }
+            ] } } }
+          },
+          "401": { "$ref": "#/components/responses/RoomReadUnauthorized" },
+          "403": { "$ref": "#/components/responses/RoomReadScopeForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "429": { "$ref": "#/components/responses/RoomReadRateLimited" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headRoomPagePresence",
+        "summary": "Check visibility without reading presence",
+        "security": [{}, { "RoomPageToken": [] }, { "RoomReadKey": [] }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/VisibleCardHead" },
+          "401": { "$ref": "#/components/responses/RoomReadUnauthorizedHead" },
+          "403": { "description": "Key lacks both count:read and names:read, without a body" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "429": { "$ref": "#/components/responses/RoomReadRateLimitedHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/monitor": {
+      "parameters": [{ "$ref": "#/components/parameters/ReadRoomId" }],
+      "get": {
+        "operationId": "getRoomMonitor",
+        "summary": "Read stored entry policy, configuration and observed presence for one room",
+        "description": "Requires a manager page session or monitor:read on a room read key. A key also needs count:read and a public card with count enabled to receive a count. Names are never returned here.",
+        "security": [{ "RoomPageToken": [] }, { "RoomReadKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Room report. If only the presence source fails, presence is unknown.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomMonitor" } } }
+          },
+          "401": { "$ref": "#/components/responses/RoomReadUnauthorized" },
+          "403": { "$ref": "#/components/responses/RoomReadScopeForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "429": { "$ref": "#/components/responses/RoomReadRateLimited" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headRoomMonitor",
+        "summary": "Check access without observing presence or configuration",
+        "security": [{ "RoomPageToken": [] }, { "RoomReadKey": [] }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/VisibleCardHead" },
+          "401": { "$ref": "#/components/responses/RoomReadUnauthorizedHead" },
+          "403": { "description": "Key lacks monitor:read, without a body" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "429": { "$ref": "#/components/responses/RoomReadRateLimitedHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/read-keys": {
+      "parameters": [{ "$ref": "#/components/parameters/ReadRoomId" }],
+      "get": {
+        "operationId": "listRoomReadKeys",
+        "summary": "List active key metadata as the current owner",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Key metadata only; no secrets or digests",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["items"],
+              "properties": { "items": { "type": "array", "maxItems": 16, "items": { "$ref": "#/components/schemas/RoomReadKey" } } }
+            } } }
+          },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "post": {
+        "operationId": "issueRoomReadKey",
+        "summary": "Issue a read key as the current owner",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["scopes", "expiresInSeconds"],
+          "properties": {
+            "scopes": { "$ref": "#/components/schemas/RoomReadScopes" },
+            "expiresInSeconds": { "type": "integer", "minimum": 1, "maximum": 2592000 }
+          }
+        } } } },
+        "responses": {
+          "201": {
+            "description": "Issued key with its one-time bearer secret",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IssuedRoomReadKey" } } }
+          },
+          "400": { "$ref": "#/components/responses/InvalidRoomReadKey" },
+          "401": { "description": "Page session expired during the write (identity_session_expired)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden) or delivery expired during the write (room_blocked)" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "description": "Room already has 16 active keys", "content": {
+            "application/json": { "schema": { "type": "object", "required": ["error"],
+              "properties": { "error": { "const": "room_read_key_limit" } } } }
+          } },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/read-keys/{keyId}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ReadRoomId" },
+        { "name": "keyId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+      ],
+      "delete": {
+        "operationId": "revokeRoomReadKey",
+        "summary": "Revoke a key for this room as the current owner",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "204": { "description": "No remaining key with that ID in this room", "headers": {
+            "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+          } },
+          "400": { "$ref": "#/components/responses/InvalidRoomReadKey" },
+          "401": { "description": "Page session expired during the write (identity_session_expired)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden) or delivery expired during the write (room_blocked)" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page-session": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "exchangeRoomPageSession",
+        "summary": "Exchange a room identity credential or portal page code, or recover the standalone identity without VR admission",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": ["identityCredential"],
+                    "not": { "anyOf": [{ "required": ["code"] }, { "required": ["recoveryCredential"] }] },
+                    "properties": { "identityCredential": { "type": "string", "maxLength": 4096 } }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["recoveryCredential"],
+                    "properties": { "recoveryCredential": { "type": "string", "pattern": "^rr2\\.[0-9a-f-]{36}\\.[A-Za-z0-9_-]{43}$" } }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["code", "verifier", "returnTarget"],
+                    "properties": {
+                      "code": { "$ref": "#/components/schemas/PortalPageCode" },
+                      "verifier": { "$ref": "#/components/schemas/PageVerifier" },
+                      "returnTarget": { "enum": ["about", "admin", "embedded"] }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Standalone identity recovered; no VR or page session is issued",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["identityCredential"],
+              "properties": { "identityCredential": { "type": "string" } }
+            } } }
+          },
+          "201": {
+            "description": "Page session valid for at most ten minutes; a standalone session also ends with the original identity credential",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageSession" } } }
+          },
+          "400": { "$ref": "#/components/responses/InvalidPageSessionRequest" },
+          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "delete": {
+        "operationId": "revokeRoomPageSession",
+        "summary": "End this page session without affecting VR; repeated logout is a no-op",
+        "security": [{ "RoomPageToken": [] }, {}],
+        "responses": {
+          "204": {
+            "description": "No remaining session for this token in this room",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } }
+          },
+          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page-entry": {
+      "post": {
+        "operationId": "getPortalPageEntry",
+        "summary": "Resolve the portal admission route from a public or authorized managed room page",
+        "security": [{}, { "RoomPageToken": [] }],
+        "parameters": [
+          { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "lang", "in": "query", "schema": { "enum": ["ru", "en"], "default": "en" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Validated HTTPS portal URL. The portal must apply its usual admission policy.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["entryUrl"],
+              "properties": { "entryUrl": { "type": "string", "format": "uri" } }
+            } } }
+          },
+          "403": { "$ref": "#/components/responses/PageOriginForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/rooms/{roomId}/owner/assign-first": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "assignFirstStandardRoomOwner",
+        "summary": "Assign the first owner of a standalone standard room from its verified v2 identities",
+        "security": [{ "ControlPlaneAdminToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["participantId", "expectedRevision"],
+                "properties": {
+                  "participantId": { "type": "string", "minLength": 1, "maxLength": 200 },
+                  "expectedRevision": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/FirstOwnerResult" },
+          "201": { "$ref": "#/components/responses/FirstOwnerResult" },
+          "400": { "$ref": "#/components/responses/FirstOwnerError", "description": "Invalid participant ID or revision" },
+          "401": { "$ref": "#/components/responses/FirstOwnerError", "description": "An operator credential is required" },
+          "403": { "$ref": "#/components/responses/FirstOwnerError", "description": "Room, participant or caller is not eligible" },
+          "404": { "$ref": "#/components/responses/FirstOwnerError", "description": "Room not found" },
+          "409": { "$ref": "#/components/responses/FirstOwnerError", "description": "Owner slot is occupied or authority revision has changed" },
+          "503": { "$ref": "#/components/responses/FirstOwnerError", "description": "Identity authority is unavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "getRoomPageAdmin",
+        "summary": "Read management access for the current owner or assigned administrator, including standalone standard rooms",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Room name, confirmed management role and operations permitted for this request",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Vrata-Page-Login": { "$ref": "#/components/headers/PageLoginMode" }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                   "required": ["name", "role", "capabilities", "page", "roomControls"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "role": { "enum": ["owner", "administrator"] },
+                    "capabilities": { "type": "array", "items": { "type": "string" }, "example": ["page:write", "monitor:read", "plugins:write", "read-keys:write"] },
+                     "roomControls": { "$ref": "#/components/schemas/RoomControls" },
+                     "page": {
+                      "oneOf": [
+                        { "type": "null" },
+                        { "allOf": [
+                          { "$ref": "#/components/schemas/PageSettings" },
+                           { "required": ["allowedVisibilities", "images"], "properties": {
+                            "allowedVisibilities": { "type": "array", "items": { "enum": ["public", "authenticated"] } }
+                          } }
+                        ] }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "description": "Page session expired during the request" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headRoomPageAdmin",
+        "summary": "Check management access without returning a body",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/VisibleCardHead" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/controls": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "applyRoomPageControl",
+        "summary": "Apply one permitted room settings, invitation, queue, roster or meeting command",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomControlRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "New invitation; the URL is returned once",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "type": "object", "additionalProperties": false,
+              "required": ["inviteLink", "expiresAt"], "properties": {
+                "inviteLink": { "type": "string", "format": "uri" }, "expiresAt": { "type": "string", "format": "date-time" }
+              } } } }
+          },
+          "204": {
+            "description": "Applied, or confirmed invitation request repeated without returning its URL",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } }
+          },
+          "400": { "$ref": "#/components/responses/RoomControlError" },
+          "401": { "$ref": "#/components/responses/RoomControlError" },
+          "403": { "$ref": "#/components/responses/RoomControlError" },
+          "404": { "$ref": "#/components/responses/RoomControlError" },
+          "409": { "$ref": "#/components/responses/RoomControlError" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/plugins/packages": {
+      "parameters": [{ "$ref": "#/components/parameters/ReadRoomId" }],
+      "get": {
+        "operationId": "listRoomPagePluginPackages",
+        "summary": "Read the current page manager's plugin library without loading plugin code",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Plugin packages, exact bindings and their revision",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomPluginAuthorLibrary" } } }
+          },
+          "400": { "$ref": "#/components/responses/RoomPluginError", "description": "Unexpected query parameters (plugin_invalid_request)" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
+        }
+      },
+      "post": {
+        "operationId": "uploadRoomPagePluginPackage",
+        "summary": "Validate and store one plugin package without enabling it",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": {
+          "required": true,
+          "description": "Raw .vrata-plugin.json bytes, up to 1 MiB",
+          "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored package; the room binding is unchanged",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["package"],
+              "properties": { "package": { "$ref": "#/components/schemas/RoomPluginPackage" } }
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/RoomPluginError" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "408": { "$ref": "#/components/responses/RoomPluginError" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
+          "413": { "$ref": "#/components/responses/RoomPluginError" },
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/plugins/packages/{packageId}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ReadRoomId" },
+        { "name": "packageId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+      ],
+      "delete": {
+        "operationId": "deleteRoomPagePluginPackage",
+        "summary": "Delete an unused package version",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Package deleted or deletion is pending",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["deleted", "packageId"],
+              "properties": { "deleted": { "const": true }, "packageId": { "type": "string", "format": "uuid" } }
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/RoomPluginError", "description": "Invalid package UUID or unexpected query parameters (plugin_invalid_request)" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/plugins/bindings/{pluginId}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ReadRoomId" },
+        { "name": "pluginId", "in": "path", "required": true,
+          "schema": { "type": "string", "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$" } }
+      ],
+      "put": {
+        "operationId": "putRoomPagePluginBinding",
+        "summary": "Enable, disable, configure, switch or roll back an exact plugin artifact",
+        "description": "Added approved capabilities require capabilityApproval for the exact artifact SHA-256. This route never executes plugin code.",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": {
+          "schema": { "$ref": "#/components/schemas/RoomPluginBindingWrite" }
+        } } },
+        "responses": {
+          "200": {
+            "description": "Committed binding revision",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["ok", "revision"],
+              "properties": { "ok": { "const": true }, "revision": { "type": "integer", "minimum": 0 } }
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/RoomPluginError" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "408": { "$ref": "#/components/responses/RoomPluginError" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
+          "413": { "$ref": "#/components/responses/RoomPluginError" },
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteRoomPagePluginBinding",
+        "summary": "Remove a plugin binding and stop its future execution",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["expectedRevision"],
+          "properties": { "expectedRevision": { "type": "integer", "minimum": 0 } }
+        } } } },
+        "responses": {
+          "200": {
+            "description": "Committed library revision",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["ok", "revision"],
+              "properties": { "ok": { "const": true }, "revision": { "type": "integer", "minimum": 0 } }
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/RoomPluginError" },
+          "401": { "$ref": "#/components/responses/RoomPluginError" },
+          "403": { "$ref": "#/components/responses/RoomPluginError" },
+          "404": { "$ref": "#/components/responses/RoomPluginNotFound" },
+          "408": { "$ref": "#/components/responses/RoomPluginError" },
+          "409": { "$ref": "#/components/responses/RoomPluginError" },
+          "413": { "$ref": "#/components/responses/RoomPluginError" },
+          "503": { "$ref": "#/components/responses/RoomPluginError" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/scene-versions": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "listRoomSceneVersions",
+        "summary": "Read the current manager's room-scoped scene library",
+        "security": [{ "RoomPageToken": [] }],
+        "responses": {
+          "200": {
+            "description": "Scene metadata and whether room policy permits uploads",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": {
+              "type": "object", "additionalProperties": false, "required": ["uploadAllowed", "items", "binding", "catalog"],
+              "properties": {
+                "uploadAllowed": { "type": "boolean" },
+                "items": { "type": "array", "maxItems": 8, "items": { "$ref": "#/components/schemas/RoomSceneVersion" } },
+                "binding": { "$ref": "#/components/schemas/RoomSceneBinding" },
+                "catalog": { "type": "array", "items": { "$ref": "#/components/schemas/CatalogSceneChoice" } }
+              }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/RoomSceneError" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
+      },
+      "post": {
+        "operationId": "uploadRoomSceneVersion",
+        "summary": "Validate and store a private immutable version without changing the active scene",
+        "security": [{ "RoomPageToken": [] }],
+        "parameters": [
+          { "name": "version", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Raw Store or Deflate ZIP without ZIP64, up to 50 MiB compressed and unpacked. Root scene.json and a self-contained GLB. Paths use up to 240 ASCII letters, digits, dots, underscores, hyphens and separators, in at most eight components. Up to 64 entries; custom deliveries allow at most six and no directory entries.",
+          "content": {
+            "application/zip": { "schema": { "type": "string", "format": "binary" } },
+            "application/x-zip-compressed": { "schema": { "type": "string", "format": "binary" } }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/RoomSceneUploadReceipt" },
+          "201": { "$ref": "#/components/responses/RoomSceneUploadReceipt" },
+          "400": { "$ref": "#/components/responses/RoomSceneError" },
+          "401": { "$ref": "#/components/responses/RoomSceneError" },
+          "403": { "$ref": "#/components/responses/RoomSceneError" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "408": { "$ref": "#/components/responses/RoomSceneError" },
+          "409": { "$ref": "#/components/responses/RoomSceneError" },
+          "413": { "$ref": "#/components/responses/RoomSceneError" },
+          "415": { "$ref": "#/components/responses/RoomSceneError" },
+          "422": { "$ref": "#/components/responses/RoomSceneError" },
+          "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/scene-binding": {
+      "parameters": [{ "$ref": "#/components/parameters/ReadRoomId" }],
+      "patch": {
+        "operationId": "bindRoomSceneVersion",
+        "summary": "Activate an exact library or catalog version for the next entry or reload",
+        "description": "Custom rooms accept only a room-library version with current operator approval for the room, owner, bundle, version and archive digest. Missing approval returns 403 room_scene_approval_required, including for a rollback.",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["expectedRevision", "expectedActive", "target"],
+          "properties": {
+            "expectedRevision": { "type": "string", "format": "uuid" },
+            "expectedActive": { "$ref": "#/components/schemas/ActiveRoomScene" },
+            "target": { "oneOf": [
+              { "$ref": "#/components/schemas/LibrarySceneChoice" }, { "$ref": "#/components/schemas/CatalogSceneChoice" }
+            ] }
+          }
+        } } } },
+        "responses": {
+          "200": { "description": "Committed binding", "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomSceneBinding" } } } },
+          "400": { "$ref": "#/components/responses/RoomSceneError" },
+          "401": { "$ref": "#/components/responses/RoomSceneError" },
+          "403": { "$ref": "#/components/responses/RoomSceneError" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "$ref": "#/components/responses/RoomSceneError" },
+          "422": { "$ref": "#/components/responses/RoomSceneError" },
+          "503": { "$ref": "#/components/responses/RoomSceneBindingUnavailable" }
+        }
+      }
+    },
+    "/api/rooms/{roomId}/scene-files/{archiveSha256}/{path}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ReadRoomId" },
+        { "name": "archiveSha256", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+        { "name": "path", "in": "path", "required": true, "description": "Relative file path inside the scene ZIP; may contain slashes.",
+          "schema": { "type": "string", "pattern": "^[a-zA-Z0-9._/-]{1,240}$" } }
+      ],
+      "get": {
+        "operationId": "getBoundRoomSceneFile", "security": [{ "RoomRuntimeToken": [] }],
+        "responses": {
+          "200": { "description": "Exact bytes of the requested file in the active archive",
+            "headers": { "Cache-Control": { "schema": { "const": "private, no-store" } } },
+            "content": {
+              "application/json": { "schema": { "type": "object", "description": "Scene bundle manifest" } },
+              "model/gltf-binary": { "schema": { "type": "string", "format": "binary" } },
+              "image/*": { "schema": { "type": "string", "format": "binary" } },
+              "audio/wav": { "schema": { "type": "string", "format": "binary" } }
+            } },
+          "404": { "description": "No current room session, active binding or file",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomNotFound" } } } },
+          "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
+      },
+      "head": {
+        "operationId": "headBoundRoomSceneFile", "security": [{ "RoomRuntimeToken": [] }],
+        "responses": {
+          "200": { "description": "File metadata without a body",
+            "headers": { "Cache-Control": { "schema": { "const": "private, no-store" } } } },
+          "404": { "description": "No current room session, active binding or file" },
+          "503": { "description": "Scene storage is unavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/page": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "patch": {
+        "operationId": "patchRoomPageSettings",
+        "summary": "Change page settings as the current owner or assigned administrator",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 2,
+            "required": ["expectedRevision"],
+            "properties": {
+              "expectedRevision": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+              "description": { "type": "string", "maxLength": 1000, "description": "Plain text; limit counted in UTF-16 code units" },
+              "visibility": { "enum": ["public", "authenticated"] },
+              "showCount": { "type": "boolean" },
+              "showNames": { "type": "boolean" },
+              "images": {
+                "type": "array", "maxItems": 6,
+                "description": "Complete ordered list of existing images. Omitted entries are deleted; omitting the field preserves the gallery.",
+                "items": { "$ref": "#/components/schemas/PageImageEdit" }
+              }
+            }
+          } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed settings and their new revision",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageSettings" } } }
+          },
+          "400": { "description": "Invalid room page settings (invalid_room_page_settings)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "401": { "description": "Page session expired during the write (identity_session_expired)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden), public mode forbidden (room_page_publication_forbidden), or delivery expired during the write (room_blocked)" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": { "description": "Read the current settings before retrying (room_page_revision_conflict)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "422": { "description": "An image does not belong to the current gallery (unknown_room_page_image)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/admin/page/images": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "expectedRevision", "in": "query", "required": true, "schema": { "type": "integer", "minimum": 0, "maximum": 2147483647 } }
+      ],
+      "post": {
+        "operationId": "uploadRoomPageImage",
+        "summary": "Append a normalized screenshot as a current manager",
+        "security": [{ "RoomPageToken": [] }],
+        "requestBody": {
+          "required": true,
+          "description": "Raw bytes of one still image. Maximum 5 MiB and 16,000,000 pixels. Stored only as metadata-free WebP, up to 1280 pixels on the longest side and 768 KiB.",
+          "content": {
+            "image/jpeg": { "schema": { "type": "string", "format": "binary" } },
+            "image/png": { "schema": { "type": "string", "format": "binary" } },
+            "image/webp": { "schema": { "type": "string", "format": "binary" } }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/PageImageUploadReceipt" },
+          "201": { "$ref": "#/components/responses/PageImageUploadReceipt" },
+          "400": { "description": "Invalid revision (invalid_room_page_settings) or interrupted upload (incomplete_room_page_image)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "401": { "description": "Page session expired during the write (identity_session_expired)" },
+          "403": { "description": "Origin rejected (page_origin_forbidden) or delivery expired during the write (room_blocked)" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "408": { "description": "Upload deadline exceeded (room_page_image_timeout)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "409": { "description": "Read the current settings before retrying (room_page_revision_conflict)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "413": { "description": "Upload exceeds the byte limit (room_page_image_too_large)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "415": { "description": "Unsupported media type (unsupported_room_page_image_type)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "422": { "description": "File invalid or outside image limits (invalid_room_page_image) or gallery full (room_page_gallery_full)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } },
+          "503": { "description": "Page storage unavailable (room_page_unavailable) or upload capacity exhausted (room_page_image_busy)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } } }
+        }
+      }
+    },
+    "/api/v1/rooms/{roomId}/page/images/{imageId}": {
+      "parameters": [
+        { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "imageId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+      ],
+      "get": {
+        "operationId": "getRoomPageImage",
+        "summary": "Read a room screenshot under the current page visibility policy",
+        "security": [{}, { "RoomPageToken": [] }, { "RoomReadKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Room screenshot thumbnail",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "Content-Length": { "schema": { "type": "integer", "maximum": 786432 } }
+            },
+            "content": { "image/webp": { "schema": { "type": "string", "format": "binary" } } }
+          },
+          "401": { "$ref": "#/components/responses/RoomReadUnauthorized" },
+          "403": { "$ref": "#/components/responses/RoomReadScopeForbidden" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "429": { "$ref": "#/components/responses/RoomReadRateLimited" },
+          "503": { "$ref": "#/components/responses/PageUnavailable" }
+        }
+      },
+      "head": {
+        "operationId": "headRoomPageImage",
+        "summary": "Check access to the same image without returning bytes",
+        "security": [{}, { "RoomPageToken": [] }, { "RoomReadKey": [] }],
+        "responses": {
+          "200": {
+            "description": "Accessible WebP thumbnail, without a body",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+              "Content-Length": { "schema": { "type": "integer", "maximum": 786432 } }
+            }
+          },
+          "401": { "$ref": "#/components/responses/RoomReadUnauthorizedHead" },
+          "403": { "description": "Key lacks page:read, without a body" },
+          "404": { "$ref": "#/components/responses/HiddenCardHead" },
+          "429": { "$ref": "#/components/responses/RoomReadRateLimitedHead" },
+          "503": { "$ref": "#/components/responses/UnavailableCardHead" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "ReadRoomId": { "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }
+    },
+    "securitySchemes": {
+      "IntegrationAssertion": { "type": "http", "scheme": "bearer", "bearerFormat": "EdDSA JWS" },
+      "ControlPlaneAdminToken": { "type": "apiKey", "in": "header", "name": "X-Vrata-Admin-Token" },
+      "RoomReadKey": {
+        "type": "http", "scheme": "bearer", "bearerFormat": "rk1",
+        "description": "Opaque room-scoped collector credential for read-only access."
+      },
+      "RoomPageToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Opaque room page token. Not a VR session or operator credential."
+      },
+      "RoomRuntimeToken": { "type": "http", "scheme": "bearer", "bearerFormat": "rs2",
+        "description": "Current identity v2 room session obtained through runtime admission." }
+    },
+    "headers": {
+      "NoStore": { "required": true, "schema": { "type": "string", "const": "no-store" } },
+      "NoIndex": { "required": true, "schema": { "type": "string", "const": "noindex" } },
+      "RetryAfter": { "description": "Seconds to wait before retrying.", "schema": { "type": "integer", "minimum": 1 } },
+      "RoomReadChallenge": { "schema": { "const": "Bearer realm=\"room-read\"" } },
+      "PageLoginMode": {
+        "description": "Installation-wide page sign-in method; does not indicate whether a room exists.",
+        "schema": { "enum": ["local", "portal", "unavailable"] }
+      }
+    },
+    "responses": {
+      "IntegrationError": {
+        "description": "Integration request rejected or unavailable; see integration-api.md for codes by route",
+        "content": { "application/json": { "schema": {
+          "type": "object",
+          "required": ["error"],
+          "properties": { "error": {
+            "type": "object",
+            "required": ["code", "message", "requestId", "retryable"],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "requestId": { "type": "string" },
+              "retryable": { "type": "boolean" },
+              "retryAfterSeconds": { "type": "integer" },
+              "details": { "type": "object" }
+            }
+          } }
+        } } }
+      },
+      "PortalLoginRedirect": {
+        "description": "Portal login on the configured HTTPS host",
+        "headers": {
+          "Location": { "required": true, "schema": { "type": "string", "format": "uri" } },
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "Referrer-Policy": { "schema": { "const": "no-referrer" } }
+        }
+      },
+      "FirstOwnerResult": {
+        "description": "Current owner and revision; changed is false for a repeat at the current revision",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["ownerParticipantId", "revision", "changed"],
+              "properties": {
+                "ownerParticipantId": { "type": "string" },
+                "revision": { "type": "integer" },
+                "changed": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      },
+      "FirstOwnerError": {
+        "description": "The owner was not assigned",
+        "content": {
+          "application/json": {
+            "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } }
+          }
+        }
+      },
+      "InvalidPageSessionRequest": {
+        "description": "Missing credential or invalid JSON exchange request",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": {
+          "application/json": {
+            "schema": { "type": "object", "required": ["error"], "properties": { "error": { "const": "invalid_page_session_request" } } }
+          }
+        }
+      },
+      "PageOriginForbidden": {
+        "description": "Browser write not from the configured application origin",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": {
+          "application/json": {
+            "schema": { "type": "object", "required": ["error"], "properties": { "error": { "const": "page_origin_forbidden" } } }
+          }
+        }
+      },
+      "RoomSceneUploadReceipt": {
+        "description": "New library entry (201), or the existing entry for these exact ZIP bytes (200)",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomSceneVersion" } } }
+      },
+      "RoomSceneError": {
+        "description": "Scene library error; see the error code and any validation issue codes",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": {
+          "type": "object", "required": ["error"],
+          "properties": {
+            "error": { "type": "string" },
+            "issues": { "type": "array", "maxItems": 20, "items": { "type": "string" } }
+          }
+        } } }
+      },
+      "RoomSceneBindingUnavailable": {
+        "description": "room_scene_unavailable: the selected version could not be read and the rejection is recorded in the monitor. room_scene_check_busy: another request holds this API process's catalog model check; nothing is recorded. room_page_unavailable: the operation could not be confirmed because of a storage or processing failure. Retry-After is sent only for room_scene_check_busy.",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" }, "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
+        "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["error"],
+          "properties": { "error": { "type": "string", "enum": ["room_scene_unavailable", "room_scene_check_busy", "room_page_unavailable"] } }
+        } } }
+      },
+      "RoomControlError": {
+        "description": "Control command rejected; the error code distinguishes invalid input, expired access, policy, missing target and revision conflicts",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageError" } } }
+      },
+      "RoomPluginError": {
+        "description": "Plugin request rejected; error is a stable machine-readable code and reason is optional",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["error"],
+          "properties": { "error": { "type": "string" }, "reason": { "type": "string" } }
+        } } }
+      },
+      "RoomPluginNotFound": {
+        "description": "The room is hidden or the requested plugin package does not exist",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false, "required": ["error"],
+          "properties": { "error": { "enum": ["room_not_found", "plugin_package_not_found"] } }
+        } } }
+      },
+      "PageAccessDenied": {
+        "description": "Missing room or current access not proven",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomNotFound" } } }
+      },
+      "PageUnavailable": {
+        "description": "Page storage could not process the request",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" }, "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RoomPageUnavailable" } } }
+      },
+      "RoomReadUnauthorized": {
+        "description": "Required credential is missing or the room read key is no longer valid for this room",
+        "headers": { "WWW-Authenticate": { "$ref": "#/components/headers/RoomReadChallenge" } },
+        "content": { "application/json": { "schema": { "type": "object", "required": ["error"],
+          "properties": { "error": { "const": "room_read_unauthorized" } } } } }
+      },
+      "RoomReadUnauthorizedHead": {
+        "description": "Required credential missing or invalid, without a body",
+        "headers": { "WWW-Authenticate": { "$ref": "#/components/headers/RoomReadChallenge" } }
+      },
+      "RoomReadScopeForbidden": {
+        "description": "The key's scopes do not allow this resource",
+        "content": { "application/json": { "schema": { "type": "object", "required": ["error"],
+          "properties": { "error": { "const": "room_read_scope_forbidden" } } } } }
+      },
+      "RoomReadRateLimited": {
+        "description": "Key has exhausted its 60 requests per minute",
+        "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
+        "content": { "application/json": { "schema": { "type": "object", "required": ["error"],
+          "properties": { "error": { "const": "room_read_rate_limited" } } } } }
+      },
+      "RoomReadRateLimitedHead": {
+        "description": "Key has exhausted its request budget, without a body",
+        "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } }
+      },
+      "InvalidRoomReadKey": {
+        "description": "Invalid key ID, scopes or lifetime",
+        "content": { "application/json": { "schema": { "type": "object", "required": ["error"],
+          "properties": { "error": { "const": "invalid_room_read_key" } } } } }
+      },
+      "PageImageUploadReceipt": {
+        "description": "Current committed settings and gallery. 201 adds a new thumbnail; 200 returns an already stored thumbnail without changing the revision.",
+        "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" } },
+        "content": { "application/json": { "schema": {
+          "allOf": [{ "$ref": "#/components/schemas/PageSettings" }, { "required": ["images"] }]
+        } } }
+      },
+      "VisibleCardHead": {
+        "description": "Accessible room page resource, without a body",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+        }
+      },
+      "HiddenCardHead": {
+        "description": "Missing or inaccessible room page resource, without a body",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" }
+        }
+      },
+      "UnavailableCardHead": {
+        "description": "Room page resource could not be read, without a body",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/NoStore" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/NoIndex" },
+          "Retry-After": { "$ref": "#/components/headers/RetryAfter" }
+        }
+      }
+    },
+    "schemas": {
+      "RoomPluginPackage": {
+        "type": "object", "additionalProperties": false,
+        "required": ["packageId", "pluginId", "version", "artifactSha256", "byteLength", "manifest", "state", "uploadSettled", "createdAt"],
+        "properties": {
+          "packageId": { "type": "string", "format": "uuid" },
+          "pluginId": { "type": "string", "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$" },
+          "version": { "type": "string", "maxLength": 32, "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+          "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "byteLength": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+          "manifest": { "type": "object", "description": "Validated plugin manifest, including requested capabilities and config schema" },
+          "state": { "enum": ["reserved", "ready", "cleanup-pending"] },
+          "uploadSettled": { "type": "boolean" },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RoomPluginBinding": {
+        "type": "object", "additionalProperties": false,
+        "required": ["bindingId", "packageId", "pluginId", "version", "artifactSha256", "enabled", "generation", "bindingRevision", "config", "approvedCapabilities"],
+        "properties": {
+          "bindingId": { "type": "string", "format": "uuid" },
+          "packageId": { "type": "string", "format": "uuid" },
+          "pluginId": { "type": "string" },
+          "version": { "type": "string", "maxLength": 32, "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+          "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "enabled": { "type": "boolean" },
+          "generation": { "type": "integer", "minimum": 0 },
+          "bindingRevision": { "type": "integer", "minimum": 0 },
+          "config": { "type": "object", "description": "Primitive values accepted by the selected manifest's config schema" },
+          "approvedCapabilities": { "type": "array", "uniqueItems": true, "items": {
+            "enum": ["scene.effects.setEnabled", "status.set", "seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim"]
+          } }
+        }
+      },
+      "RoomPluginAuthorLibrary": {
+        "type": "object", "additionalProperties": false, "required": ["revision", "packages", "bindings"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0 },
+          "packages": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/RoomPluginPackage" } },
+          "bindings": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/RoomPluginBinding" } }
+        }
+      },
+      "RoomPluginBindingWrite": {
+        "type": "object", "additionalProperties": false,
+        "required": ["expectedRevision", "packageId", "version", "artifactSha256", "enabled", "config", "approvedCapabilities"],
+        "properties": {
+          "expectedRevision": { "type": "integer", "minimum": 0 },
+          "packageId": { "type": "string", "format": "uuid" },
+          "version": { "type": "string", "maxLength": 32, "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+          "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "enabled": { "type": "boolean" },
+          "config": { "type": "object" },
+          "approvedCapabilities": { "type": "array", "uniqueItems": true, "items": {
+            "enum": ["scene.effects.setEnabled", "status.set", "seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim"]
+          } },
+          "capabilityApproval": {
+            "type": "object", "additionalProperties": false, "required": ["artifactSha256", "capabilities"],
+            "description": "Explicit confirmation required when this exact artifact gains approved capabilities",
+            "properties": {
+              "artifactSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "capabilities": { "type": "array", "uniqueItems": true, "items": {
+                "enum": ["scene.effects.setEnabled", "status.set", "seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim"]
+              } }
+            }
+          }
+        }
+      },
+      "RoomControls": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["revision", "capabilities", "settings", "session", "participants", "roster", "invites", "waiting"],
+        "properties": {
+          "revision": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Room settings snapshot revision" },
+          "capabilities": {
+            "type": "object",
+            "required": ["settings", "directGuest", "guestAccess", "localInvites", "managedInvite", "roster", "sessionActions", "liveMeeting"],
+            "properties": {
+              "settings": { "type": "boolean" }, "directGuest": { "type": "boolean" }, "guestAccess": { "type": "boolean" },
+              "localInvites": { "type": "boolean" }, "managedInvite": { "type": "boolean" }, "roster": { "type": "boolean" },
+              "sessionActions": { "type": "array", "items": { "$ref": "#/components/schemas/RoomPageSessionAction" } },
+              "liveMeeting": { "type": "boolean" }
+            }
+          },
+          "settings": {
+            "type": "object",
+            "required": ["flags", "template", "admission", "managed", "remoteBrowser"],
+            "properties": {
+              "flags": { "type": "array", "items": { "type": "object", "required": ["field", "value", "source", "editable", "restriction"],
+                "properties": {
+                  "field": { "$ref": "#/components/schemas/RoomPageFlag" }, "value": { "type": "boolean" },
+                  "source": { "enum": ["room", "portal"] }, "editable": { "type": "boolean" },
+                  "restriction": { "enum": [null, "portal-policy", "owner-only", "admission-policy", "room-unavailable"] }
+                } } },
+              "template": { "type": "object", "description": "Pinned template id, version, settings and declared surface labels and object types" },
+              "admission": { "type": "object", "description": "Saved room visibility (nullable) and operator or portal source" },
+              "managed": { "type": ["object", "null"], "description": "Portal delivery kind, status, cutoff terms, revision, effective guest mode and configured media flags" },
+              "remoteBrowser": { "type": "object", "description": "Policy value and operator or portal source; no URLs" }
+            }
+          },
+          "session": { "type": ["object", "null"], "required": ["revision", "locked", "ended", "presenterParticipantId"],
+            "properties": { "revision": { "type": "integer", "minimum": 0 }, "locked": { "type": "boolean" },
+              "ended": { "type": "boolean" }, "presenterParticipantId": { "type": ["string", "null"] } } },
+          "participants": { "type": "array", "items": { "type": "object", "required": ["participantId", "displayName"],
+            "properties": { "participantId": { "type": "string" }, "displayName": { "type": ["string", "null"] } } } },
+          "roster": { "type": ["object", "null"], "required": ["revision", "items"],
+            "properties": { "revision": { "type": "integer", "minimum": 0 }, "items": { "type": "array", "items": {
+              "type": "object", "required": ["assignmentId", "label"], "properties": {
+                "assignmentId": { "type": "string", "format": "uuid" }, "label": { "type": "string" }
+              } } } } },
+          "invites": { "type": "array", "items": { "type": "object", "required": ["inviteId", "role", "expiresAt", "waitingRoomEnabled"],
+            "properties": { "inviteId": { "type": "string", "format": "uuid" }, "role": { "type": "string" },
+              "expiresAt": { "type": "string", "format": "date-time" }, "waitingRoomEnabled": { "type": "boolean" } } } },
+          "waiting": { "type": "array", "items": { "type": "object", "required": ["requestId", "displayName"],
+            "properties": { "requestId": { "type": "string", "format": "uuid" }, "displayName": { "type": "string" } } } }
+        }
+      },
+      "RoomPageFlag": { "enum": ["voice", "spatialAudio", "screenShare", "avatarsEnabled", "avatarFallbackCapsulesEnabled", "avatarSeatsEnabled", "guestAllowed"] },
+      "RoomPageSessionAction": { "enum": ["lock", "unlock", "end", "grant-presenter", "revoke-presenter", "transfer-host", "remove", "transfer-owner"] },
+      "LibrarySceneChoice": {
+        "type": "object", "additionalProperties": false, "required": ["source", "archiveSha256"],
+        "properties": { "source": { "const": "library" }, "archiveSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+      },
+      "CatalogSceneChoice": {
+        "type": "object", "additionalProperties": false, "required": ["source", "bundleId", "version"],
+        "properties": { "source": { "const": "catalog" }, "bundleId": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" },
+          "version": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" } }
+      },
+      "ActiveRoomScene": { "oneOf": [
+        { "$ref": "#/components/schemas/LibrarySceneChoice" }, { "$ref": "#/components/schemas/CatalogSceneChoice" }, { "type": "null" },
+        { "type": "object", "additionalProperties": false, "required": ["source"], "properties": { "source": { "const": "legacy" } } }
+      ] },
+      "RoomSceneBinding": {
+        "type": "object", "additionalProperties": false, "required": ["active", "revision", "restriction"],
+        "properties": {
+          "active": { "$ref": "#/components/schemas/ActiveRoomScene" },
+          "revision": { "type": "string", "format": "uuid" },
+          "restriction": { "enum": ["reference-template", "managed", "room-unavailable", null] }
+        }
+      },
+      "RoomSceneVersion": {
+        "type": "object", "additionalProperties": false,
+        "required": ["version", "archiveSha256", "sizeBytes", "status", "warnings"],
+        "properties": {
+          "version": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" },
+          "archiveSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 52428800 },
+          "status": { "enum": ["validated", "pending-approval", "approved", "connected"] },
+          "warnings": { "type": "array", "maxItems": 20, "items": { "type": "string" } }
+        }
+      },
+      "RoomControlRequest": {
+        "oneOf": [
+          { "type": "object", "additionalProperties": false, "required": ["type", "field", "value", "expectedRevision"], "properties": {
+            "type": { "const": "set-flag" }, "field": { "$ref": "#/components/schemas/RoomPageFlag" }, "value": { "type": "boolean" },
+            "expectedRevision": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "value", "expectedRevision"], "properties": {
+            "type": { "const": "guest-access" }, "value": { "enum": ["owner", "invite", "public"] },
+            "expectedRevision": { "type": "integer", "minimum": 0 }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "action", "expectedRevision"], "properties": {
+            "type": { "const": "session" }, "action": { "$ref": "#/components/schemas/RoomPageSessionAction" },
+            "target": { "type": "string", "description": "Required for participant actions; absent for lock, unlock and end" },
+            "expectedRevision": { "type": "integer", "minimum": 0 }
+          }, "if": { "properties": { "action": { "enum": ["lock", "unlock", "end"] } } },
+            "then": { "not": { "required": ["target"] } }, "else": { "required": ["target"] }
+          },
+          { "type": "object", "additionalProperties": false, "required": ["type", "target", "expectedRevision"], "properties": {
+            "type": { "enum": ["assign-administrator", "revoke-administrator"] }, "target": { "type": "string" },
+            "expectedRevision": { "type": "integer", "minimum": 0 }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "requestId", "role", "waitingRoom"], "properties": {
+            "type": { "const": "create-invite" }, "requestId": { "type": "string", "format": "uuid" }, "role": { "enum": ["guest", "member"] },
+            "waitingRoom": { "type": "boolean" }, "expectedRevision": { "type": "integer", "minimum": 0, "description": "Required for a managed guest grant; omitted for standalone invitations" }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "target"], "properties": {
+            "type": { "const": "revoke-invite" }, "target": { "type": "string", "format": "uuid" }
+          } },
+          { "type": "object", "additionalProperties": false, "required": ["type", "target", "decision"], "properties": {
+            "type": { "const": "waiting-decision" }, "target": { "type": "string", "format": "uuid" }, "decision": { "enum": ["approved", "rejected"] }
+          } }
+        ]
+      },
+      "RoomReadScopes": {
+        "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true,
+        "items": { "enum": ["page:read", "count:read", "names:read", "monitor:read"] }
+      },
+      "RoomReadKey": {
+        "type": "object", "additionalProperties": false, "required": ["id", "scopes", "expiresAt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "scopes": { "$ref": "#/components/schemas/RoomReadScopes" },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "IssuedRoomReadKey": {
+        "type": "object", "additionalProperties": false, "required": ["id", "scopes", "expiresAt", "token"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "scopes": { "$ref": "#/components/schemas/RoomReadScopes" },
+          "expiresAt": { "type": "string", "format": "date-time" },
+          "token": { "type": "string", "pattern": "^rk1\\.[A-Za-z0-9_-]{43}$" }
+        }
+      },
+      "RoomMonitor": {
+        "type": "object", "additionalProperties": false,
+        "required": ["version", "roomId", "checkedAt", "admission", "dependencies", "configuration", "presence", "lastChange"],
+        "properties": {
+          "version": { "const": 1 },
+          "roomId": { "type": "string" },
+          "checkedAt": { "type": "string", "format": "date-time" },
+          "admission": { "type": "object", "additionalProperties": false, "required": ["source", "status"], "properties": {
+            "source": { "const": "stored-policy" },
+            "status": { "enum": ["ready", "restricted", "unavailable", "ended"] }
+          } },
+          "dependencies": { "type": "object", "additionalProperties": false, "required": ["roomState", "media"], "properties": {
+            "roomState": { "$ref": "#/components/schemas/RoomMonitorDependency" },
+            "media": { "$ref": "#/components/schemas/RoomMonitorDependency" }
+          } },
+          "configuration": { "type": "object", "additionalProperties": false, "required": ["sceneVersion", "enabledPluginCount"], "properties": {
+            "sceneVersion": { "type": ["string", "null"] },
+            "enabledPluginCount": { "type": ["integer", "null"], "minimum": 0 }
+          } },
+          "lastChange": { "type": ["object", "null"], "additionalProperties": false, "required": ["operation", "result", "at"], "properties": {
+            "operation": { "enum": ["page-settings", "page-image", "room-controls", "scene-version", "scene-binding", "room-plugin"] },
+            "result": { "enum": ["updated", "unchanged", "conflict", "rejected"] },
+            "at": { "type": "string", "format": "date-time" }
+          } },
+          "presence": { "oneOf": [
+            { "type": "object", "additionalProperties": false, "required": ["state"], "properties": {
+              "state": { "enum": ["not-requested", "unknown"] }
+            } },
+            { "type": "object", "additionalProperties": false, "required": ["state", "count", "measuredAt", "freshForMs"], "properties": {
+              "state": { "const": "fresh" },
+              "count": { "type": "integer", "minimum": 0 },
+              "measuredAt": { "type": "string", "format": "date-time" },
+              "freshForMs": { "type": "integer", "minimum": 0 }
+            } }
+          ] }
+        }
+      },
+      "RoomMonitorDependency": { "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["state"], "properties": {
+          "state": { "enum": ["unknown", "disabled"] }
+        } },
+        { "type": "object", "additionalProperties": false, "required": ["state", "measuredAt", "freshForMs"], "properties": {
+          "state": { "enum": ["reachable", "unreachable"] },
+          "measuredAt": { "type": "string", "format": "date-time" },
+          "freshForMs": { "type": "integer", "minimum": 1 }
+        } }
+      ] },
+      "PageSettings": {
+        "type": "object",
+        "required": ["visibility", "description", "showCount", "showNames", "revision"],
+        "properties": {
+          "visibility": { "enum": ["public", "authenticated"] },
+          "description": { "type": "string", "maxLength": 1000, "description": "Plain text; limit counted in UTF-16 code units" },
+          "showCount": { "type": "boolean" },
+          "showNames": { "type": "boolean" },
+          "revision": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+          "images": { "type": "array", "maxItems": 6, "items": { "$ref": "#/components/schemas/AdminPageImage" } }
+        }
+      },
+      "PageImageAlt": { "type": "string", "maxLength": 180, "description": "Plain caption; limit counted in UTF-16 code units" },
+      "PageImageUrl": { "type": "string", "pattern": "^/api/v1/rooms/[^/?#]+/page/images/[a-f0-9-]{36}$" },
+      "PageImageEdit": {
+        "type": "object", "additionalProperties": false, "required": ["id", "alt"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "alt": { "$ref": "#/components/schemas/PageImageAlt" }
+        }
+      },
+      "AdminPageImage": {
+        "type": "object", "additionalProperties": false, "required": ["id", "alt", "url"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "alt": { "$ref": "#/components/schemas/PageImageAlt" },
+          "url": { "$ref": "#/components/schemas/PageImageUrl" }
+        }
+      },
+      "PortalPageCode": { "type": "string", "pattern": "^pc1\\.[A-Za-z0-9_-]{43}$" },
+      "PageVerifier": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+      "PageSession": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "expiresAt"],
+        "properties": {
+          "token": { "type": "string", "pattern": "^rp1p?\\.[A-Za-z0-9_-]{43}$" },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "LegacyCard": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "joinUrl"],
+        "properties": {
+          "name": { "type": "string" },
+          "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] },
+          "status": { "enum": ["unavailable", "ended"], "description": "Why a managed room cannot be entered, even if its card has no saved settings." },
+          "portalEntryAvailable": { "const": true, "description": "The configured managed entry action is available." }
+        }
+      },
+      "PublishedCard": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "description", "status", "joinUrl", "images"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "status": { "enum": ["ready", "restricted", "unavailable", "ended"] },
+          "joinUrl": { "oneOf": [{ "$ref": "#/components/schemas/JoinUrl" }, { "type": "null" }] },
+          "portalEntryAvailable": { "const": true, "description": "The configured managed entry action is available." },
+          "presence": { "$ref": "#/components/schemas/PagePresence" },
+          "images": { "type": "array", "maxItems": 6, "items": {
+            "type": "object", "additionalProperties": false, "required": ["alt", "url"],
+            "properties": {
+              "alt": { "$ref": "#/components/schemas/PageImageAlt" },
+              "url": { "$ref": "#/components/schemas/PageImageUrl" }
+            }
+          } }
+        }
+      },
+      "PagePresence": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["state", "pollAfterMs"],
+            "properties": {
+              "state": { "const": "unknown" },
+              "pollAfterMs": { "type": "integer", "minimum": 1 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["state", "measuredAt", "freshForMs", "pollAfterMs"],
+            "anyOf": [{ "required": ["count"] }, { "required": ["names"] }],
+            "properties": {
+              "state": { "const": "fresh" },
+              "measuredAt": { "type": "string", "format": "date-time" },
+              "freshForMs": { "type": "integer", "minimum": 0, "description": "Maximum usable age, measured from measuredAt" },
+              "pollAfterMs": { "type": "integer", "minimum": 1 },
+              "count": { "type": "integer", "minimum": 0 },
+              "names": { "type": "array", "maxItems": 200, "items": { "type": "string", "minLength": 1, "maxLength": 80 } }
+            }
+          }
+        ]
+      },
+      "JoinUrl": { "type": "string", "pattern": "^/rooms/[^/?#]+$", "example": "/rooms/demo-room" },
+      "RoomNotFound": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": { "error": { "const": "room_not_found" } }
+      },
+      "RoomPageUnavailable": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": { "error": { "const": "room_page_unavailable" } }
+      },
+      "PageError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": { "error": { "type": "string" } }
+      }
+    }
+  }
+}

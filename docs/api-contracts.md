@@ -129,6 +129,8 @@ Runtime-mutating endpoints also require the same session token:
 - `PUT /api/rooms/:roomId/xr-telemetry/:participantId`
 - `POST /api/tokens/remote-browser-frame`
 
+For presence PUT and DELETE, pass the same optional `connection` query value per tab (16–64 ASCII letters, digits or hyphens). If it is absent or invalid, the session ID is used. Multiple tabs count as one participant; an explicit departure ends only that connection.
+
 Response:
 
 ```json
@@ -165,9 +167,9 @@ Every protected authorization decision writes a control-plane audit entry with `
 
 `/integration/v1/*` is the server-to-server API for a portal-managed deployment. It is disabled unless `VRATA_PORTAL_MANAGED=true`, is not routed by the public ingress, and is described in [`docs/integration-api.md`](./integration-api.md). On such a deployment the state, media and presence endpoints above answer `404 room_not_found` for unknown rooms and `410 access_expired` / `423 room_paused` for managed rooms outside their access window; tokens of managed rooms never outlive the room's effective cutoff.
 
-### Personal room administrators
+### Room administrators
 
-These identity-v2 routes require the current owner of a personal room outside the portal:
+These identity-v2 routes require the current owner of a standalone personal or supported standard room. An operator assigns the first standard-room owner; this does not confer personal-room or Host permissions:
 
 | Route | Request and result |
 | --- | --- |
@@ -175,7 +177,9 @@ These identity-v2 routes require the current owner of a personal room outside th
 | `POST /api/rooms/:roomId/administrators` | `{participantId, expectedRevision}`; `201 {assignment, revision}` or `200` with the same shape when the assignment already exists. |
 | `POST /api/rooms/:roomId/administrators/:assignmentId/revoke` | `{expectedRevision}`; `200 {assignmentId, revokedAt, revision}`. Repeating a revoke at the current revision returns the original `revokedAt`. |
 
-Use the roster's `revision` as `expectedRevision`. A stale roster produces `409 authority_conflict`, and an unknown target or assignment produces `404`. The session token response and the caller's `/session-control` view report `roomAdministratorRevision` and add `isRoomAdministrator: true` when assigned (in `participant` for the session-control view). The base role and session authority revision are independent. `canManageRoomAdministrators` marks the owner-only roster controls. The session-control view may also identify present targets the caller cannot remove and disable ownership transfer for addressed custom rooms. Portal roster routes are documented separately in [Integration API](integration-api.md#room-administrator-extension-room-administrator-v1).
+Use the roster's `revision` as `expectedRevision`. A stale roster produces `409 authority_conflict`, and an unknown target or assignment produces `404`. Identity-v2 admission and the `participant` object of `/session-control` report `isRoomPageOwner` for the current page owner and add `isRoomPageAdministrator: true` for a standard-room page administrator. These page roles grant no meeting permissions in a standard room. Runtime administrator assignments continue to report `isRoomAdministrator: true` and expose `roomAdministratorRevision` in the session response and session-control view. The base role and session authority revision are independent. `canManageRoomAdministrators` marks the owner-only roster controls. `removeProtectedParticipantIds` identifies present personal-room administrators whom the caller may neither remove nor give the host or presenter role. In a standard room, the current host receives only the participant IDs of the active page owner and administrators in `removeOnlyProtectedParticipantIds`; they may still receive meeting roles. The client intersects that list with its visible meeting roster. The list does not report who is online. Both lists are omitted when empty. The view can also disable ownership transfer for addressed custom rooms. Portal roster routes are documented separately in [Integration API](integration-api.md#room-administrator-extension-room-administrator-v1).
+
+With a v2 room session, `GET /session-control` may return `503 identity_authority_unavailable` if the shared database pool has too little capacity or a required read must wait for a database lock. Retry on the next poll; a `503` does not invalidate the session.
 
 ### Room documents and presentation media
 

@@ -41,11 +41,13 @@ Owns import rules, validation, compression presets, and quality budgets.
 
 ### Join room
 
-1. User opens a room link.
-2. `apps/runtime-web` fetches room manifest from `apps/api`.
+1. A shared space link opens `/rooms/{roomId}/about` without starting 3D. Enter opens the existing prejoin. Direct room and invitation links still open the existing entry flow.
+2. `apps/runtime-web` fetches the room manifest from `apps/api` on the runtime entry path.
 3. Runtime requests state token and media token from `apps/api`.
 4. Runtime joins `apps/room-state` and `LiveKit`.
 5. Runtime renders the room using manifest-driven scene config.
+
+The standalone `/rooms/{roomId}/admin` page and the embedded panel share the same UI and room-page API. Their page session is independent of VR admission. See [Room pages API](room-pages-api.md).
 
 ### Create room
 

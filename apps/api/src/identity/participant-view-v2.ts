@@ -1,5 +1,6 @@
 import { participantAccessProjection } from "../private-room-guest-access.js";
-import type { Storage } from "../storage-contracts.js";
+import type { RoomIdentityEffectStorage, Storage } from "../storage-contracts.js";
+import { IdentityStorageError, type RoomIdentityView } from "./contracts.js";
 import { IdentityBoundaryError } from "./legacy-boundary.js";
 import type { VerifiedRoomRequestV2 } from "./http-authority.js";
 
@@ -23,7 +24,28 @@ export async function readParticipantSessionViewV2(storage: Pick<Storage, "roomI
   try { view = await storage.roomIdentities.resolveView({ tenantId, roomId, identityId, participantId, authEpoch }); }
   catch (error) { throw new IdentityBoundaryError(503, "identity_authority_unavailable", error); }
   assertParticipantViewDeadline(expiresAtSeconds, now);
+  return participantSessionPayload(view, verified);
+}
+
+export async function releaseParticipantSessionViewV2(scoped: RoomIdentityEffectStorage, verified: VerifiedRoomRequestV2,
+  send: (view: ReturnType<typeof participantSessionPayload>) => void): Promise<void> {
+  if (!scoped.resolveParticipantView) throw new IdentityBoundaryError(503, "identity_authority_unavailable");
+  let view;
+  try {
+    const result = scoped.resolveParticipantView();
+    // PostgreSQL holds the room lock while awaiting SQL. Memory must read and send in one turn.
+    view = result instanceof Promise ? await result : result;
+  } catch (error) {
+    if (error instanceof IdentityStorageError) throw error;
+    throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
+  }
+  const payload = participantSessionPayload(view, verified);
+  scoped.releaseResponse(() => send(payload));
+}
+
+function participantSessionPayload(view: RoomIdentityView | null, verified: VerifiedRoomRequestV2) {
   if (!view) throw new IdentityBoundaryError(409, "identity_recovery_required");
+  const protectedTargets = view.removeProtectedParticipantIds;
   return {
     authorityRevision: view.authority.revision,
     // Runtime viewers need current control state, not moderation/audit details
@@ -35,10 +57,14 @@ export async function readParticipantSessionViewV2(storage: Pick<Storage, "roomI
     slots: view.slots,
     ...(view.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: view.roomAdministratorRevision }),
     ...(view.roomAdministratorRevision !== undefined && view.isOwner && !verified.room.managed ? { canManageRoomAdministrators: true } : {}),
-    ...(view.removeProtectedParticipantIds ? { removeProtectedParticipantIds: view.removeProtectedParticipantIds } : {}),
+    // Older clients also use the personal-room list to hide role changes. Keep that field's scope unchanged.
+    removeProtectedParticipantIds: verified.room.roomType === "personal" ? protectedTargets : undefined,
+    removeOnlyProtectedParticipantIds: verified.room.roomType === "standard" ? protectedTargets : undefined,
     ...(verified.room.managed?.kind === "custom" ? { canTransferRoomOwnership: false } : {}),
     participant: { participantId: view.identity.participantId, role: view.role,
-      isOwner: view.isOwner, status: "active" as const, reason: null,
+      isOwner: view.isOwner, isRoomPageOwner: view.authority.ownerIdentityId === view.identity.identityId,
+      status: "active" as const, reason: null,
+      ...(view.isRoomPageAdministrator ? { isRoomPageAdministrator: true } : {}),
       ...(view.roomAdministratorAssignmentId ? { isRoomAdministrator: true } : {}),
       ...participantAccessProjection(view.role, view.permissions, verified.privateGuest === true) }
   };

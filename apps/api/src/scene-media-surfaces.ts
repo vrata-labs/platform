@@ -20,12 +20,15 @@ export function resolveSceneMediaSurfaceUrl(sceneBundleUrl: string, localOrigin:
   return url;
 }
 
-/** Bounded read with a 2 s abort, decoded by the shared parser. No credentials are forwarded. */
-export async function fetchSceneMediaSurfaces(url: URL, fetchManifest: typeof fetch): Promise<SceneMediaSurfaceLoad> {
+type SceneManifestLoad = Extract<SceneMediaSurfaceLoad, { kind: "failed" }> |
+  { kind: "loaded"; manifest: { schemaVersion: 1; glbPath?: unknown; mediaSurfaces?: unknown } };
+
+/** Bounded read with a 2 s abort. No credentials are forwarded. */
+export async function fetchSceneManifest(url: URL, fetchManifest: typeof fetch): Promise<SceneManifestLoad> {
   let text: string;
   try {
     const response = await fetchManifest(url, { signal: AbortSignal.timeout(2000) });
-    if (!response.ok || !response.body) return failed("http");
+    if (!response.ok || !response.body) return { kind: "failed", reason: "http" };
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
     let size = 0;
@@ -34,7 +37,7 @@ export async function fetchSceneMediaSurfaces(url: URL, fetchManifest: typeof fe
         const next = await reader.read();
         if (next.done) break;
         size += next.value.byteLength;
-        if (size > MAX_MANIFEST_BYTES) { await reader.cancel(); return failed("too_large"); }
+        if (size > MAX_MANIFEST_BYTES) { await reader.cancel(); return { kind: "failed", reason: "too_large" }; }
         chunks.push(next.value);
       }
     } finally {
@@ -43,11 +46,18 @@ export async function fetchSceneMediaSurfaces(url: URL, fetchManifest: typeof fe
     text = Buffer.concat(chunks).toString("utf8");
   } catch (error) {
     const name = typeof error === "object" && error !== null ? (error as { name?: unknown }).name : undefined;
-    return failed(name === "TimeoutError" || name === "AbortError" ? "timeout" : "http");
+    return { kind: "failed", reason: name === "TimeoutError" || name === "AbortError" ? "timeout" : "http" };
   }
-  let manifest: { schemaVersion?: unknown; mediaSurfaces?: unknown } | null;
-  try { manifest = JSON.parse(text); } catch { return failed("parse"); }
-  if (typeof manifest !== "object" || manifest === null || manifest.schemaVersion !== 1) return failed("parse");
+  let manifest: { schemaVersion: 1; glbPath?: unknown; mediaSurfaces?: unknown } | null;
+  try { manifest = JSON.parse(text); } catch { return { kind: "failed", reason: "parse" }; }
+  if (typeof manifest !== "object" || manifest === null || manifest.schemaVersion !== 1) return { kind: "failed", reason: "parse" };
+  return { kind: "loaded", manifest };
+}
+
+export async function fetchSceneMediaSurfaces(url: URL, fetchManifest: typeof fetch): Promise<SceneMediaSurfaceLoad> {
+  const result = await fetchSceneManifest(url, fetchManifest);
+  if (result.kind === "failed") return result;
+  const { manifest } = result;
   if (manifest.mediaSurfaces === undefined) return { kind: "loaded", surfaces: undefined };
   try { return { kind: "loaded", surfaces: parseSceneMediaSurfaceDefinitions(manifest.mediaSurfaces) }; }
   catch { return failed("invalid_surfaces"); }

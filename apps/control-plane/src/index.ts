@@ -29,6 +29,7 @@ export interface RoomCreateInput {
   roomType?: "standard" | "personal";
   ownerParticipantId?: string | null;
   visibility?: "public" | "unlisted" | "private";
+  pageVisibility?: "public" | "authenticated";
   sceneBundleUrl?: string;
   assetIds?: string[];
   guestAllowed?: boolean;
@@ -83,6 +84,8 @@ export interface RoomRecord {
   ownerParticipantId?: string | null;
   /** Admin item-GET presentation of current authority; never sent back as a raw owner seed. */
   currentOwnerParticipantId?: string | null;
+  /** Present only while this room can receive its first owner. */
+  ownerAssignmentRevision?: number;
   status?: "active" | "disabled";
   disabledAt?: string | null;
   disabledBy?: string | null;
@@ -107,6 +110,7 @@ export interface RoomRecord {
     accentColor: string;
   };
   roomLink: string;
+  aboutUrl?: string;
 }
 
 export interface RoomManifestRecord {
@@ -342,6 +346,20 @@ export async function updateRoom(apiBaseUrl: string, roomId: string, input: Part
   }
 
   return (await response.json()) as RoomRecord;
+}
+
+export async function assignFirstRoomOwner(apiBaseUrl: string, roomId: string, participantId: string, expectedRevision: number,
+  auth: ControlPlaneAuth): Promise<{ ownerParticipantId: string; revision: number; changed: boolean }> {
+  const response = await fetch(new URL(`/api/rooms/${encodeURIComponent(roomId)}/owner/assign-first`, apiBaseUrl), {
+    method: "POST",
+    headers: { "content-type": "application/json", ...authHeaders(auth) },
+    body: JSON.stringify({ participantId, expectedRevision })
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new Error(payload?.error ?? `failed_to_assign_room_owner:${response.status}`);
+  }
+  return response.json();
 }
 
 export async function deleteRoom(apiBaseUrl: string, roomId: string, auth?: ControlPlaneAuth): Promise<void> {
@@ -637,7 +655,6 @@ export interface ControlPlanePageState {
   selectedRoomDiagnostics: RuntimeDiagnosticRecord[];
   selectedRoomInvites: RoomInviteRecord[];
   selectedWaitingRoomRequests: WaitingRoomRequestRecord[];
-  roomLink?: string;
   publishStatus: "idle" | "publishing" | "published" | "failed";
   statusMessage?: string;
 }

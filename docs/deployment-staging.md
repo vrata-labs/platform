@@ -188,6 +188,8 @@ patch → staging gate → verify-wave2 → atomic accepted JSON → legacy mark
 Wave 2 baseline. Сервисы запускаются только из опубликованных SHA images. Rutube
 проверяет отдельная задача после успешного деплоя; она не блокирует и не откатывает.
 
+`room_pages_staging_requires_model_fixture_before_catalog_activation` останавливает выкладку до переключения образов: на активированном стенде не хватает комнат `qa-legacy-room-pages-model-0` и `qa-legacy-room-pages-model-1` для проверки смены модели. Первый прогон на таком кандидате выполняется на штатно созданном on-demand стенде, где кандидат создаёт эти комнаты до активации каталога.
+
 В gate входят только проверки, которым нужен реальный стенд: приватные сцены, реальные
 LiveKit, медиа и хранилище, HTTPS, приватное хранилище плагинов и документов
 (`document-storage-move.js --verify`), миграции. После публикации accepted release
@@ -306,6 +308,12 @@ BASE_URL="$STAGING_BASE_URL" STAGING_ADMIN_TOKEN="${STAGING_ADMIN_TOKEN:?Export 
 ```
 
 После readback всех URL выполнить `/health`, `demo-room`, `control-plane` и staging e2e.
+Перед откатом на сборку без страниц пространства проверьте совместимость указателей сцен и видимость в анонимном списке по [правилам отката страниц](upgrades.md#rollback). CLI выводит причину отказа:
+
+- `room_pages_rollback_requires_compatible_owner_policy` — целевая сборка считает владельца страницы обычной комнаты владельцем во встрече.
+- `room_pages_rollback_requires_compatible_card_policy` — целевая сборка может вернуть в анонимный список комнату, карточка которой доступна только после входа.
+
+В этих случаях выберите совместимую сборку.
 Rollback требует доступных YCR images; удаление volumes в этот путь не входит.
 Уже сохранённый предыдущий snapshot не требует нового скачивания из S3.
 Если его нужно восстанавливать, допустим только точный pinned release или

@@ -12,6 +12,7 @@ type Elements = {
   root: HTMLElement; list: HTMLElement; message: HTMLElement;
   fileInput: HTMLInputElement; uploadButton: HTMLButtonElement;
 };
+let roomPluginAuthorPanelSequence = 0;
 
 /** Text-only author view: package names, versions and config values are never parsed as HTML.
  * Form drafts survive refreshes until their selected version disappears. */
@@ -21,6 +22,7 @@ export function createRoomPluginAuthorPanel(input: Elements & {
   apply(intent: RoomPluginAuthorIntent): Promise<void>;
 }) {
   const { document } = input;
+  const instancePrefix = `room-plugin-author-${++roomPluginAuthorPanelSequence}`;
   const drafts = new Map<string, Draft>();
   let state: RoomPluginAuthorState | null = null, previous = "", reading = false;
   let local: RoomPluginAuthorState["message"] = null;
@@ -89,7 +91,7 @@ export function createRoomPluginAuthorPanel(input: Elements & {
 
   function entryView(entry: RoomPluginAuthorEntry, index: number): HTMLElement {
     // Indexed ids: distinct plugin IDs never collide after character replacement.
-    const prefix = `room-plugin-author-${index}`;
+    const prefix = `${instancePrefix}-${index}`;
     const article = element("article", undefined, "room-plugin-author-entry"); article.dataset.pluginId = entry.pluginId;
     article.append(element("h3", entry.displayName));
     const binding = entry.binding;

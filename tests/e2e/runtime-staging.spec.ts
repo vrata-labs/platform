@@ -761,11 +761,11 @@ test.describe("@staging room workspace and space selector", () => {
         }
       });
       expect(createRoomResponse.ok()).toBeTruthy();
-      const targetRoom = await createRoomResponse.json() as { roomId: string; roomLink: string };
+      const targetRoom = await createRoomResponse.json() as { roomId: string; aboutUrl: string };
       targetRoomId = targetRoom.roomId;
 
       await page.goto(`/rooms/${stagingRoomId}`);
-      const targetRoomLink = new URL(targetRoom.roomLink, baseURL).toString();
+      const targetRoomLink = new URL(targetRoom.aboutUrl, baseURL).toString();
 
       await expect.poll(async () => {
         const isDisabled = await page.locator("#space-select").isDisabled();
@@ -788,18 +788,21 @@ test.describe("@staging room workspace and space selector", () => {
 
       await openMeetingPanel(page, "room");
       await page.selectOption("#space-select", { value: targetRoomLink });
+      await page.waitForURL(targetRoomLink);
+      await page.locator("#about-join").click();
+      await completeGuestEntry(page, "Selector visitor");
       await expect.poll(async () => {
-        const currentUrl = page.url();
+        const currentPath = new URL(page.url()).pathname;
         const roomName = await page.locator("#room-name").textContent();
         return {
-          currentUrl,
+          currentPath,
           roomName: roomName ?? ""
         };
       }, {
         timeout: 30000,
         intervals: [1000, 2000, 3000]
       }).toEqual({
-        currentUrl: `${baseURL}/rooms/${targetRoom.roomId}`,
+        currentPath: `/rooms/${targetRoom.roomId}`,
         roomName: `showroom-basic - ${targetRoom.roomId}`
       });
     } finally {
@@ -822,37 +825,31 @@ test.describe("@staging room workspace and space selector", () => {
     test.setTimeout(90000);
     await page.goto(`/rooms/${stagingRoomId}`);
 
-    const targets = [
-      new URL(`/rooms/${stagingSceneRooms[0]!.roomId}`, baseURL).toString(),
-      new URL(`/rooms/${stagingSceneRooms[1]!.roomId}`, baseURL).toString(),
-      new URL(`/rooms/${stagingRoomId}`, baseURL).toString()
-    ];
-
-    for (const target of targets) {
+    const targets = [stagingSceneRooms[0]!.roomId, stagingSceneRooms[1]!.roomId, stagingRoomId];
+    for (const roomId of targets) {
+      const roomPath = `/rooms/${roomId}`;
+      const target = new URL(`${roomPath}/about`, baseURL).toString();
       await openMeetingPanel(page, "room");
       await expect(page.locator("#space-select")).toBeVisible();
       await page.selectOption("#space-select", { value: target });
+      await page.waitForURL(target);
+      await page.locator("#about-join").click();
+      await completeGuestEntry(page, "Selector visitor");
       await expect.poll(async () => {
         const currentValue = await page.locator("#space-select").inputValue();
-        const currentUrl = page.url();
+        const currentPath = new URL(page.url()).pathname;
         const roomName = await page.locator("#room-name").textContent();
         return {
           currentValue,
-          currentUrl,
-          roomIdPresent: (roomName ?? "").includes(
-            target.endsWith(`/rooms/${stagingRoomId}`)
-              ? stagingRoomId
-              : target.endsWith(`/rooms/${stagingSceneRooms[0]!.roomId}`)
-                ? stagingSceneRooms[0]!.roomId
-                : stagingSceneRooms[1]!.roomId
-          )
+          currentPath,
+          roomIdPresent: (roomName ?? "").includes(roomId)
         };
       }, {
         timeout: 30000,
         intervals: [1000, 2000, 3000]
       }).toEqual({
         currentValue: target,
-        currentUrl: target,
+        currentPath: roomPath,
         roomIdPresent: true
       });
     }

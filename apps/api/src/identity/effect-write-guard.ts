@@ -1,5 +1,5 @@
 import { getRoomPermissions, hasRoomPermission, isRoomPermission, isRoomRole, roomAdministratorResourcePermissions, type RoomPermission, type RoomRole } from "@vrata/shared-types";
-import { activeIdentity, assertActorSession, assertManagedAccessWindow, assertRoomActive } from "./authority.js";
+import { activeIdentity, assertActorSession, assertManagedAccessWindow, assertRoomActive, isRuntimeOwner } from "./authority.js";
 import { IdentityStorageError, type IdentityManagedAccessWindow, type IdentityTransaction, type RoomIdentityProof } from "./contracts.js";
 import { assertRoomAdministratorPin } from "./room-administrators.js";
 
@@ -12,6 +12,8 @@ export interface RoomEffectGuard extends RoomIdentityProof {
   hostOrOwner?: boolean;
   roomAdministratorAssignmentId?: string;
   roomWrite?: boolean;
+  /** Periodic read: skip a backed-up connection queue or a busy parent row. */
+  pollingRead?: boolean;
   /** Exact current role and ownership of the original proof, when set; false is enforced, never treated as unset. */
   expectedRole?: RoomRole;
   expectedIsOwner?: boolean;
@@ -90,7 +92,7 @@ export function assertMemoryEffect(state: IdentityTransaction, guard: RoomEffect
   const role = state.authority.hostIdentityId === identity.identityId ? "host"
     : state.authority.presenterIdentityId === identity.identityId ? "presenter" : identity.baseRole;
   return assertCurrentEffect(guard, { identity, role,
-    permissions: getRoomPermissions(role), isOwner: state.authority.ownerIdentityId === identity.identityId,
+    permissions: getRoomPermissions(role), isOwner: isRuntimeOwner(state, identity.identityId),
     managedAccess: state.managedAccess,
     roomAdministratorAssignmentId: state.roomAdministratorAssignments?.get(identity.identityId) }, nowMs);
 }

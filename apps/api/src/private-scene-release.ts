@@ -31,12 +31,21 @@ export interface PrivateSceneVersion {
 export interface PrivateSceneApproval {
   tenantId: string;
   ownerSubject: string;
+  roomId?: string;
   bundleId: string;
   version: string;
   archiveSha256: string;
   guestAccessRoomId?: string;
   guestSwitchEffectId?: string;
 }
+const roomIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function matchesPrivateSceneRelease(approval: PrivateSceneApproval,
+  release: Pick<PrivateSceneVersion, "tenantId" | "bundleId" | "version" | "archiveSha256">): boolean {
+  return approval.tenantId === release.tenantId && approval.bundleId === release.bundleId &&
+    approval.version === release.version && approval.archiveSha256 === release.archiveSha256;
+}
+
 export function privateSceneApproval(env: NodeJS.ProcessEnv = process.env): PrivateSceneApproval | null {
   if (!env.VRATA_PRIVATE_SCENE_APPROVAL) return null;
   const value: PrivateSceneApproval = JSON.parse(env.VRATA_PRIVATE_SCENE_APPROVAL);
@@ -48,9 +57,7 @@ export function privateSceneApproval(env: NodeJS.ProcessEnv = process.env): Priv
     value.bundleId.length > 64 ||
     !/^[A-Za-z0-9._-]{1,64}$/.test(value.version) ||
     !/^[a-f0-9]{64}$/.test(value.archiveSha256) ||
-    (value.guestAccessRoomId !== undefined &&
-      (typeof value.guestAccessRoomId !== "string" ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value.guestAccessRoomId)))
+    [value.roomId, value.guestAccessRoomId].some(id => id !== undefined && (typeof id !== "string" || !roomIdPattern.test(id)))
   )
     throw new Error("invalid_private_scene_approval");
   if (!value.guestAccessRoomId || !isSceneEffectId(value.guestSwitchEffectId)) {

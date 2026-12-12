@@ -4,13 +4,13 @@ A room behavior is an external `.vrata-plugin.json` package built with `@vrata/r
 
 ## Who can manage behaviors
 
-- The current Host, the owner of a personal room, or an active room administrator with a verified identity-v2 session can manage behaviors in their room. A platform administrator can also do so through the API.
+- The current room-page owner or an active room administrator can manage behaviors with their room-page session. A Host can use the in-meeting authoring path with an eligible identity-v2 session. A platform administrator can also manage behaviors through the API.
 - The base Member, Guest and Presenter roles do not confer these privileges. The API checks current authority on every request.
 - On a server whose shared identity floor is still 1 the behavior routes are closed: the room UI shows no author panel and loads no sandbox.
 
 ## Room UI
 
-Open **More tools and details → Room behaviors** in the room.
+Open **Manage space → Room behaviors**. A Host without room-page management access can use **More tools and details → Room behaviors** in the meeting.
 
 1. **Upload package** — choose a `.vrata-plugin.json` file (up to 1 MiB). Uploading stores an immutable version; it does not run anything.
 2. Review the plugin name, ID, exact version, size and SHA-256 prefix, and the **permissions requested by this exact version**. Each permission starts unchecked for a first install and for every permission a newer version adds.
@@ -22,7 +22,7 @@ Later:
 - **Switch to version X** updates or rolls back to another stored version. Permissions that version adds need a new explicit confirmation.
 - **Apply settings** changes settings of the enabled version.
 - **Disable** stops the behavior for everyone. People who are already seated keep their seats.
-- **Remove from room** unbinds a disabled behavior; **Delete version X** removes a stored version that is not bound. A bound version cannot be deleted.
+- **Remove from room** unbinds a behavior and stops its future execution; **Delete version X** removes a stored version that is not bound. A bound version cannot be deleted.
 
 Writes are paused while the browser is offline and the list is re-read when the connection returns. A conflicting change made elsewhere shows a short message and refreshes the list instead of overwriting it.
 
@@ -53,7 +53,7 @@ At most 10 stored packages and 10 MiB per room, 2 enabled behaviors at once, 1 M
 
 ## API
 
-The same operations are available as room-scoped routes with the caller's own session bearer token or the platform administrator header:
+The [room-page routes](../room-pages-api.md#плагины-комнаты) use a room-page session. The same operations remain available to eligible runtime or platform administrators through the room-scoped routes with a VR session bearer token or the platform administrator header:
 
 - `GET /api/rooms/:roomId/plugins/packages` — library: packages, bindings and the room plugin revision.
 - `POST /api/rooms/:roomId/plugins/packages` — upload package bytes.

@@ -37,7 +37,7 @@ const INSIDERS: readonly Caller[] = ["guest", "member", "host"];
  */
 type Policy = "public" | "room" | "restricted" | "host" | "closed" | "telemetry";
 
-interface Fixture { roomId: string; hostId: string; memberId: string; guestId: string; documentId: string }
+interface Fixture { roomId: string; hostId: string; memberId: string; guestId: string; documentId: string; hostIdentityCredential: string }
 /** `skip`: callers that do not run a probe, because the probe would change the room's own data for them. */
 interface Probe { method: string; path: (f: Fixture) => string; body?: (f: Fixture) => unknown; policy: Policy; skip?: readonly Caller[] }
 interface Route { pattern: string; probes: Probe[] }
@@ -46,6 +46,9 @@ const room = (suffix: string) => (f: Fixture) => `/api/rooms/${f.roomId}${suffix
 const surfaceGuard = (f: Fixture) => `/api/rooms/${f.roomId}/documents/${f.documentId}/surface-guard`;
 const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/delivery-descriptor$`, probes: [{method:"POST",path:room("/delivery-descriptor"),policy:"closed"}] },
+  { pattern: String.raw`^\/api\/rooms\/([^/]+)\/scene-files(?:\/([a-f0-9]{64})\/([a-zA-Z0-9._/-]{1,240}))?$`, probes: [
+    { method: "GET", path: room(`/scene-files/${"a".repeat(64)}/scene.json`), policy: "closed" },
+    { method: "HEAD", path: room(`/scene-files/${"a".repeat(64)}/scene.glb`), policy: "closed" }] },
   // Scope helpers of the request boundary, not routes: the room and participant of a path, the routes it may defer.
   { pattern: String.raw`^\/api\/rooms\/([^/]+)(?:\/|$)`, probes: [] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)`, probes: [] },
@@ -75,6 +78,40 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites$`, probes: [{ method: "POST", path: room("/invites"), body: () => ({ role: "guest" }), policy: "closed" }, { method: "GET", path: room("/invites"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/invites\/([^/]+)\/revoke$`, probes: [{ method: "POST", path: room(`/invites/${randomUUID()}/revoke`), body: () => ({}), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/manifest$`, probes: [{ method: "GET", path: room("/manifest"), policy: "public" }] },
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?|admin\/scene-versions|admin\/scene-binding)$`, probes: [
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/controls`, policy: "closed",
+      body: () => ({ type: "session", action: "lock", expectedRevision: 0 }) },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
+    { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/page`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/presence-summary`, policy: "closed" },
+    { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/presence-summary`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/monitor`, policy: "closed" },
+    { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/monitor`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin/read-keys`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/read-keys`, policy: "closed",
+      body: () => ({ scopes: ["monitor:read"], expiresInSeconds: 86400 }) },
+    { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/admin/read-keys/675380ad-2340-4476-8cac-f3967dd88944`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin/scene-versions`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/scene-versions?version=v1`, policy: "closed" },
+    { method: "PATCH", path: f => `/api/v1/rooms/${f.roomId}/admin/scene-binding`, policy: "closed",
+      body: () => ({ expectedRevision: randomUUID(), expectedActive: null, target: { source: "library", archiveSha256: "a".repeat(64) } }) },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin`, policy: "closed" },
+    { method: "PATCH", path: f => `/api/v1/rooms/${f.roomId}/admin/page`, policy: "closed",
+      body: () => ({ description: "Updated page", expectedRevision: 0 }) },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/page/images?expectedRevision=0`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page/images/675380ad-2340-4476-8cac-f3967dd88944`, policy: "closed" },
+    { method: "HEAD", path: f => `/api/v1/rooms/${f.roomId}/page/images/675380ad-2340-4476-8cac-f3967dd88944`, policy: "closed" },
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/page-login`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/page-entry`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "closed",
+      body: f => ({ identityCredential: f.hostIdentityCredential }) },
+    { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/page-session`, policy: "telemetry" }] },
+  { pattern: String.raw`^\/api\/v1\/rooms\/([^/]+)\/admin\/plugins(?:\/(.*))?$`, probes: [
+    { method: "GET", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/packages`, policy: "closed" },
+    { method: "POST", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/packages`, body: () => ({}), policy: "closed" },
+    { method: "PUT", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/bindings/matrix-plugin`, body: () => ({}), policy: "closed" },
+    { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/bindings/matrix-plugin`, body: () => ({ expectedRevision: 0 }), policy: "closed" },
+    { method: "DELETE", path: f => `/api/v1/rooms/${f.roomId}/admin/plugins/packages/${randomUUID()}`, policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/export$`, probes: [{ method: "GET", path: room("/notes/export"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/(shared|private)$`, probes: [
     { method: "GET", path: room("/notes/shared"), policy: "room" },
@@ -85,6 +122,8 @@ const ROUTES: Route[] = [
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/(shared|private)\/restore$`, probes: [{ method: "POST", path: room("/notes/shared/restore"), body: () => ({ version: 1 }), policy: "restricted", skip: INSIDERS }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/notes\/(shared|private)\/versions$`, probes: [{ method: "GET", path: room("/notes/shared/versions"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/owner\/transfer$`, probes: [{ method: "POST", path: room("/owner/transfer"), body: f => ({ participantId: f.memberId }), policy: "closed" }] },
+  { pattern: String.raw`^\/api\/rooms\/([^/]+)\/owner\/assign-first$`, probes: [
+    { method: "POST", path: room("/owner/assign-first"), body: f => ({ participantId: f.memberId, expectedRevision: 0 }), policy: "closed" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/participants\/([^/]+)\/remove$`, probes: [{ method: "POST", path: f => `/api/rooms/${f.roomId}/participants/${f.guestId}/remove`, body: () => ({ expectedRevision: 9999 }), policy: "host" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/personal-state$`, probes: [{ method: "GET", path: room("/personal-state"), policy: "restricted" }] },
   { pattern: String.raw`^\/api\/rooms\/([^/]+)\/presence\/([^/]+)$`, probes: [
@@ -105,20 +144,22 @@ const ROUTES: Route[] = [
     { method: "GET", path: room("/plugins/packages"), policy: "restricted" }] }
 ];
 
-/** Room route regexes in the built handlers: `/^\/api\/rooms\/…/` literals, character classes kept whole. */
+/** Room route regexes in the built handlers, with character classes kept whole. */
 function builtRoomRoutePatterns(): Set<string> {
   const found = new Set<string>();
-  for (const file of ["index.js", "room-notes-routes.js", "plugins/http.js"]) {
+  for (const file of ["index.js", "room-notes-routes.js", "plugins/http.js", "room-pages.js", "room-scene-files.js"]) {
     const source = readFileSync(fileURLToPath(new URL(`./${file}`, import.meta.url)), "utf8");
-    for (const match of source.matchAll(/\/(\^\\\/api\\\/rooms\\\/(?:\\.|\[[^\]\n]*\]|[^/\n\\[])*)\//g)) found.add(match[1]!);
+    for (const match of source.matchAll(/\/(\^\\\/api\\\/(?:v1\\\/)?rooms\\\/(?:\\.|\[[^\]\n]*\]|[^/\n\\[])*)\//g)) found.add(match[1]!);
   }
   return found;
 }
 
 
+const MATRIX_TIMEOUT_MS = 240_000;
+
 test("managed room entry points refuse every caller outside the room, its role or the managed rules", {
   skip: postgresUrl ? false : "VRATA_TEST_POSTGRES_URL is not set; skipping the managed access matrix",
-  timeout: 240_000
+  timeout: MATRIX_TIMEOUT_MS
 }, async () => {
   const registered = new Set(ROUTES.map(route => route.pattern));
   const built = builtRoomRoutePatterns();
@@ -141,7 +182,9 @@ test("managed room entry points refuse every caller outside the room, its role o
     api = await startApiProcess({
       POSTGRES_URL: connectionUrl.toString(), CONTROL_PLANE_ADMIN_TOKEN: adminToken, STATE_TOKEN_SECRET: "matrix-state-secret-0123456789abcdef",
       VRATA_INTERNAL_SERVICE_TOKEN: internalToken, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]),
-      RUNTIME_BASE_URL: "https://app.example.test", LIVEKIT_URL: ""
+      // The final assertion checks that unauthorized callers did not remove the seeded presence, not its expiry.
+      PRESENCE_TTL_MS: String(MATRIX_TIMEOUT_MS),
+      RUNTIME_BASE_URL: "https://app.example.test", VRATA_PORTAL_PAGE_ENTRY_URL: "https://portal.example.test/meeting/enter", LIVEKIT_URL: ""
     });
     const call = async (method: string, path: string, input: { body?: unknown; headers?: Record<string, string>; integration?: boolean } = {}) => {
       const headers: Record<string, string> = { "content-type": "application/json", ...input.headers };
@@ -150,7 +193,7 @@ test("managed room entry points refuse every caller outside the room, its role o
       const text = await response.text();
       let body: Record<string, any> | null = null;
       try { body = text ? JSON.parse(text) as Record<string, any> : null; } catch { body = { raw: text }; }
-      return { status: response.status, text, body };
+      return { status: response.status, text, body, cacheControl: response.headers.get("cache-control") };
     };
     const tenant = async () => {
       const id = `pt_${ulid()}`;
@@ -168,7 +211,8 @@ test("managed room entry points refuse every caller outside the room, its role o
       assert.equal(issued.status, 201, JSON.stringify(issued.body));
       const entry = await call("POST", "/api/room-grants/exchange", { body: { roomId, code: new URL(issued.body!.entryUrl).hash.slice("#grant=".length), displayName: "Caller" } });
       assert.equal(entry.status, 200, JSON.stringify(entry.body));
-      return { grantId: issued.body!.grantId as string, participantId: entry.body!.participantId as string, token: entry.body!.sessionToken as string };
+      return { grantId: issued.body!.grantId as string, participantId: entry.body!.participantId as string,
+        token: entry.body!.sessionToken as string, identityCredential: entry.body!.identityCredential as string };
     };
 
     const tenantA = await tenant(), tenantB = await tenant();
@@ -176,6 +220,13 @@ test("managed room entry points refuse every caller outside the room, its role o
     const host = await enter(tenantA, roomA, { role: "host", subject: `acct_${ulid()}` });
     const member = await enter(tenantA, roomA, { role: "member", subject: `acct_${ulid()}` });
     const guest = await enter(tenantA, roomA, { role: "guest" });
+    const operator = { "x-vrata-admin-token": adminToken };
+    const managedMetadata = await call("GET", `/api/rooms/${roomA}`, { headers: operator });
+    assert.equal(managedMetadata.status, 200);
+    assert.equal(managedMetadata.body!.ownerAssignmentRevision, undefined);
+    assert.equal((await call("POST", `/api/rooms/${roomA}/owner/assign-first`, {
+      headers: operator, body: { participantId: member.participantId, expectedRevision: 1 }
+    })).status, 403);
     const revoked = await enter(tenantA, roomA, { role: "member", subject: `acct_${ulid()}` });
     assert.equal((await call("POST", `/integration/v1/tenants/${tenantA}/rooms/${roomA}/grants/${revoked.grantId}/revoke`, { integration: true, body: {} })).status, 200);
     const otherRoom = await enter(tenantA, roomA2, { role: "host", subject: `acct_${ulid()}` });
@@ -196,10 +247,14 @@ test("managed room entry points refuse every caller outside the room, its role o
     const secrets = [SHARED_SECRET, PRIVATE_SECRET, host.participantId, member.participantId, guest.participantId,
       "Board meeting of A", document.filename];
 
+    assert.match(host.identityCredential, /^ri2\./);
     const fixture: Fixture = { roomId: roomA, hostId: host.participantId, memberId: member.participantId, guestId: guest.participantId,
-      documentId: document.documentId };
+      documentId: document.documentId, hostIdentityCredential: host.identityCredential };
     const failures: string[] = [];
     const seen: string[] = [];
+    const missing = { ...fixture, roomId: randomUUID() };
+    const grantUses = async () => (await pool.query("select grant_id, used_count from integration_grants order by grant_id")).rows;
+    const usesBefore = await grantUses();
     // Insiders change the room only through host and room routes the matrix accepts; destructive host probes carry a
     // stale revision, so nothing an insider does here changes the room either.
     for (const route of ROUTES) {
@@ -208,6 +263,10 @@ test("managed room entry points refuse every caller outside the room, its role o
           if (probe.skip?.includes(caller)) continue;
           const path = probe.path(fixture);
           const result = await call(probe.method, path, { headers: callers[caller], ...(probe.body ? { body: probe.body(fixture) } : {}) });
+          if (path.startsWith("/api/v1/rooms/")) {
+            const missingResult = await call(probe.method, probe.path(missing), { headers: callers[caller], body: probe.body?.(missing) });
+            assert.deepEqual(result, missingResult, `managed page route differs from a missing room: ${caller}`);
+          }
           const line = `${probe.method} ${path.replace(roomA, "{A}")} ${caller} → ${result.status} ${result.body?.reason ?? result.body?.error?.code ?? result.body?.error ?? ""}`;
           seen.push(line);
           const refused = result.status >= 400;
@@ -222,6 +281,7 @@ test("managed room entry points refuse every caller outside the room, its role o
     }
     if (process.env.VRATA_MATRIX_PRINT === "1") console.log(seen.join("\n"));
     assert.deepEqual(failures, [], seen.join("\n"));
+    assert.deepEqual(await grantUses(), usesBefore);
 
     // Body-scoped entries: a foreign session never mints room-state or media for room A.
     for (const caller of OUTSIDERS) {
@@ -239,6 +299,13 @@ test("managed room entry points refuse every caller outside the room, its role o
     assert.equal(JSON.stringify((await call("GET", `/api/rooms/${roomA}/notes/private`, { headers: callers.member })).body).includes(PRIVATE_SECRET), true);
     assert.equal((await call("GET", `/api/rooms/${roomA}/presence`, { headers: callers.host })).body?.items?.some((item: { participantId: string; displayName: string }) =>
       item.participantId === host.participantId && item.displayName === "Host"), true);
+    const managed = (await storage.getRoom(roomA))!.managed!;
+    assert.ok(await storage.closeManagedRoom(roomA, managed.revision, null, null));
+    for (const resource of ["page", "presence-summary"]) {
+      for (const method of ["GET", "HEAD"]) {
+        assert.deepEqual(await call(method, `/api/v1/rooms/${roomA}/${resource}`), await call(method, `/api/v1/rooms/${missing.roomId}/${resource}`));
+      }
+    }
   } finally {
     await api?.stop();
     await pool.end();

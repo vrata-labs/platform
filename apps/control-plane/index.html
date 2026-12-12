@@ -43,6 +43,13 @@
             <option value="unlisted">unlisted</option>
             <option value="private">private</option>
           </select></label>
+          <label id="page-visibility-field">Space page audience
+            <select id="page-visibility-select" aria-describedby="page-visibility-hint">
+              <option value="public">Open page</option>
+              <option value="authenticated">After sign-in</option>
+            </select>
+            <span id="page-visibility-hint">The page audience does not change who can enter the room.</span>
+          </label>
           <label><input id="guest-access-input" type="checkbox" checked /> Guest access</label>
           <label><input id="avatar-enabled-input" type="checkbox" /> Avatars enabled</label>
           <label>Avatar catalog URL <input id="avatar-catalog-url-input" value="/assets/avatars/catalog.v1.json" /></label>
@@ -53,7 +60,7 @@
           </select></label>
           <label><input id="avatar-fallback-input" type="checkbox" checked /> Capsule fallback enabled</label>
           <label><input id="avatar-seats-input" type="checkbox" /> Avatar seats enabled</label>
-          <button id="create-room" type="submit">Create room</button>
+          <button id="create-room" type="submit">Create with open page</button>
           <button id="new-room" type="button">New room draft</button>
           <button id="copy-room-link" type="button">Copy room URL</button>
           <button id="update-room" type="button">Update selected room</button>
@@ -63,6 +70,15 @@
           <button id="disable-room" type="button">Disable selected room</button>
           <button id="enable-room" type="button">Enable selected room</button>
           <button id="delete-room" type="button">Delete selected room</button>
+        </form>
+        <form id="standard-owner-form" class="subpanel" hidden>
+          <h2>Space owner</h2>
+          <p>Send a member invite to the intended owner. After they join, confirm their participant ID in this room.</p>
+          <button id="create-owner-invite" type="button">Create member invite</button>
+          <label>Confirmed participant ID
+            <input id="standard-owner-input" autocomplete="off" maxlength="200" required />
+          </label>
+          <button type="submit">Assign first owner</button>
         </form>
         <section class="subpanel">
           <h2>Invites</h2>

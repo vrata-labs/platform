@@ -63,3 +63,6 @@ export * from "./scene-effects.js";
 export * from "./template-session-context.js";
 export * from "./identity-upgrade.js";
 export * from "./document-upload-policy.js";
+export * from "./room-monitor.js";
+export * from "./room-page-controls.js";
+export * from "./room-scene-library.js";

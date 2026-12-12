@@ -9,7 +9,9 @@ import { isPortalManagedDeployment } from "./feature-flags.js";
 import { json } from "./http-responses.js";
 import { INTEGRATION_CONTRACT, SUBJECT_PATTERN, loadIntegrationKeyring, verifyIntegrationAssertion, type IntegrationPrincipal, type IntegrationScope } from "./integration-auth.js";
 import { parseBody, readRequestBuffer } from "./request-body.js";
-import { preparePrivateScene, privateSceneApproval, privateSceneHash, privateSceneStore } from "./private-scene-release.js";
+import { isPageReturnTarget, PAGE_VERIFIER_PATTERN, pageSecret, pageSecretHash, portalPageLoginConfig,
+  portalPageRuntimeOrigin, ROOM_PAGES_EXTENSION, roomPageReturnUrl } from "./portal-page-login.js";
+import { matchesPrivateSceneRelease, preparePrivateScene, privateSceneApproval, privateSceneHash, privateSceneStore } from "./private-scene-release.js";
 import { completeGrantRevocation } from "./grant-revocation.js";
 import { createGrantCode, grantCodeHash, grantEntryUrl } from "./room-grants.js";
 import { RETURN_CONTEXT_ID_PATTERN, RETURN_CONTEXT_KINDS } from "./return-targets.js";
@@ -41,7 +43,7 @@ const OPERATION_LEASE_SECONDS = 30;
 type ErrorCode = "invalid_request" | "unauthenticated" | "forbidden_scope" | "tenant_mismatch" | "room_not_found" | "idempotency_key_reused"
   | "idempotency_in_progress" | "revision_mismatch" | "template_not_allowed" | "dependency_unavailable"
   | "room_closed" | "access_expired" | "room_paused" | "grant_invalid" | "bundle_version_conflict" | "published_version_mismatch"
-  | "room_administrator_forbidden" | "room_administrator_assignment_not_found" | "guest_access_denied";
+  | "room_administrator_forbidden" | "room_administrator_assignment_not_found" | "guest_access_denied" | "unsupported_extension";
 
 const STATUS_BY_CODE: Record<ErrorCode, number> = {
   invalid_request: 400,
@@ -62,7 +64,8 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   published_version_mismatch: 412,
   room_administrator_forbidden: 403,
   room_administrator_assignment_not_found: 404,
-  guest_access_denied: 403
+  guest_access_denied: 403,
+  unsupported_extension: 400
 };
 
 class IntegrationRequestError extends Error {
@@ -448,6 +451,36 @@ export function createIntegrationRoutes(context: IntegrationRoutesContext) {
     return room;
   }
 
+  async function issueRoomPageCode(response: ServerResponse, storage: Storage, principal: IntegrationPrincipal,
+    tenantId: string, roomId: string): Promise<void> {
+    if (!principal.accountSubject) throw new IntegrationRequestError("unauthenticated", "A signed account subject is required");
+    const claim = principal.roomPage;
+    if (!isPlainObject(claim)) throw new IntegrationRequestError("invalid_request", "A signed roomPage claim is required");
+    if (claim.version !== ROOM_PAGES_EXTENSION) throw new IntegrationRequestError("unsupported_extension", "Unknown room pages extension");
+    const { returnTarget, challenge, audience, assignmentId } = claim;
+    if (!UUID_PATTERN.test(roomId) || claim.tenantId !== tenantId || claim.roomId !== roomId
+      || !isPageReturnTarget(returnTarget) || typeof challenge !== "string" || !PAGE_VERIFIER_PATTERN.test(challenge)
+      || (audience !== "viewer" && audience !== "manager")
+      || (audience === "viewer" && (assignmentId !== undefined || returnTarget === "admin"))
+      || (assignmentId !== undefined && (typeof assignmentId !== "string" || !UUID_PATTERN.test(assignmentId)))) {
+      throw new IntegrationRequestError("invalid_request", "Invalid roomPage scope, audience, assignment or recipient");
+    }
+    await requireTenant(storage, principal, tenantId);
+    const sessions = storage.managedRoomPageSessions;
+    const origin = returnTarget === "embedded" ? portalPageRuntimeOrigin() : portalPageLoginConfig()?.origin;
+    if (!origin || !sessions || await storage.identityProtocol.minimum() < 2) {
+      throw new IntegrationRequestError("dependency_unavailable", "Room page sessions are unavailable");
+    }
+    const code = pageSecret("pc1");
+    const expiresAt = await sessions.issue({ tenantId, roomId, principal: principal.principal, accountSubject: principal.accountSubject,
+      audience, assignmentId: assignmentId ?? null, origin, returnTarget, challenge, codeHash: pageSecretHash(code) });
+    if (!expiresAt) throw new IntegrationRequestError("room_not_found", "Room page access is unavailable");
+    if (returnTarget === "embedded") return json(response, 201, { code, expiresAt: expiresAt.toISOString() });
+    const returnUrl = roomPageReturnUrl(origin, roomId, returnTarget);
+    returnUrl.hash = `pageCode=${code}`;
+    json(response, 201, { returnUrl: returnUrl.href, expiresAt: expiresAt.toISOString() });
+  }
+
   function requireIdempotencyKey(request: IncomingMessage): string {
     const value = request.headers["idempotency-key"];
     if (typeof value !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(value)) throw new IntegrationRequestError("invalid_request", "Idempotency-Key header is required");
@@ -774,8 +807,8 @@ export function createIntegrationRoutes(context: IntegrationRoutesContext) {
       if (parsed.kind==="custom") {
         const approval=privateSceneApproval();
         const version=await storage.getPrivateSceneVersion(tenantId,parsed.bundleVersionId);
-        if (!approval || !version || tenantId!==approval.tenantId || parsed.ownerSubject!==approval.ownerSubject ||
-            version.bundleId!==approval.bundleId || version.version!==approval.version || version.archiveSha256!==approval.archiveSha256) throw new IntegrationRequestError("invalid_request","Version is not approved for this owner and tenant");
+        if (!approval || approval.roomId || !version || parsed.ownerSubject!==approval.ownerSubject ||
+            !matchesPrivateSceneRelease(approval, version)) throw new IntegrationRequestError("invalid_request","Version is not approved for this owner and tenant");
         try { return created(await storage.createManagedRoom({roomId,tenantId,name:parsed.name},{
           managedBy:principal.principal,kind:"custom",customVersion:version,ownerSubject:parsed.ownerSubject,
           accessUntil:parsed.accessUntil,graceSeconds:parsed.graceSeconds,operationId:operation.operationId
@@ -995,14 +1028,15 @@ export function createIntegrationRoutes(context: IntegrationRoutesContext) {
       const roomId=publishing![2]!, room=await requireRoom(storage,principal,tenantId,roomId), body=await readJsonBody(request);
       if (!isPlainObject(body)) throw new IntegrationRequestError("invalid_request","Expected a version to publish");
       assertOnlyKeys(body,["bundleVersionId","expectedPublishedVersionId"]);
-      if (room.managed?.kind!=="custom" || room.managed.ownerSubject!==approval.ownerSubject)
+      if (room.managed?.kind!=="custom" || room.managed.ownerSubject!==approval.ownerSubject ||
+          (approval.roomId && approval.roomId!==roomId))
         throw new IntegrationRequestError("forbidden_scope","Room is not part of this addressed delivery");
       const versionId=body.bundleVersionId, expected=body.expectedPublishedVersionId;
       if (typeof versionId!=="string" || !UUID_PATTERN.test(versionId) ||
           (expected!==null && (typeof expected!=="string" || !UUID_PATTERN.test(expected))))
         throw new IntegrationRequestError("invalid_request","Expected a version UUID and a previous UUID or null");
       const version=await storage.getPrivateSceneVersion(tenantId,versionId);
-      if (!version || version.archiveSha256!==approval.archiveSha256 || version.bundleId!==approval.bundleId || version.version!==approval.version)
+      if (!version || !matchesPrivateSceneRelease(approval, version))
         throw new IntegrationRequestError("forbidden_scope","Version is not approved for publication");
       return runOperation(response,storage,{principal,idempotencyKey,kind:"room.publish",resourceType:"room",resourceId:roomId,requestId,
         requestHash:integrationRequestHash("POST",url.pathname,body)},async op=>{
@@ -1010,6 +1044,16 @@ export function createIntegrationRoutes(context: IntegrationRoutesContext) {
           throw new IntegrationRequestError("published_version_mismatch","The room does not have the expected published version or bundle");
         return {status:200,body:serializeManagedRoom(await requireRoom(storage,principal,tenantId,roomId))};
       });
+    }
+    if (url.pathname === "/integration/v1/extensions" && method === "GET") {
+      await authenticate(request, storage, "getRoom");
+      const available = !!storage.managedRoomPageSessions && !!portalPageRuntimeOrigin() && await storage.identityProtocol.minimum() >= 2;
+      return json(response, 200, { contract: INTEGRATION_CONTRACT, extensions: available ? [ROOM_PAGES_EXTENSION] : [] });
+    }
+    const pageCode = /^\/integration\/v1\/tenants\/(pt_[0-9A-HJKMNP-TV-Z]{26})\/rooms\/([^/]+)\/page-codes$/.exec(url.pathname);
+    if (pageCode && method === "POST") {
+      const principal = await authenticate(request, storage, "issueRoomPageCode");
+      return issueRoomPageCode(response, storage, principal, pageCode[1]!, pageCode[2]!);
     }
     const administration = url.pathname.match(/^\/integration\/v1\/tenants\/(pt_[0-9A-HJKMNP-TV-Z]{26})\/rooms\/([^/]+)\/(room-administrator-capability|administration)(?:\/(entry-grants|settings|guest-invites))?$/);
     if (administration) {

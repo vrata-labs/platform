@@ -201,6 +201,19 @@ jobs:
           git -C .room-admin-rollback diff --exit-code HEAD
           pnpm --dir .room-admin-rollback --filter '@vrata/api...' build
 
+      - name: Checkout room pages rollback base
+        uses: actions/checkout@v4
+        with:
+          ref: e7a62d1f16c4045bc97ac1783e9e1fbf2aa3db48
+          path: .room-pages-rollback
+
+      - name: Build room pages rollback base
+        run: |
+          pnpm --dir .room-pages-rollback install --frozen-lockfile
+          chmod 644 .room-pages-rollback/packages/asset-pipeline/bin/vrata.mjs
+          git -C .room-pages-rollback diff --exit-code HEAD
+          pnpm --dir .room-pages-rollback --filter '@vrata/api...' build
+
       - name: Test
         # Plugin rollback is checked out independently: the main checkout may be shallow.
         env:
@@ -211,6 +224,7 @@ jobs:
           VRATA_READER_ROLLBACK_STORAGE_MODULE: ${{ github.workspace }}/.room-record-reader-rollback/apps/api/dist/storage.js
           VRATA_PLUGIN_ROLLBACK_STORAGE_MODULE: ${{ github.workspace }}/.plugin-rollback/apps/api/dist/storage.js
           VRATA_ROOM_ADMIN_ROLLBACK_API_ENTRY: ${{ github.workspace }}/.room-admin-rollback/apps/api/dist/index.js
+          VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY: ${{ github.workspace }}/.room-pages-rollback/apps/api/dist/index.js
         run: pnpm test
 
 

@@ -1,6 +1,10 @@
-import { getRoomPermissions } from "@vrata/shared-types";
-import { activeIdentity, assertRoomActive, identityIsActive, identityWasRemoved } from "./authority.js";
-import { IdentityAuthorityViewUnavailable, IdentityStorageError, type IdentityTransaction, type RoomIdentityProof, type RoomIdentityView } from "./contracts.js";
+import { getRoomPermissions, type RoomRole } from "@vrata/shared-types";
+import { activeIdentity, assertRoomActive, identityIsActive, identityWasRemoved, isRuntimeOwner, supportsStandardRoomOwner } from "./authority.js";
+import { IdentityAuthorityViewUnavailable, IdentityStorageError, type IdentitySelection, type IdentityTransaction, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityView } from "./contracts.js";
+
+export function participantViewSelection(identityId: string): IdentitySelection {
+  return { identityIds: [identityId], authoritySlots: true, administratorTargets: true, pageAdministrators: true, roomAdministratorRevision: true };
+}
 
 export function projectParticipantView(state: IdentityTransaction, proof: RoomIdentityProof): RoomIdentityView | null {
   let identity: RoomIdentityView["identity"];
@@ -15,16 +19,28 @@ export function projectParticipantView(state: IdentityTransaction, proof: RoomId
   };
   const role = state.authority.hostIdentityId === identity.identityId ? "host"
     : state.authority.presenterIdentityId === identity.identityId ? "presenter" : identity.baseRole;
-  const roomAdministratorAssignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
-  const isOwner = state.authority.ownerIdentityId === identity.identityId;
-  const removeProtectedParticipantIds = !isOwner && (role === "host" || roomAdministratorAssignmentId)
-    ? [...state.identities.values()].filter(target => target !== identity
-      && state.roomAdministratorAssignments?.has(target.identityId) && identityIsActive(state, target)).map(target => target.participantId)
-    : undefined;
+  const assignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
+  const roomAdministratorAssignmentId = state.room.roomType === "personal" ? assignmentId : undefined;
+  const isOwner = isRuntimeOwner(state, identity.identityId);
+  const removeProtectedParticipantIds = protectedRemovalTargets(state, identity, role, isOwner, roomAdministratorAssignmentId);
   return { identity, authority: state.authority, role, permissions: getRoomPermissions(role),
     isOwner,
-    ...(removeProtectedParticipantIds?.length ? { removeProtectedParticipantIds } : {}),
+    ...(removeProtectedParticipantIds.length ? { removeProtectedParticipantIds } : {}),
     ...(state.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: state.roomAdministratorRevision }),
     ...(roomAdministratorAssignmentId ? { roomAdministratorAssignmentId } : {}),
-    slots: { host: slot(state.authority.hostIdentityId), presenter: slot(state.authority.presenterIdentityId), owner: slot(state.authority.ownerIdentityId) } };
+    ...(assignmentId && !roomAdministratorAssignmentId ? { isRoomPageAdministrator: true } : {}),
+    slots: { host: slot(state.authority.hostIdentityId), presenter: slot(state.authority.presenterIdentityId),
+      owner: state.room.roomType === "personal" ? slot(state.authority.ownerIdentityId) : null } };
+}
+
+/** Mirrors the room-session rules of `transitionIdentityAuthority` so meeting controls never offer a command the server rejects. */
+function protectedRemovalTargets(state: IdentityTransaction, viewer: RoomIdentityRecord, role: RoomRole, isOwner: boolean,
+  roomAdministratorAssignmentId: string | undefined): string[] {
+  const personalModerator = state.room.roomType === "personal" && !isOwner && (role === "host" || roomAdministratorAssignmentId);
+  const standardHost = role === "host" && supportsStandardRoomOwner(state.room, state.roomManaged);
+  if (!personalModerator && !standardHost) return [];
+  return [...state.identities.values()].filter(record => record !== viewer && record.tenantId === state.room.tenantId
+    && record.roomId === state.room.roomId && identityIsActive(state, record)
+    && (state.roomAdministratorAssignments?.has(record.identityId)
+      || standardHost && record.identityId === state.authority.ownerIdentityId)).map(record => record.participantId);
 }

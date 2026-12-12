@@ -721,3 +721,85 @@ test("real HTTP plugin authority and immutable publication boundaries on an isol
     assert.equal((await h.upload(f)).packageId, value.packageId, "quota does not prevent exact ready-version retries");
   });
 });
+
+test("page sessions author plugins without becoming runtime credentials", postgres, async t => {
+  const h = await startAuthorHttpFixture(t);
+  const created = await h.request("/api/personal-room", "POST", {}, { identityProtocolVersion: 2, displayName: "Page plugin owner" });
+  assert.equal(created.status, 201);
+  const owned = created.json<{ room: AuthorHttpRoom["room"]; identityCredential: string }>();
+  const admitted = await h.admit(owned.room.roomId, { identityCredential: owned.identityCredential });
+  assert.equal(admitted.status, 200);
+  const f = { room: owned.room, host: admitted.json<AuthorHttpRoom["host"]>() };
+  const member = await h.session(f.room.roomId);
+  const pageBase = `/api/v1/rooms/${encodeURIComponent(f.room.roomId)}`;
+  const pluginBase = `${pageBase}/admin/plugins/`;
+  const issue = async (identityCredential: string) => {
+    const response = await h.request(`${pageBase}/page-session`, "POST", {}, { identityCredential });
+    assert.equal(response.status, 201);
+    return response.json<{ token: string }>().token;
+  };
+  const ownerPage = await issue(owned.identityCredential);
+  const viewerPage = await issue(member.identityCredential);
+  assertAuthorHttpDenied(await h.request(`${pluginBase}packages`, "GET", authorHttpBearer(viewerPage)), 403, "plugin_author_forbidden");
+  await h.transition(f, "host/transfer", member);
+  const hostOnlyPage = await issue(member.identityCredential);
+  assertAuthorHttpDenied(await h.request(`${pluginBase}packages`, "GET", authorHttpBearer(hostOnlyPage)), 403, "plugin_author_forbidden");
+
+  const admin = await h.request(`${pageBase}/admin`, "GET", authorHttpBearer(ownerPage));
+  assert.equal(admin.status, 200);
+  assert.equal(admin.json<{ capabilities: string[] }>().capabilities.includes("plugins:write"), true);
+  const artifact = authorHttpArtifact("page-author", "1.0.0", AUTHOR_HTTP_SOURCE, ["status.set"]);
+  const upload = await h.request(`${pluginBase}packages`, "POST", authorHttpBearer(ownerPage), artifact.bytes);
+  assert.equal(upload.status, 201);
+  const value = upload.json<{ package: AuthorHttpPackage }>().package;
+  assert.equal(value.artifactSha256, artifact.artifactSha256);
+  assert.equal(createHash("sha256").update(artifact.bytes).digest("hex"), value.artifactSha256);
+  const bound = await h.request(`${pluginBase}bindings/${value.pluginId}`, "PUT", authorHttpBearer(ownerPage), authorHttpBinding(value, 0));
+  assert.equal(bound.status, 200);
+  const library = await h.request(`${pluginBase}packages`, "GET", authorHttpBearer(ownerPage));
+  assert.equal(library.status, 200);
+  assertAuthorHttpPublicDto(library.json(), [h.localRoot, ownerPage, owned.identityCredential]);
+  assert.equal(library.json<{ revision: number }>().revision, 1);
+
+  const runtime = await h.request(authorHttpPath(f.room.roomId, "runtime"), "GET", authorHttpBearer(member.token));
+  assert.equal(runtime.status, 200);
+  assert.equal(runtime.json<{ bindings: unknown[] }>().bindings.length, 1);
+  assert.equal((await h.request(`${pluginBase}runtime`, "GET", authorHttpBearer(ownerPage))).status, 404);
+  assert.equal((await h.request(`${pluginBase}packages/${value.packageId}/content`, "GET", authorHttpBearer(ownerPage))).status, 404);
+  assertAuthorHttpDenied(await h.request(authorHttpPath(f.room.roomId, "runtime"), "GET", authorHttpBearer(ownerPage)), 401, "identity_required");
+  assertAuthorHttpDenied(await h.request(authorHttpPath(f.room.roomId, `packages/${value.packageId}/content`), "GET",
+    authorHttpBearer(ownerPage)), 401, "identity_required");
+  assertAuthorHttpDenied(await h.request(`${pluginBase}packages`, "GET", h.adminHeaders), 401, "identity_required");
+
+  const nextArtifact = authorHttpArtifact("page-author", "1.0.1", AUTHOR_HTTP_SOURCE, ["status.set", "seating.claimSelfOnEntry"]);
+  const nextUpload = await h.request(`${pluginBase}packages`, "POST", authorHttpBearer(ownerPage), nextArtifact.bytes);
+  assert.equal(nextUpload.status, 201);
+  const next = nextUpload.json<{ package: AuthorHttpPackage }>().package;
+  const approval = { approvedCapabilities: ["status.set", "seating.claimSelfOnEntry"] };
+  assertAuthorHttpDenied(await h.request(`${pluginBase}bindings/${next.pluginId}`, "PUT", authorHttpBearer(ownerPage),
+    authorHttpBinding(next, 1, approval)), 403, "plugin_capability_approval_required");
+  assertAuthorHttpDenied(await h.request(`${pluginBase}bindings/${next.pluginId}`, "PUT", authorHttpBearer(ownerPage),
+    authorHttpBinding(next, 1, { ...approval, capabilityApproval: { artifactSha256: value.artifactSha256,
+      capabilities: approval.approvedCapabilities } })), 403, "plugin_capability_approval_required");
+  const upgraded = await h.request(`${pluginBase}bindings/${next.pluginId}`, "PUT", authorHttpBearer(ownerPage),
+    authorHttpBinding(next, 1, { ...approval, capabilityApproval: { artifactSha256: next.artifactSha256,
+      capabilities: approval.approvedCapabilities } }));
+  assert.equal(upgraded.status, 200);
+  assert.equal(upgraded.json<{ revision: number }>().revision, 2);
+  const unbound = await h.request(`${pluginBase}bindings/${next.pluginId}`, "DELETE", authorHttpBearer(ownerPage), { expectedRevision: 2 });
+  assert.equal(unbound.status, 200);
+  assert.equal((await h.request(`${pluginBase}packages/${next.packageId}`, "DELETE", authorHttpBearer(ownerPage))).status, 200);
+
+  const beforeRevokedWrite = await h.snapshot(f.room.roomId);
+  assert.equal((await h.request(`${pageBase}/page-session`, "DELETE", authorHttpBearer(ownerPage))).status, 204);
+  const revokedWrite = await h.request(`${pluginBase}packages`, "POST", authorHttpBearer(ownerPage),
+    authorHttpArtifact("page-after-revoke").bytes);
+  assert.equal(revokedWrite.status, 401);
+  assert.equal(revokedWrite.json<{ error: string }>().error, "identity_required");
+  assert.deepEqual(await h.snapshot(f.room.roomId), beforeRevokedWrite);
+
+  const crossOrigin = await h.request(`${pluginBase}packages`, "POST",
+    { ...authorHttpBearer(ownerPage), origin: "https://foreign.example.test" }, authorHttpArtifact("page-cross-origin").bytes);
+  assertAuthorHttpDenied(crossOrigin, 403, "plugin_request_forbidden");
+  assert.deepEqual(await h.snapshot(f.room.roomId), beforeRevokedWrite);
+});

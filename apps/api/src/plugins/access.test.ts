@@ -4,12 +4,13 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool, type PoolClient } from "pg";
 import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { MemoryStorage, PostgresStorage } from "../storage.js";
 import type { Storage } from "../storage-contracts.js";
 import { IdentityStorageError, type RoomIdentityRecord } from "../identity/contracts.js";
 import { RoomFenceCommitUncertain } from "../identity/fence-transaction.js";
-import { RoomPluginAccessError, type RoomPluginAuthorAccess, type RoomPluginCleanupTicket, type RoomPluginRuntimeSnapshot,
-  type RoomPluginSessionActor, type RoomPluginUploadTicket } from "./access-contracts.js";
+import { RoomPluginAccessError, type RoomPluginAuthorAccess, type RoomPluginCleanupTicket, type RoomPluginPageSessionActor,
+  type RoomPluginRuntimeSnapshot, type RoomPluginSessionActor, type RoomPluginUploadTicket } from "./access-contracts.js";
 import { assertPluginAuthor } from "./access-policy.js";
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginScope } from "./contracts.js";
 import { deleteRoomWithPluginCleanup } from "./package-service.js";
@@ -189,6 +190,44 @@ for (const engine of ["Memory", "Postgres"] as const) {
       await f.storage.roomPluginAccess.author(actor(f, next)).authorize();
       const standard = await room(f);
       await assert.rejects(f.storage.roomPluginAccess.author({ ...actor(f, owner), proof: { ...owner, ...standard.scope } }).authorize(), code("identity_not_active"));
+    });
+
+    await t.test("page managers author without RS2; viewers, host-only and revoked sessions cannot write", async () => {
+      const owned = await f.storage.createPersonalOwnedRoom({ tenantId: "demo-tenant", displayName: "Page owner" });
+      const scope = { tenantId: owned.room.tenantId, roomId: owned.room.roomId }, owner = owned.identity;
+      const codec = createRoomIdentityCodec("page-plugin-access-test-secret-0123456789");
+      const pageProof = (record: typeof owner) => codec.verify(codec.sign(record), scope)!;
+      const pageActor = (tokenHash: string): RoomPluginPageSessionActor => ({ actorType: "page-session", scope, tokenHash, portal: false, origin: null });
+      await f.storage.roomPageSessions.issue(pageProof(owner), "page-owner");
+      const ownerAuthor = f.storage.roomPluginAccess.author(pageActor("page-owner"));
+      await ownerAuthor.authorize();
+      assert.throws(() => f.storage.roomPluginAccess.runtime(pageActor("page-owner") as unknown as RoomPluginSessionActor),
+        code("plugin_identity_not_active"));
+
+      const member = await participant(f, scope);
+      await f.storage.roomIdentities.transferHost(mutationProof(f, owner), member.identityId, 1);
+      await f.storage.roomPageSessions.issue(pageProof(member), "page-host-only");
+      await assert.rejects(f.storage.roomPluginAccess.author(pageActor("page-host-only")).authorize(), code("plugin_author_forbidden"));
+      const assigned = await f.storage.roomAdministrators.execute(actor(f, owner), {
+        type: "assign", participantId: member.participantId, expectedRevision: 0
+      });
+      assert.equal(assigned.type, "assign");
+      await f.storage.roomPageSessions.issue(pageProof(member), "page-administrator");
+      const administrator = f.storage.roomPluginAccess.author(pageActor("page-administrator"));
+      await administrator.authorize();
+      const reserved = await administrator.reservePackage(artifact("page-reserved"), fingerprint);
+      await f.storage.roomAdministrators.execute(actor(f, owner), {
+        type: "revoke", assignmentId: assigned.assignment.assignmentId, expectedRevision: 1
+      });
+      const continuation = f.storage.roomPluginAccess.continuation;
+      assert.equal(await continuation.settleUpload(reserved, "acked"), null);
+      await assert.rejects(administrator.publishPackage(reserved), code("identity_not_active"));
+      const cleanup = await continuation.abandonUnpublished(reserved);
+      assert.ok(cleanup?.package.uploadSettled);
+      await continuation.confirmDeletion(cleanup);
+      assert.equal((await f.storage.roomPlugins.listPackages(scope)).length, 0);
+      await f.storage.roomPageSessions.revoke(scope.roomId, "page-owner");
+      await assert.rejects(ownerAuthor.reservePackage(artifact("page-after-logout"), fingerprint), code("identity_not_active"));
     });
 
     await t.test("proof epoch/participant/tenant, removal, end and expired original admission deny release", async () => {

@@ -12,7 +12,16 @@ export interface RoomPluginAdministratorActor {
   actorType: "administrator";
   scope: RoomPluginScope;
 }
-export type RoomPluginAuthorActor = RoomPluginSessionActor | RoomPluginAdministratorActor;
+/** Browser page credential: only its hash crosses into storage, never an RS2/runtime proof. */
+export interface RoomPluginPageSessionActor {
+  actorType: "page-session";
+  scope: RoomPluginScope;
+  tokenHash: string;
+  portal: boolean;
+  /** Configured recipient origin for managed rp1p credentials; null for local rp1. */
+  origin: string | null;
+}
+export type RoomPluginAuthorActor = RoomPluginSessionActor | RoomPluginAdministratorActor | RoomPluginPageSessionActor;
 
 export type RoomPluginAccessErrorCode = "plugin_identity_not_active" | "plugin_author_forbidden" | "plugin_content_not_bound" | "plugin_binding_changed" | "plugin_ticket_invalid";
 export class RoomPluginAccessError extends Error {
@@ -46,11 +55,13 @@ export interface RoomPluginRuntimeSnapshot extends RoomPluginBindings {
 
 export interface RoomPluginAuthorAccess {
   /** Admission before body buffering; mutations still revalidate independently. */
-  authorize(): Promise<void>;
+  authorize(): Promise<string | void>;
   reservePackage(bytes: Uint8Array, backendFingerprint: string): Promise<RoomPluginUploadTicket>;
   publishPackage(ticket: RoomPluginUploadTicket): Promise<RoomPluginPackage>;
   putBinding(pluginId: string, input: RoomPluginBindingInput, expectedRevision: number): Promise<RoomPluginBindings>;
-  removeBinding(pluginId: string, expectedRevision: number): Promise<RoomPluginBindings>;
+  removeBinding(pluginId: string, expectedRevision: number): Promise<RoomPluginBindings & {
+    previous?: Pick<StoredRoomPluginBinding, "version" | "artifactSha256">;
+  }>;
   beginPackageDeletion(packageId: string): Promise<RoomPluginCleanupTicket>;
   releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined): Promise<void>;
 }

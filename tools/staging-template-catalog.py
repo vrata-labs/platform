@@ -42,6 +42,13 @@ OWNERLESS_REFERENCE_PERSONAL_SQL = (
     " and (s.snapshot is null or jsonb_typeof(s.snapshot) <> 'object' or s.snapshot ?| array['defaults', 'scene', 'assetLock']))")
 
 
+# Room pages refusals of a deploy or rollback; the release CLI reports these codes to the operator verbatim.
+ROOM_PAGES_OWNER_POLICY_REFUSAL = "room_pages_rollback_requires_compatible_owner_policy"
+ROOM_PAGES_CARD_POLICY_REFUSAL = "room_pages_rollback_requires_compatible_card_policy"
+ROOM_PAGES_MODEL_FIXTURE_REFUSAL = "room_pages_staging_requires_model_fixture_before_catalog_activation"
+ROOM_PAGES_REFUSALS = frozenset({ROOM_PAGES_OWNER_POLICY_REFUSAL, ROOM_PAGES_CARD_POLICY_REFUSAL, ROOM_PAGES_MODEL_FIXTURE_REFUSAL})
+
+
 # Active means a reference template is current; read from PostgreSQL so a candidate API cannot misreport it.
 CATALOG_STATE_SQL = ("select case when exists (select 1 from templates where status = 'active' and current_version <> '0.1.0')"
                      " then 'active' else 'wave2' end")
@@ -331,6 +338,8 @@ class CatalogHost:
         namespace_rotated = self.media_namespace_rotated()
         assert_target_allowed(marker, status, contract, target, minimum_identity_protocol, identity_bound,
                               ownerless_reference_personal=ownerless, media_codec=media_codec, namespace_rotated=namespace_rotated)
+        if (contract or {}).get("roomPagesPolicy") != 1:
+            self.assert_legacy_room_pages_compatible(identity_bound)
         if supports_identity_boundary(contract):
             self.validate_identity_configuration()
         # Preparation never silently changes availability. A deliberate return to
@@ -338,6 +347,37 @@ class CatalogHost:
         return {"targetSha": target, "wave2Marker": marker, "state": status["state"],
                 "minimumIdentityProtocol": minimum_identity_protocol, "identityAuthorityBound": identity_bound,
                 "ownerlessReferencePersonal": ownerless, "mediaCodec": media_codec, "mediaNamespaceRotated": namespace_rotated}
+
+    def assert_legacy_room_pages_compatible(self, identity_bound):
+        command = self.compose + ["exec", "-T", "postgres", "sh", "-c",
+                                  'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh"]
+        if identity_bound:
+            owners = self.run(command + ["select exists(select 1 from room_identity_authority_v2 a join rooms r "
+                                         "using (tenant_id, room_id) where r.room_type='standard' and a.owner_identity_id is not null)"])
+            if owners != "f":
+                raise ValueError(ROOM_PAGES_OWNER_POLICY_REFUSAL)
+        settings = self.run(command + ["select to_regclass('room_page_settings') is not null"])
+        if settings == "f":
+            return
+        if settings != "t" or self.run(command + [
+            "select exists(select 1 from room_page_settings p join rooms r using (room_id) "
+            "where p.visibility='authenticated' and r.status is distinct from 'disabled' and r.disabled_at is null "
+            "and coalesce(r.visibility,'public') not in ('private','unlisted') "
+            "and not exists(select 1 from integration_tenants t where t.tenant_id=r.tenant_id))"
+        ]) != "f":
+            raise ValueError(ROOM_PAGES_CARD_POLICY_REFUSAL)
+
+    def require_room_pages_model_fixture(self, target):
+        if (self.contract(target) or {}).get("roomPagesPolicy") != 1 or self.catalog_state()["state"] != "active":
+            return
+        command = self.compose + ["exec", "-T", "postgres", "sh", "-c",
+                                  'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh"]
+        if self.run(command + [
+            "select count(*)=2 from rooms where room_id in ('qa-legacy-room-pages-model-0','qa-legacy-room-pages-model-1') "
+            "and tenant_id='demo-tenant' and template_id='personal-workspace-basic' and template_version='0.1.0' "
+            "and room_type='personal' and owner_participant_id='qa-room-pages-model-owner'"
+        ]) != "t":
+            raise ValueError(ROOM_PAGES_MODEL_FIXTURE_REFUSAL)
 
     def catalog_state(self):
         """Catalog of the accepted database before a rollout. A host without a database yet starts on Wave 2;

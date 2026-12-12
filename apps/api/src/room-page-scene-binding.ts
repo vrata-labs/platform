@@ -1,0 +1,271 @@
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { catalogSceneModelPath, isCatalogSceneModel, readRoomSceneFile } from "@vrata/asset-pipeline";
+import {
+  ROOM_SCENE_HASH_PATTERN, ROOM_SCENE_VERSION_PATTERN, roomSceneManifestPath,
+  type ActiveRoomScene, type ChangeRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneVersion
+} from "@vrata/shared-types";
+import { referenceTemplateContract } from "@vrata/templates";
+
+import { json } from "./http-responses.js";
+import {
+  matchesPrivateSceneRelease, preparePrivateScene, privateSceneApproval, privateSceneStore, readPrivateSceneFile,
+  type PrivateSceneApproval, type PrivateSceneVersion
+} from "./private-scene-release.js";
+import { parseBody } from "./request-body.js";
+import type { PageControlStorage } from "./room-page-controls.js";
+import type { SceneLibraryAuthority } from "./room-page-scene-library.js";
+import { activeRoomSceneHash, readVerifiedSceneArchive } from "./room-scene-files.js";
+import { fetchSceneManifest, resolveSceneMediaSurfaceUrl } from "./scene-media-surfaces.js";
+import type { SceneBundleRecord } from "./scene-bundle-storage.js";
+import type { RoomPageSource, RoomRecord, Storage } from "./storage-contracts.js";
+import { canEditRoomPage } from "./storage-room-page-settings.js";
+import type { StoredRoomSceneVersion } from "./storage-room-scene-library.js";
+
+function catalogChoice({ bundleId, version }: SceneBundleRecord): Extract<RoomSceneChoice, { source: "catalog" }> {
+  return { source: "catalog", bundleId, version };
+}
+
+function matchingApproval(room: RoomRecord, active: PrivateSceneVersion | null,
+  item: StoredRoomSceneVersion): PrivateSceneApproval | null {
+  const approval = privateSceneApproval();
+  return active && approval?.roomId === room.roomId && approval.ownerSubject === room.managed?.ownerSubject &&
+    matchesPrivateSceneRelease(approval, { ...item, tenantId: room.tenantId, bundleId: active.bundleId }) ? approval : null;
+}
+
+function isPrivateSceneItem(active: PrivateSceneVersion | null, item: StoredRoomSceneVersion): boolean {
+  return active?.archiveSha256 === item.archiveSha256 && active.version === item.version;
+}
+
+export function privateSceneStatus(room: RoomRecord, active: PrivateSceneVersion | null,
+  item: StoredRoomSceneVersion): RoomSceneVersion["status"] {
+  if (room.managed?.kind !== "custom") return "validated";
+  if (isPrivateSceneItem(active, item)) return "connected";
+  return matchingApproval(room, active, item) ? "approved" : "pending-approval";
+}
+
+export async function publishedPrivateScene(storage: PageControlStorage, room: RoomRecord) {
+  const id = room.managed?.publishedVersionId;
+  return room.managed?.kind === "custom" && id ? storage.getPrivateSceneVersion(room.tenantId, id) : null;
+}
+
+export async function readSceneBinding(storage: PageControlStorage, page: RoomPageSource, room: RoomRecord,
+  items?: StoredRoomSceneVersion[]) {
+  const custom = room.managed?.kind === "custom";
+  const privateScene = await publishedPrivateScene(storage, room);
+  const privateItems = custom ? items ?? await storage.listRoomSceneVersions(room.roomId, room.tenantId) : [];
+  const restriction: RoomSceneBinding["restriction"] = referenceTemplateContract(room.templateSnapshot) ? "reference-template"
+    : custom && (!privateScene || room.managed?.status !== "active") ? "room-unavailable"
+    : page.managed && !custom ? "managed"
+    : !canEditRoomPage(room.roomId, page) ? "room-unavailable" : null;
+  const catalog = restriction || custom ? [] : await storage.listSceneBundles(true);
+  const urlCounts = new Map<string, number>();
+  for (const item of catalog) urlCounts.set(item.publicUrl, (urlCounts.get(item.publicUrl) ?? 0) + 1);
+  const identifiable = catalog.filter(item => urlCounts.get(item.publicUrl) === 1);
+  const boundCatalog = identifiable.find(item => item.publicUrl === room.sceneBundleUrl);
+  const hash = privateItems.find(item => isPrivateSceneItem(privateScene, item))?.archiveSha256 ?? activeRoomSceneHash(room);
+  const active: ActiveRoomScene = hash ? { source: "library", archiveSha256: hash }
+    : boundCatalog ? catalogChoice(boundCatalog)
+    : room.sceneBundleUrl || room.managed?.publishedVersionId ? { source: "legacy" } : null;
+  return {
+    binding: { revision: await storage.roomSceneRevision(room.roomId), active, restriction },
+    catalog: identifiable.filter(item => item.status !== "cleanup-ready").map(catalogChoice),
+    records: identifiable, privateScene, privateItems
+  };
+}
+
+function record(input: unknown): Record<string, unknown> | null {
+  return typeof input === "object" && input !== null && !Array.isArray(input) ? input as Record<string, unknown> : null;
+}
+
+function choice(input: unknown): RoomSceneChoice | null {
+  const value = record(input);
+  if (value?.source === "library" && Object.keys(value).length === 2
+    && typeof value.archiveSha256 === "string" && ROOM_SCENE_HASH_PATTERN.test(value.archiveSha256)) {
+    return { source: "library", archiveSha256: value.archiveSha256 };
+  }
+  if (value?.source === "catalog" && Object.keys(value).length === 3 && typeof value.bundleId === "string"
+    && ROOM_SCENE_VERSION_PATTERN.test(value.bundleId) && typeof value.version === "string" && ROOM_SCENE_VERSION_PATTERN.test(value.version)) {
+    return { source: "catalog", bundleId: value.bundleId, version: value.version };
+  }
+  return null;
+}
+
+function change(input: unknown): ChangeRoomScene | null {
+  const value = record(input);
+  if (!value || Object.keys(value).length !== 3 || typeof value.expectedRevision !== "string"
+    || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.expectedRevision)) return null;
+  const expected = record(value.expectedActive);
+  const target = choice(value.target);
+  const expectedActive = expected?.source === "legacy" && Object.keys(expected).length === 1 ? { source: "legacy" } as const
+    : choice(value.expectedActive);
+  if (!target || (!expectedActive && value.expectedActive !== null)) return null;
+  return { expectedRevision: value.expectedRevision, expectedActive, target };
+}
+
+function selectedCatalog(records: SceneBundleRecord[], choice: Extract<RoomSceneChoice, { source: "catalog" }>) {
+  return records.find(item => item.bundleId === choice.bundleId && item.version === choice.version && item.status !== "cleanup-ready");
+}
+
+const MAX_CATALOG_MODEL_BYTES = 128 * 1024 * 1024;
+// One catalog model check runs per API process; a concurrent request is told to retry after this many seconds.
+const CATALOG_CHECK_RETRY_AFTER_SECONDS = 5;
+let checkingCatalogModel = false;
+
+type CatalogCheck = "readable" | "unavailable" | "busy";
+
+async function checkCatalogModel(request: IncomingMessage, entry: SceneBundleRecord): Promise<CatalogCheck> {
+  const url = resolveSceneMediaSurfaceUrl(entry.publicUrl, `http://127.0.0.1:${request.socket.localPort}`);
+  if (!(url instanceof URL) || !["http:", "https:"].includes(url.protocol) || url.username || url.password) return "unavailable";
+  if (checkingCatalogModel) return "busy";
+  checkingCatalogModel = true;
+  try {
+    const deadline = AbortSignal.timeout(15_000);
+    const read = await fetchSceneManifest(url, (input, options) => fetch(input, { ...options, redirect: "error" }));
+    const path = read.kind === "loaded" ? catalogSceneModelPath(read.manifest) : null;
+    if (!path) return "unavailable";
+    const base = new URL("./", url).href;
+    const assetUrl = new URL(path, base);
+    let remainingBytes = MAX_CATALOG_MODEL_BYTES;
+    let remainingFiles = 64;
+    const readAsset = async (target: URL): Promise<Buffer> => {
+      if (!target.href.startsWith(base) || target.search || target.hash || remainingFiles-- <= 0) throw new Error("invalid_catalog_resource");
+      const asset = await fetch(target, { redirect: "error", signal: deadline });
+      if (asset.status !== 200 || !asset.body || Number(asset.headers.get("content-length")) > remainingBytes) {
+        await asset.body?.cancel();
+        throw new Error("catalog_resource_unavailable");
+      }
+      const reader = asset.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+          size += chunk.value.byteLength;
+          remainingBytes -= chunk.value.byteLength;
+          if (remainingBytes < 0) {
+            await reader.cancel();
+            throw new Error("catalog_resource_too_large");
+          }
+          chunks.push(chunk.value);
+        }
+      } finally { reader.releaseLock(); }
+      return Buffer.concat(chunks, size);
+    };
+    return await isCatalogSceneModel(path, await readAsset(assetUrl), uri => readAsset(new URL(uri, assetUrl)))
+      ? "readable" : "unavailable";
+  } catch { return "unavailable"; }
+  finally { checkingCatalogModel = false; }
+}
+
+class PrivateSceneConflict extends Error {}
+
+async function prepareRoomPrivateScene(approval: PrivateSceneApproval, archive: Buffer) {
+  const store = privateSceneStore();
+  const version = await preparePrivateScene(approval, archive, randomUUID(), store);
+  // Verify the exact bytes that the protected runtime route will read before changing the room.
+  for (const file of version.files) await readPrivateSceneFile(version, file, store);
+  return version;
+}
+
+export async function bindRoomScene(request: IncomingMessage, response: ServerResponse, url: URL, roomId: string,
+  store: Storage, authorize: SceneLibraryAuthority, logEvent: (event: Record<string, unknown>) => void): Promise<void> {
+  const command = url.search === "" && request.headers["content-type"]?.split(";", 1)[0]?.trim() === "application/json"
+    ? change(await parseBody<unknown>(request).catch(() => null)) : null;
+  if (!command) return json(response, 400, { error: "invalid_room_scene_binding" });
+  const { target, expectedActive, expectedRevision } = command;
+  const sameBinding = (binding: RoomSceneBinding) =>
+    binding.revision === expectedRevision && JSON.stringify(binding.active) === JSON.stringify(expectedActive);
+  const denied = (status: number, error: string) => ({ status, error });
+  const notApproved = () => denied(403, "room_scene_approval_required");
+  const reject = async ({ status, error }: ReturnType<typeof denied>) => {
+    const recorded = await authorize(true, async (storage, _page, _actor, assertCurrent) => {
+      assertCurrent();
+      await storage.recordPageChange(roomId, "scene-binding", status === 409 ? "conflict" : "rejected");
+      return true;
+    });
+    if (recorded) json(response, status, { error });
+  };
+
+  const selection = await authorize(false, async (storage, page, _actor, assertCurrent) => {
+    const room = await storage.getRoom(roomId);
+    if (!room) return null;
+    const { binding, records, privateScene, privateItems } = await readSceneBinding(storage, page, room);
+    assertCurrent();
+    if (binding.restriction) return denied(403, "room_scene_binding_forbidden");
+    if (!sameBinding(binding)) return denied(409, "room_scene_binding_conflict");
+    const item = target.source === "library" ? privateItems.find(item => item.archiveSha256 === target.archiveSha256) : undefined;
+    const approval = item && matchingApproval(room, privateScene, item);
+    if (privateScene && !approval) return notApproved();
+    const catalog = target.source === "catalog" ? selectedCatalog(records, target) : undefined;
+    if (target.source === "catalog" && !catalog) return denied(422, "room_scene_version_unavailable");
+    return { room, catalog, approval };
+  });
+  if (!selection) return;
+  if ("error" in selection) return reject(selection);
+  const { room, catalog, approval } = selection;
+  // Read bytes outside the authority lock; the write phase reacquires the lock and compares both preconditions.
+  const archive = target.source === "library" ? await readVerifiedSceneArchive(store, room, target.archiveSha256) : null;
+  if (target.source === "library" && (!archive || (!approval && !readRoomSceneFile(archive, "scene.json")))) {
+    return reject(denied(422, "room_scene_version_unavailable"));
+  }
+  const catalogCheck = catalog && await checkCatalogModel(request, catalog);
+  if (catalogCheck === "busy") {
+    // Another request holds the shared check: this change was not judged, so the monitor keeps its last outcome.
+    response.setHeader("retry-after", String(CATALOG_CHECK_RETRY_AFTER_SECONDS));
+    return json(response, 503, { error: "room_scene_check_busy" });
+  }
+  if (catalogCheck === "unavailable") return reject(denied(503, "room_scene_unavailable"));
+  const prepared = approval && archive ? await prepareRoomPrivateScene(approval, archive).catch(() => null) : null;
+  if (approval && !prepared) return reject(denied(503, "room_scene_unavailable"));
+  const nextUrl = target.source === "library" ? roomSceneManifestPath(roomId, target.archiveSha256) : catalog!.publicUrl;
+  const outcome = await authorize(true, async (storage, page, actor, assertCurrent) => {
+    const current = await storage.getRoom(roomId);
+    if (!current) return null;
+    const { binding, records, privateScene, privateItems } = await readSceneBinding(storage, page, current);
+    assertCurrent();
+    if (binding.restriction) return denied(403, "room_scene_binding_forbidden");
+    if (!sameBinding(binding) || room.tenantId !== current.tenantId) return denied(409, "room_scene_binding_conflict");
+    const actorId = "proof" in actor ? actor.proof.identityId : actor.accountSubject;
+    if (privateScene && prepared) {
+      const item = privateItems.find(item => item.archiveSha256 === prepared.archiveSha256);
+      if (!item) return notApproved();
+      const currentApproval = matchingApproval(current, privateScene, item);
+      if (!currentApproval || !matchesPrivateSceneRelease(currentApproval, prepared)) return notApproved();
+      if (isPrivateSceneItem(privateScene, item)) {
+        await storage.recordPageChange(roomId, "scene-binding", "unchanged");
+        return { binding, actorId, changed: false };
+      }
+      const version = await storage.registerPrivateSceneVersion(prepared);
+      assertCurrent();
+      if (!version || !matchesPrivateSceneRelease(currentApproval, version) ||
+          !await storage.publishPrivateScene(roomId, version.bundleVersionId, privateScene.bundleVersionId, randomUUID())) {
+        // A failed publish must roll back a new version registration with the binding update.
+        throw new PrivateSceneConflict();
+      }
+      await storage.recordPageChange(roomId, "scene-binding", "updated");
+      return { binding: { ...binding, active: target, revision: await storage.roomSceneRevision(roomId) }, actorId, changed: true };
+    }
+    if (privateScene || prepared) return denied(409, "room_scene_binding_conflict");
+    if (target.source === "catalog") {
+      const selected = selectedCatalog(await storage.listSceneBundleVersions(target.bundleId, target.version), target);
+      if (!selectedCatalog(records, target) || !selected || selected.publicUrl !== nextUrl || selected.checksum !== catalog!.checksum) {
+        return denied(409, "room_scene_binding_conflict");
+      }
+    }
+    const changed = current.sceneBundleUrl !== nextUrl;
+    const updated = await storage.setRoomSceneBundleUrl(current.tenantId, roomId, nextUrl, { revision: expectedRevision, assertCurrent });
+    if (!updated) return denied(409, "room_scene_binding_conflict");
+    await storage.recordPageChange(roomId, "scene-binding", changed ? "updated" : "unchanged");
+    return { binding: { ...binding, active: target, revision: await storage.roomSceneRevision(roomId) }, actorId, changed };
+  }).catch(error => {
+    if (error instanceof PrivateSceneConflict || (prepared && error?.code === "23505")) {
+      return denied(409, "room_scene_binding_conflict");
+    }
+    throw error;
+  });
+  if (!outcome) return;
+  if ("error" in outcome) return reject(outcome);
+  logEvent({ service: "api", event: "room_scene_binding", roomId, actorId: outcome.actorId, target,
+    result: outcome.changed ? "updated" : "unchanged" });
+  json(response, 200, outcome.binding);
+}

@@ -179,8 +179,8 @@ export async function servePrivateAsset(req: IncomingMessage, res: ServerRespons
     const file = v.files.find((f) => f.path === path);
     if (!file) return deny();
     const bytes = req.method === "HEAD" ? null : await readPrivateSceneFile(v, file, privateSceneStore());
-    if (scope.guest && bytes) {
-      // Fetching the object may take time. A guest removed while it was loading must not start a new download.
+    if (bytes) {
+      // Fetching the object may take time; recheck the published version and access before sending it.
       if (!await mayRead()) return deny(403);
     }
     if (scope.exp <= Date.now()) return deny(403);

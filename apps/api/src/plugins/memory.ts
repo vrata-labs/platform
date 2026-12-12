@@ -4,6 +4,7 @@ import { createRoomPluginStorage } from "./storage.js";
 import { createRoomPluginAccess } from "./access.js";
 import { assertPluginIdentityFloor } from "./access-policy.js";
 import type { RoomPluginAuthorActor } from "./access-contracts.js";
+import type { RoomMonitorChange } from "@vrata/shared-types";
 
 interface MemoryRoomPlugins extends RoomPluginRoomState {
   packages: Map<string, RoomPluginPackage>;
@@ -12,7 +13,8 @@ interface MemoryRoomPlugins extends RoomPluginRoomState {
 interface MemoryRoomLock { tail: Promise<void>; readers: Set<Promise<void>>; writers: number }
 
 export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId: string } | undefined,
-  access?: { minimum(): number; check(actor: RoomPluginAuthorActor, author: boolean): void; now(): number }) {
+  access?: { minimum(): number; check(actor: RoomPluginAuthorActor, author: boolean): string | void; now(): number;
+    recordPageChange?(roomId: string, change: RoomMonitorChange): void }) {
   const rooms = new Map<string, MemoryRoomPlugins>();
   const locks = new Map<string, MemoryRoomLock>();
   const key = (scope: RoomPluginScope) => JSON.stringify([scope.tenantId, scope.roomId]);
@@ -36,17 +38,25 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
           assertPluginIdentityFloor(access?.minimum() ?? 1);
           if (options.access.actor) {
             if (!access) throw new Error("plugin_access_not_configured");
-            access.check(options.access.actor, options.access.author === true);
+            return access.check(options.access.actor, options.access.author === true);
           }
         };
-        checkAccess();
+        const actorId = checkAccess();
         if (getRoom(scope.roomId)?.tenantId !== scope.tenantId) throw new RoomPluginStorageError("room_not_found");
         // Work on a private copy so a validation/error rolls back all metadata, like Postgres.
         const data: MemoryRoomPlugins = structuredClone(rooms.get(id) ?? { revision: 0, deleting: false, deletionId: null,
           cleanupPackageIds: [], packages: new Map(), bindings: new Map() });
         const writing = () => { checkAccess(); if (options?.readOnly) throw new Error("plugin_read_only_transaction"); };
+        let pageChange: RoomMonitorChange | undefined;
         const tx: RoomPluginTransaction = {
           state: data,
+          actorId: actorId ?? undefined,
+          ...((options?.access?.actor?.actorType === "page-session" || options?.pageDeletion) && access?.recordPageChange ? {
+            async recordPageChange(result) {
+              writing();
+              pageChange = { operation: "room-plugin", result, at: new Date(access.now()).toISOString() };
+            }
+          } : {}),
           checkAccess,
           async saveState() { writing(); },
           async findVersion(pluginId, version) { return [...data.packages.values()].find(value => value.pluginId === pluginId && value.version === version) ?? null; },
@@ -65,6 +75,7 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         if (getRoom(scope.roomId)?.tenantId !== scope.tenantId) throw new RoomPluginStorageError("room_not_found");
         checkAccess();
         if (!options?.readOnly) rooms.set(id, structuredClone(data));
+        if (pageChange) access?.recordPageChange?.(scope.roomId, pageChange);
         return structuredClone(result);
       } finally {
         release();
@@ -77,6 +88,11 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
   return {
     storage: createRoomPluginStorage(repository),
     access: createRoomPluginAccess(repository, access?.now),
+    countEnabled(scope: RoomPluginScope): number {
+      const data = rooms.get(key(scope));
+      if (!data) return 0;
+      return [...data.bindings.values()].filter(binding => binding.enabled && data.packages.get(binding.packageId)?.state === "ready").length;
+    },
     assertDeletionIntent(scope: RoomPluginScope, deletionId: string) {
       const data = rooms.get(key(scope));
       if (getRoom(scope.roomId)?.tenantId !== scope.tenantId) throw new RoomPluginStorageError("room_not_found");

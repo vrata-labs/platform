@@ -3,6 +3,7 @@ import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
 import type { Storage } from "../storage-contracts.js";
 import { json } from "../http-responses.js";
 import { releaseFencedResponse } from "../identity/response-release.js";
+import { browserOriginAllowed, pageCredential } from "../room-pages.js";
 import { RoomPluginAccessError, type RoomPluginAuthorActor } from "./access-contracts.js";
 import type { RoomPluginBlobStorage } from "./blob-storage.js";
 import { ROOM_PLUGIN_BINDING_HTTP_BYTES, parseRoomPluginBindingHttpBody, parseRoomPluginUnbindHttpBody,
@@ -16,9 +17,10 @@ export interface RoomPluginHttpDependencies {
   getBlobs: () => RoomPluginBlobStorage;
   /** Parent verifies the current RS2 MAC/session deadline or explicit platform administrator header. */
   resolveActor: (request: IncomingMessage, roomId: string) => Promise<RoomPluginAuthorActor>;
+  logEvent?: (event: Record<string, unknown>) => void;
 }
 
-function assertHeaders(request: IncomingMessage): void {
+function assertHeaders(request: IncomingMessage, pageRoute: boolean): void {
   const authorization = request.headers.authorization, admin = request.headers["x-vrata-admin-token"];
   for (const name of ["authorization", "x-vrata-admin-token", "origin"]) {
     if (request.rawHeaders.filter((_, index) => index % 2 === 0 && request.rawHeaders[index].toLowerCase() === name).length > 1) {
@@ -26,6 +28,12 @@ function assertHeaders(request: IncomingMessage): void {
     }
   }
   if (authorization !== undefined && admin !== undefined) throw new RoomPluginHttpError(400, "plugin_invalid_request");
+  if (pageRoute) {
+    const write = request.method !== "GET" && request.method !== "HEAD";
+    if (write && !browserOriginAllowed(request, true)) throw new RoomPluginHttpError(403, "plugin_request_forbidden");
+    if (admin !== undefined || !pageCredential(request)) throw new RoomPluginHttpError(401, "identity_required");
+    return;
+  }
   if (authorization !== undefined && (typeof authorization !== "string" || authorization.length > 4103
     // RFC authentication schemes are case-insensitive; the RS2 prefix and credential bytes are not.
     || !/^[Bb][Ee][Aa][Rr][Ee][Rr] rs2\.[A-Za-z0-9_-]{1,3000}\.[A-Za-z0-9_-]{43}$/.test(authorization))) {
@@ -53,9 +61,18 @@ function segment(encoded: string, kind: "room" | "package" | "plugin"): string {
 
 export async function handleRoomPluginHttp(request: IncomingMessage, response: ServerResponse, url: URL,
   deps: RoomPluginHttpDependencies): Promise<boolean> {
-  const family = /^\/api\/rooms\/([^/]+)\/plugins(?:\/(.*))?$/.exec(url.pathname);
+  const roomFamily = /^\/api\/rooms\/([^/]+)\/plugins(?:\/(.*))?$/.exec(url.pathname);
+  const pageFamily = /^\/api\/v1\/rooms\/([^/]+)\/admin\/plugins(?:\/(.*))?$/.exec(url.pathname);
+  const family = roomFamily ?? pageFamily;
   if (!family) return false;
+  const pageRoute = pageFamily !== null;
   let released = false;
+  let audit: { roomId: string; actorId: string; action: string } | undefined;
+  const logMutation = (result: string, version?: string, artifactSha256?: string) => {
+    if (!audit) return;
+    deps.logEvent?.({ service: "api", event: "room_page_plugin_changed", ...audit, result, version, artifactSha256 });
+    audit = undefined;
+  };
   const send = (status: number, body: unknown) => { json(response, status, body); released = true; };
   const fenced = async (run: (release: () => void) => Promise<void>, sendResponse: () => void) => {
     await releaseFencedResponse({ run, send: sendResponse, onReleased: () => { released = true; }, onDenied: () => {} });
@@ -69,11 +86,14 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
     const packageRoute = /^packages\/([^/]+)(\/content)?$/.exec(route);
     const bindingRoute = /^bindings\/([^/]+)$/.exec(route);
     if (route !== "packages" && route !== "runtime" && !packageRoute && !bindingRoute) return false;
-    assertHeaders(request);
+    // Page credentials manage metadata only; runtime snapshots and source bytes stay on RS2 routes.
+    if (pageRoute && (route === "runtime" || packageRoute?.[2] === "/content")) throw new RoomPluginHttpError(404, "room_not_found");
+    assertHeaders(request, pageRoute);
     const roomId = segment(family[1], "room");
     const actor = await deps.resolveActor(request, roomId);
     const actorRoom = actor.actorType === "room-session" ? actor.proof.roomId : actor.scope.roomId;
-    if (actorRoom !== roomId || (actor.actorType === "administrator") !== (request.headers["x-vrata-admin-token"] !== undefined)) {
+    if (actorRoom !== roomId || pageRoute !== (actor.actorType === "page-session")
+      || !pageRoute && (actor.actorType === "administrator") !== (request.headers["x-vrata-admin-token"] !== undefined)) {
       throw new RoomPluginHttpError(401, "identity_required");
     }
     // Runtime and source bytes require an actual session, never an administrator author override.
@@ -106,7 +126,10 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
       return true;
     }
     const author = access.author(actor);
-    await author.authorize(); // Guests fail before body validation, Acorn parsing or config/secret reads.
+    const actorId = await author.authorize(); // Guests fail before body validation, Acorn parsing or config/secret reads.
+    const auditAction = (action: string) => {
+      if (pageRoute && actorId) audit = { roomId, actorId, action };
+    };
     if (url.search) throw new RoomPluginHttpError(400, "plugin_invalid_request");
     const ack = async (status: number, body: unknown) => {
       // Ignore fresh library metadata: only the known own result may be acknowledged after live authorization.
@@ -116,22 +139,30 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
       let body: unknown;
       await fenced(release => author.releaseLibrary(library => { body = roomPluginLibraryHttpDto(library); release(); }), () => send(200, body));
     } else if (route === "packages" && request.method === "POST") {
+      auditAction("upload");
       const bytes = await readRoomPluginRequestBytes(request, ROOM_PLUGIN_LIMITS.artifactBytes);
       const value = await service.savePackage(author, bytes);
+      logMutation("recorded", value.version, value.artifactSha256);
       await ack(201, { package: roomPluginPackageHttpDto(value) });
     } else if (packageRoute && !packageRoute[2] && request.method === "DELETE") {
+      auditAction("delete-package");
       const packageId = segment(packageRoute[1], "package");
-      await service.deletePackage(author, packageId);
+      const value = await service.deletePackage(author, packageId);
+      logMutation("deleted", value.version, value.artifactSha256);
       await ack(200, { deleted: true, packageId });
     } else if (bindingRoute && request.method === "PUT") {
+      auditAction("save-binding");
       const pluginId = segment(bindingRoute[1], "plugin");
       const body = parseRoomPluginBindingHttpBody(await readRoomPluginRequestBytes(request, ROOM_PLUGIN_BINDING_HTTP_BYTES));
       const result = await author.putBinding(pluginId, body.input, body.expectedRevision);
+      logMutation("saved", body.input.version, body.input.artifactSha256);
       await ack(200, { ok: true, revision: result.revision });
     } else if (bindingRoute && request.method === "DELETE") {
+      auditAction("delete-binding");
       const pluginId = segment(bindingRoute[1], "plugin");
       const expectedRevision = parseRoomPluginUnbindHttpBody(await readRoomPluginRequestBytes(request, 128));
       const result = await author.removeBinding(pluginId, expectedRevision);
+      logMutation(result.previous ? "deleted" : "unchanged", result.previous?.version, result.previous?.artifactSha256);
       await ack(200, { ok: true, revision: result.revision });
     } else throw new RoomPluginHttpError(405, "plugin_method_not_allowed");
     return true;
@@ -142,6 +173,9 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
       response.setHeader("connection", "close");
       response.once("finish", () => { request.destroy(); });
     }
-    const failure = roomPluginHttpError(error); send(failure.status, failure.body); return true;
+    const failure = roomPluginHttpError(error);
+    logMutation(failure.body.error);
+    send(failure.status, failure.body);
+    return true;
   }
 }

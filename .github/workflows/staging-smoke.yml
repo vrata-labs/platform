@@ -16,6 +16,11 @@ on:
         required: true
         type: string
 
+# The smoke suite can use retained Wave 2 fixtures also used by the deploy gate.
+concurrency:
+  group: staging-deploy
+  cancel-in-progress: false
+
 jobs:
   smoke:
     runs-on: ubuntu-24.04

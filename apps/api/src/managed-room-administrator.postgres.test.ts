@@ -98,7 +98,7 @@ async function fixture(t: TestContext, migrate = false) {
   const roomPath = `/integration/v1/tenants/${tenantId}/rooms/${roomId}`;
   const otherRoomPath = `/integration/v1/tenants/${tenantId}/rooms/${otherRoomId}`;
   const rosterPath = `${roomPath}/administrators`;
-  const call = async (method: string, path: string, input: { token?: string; key?: string; body?: unknown; operator?: boolean } = {}) => {
+  const call = async (method: string, path: string, input: { token?: string; key?: string; body?: unknown; operator?: boolean; signal?: AbortSignal } = {}) => {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (path.startsWith("/integration/")) headers.authorization = `Bearer ${input.token ?? signIntegrationAssertion(portal)}`;
     else if (input.token) headers.authorization = `Bearer ${input.token}`;
@@ -106,7 +106,7 @@ async function fixture(t: TestContext, migrate = false) {
     if (input.operator) headers["x-vrata-admin-token"] = operatorToken;
     if (input.key !== undefined) headers["idempotency-key"] = input.key;
     const response = await fetch(`${api!.baseUrl}${path}`, {
-      method, headers, body: JSON.stringify(input.body), signal: AbortSignal.timeout(10_000)
+      method, headers, body: JSON.stringify(input.body), signal: input.signal ?? AbortSignal.timeout(10_000)
     });
     return { status: response.status, headers: response.headers, body: await response.json() };
   };
@@ -329,7 +329,7 @@ test("room admin revocation: assignment-only visits, sessions and private delive
     });
   const renew = (identityCredential: string) =>
     call("POST", "/api/tokens/state", { body: { roomId, identityProtocolVersion: 2, identityCredential } });
-  const sessionControl = (token: string) => call("GET", `${apiRoom}/session-control`, { token });
+  const sessionControl = (token: string, signal?: AbortSignal) => call("GET", `${apiRoom}/session-control`, { token, signal });
   const descriptor = (token: string) => call("POST", `${apiRoom}/delivery-descriptor`, { token });
   const assertError = (result: { status: number; body: { error: { code: string } } }, status: number, code: string) =>
     assert.deepEqual([result.status, result.body.error.code], [status, code], logs());
@@ -380,6 +380,25 @@ test("room admin revocation: assignment-only visits, sessions and private delive
     delegatedEffect: { actorId: confirmed.body.participantId, permission: "room.join", authority: confirmed.body } };
   assert.deepEqual((await surfaceGuard(mark)).body, { status: "marked" });
   assert.equal((await pool.query("select ordinal from room_surface_guards where room_id=$1 and surface_id=''", [roomId])).rows[0]?.ordinal, "1");
+  const blocker = await pool.connect();
+  try {
+    for (const lock of [
+      "select 1 from rooms where room_id=$1 for update",
+      "select 1 from integration_rooms where room_id=$1 for update"
+    ]) {
+      await blocker.query("begin");
+      try {
+        await blocker.query(lock, [roomId]);
+        // The ordinary five-second fence timeout must not be enough to pass this check.
+        const busy = await sessionControl(sessionToken, AbortSignal.timeout(3_000));
+        assert.deepEqual([busy.status, busy.body.error], [503, "identity_authority_unavailable"], lock);
+      } finally {
+        await blocker.query("rollback");
+      }
+    }
+  } finally {
+    blocker.release();
+  }
   const current = await sessionControl(sessionToken);
   assert.deepEqual([current.status, current.body.participant.isRoomAdministrator, current.body.participant.isOwner], [200, true, false]);
   const ownerView = await sessionControl(owner.body.sessionToken);

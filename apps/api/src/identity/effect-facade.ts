@@ -6,9 +6,11 @@ export function createRoomEffectFacade(database: RoomEffectDatabase, options: {
   check?: () => void; roomWrite?: boolean;
   /** Private per-call telemetry override (Memory staging); defaults to `database`. */
   telemetry?: Pick<RoomEffectDatabase, "addDiagnostic" | "addXrTelemetry">;
+  resolveParticipantView?: RoomIdentityEffectStorage["resolveParticipantView"];
 }): RoomIdentityEffectStorage {
   let released = false;
   const telemetry = options.telemetry ?? database;
+  const { resolveParticipantView } = options;
   const invoke = <T>(operation: () => T, roomWrite = false, required = "room_write_fence_required"): T => {
     options.check?.();
     if (released) throw new Error("room_effect_response_released");
@@ -35,6 +37,8 @@ export function createRoomEffectFacade(database: RoomEffectDatabase, options: {
     updateWaitingRoomRequest: (...args) => invoke(() => database.updateWaitingRoomRequest(...args)),
     addDiagnostic: (...args) => invoke(() => telemetry.addDiagnostic(...args)),
     addXrTelemetry: (...args) => invoke(() => telemetry.addXrTelemetry(...args)),
+    ...(resolveParticipantView ? { resolveParticipantView: () => invoke(resolveParticipantView) } : {}),
+    recordRoomPagePresence: (...args) => invoke(() => database.recordRoomPagePresence(...args)),
     releaseResponse: send => invoke(() => { released = true; send(); })
   };
 }

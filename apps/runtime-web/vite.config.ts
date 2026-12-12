@@ -6,6 +6,8 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, "index.html"),
+        roomAbout: resolve(__dirname, "room-about.html"),
+        roomAdmin: resolve(__dirname, "room-admin.html"),
         diagnostics: resolve(__dirname, "diagnostics.html"),
         pluginSandboxProbe: resolve(__dirname, "plugin-sandbox-probe.html")
       }

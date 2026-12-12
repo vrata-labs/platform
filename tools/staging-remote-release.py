@@ -90,7 +90,6 @@ class ReleaseHost:
     def rollout(self, image_sha, asset_sha, source, run_id, run_attempt, bootstrap=False):
         previous = self.preflight(image_sha, bootstrap)
         attempt = self.attempt_path(run_id, run_attempt)
-        accepted.atomic_write(attempt / "previous.json", json.dumps(previous["release"]) + "\n")
         self.run(["git", "-c", f"safe.directory={self.root}", "fetch", "--no-tags", "--depth=1", "origin", image_sha])
         candidate_compose = self.run(["git", "-c", f"safe.directory={self.root}", "show", f"{image_sha}:infra/docker/compose.staging.yml"], quiet=True)
         if "VRATA_STAGING_SCENE_ROOT" not in candidate_compose:
@@ -107,6 +106,8 @@ class ReleaseHost:
                 self.catalog.prepare(image_sha)
         else:
             self.catalog.prepare(image_sha)
+            self.catalog.require_room_pages_model_fixture(image_sha)
+        accepted.atomic_write(attempt / "previous.json", json.dumps(previous["release"]) + "\n")
         self.run(["git", "-c", f"safe.directory={self.root}", "checkout", "--detach", image_sha])
         scene_catalog = read_json(self.root / "infra/docker/staging-scene-catalog.json")
         pointer_path = attempt / "scene-urls.json"
@@ -344,11 +345,15 @@ def main():
     print(json.dumps(result, sort_keys=True))
 
 
-if __name__ == "__main__":
+def run_cli():
     try:
         main()
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         message = str(error)
-        if not message.startswith(("staging_", "accepted_", "template_")):
+        if not message.startswith(("staging_", "accepted_", "template_")) and message not in catalog.ROOM_PAGES_REFUSALS:
             message = "staging_release_operation_failed"
         raise SystemExit(message) from None
+
+
+if __name__ == "__main__":
+    run_cli()

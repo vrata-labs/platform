@@ -6,8 +6,9 @@ import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginReposito
 import { pluginSessionGuard } from "./access-policy.js";
 import { createRoomPluginStorage, roomPluginPrefix } from "./storage.js";
 
-interface Upload { scope: RoomPluginScope; package: RoomPluginPackage; owner: object; disposition: RoomPluginUploadTicket["disposition"]; outcome?: "acked" | "rejected" }
-interface Cleanup { scope: RoomPluginScope; package: RoomPluginPackage }
+interface Upload { scope: RoomPluginScope; package: RoomPluginPackage; owner: object; disposition: RoomPluginUploadTicket["disposition"];
+  outcome?: "acked" | "rejected" }
+interface Cleanup { scope: RoomPluginScope; package: RoomPluginPackage; pageDeletion?: boolean }
 interface Content extends Cleanup { owner: object; binding: StoredRoomPluginBinding; revision: number }
 
 function invalidTicket(): never { throw new RoomPluginAccessError("plugin_ticket_invalid"); }
@@ -53,9 +54,9 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
   const uploads = new WeakMap<object, Upload>();
   const cleanups = new WeakMap<object, Cleanup>();
   const contents = new WeakMap<object, Content>();
-  const cleanupTicket = (value: RoomPluginPackage): RoomPluginCleanupTicket => {
+  const cleanupTicket = (value: RoomPluginPackage, pageDeletion?: boolean): RoomPluginCleanupTicket => {
     const ticket = opaque<RoomPluginCleanupTicket>({ package: value });
-    cleanups.set(ticket, { scope: { tenantId: value.tenantId, roomId: value.roomId }, package: structuredClone(value) });
+    cleanups.set(ticket, { scope: { tenantId: value.tenantId, roomId: value.roomId }, package: structuredClone(value), pageDeletion });
     return ticket;
   };
   const upload = (ticket: RoomPluginUploadTicket, owner?: object): Upload => {
@@ -63,12 +64,15 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
     if (!value || owner && value.owner !== owner) invalidTicket();
     return value;
   };
+  // These tickets complete previously authorized I/O. Only author transactions can publish or change bindings.
   const continuation = <T>(value: Cleanup, operation: (tx: RoomPluginTransaction) => Promise<T>) =>
-    repository.transaction(value.scope, operation, { access: {} });
+    repository.transaction(value.scope, operation, { pageDeletion: value.pageDeletion });
   // Reuse T04 reducers on the already-held transaction. This facade never escapes and never calls the pool again.
   const metadata = (tx: RoomPluginTransaction) => createRoomPluginStorage({ transaction: (_scope, operation) => operation(tx) }, { resumeSettledUploads: true });
   const actorScope = (actor: RoomPluginAuthorActor): RoomPluginScope => {
-    if (actor?.actorType !== "room-session" && actor?.actorType !== "administrator") throw new RoomPluginAccessError("plugin_author_forbidden");
+    if (actor?.actorType !== "room-session" && actor?.actorType !== "administrator" && actor?.actorType !== "page-session") {
+      throw new RoomPluginAccessError("plugin_author_forbidden");
+    }
     if (actor.actorType === "room-session") pluginSessionGuard(actor);
     const scope = actor.actorType === "room-session" ? actor.proof : actor.scope;
     const owned = { tenantId: scope.tenantId, roomId: scope.roomId };
@@ -81,7 +85,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
       const transact = <T>(operation: (tx: RoomPluginTransaction) => Promise<T>, readOnly = false) =>
         repository.transaction(scope, async tx => { open(tx); return operation(tx); }, { readOnly, access: { actor, author: true } });
       return {
-        authorize: () => transact(async () => undefined, true),
+        authorize: () => transact(async tx => tx.actorId, true),
         async reservePackage(bytes, fingerprint) {
           const result = await transact(tx => metadata(tx).reservePackage(scope, bytes, fingerprint));
           const disposition = result.created ? "write" : result.package.state === "ready" ? "ready" : "resume";
@@ -94,14 +98,26 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           return transact(async tx => {
             const current = await ticketPackage(tx, admitted.package);
             if (current.state !== "ready" && current.state !== "reserved") throw new RoomPluginStorageError("plugin_invalid_transition");
-            return metadata(tx).publishPackage(scope, current.packageId);
+            const result = current.state === "ready" ? "unchanged" : "updated";
+            const value = await metadata(tx).publishPackage(scope, current.packageId);
+            await tx.recordPageChange?.(result);
+            return value;
           });
         },
-        putBinding: (pluginId, input, expected) => transact(tx => metadata(tx).putBinding(scope, pluginId, input, expected)),
-        removeBinding: (pluginId, expected) => transact(tx => metadata(tx).removeBinding(scope, pluginId, expected)),
+        putBinding: (pluginId, input, expected) => transact(async tx => {
+          const result = await metadata(tx).putBinding(scope, pluginId, input, expected);
+          await tx.recordPageChange?.(result.revision === expected ? "unchanged" : "updated");
+          return result;
+        }),
+        removeBinding: (pluginId, expected) => transact(async tx => {
+          const previous = await tx.getBinding(pluginId);
+          const result = await metadata(tx).removeBinding(scope, pluginId, expected);
+          await tx.recordPageChange?.(previous ? "updated" : "unchanged");
+          return { ...result, previous: previous ? { version: previous.version, artifactSha256: previous.artifactSha256 } : undefined };
+        }),
         async beginPackageDeletion(packageId) {
           const value = await transact(tx => metadata(tx).beginPackageDeletion(scope, packageId));
-          return cleanupTicket(value);
+          return cleanupTicket(value, actor.actorType === "page-session");
         },
         releaseLibrary: send => transact(async tx => {
           const packages = await tx.listPackages(), bindings = await tx.listBindings();
@@ -190,8 +206,10 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         const admitted = cleanups.get(ticket);
         if (!admitted) invalidTicket();
         await continuation(admitted, async tx => {
-          await ticketPackage(tx, admitted.package);
+          const current = await ticketPackage(tx, admitted.package);
+          const result = current.state === "deleted" ? "unchanged" : "updated";
           await metadata(tx).confirmPackageDeletion(admitted.scope, admitted.package.packageId);
+          if (admitted.pageDeletion) await tx.recordPageChange?.(result);
         });
       }
     }

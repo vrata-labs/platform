@@ -1,4 +1,5 @@
 import type { RoomPluginBinding, RoomPluginCapability, RoomPluginConfig, RoomPluginManifest } from "@vrata/room-plugin-sdk";
+import type { RoomMonitorChange } from "@vrata/shared-types";
 
 /** Internal, server-resolved scope. This library does not grant author permission. */
 export interface RoomPluginScope { tenantId: string; roomId: string }
@@ -69,6 +70,8 @@ export interface RoomPluginRoomState {
 }
 export interface RoomPluginTransaction {
   state: RoomPluginRoomState;
+  actorId?: string;
+  recordPageChange?(result: RoomMonitorChange["result"]): Promise<void>;
   /** Synchronous check at mutation/release; adapters also check before committing. */
   checkAccess?(): void;
   saveState(): Promise<void>;
@@ -91,6 +94,8 @@ export interface RoomPluginRepository {
 }
 export interface RoomPluginTransactionOptions {
   readOnly?: boolean;
+  /** Records a completed deletion that was already authorized before deleting the blob. */
+  pageDeletion?: boolean;
   /** Internal server admission, never a caller/body-selected scope or role. */
   access?: { actor?: import("./access-contracts.js").RoomPluginAuthorActor; author?: boolean };
 }

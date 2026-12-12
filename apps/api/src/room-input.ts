@@ -44,6 +44,7 @@ export function validateRoomInput(input: Partial<RoomRecord>, templateIds: Set<s
 }
 
 export type RoomPayloadInput = Partial<RoomRecord> & {
+  pageVisibility?: unknown;
   avatarsEnabled?: boolean;
   avatarCatalogUrl?: string;
   avatarQualityProfile?: "mobile-lite" | "desktop-standard" | "xr";
@@ -84,6 +85,7 @@ export function normalizeRoomPayload(input: RoomPayloadInput, mode: "create" | "
   const normalized = normalizeRoomAvatarOverrides(input);
   delete normalized.templateVersion;
   delete normalized.templateSnapshot;
+  delete normalized.pageVisibility;
   Reflect.deleteProperty(normalized, "currentOwnerParticipantId");
   if (input.roomType === "personal") {
     normalized.visibility = "private";

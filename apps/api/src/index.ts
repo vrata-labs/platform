@@ -63,12 +63,13 @@ import { effectiveRoomMediaPolicy, roomAllowsDocument } from "./room-media-polic
 import { isRemoteBrowserUrlPolicy, readRemoteBrowserRoomPolicy } from "./room-browser-url-policy.js";
 import { createLegacyIdentityBoundary, IdentityBoundaryError, legacyBoundaryApplies, legacyBoundaryAllowsAdministrator } from "./identity/legacy-boundary.js";
 import { assertVirtualRoomId, InvalidVirtualRoomId } from "./identity/virtual-effect-facade.js";
-import { validCounter, validId } from "./identity/authority.js";
+import { supportsStandardRoomOwner, validCounter, validId } from "./identity/authority.js";
 import { createRoomIdentityService } from "./identity/service.js";
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { admitV2RoomSession, type V2AdmissionRequest } from "./identity/http-admission.js";
 import { currentSessionControlV2, ManagedRoomAccessBlocked, resolveRoomRequestV2, untrustedSessionRoom, type VerifiedRoomRequestV2 } from "./identity/http-authority.js";
 import { applyRoomLifecycleV2, lifecycleV2Error, roomIdentityActorFromHttp } from "./identity/http-lifecycle.js";
+import { hashInviteTokenWithSecret } from "./identity/invite-policy.js";
 import { RoomAdministratorNotFound, type RoomAdministratorCommand } from "./identity/room-administrators.js";
 import { createMediaScreenService } from "./media-screen-service.js";
 import { IdentityStorageError } from "./identity/contracts.js";
@@ -77,11 +78,12 @@ import { MediaBoundaryChanged, type MediaGrantPin, type RoomEffectGuard, type Ro
 import type { Storage, RoomIdentityEffectStorage, VirtualRoomEffectStorage, LegacyRoomCredentialSelector, LegacyRoomCredentialSnapshot,
   LegacyAdmissionWriteInput, LegacyAdmissionWriteReceipt, LegacyRoomControlReceipt } from "./storage-contracts.js";
 import { createRoomEffectFacade } from "./identity/effect-facade.js";
-import { assertParticipantViewDeadline, readParticipantSessionViewV2 } from "./identity/participant-view-v2.js";
+import { assertParticipantViewDeadline, readParticipantSessionViewV2, releaseParticipantSessionViewV2 } from "./identity/participant-view-v2.js";
 import { identityFenceUnavailable, uncertainRoomCommit } from "./identity/fence-transaction.js";
+import { withRoomSessionPollBudget } from "./room-session-poll-pool.js";
 import { createFencedAudit, type FencedAudit, type FencedAuditResult } from "./fenced-audit.js";
 import { identityAdmissionOriginHash as hashAdmissionOrigin } from "./identity/admission-origin.js";
-import { adminCurrentOwnerParticipantId, currentRoomOwner } from "./identity/admin-room-projection.js";
+import { adminRoomOwnership, currentRoomOwner } from "./identity/admin-room-projection.js";
 import {
   classifyLegacyBearer, confirmLegacyAdmission, evaluateLegacyAdmission, normalizeLegacyParticipant,
   type LegacyAdmissionConfirmation, type LegacyAdmissionContext, type LegacyAdmissionDecision,
@@ -139,8 +141,10 @@ import {
 
 import { defaultManifest } from "./default-room-manifest.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
+import { loadBoundSceneMediaSurfaces, ROOM_SCENE_FILES_ROUTE, serveRoomSceneFile } from "./room-scene-files.js";
 import { PREJOIN_SETTINGS_ROUTE, readPrejoinSettings } from "./room-prejoin-settings.js";
-import { loadSceneMediaSurfaces } from "./scene-media-surfaces.js";
+import { hasRoomReadCredential, pageCredential, ROOM_PAGE_ROUTE, serveRoomPageRoute } from "./room-pages.js";
+import { portalPageEntryUrl, portalPageLoginConfig, portalPageRuntimeOrigin } from "./portal-page-login.js";
 import { legacySceneMediaSurfaces } from "./legacy-scene-media-surfaces.js";
 import { normalizeRoomAvatarOverrides } from "./room-input.js";
 import { assertRoomTemplatePatch, listRoomTemplateMetadata, resolveRoomTemplateCreate, roomTemplateSessionContext, templateInputError } from "./room-template-policy.js";
@@ -165,6 +169,7 @@ import {
 } from "./personal-room-rules.js";
 
 import { createRoomPresence, type PresenceRecord } from "./room-presence.js";
+import { publicDisplayName, ROOM_PRESENCE_TTL_MS, type RoomPresenceMark } from "./room-page-presence.js";
 
 import { validateRoomAssetIds, validateAssetInput } from "./room-asset-validation.js";
 
@@ -291,6 +296,7 @@ interface RuntimeSpaceRecord {
   name: string;
   templateId: string;
   roomLink: string;
+  aboutUrl?: string;
 }
 
 interface SceneBundleManifestMetadata {
@@ -304,13 +310,14 @@ const apiPort = Number.parseInt(process.env.API_PORT ?? "4000", 10);
 const runtimeStaticRoot = normalize(join(fileURLToPath(new URL("../../runtime-web/dist", import.meta.url))));
 const runtimePublicRoot = normalize(join(fileURLToPath(new URL("../../runtime-web/public", import.meta.url))));
 const controlPlaneStaticRoot = normalize(join(fileURLToPath(new URL("../../control-plane/dist", import.meta.url))));
-const presenceTtlMs = Number.parseInt(process.env.PRESENCE_TTL_MS ?? "15000", 10);
+const presenceTtlMs = ROOM_PRESENCE_TTL_MS;
 const storagePromise = createStorage();
 const legacyIdentityBoundary = createLegacyIdentityBoundary(storagePromise);
 const requiredProductionApiEnvVars = ["CONTROL_PLANE_ADMIN_TOKEN", "ROOM_STATE_PUBLIC_URL", "RUNTIME_BASE_URL", "STATE_TOKEN_SECRET", "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"] as const;
 
 const presenceByRoom = new Map<string, Map<string, PresenceRecord>>();
-const { getPresence, upsertPresence, deletePresence, cleanupAllPresence, activeParticipantCount } = createRoomPresence(presenceByRoom, presenceTtlMs);
+const { getPresence, updateConnection, hasConnection: hasPresenceConnection, deletePresence, clearRoom: clearRoomPresence, cleanupAllPresence, activeParticipantCount } =
+  createRoomPresence(presenceByRoom, presenceTtlMs);
 // Missing-room (virtual) live state never shares a map with a persisted room's.
 const virtualPresenceByRoom = new Map<string, Map<string, PresenceRecord>>();
 const virtualPresence = createRoomPresence(virtualPresenceByRoom, presenceTtlMs);
@@ -369,10 +376,6 @@ function createInviteToken(): string {
 
 function hashInviteToken(token: string, env: NodeJS.ProcessEnv = process.env): string {
   return hashInviteTokenWithSecret(token, getStateTokenSecret(env));
-}
-
-function hashInviteTokenWithSecret(token: string, secret: string): string {
-  return createHmac("sha256", secret).update(token).digest("base64url");
 }
 
 const controlPlanePermissions: ControlPlanePermission[] = [
@@ -448,7 +451,11 @@ export function validateProductionApiEnv(env: NodeJS.ProcessEnv = process.env): 
   if (isPortalManagedDeployment(env) && loadIntegrationKeyring(env).size === 0) {
     throw new Error("invalid_portal_managed_config:integration_keys_required");
   }
-  if (isPortalManagedDeployment(env)) loadDemoPolicies(env);
+  if (isPortalManagedDeployment(env)) {
+    loadDemoPolicies(env);
+    portalPageLoginConfig(env);
+    portalPageEntryUrl(env);
+  }
   loadReturnTargets(env);
 }
 
@@ -473,6 +480,17 @@ function createRoomLink(roomId: string, request?: IncomingMessage): string {
       : `https://${host}`)
     : `${proto}://${host}`;
   return new URL(`/rooms/${roomId}`, publicUrl).toString();
+}
+
+function roomLinks(roomId: string, request?: IncomingMessage): { roomLink: string; aboutUrl: string } {
+  const roomLink = createRoomLink(roomId, request);
+  return { roomLink, aboutUrl: new URL(`/rooms/${encodeURIComponent(roomId)}/about`, roomLink).href };
+}
+
+function listedRoomLinks(room: Awaited<ReturnType<Storage["listRooms"]>>[number], request?: IncomingMessage) {
+  const { roomLink, aboutUrl } = roomLinks(room.roomId, request);
+  const hasLegacyCard = !room.managed && room.roomType === "standard" && room.visibility === "public" && room.guestAllowed === true;
+  return room.listedPageVisibility || hasLegacyCard ? { roomLink, aboutUrl } : { roomLink };
 }
 
 function createInviteLink(roomId: string, inviteToken: string, request?: IncomingMessage): string {
@@ -828,6 +846,18 @@ async function resolveRoomPluginActor(request: IncomingMessage, roomId: string):
     return { actorType: "administrator", scope: { tenantId: room.tenantId, roomId: room.roomId } };
   }
   const token = getBearerToken(request);
+  if (token?.startsWith("rp1.") || token?.startsWith("rp1p.")) {
+    const credential = pageCredential(request);
+    if (!credential) throw new RoomPluginHttpError(401, "identity_required");
+    const room = await storage.getRoom(roomId);
+    if (!room) throw new RoomPluginHttpError(404, "room_not_found");
+    const origin = credential.portal ? portalPageRuntimeOrigin() : null;
+    if (credential.portal && (!isPortalManagedDeployment() || !origin || !storage.managedRoomPageSessions)) {
+      throw new RoomPluginHttpError(401, "identity_required");
+    }
+    return { actorType: "page-session", scope: { tenantId: room.tenantId, roomId: room.roomId },
+      tokenHash: credential.hash, portal: credential.portal, origin };
+  }
   if (!token?.startsWith("rs2.")) throw new RoomPluginHttpError(401, "identity_required");
   const foreignRoom = untrustedSessionRoom(token) !== roomId;
   let verified: VerifiedRoomRequestV2 | null;
@@ -860,13 +890,6 @@ function writeSessionTokenError(response: ServerResponse, result: RoomSessionTok
 /** Floor-1 tenant scope of an unpersisted (virtual) room id. */
 const LEGACY_VIRTUAL_TENANT_ID = "demo-tenant";
 
-async function readPluginBindingsRevisionHint(storage: Storage, scope: { tenantId: string; roomId: string }): Promise<number | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const read = Promise.resolve().then(() => storage.roomPlugins.readRevision(scope)).catch(() => undefined);
-  const late = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 150); });
-  try { return await Promise.race([read, late]); } finally { clearTimeout(timer); }
-}
-
 function writeManagedResourceDenied(request: IncomingMessage, response: ServerResponse, objectType: "tenant" | "room", objectId: string): void {
   logEvent({ service: "api", event: "managed_resource_denied", requestId: getRequestId(request), method: request.method, objectType, objectId });
   json(response, 403, { error: "forbidden", reason: "managed_resource", requestId: getRequestId(request) });
@@ -897,6 +920,18 @@ async function resolveRoomTenantId(roomId: string): Promise<string> {
 class InvalidSessionTokenInput extends Error {}
 
 type VerifiedSessionPayload = RoomSessionTokenPayload & { roomAdministratorAssignmentId?: string; roomAdministratorAdmission?: boolean };
+
+function roomPresenceMark(url: URL, session: VerifiedSessionPayload): RoomPresenceMark {
+  const connection = url.searchParams.get("connection");
+  return {
+    participantId: session.participantId,
+    connectionId: connection && /^[a-z0-9-]{16,64}$/i.test(connection) ? `tab:${connection}` : `session:${session.sessionId}`,
+    identityId: session.identityId ?? null,
+    authEpoch: session.authEpoch ?? null,
+    displayName: publicDisplayName(session.displayName, session.participantId, session.identityId),
+    sessionDeadlineMs: session.exp * 1_000
+  };
+}
 
 async function verifyRoomSessionRequest(
   request: IncomingMessage,
@@ -941,7 +976,7 @@ async function verifyRoomSessionRequest(
 
 async function runGuardedRoomEffect<T>(storage: Storage, actor: ControlPlaneActor, room: RoomRecord,
   permission: RoomPermission, effect: (scoped: RoomIdentityEffectStorage, current: RoomEffectActor | null) => Promise<T>,
-  options: { ownerOnly?: boolean; hostOrOwner?: boolean; roomWrite?: boolean } = {}): Promise<T> {
+  options: Pick<RoomEffectGuard, "ownerOnly" | "hostOrOwner" | "roomWrite" | "pollingRead"> = {}): Promise<T> {
   if (actor.actorType === "admin-token") {
     let active = true;
     const scoped = createRoomEffectFacade(storage, { roomWrite: true,
@@ -1351,7 +1386,7 @@ function captureLegacyMediaRelease(response: ServerResponse, storage: Storage, r
 
 async function releaseLegacyPersonalRoom(request: IncomingMessage, response: ServerResponse, storage: Storage,
   room: RoomRecord, participantId: string, created: boolean): Promise<void> {
-  const prepared = { created, room: roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request),
+  const prepared = { created, room: roomResponseRecord(request, room), ...roomLinks(room.roomId, request),
     manifest: await buildManifest(room.roomId, request, room) };
   await runLegacyRoomEffect(storage, room, {}, async scoped => {
     const current = await scoped.getRoom(room.roomId);
@@ -2261,16 +2296,17 @@ async function listRuntimeSpaces(storage: Awaited<typeof storagePromise>, roomId
     }];
   }
 
-  const rooms = (await storage.listRooms())
+  const rooms = (await storage.listRooms({ hideAuthenticatedPages: true,
+    currentRoomId: request && v2SessionsByRequest.get(request)?.room.roomId === roomId ? roomId : undefined }))
     .filter((room) => room.tenantId === currentRoom.tenantId)
     .filter((room) => !isRoomDisabled(room))
-    .filter((room) => room.roomId === currentRoom.roomId || ((!isRoomAccessPolicyEnabled() || sanitizeRoomVisibility(room.visibility) === "public") && room.guestAllowed !== false))
+    .filter((room) => room.roomId === currentRoom.roomId || (sanitizeRoomVisibility(room.visibility) === "public" && room.guestAllowed !== false))
     .map((room) => ({
       roomId: room.roomId,
       tenantId: room.tenantId,
       name: room.name,
       templateId: room.templateId,
-      roomLink: createRoomLink(room.roomId, request)
+      ...listedRoomLinks(room, request)
     }));
 
   return rooms.sort((left, right) => {
@@ -2284,25 +2320,73 @@ async function listRuntimeSpaces(storage: Awaited<typeof storagePromise>, roomId
   });
 }
 
+const SESSION_CONTROL_ROUTE = /^\/api\/rooms\/([^/]+)\/session-control$/;
+
 async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const requestId = attachRequestId(request, response);
   metrics.requestsTotal += 1;
   const method = request.method ?? "GET";
+  const isRoomReadKey = hasRoomReadCredential(request);
   if (request.url?.startsWith("/c/")) {
+    if (isRoomReadKey) return json(response, 404, { error: "room_not_found" });
     try { await servePrivateAsset(request,response,await storagePromise,getStateTokenSecret()); }
     catch { response.writeHead(503,{"cache-control":"private, no-store"});response.end(); }
     return;
   }
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `localhost:${apiPort}`}`);
+  const sceneFile = ROOM_SCENE_FILES_ROUTE.exec(url.pathname);
+  if (sceneFile) {
+    return serveRoomSceneFile(request, response, await storagePromise, sceneFile, getBearerToken(request), getStateTokenSecret());
+  }
+  const pageShell = /^\/rooms\/[^/]+\/(about|admin)$/.exec(url.pathname);
+  if ((method === "GET" || method === "HEAD") && pageShell) {
+    response.setHeader("x-robots-tag", "noindex");
+    response.setHeader("referrer-policy", "no-referrer");
+    response.setHeader("x-frame-options", "DENY");
+    response.setHeader("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    if (!await serveStatic(response, join(runtimeStaticRoot, `room-${pageShell[1]}.html`))) {
+      json(response, 503, { error: "room_pages_build_missing" });
+    }
+    return;
+  }
+  const pageMatch = ROOM_PAGE_ROUTE.exec(url.pathname);
+  if (pageMatch && await serveRoomPageRoute(request, response, storagePromise, url, pageMatch, getStateTokenSecret, logEvent, {
+    inviteLink: (roomId, token) => createInviteLink(roomId, token, request),
+    secret: getStateTokenSecret,
+    committed(roomId, command) {
+      if (command.type === "session") {
+        const action = command.action;
+        if (action.type === "end") clearRoomPresence(roomId);
+        if (action.type === "remove") deletePresence(roomId, action.targetParticipantId);
+        mediaScreenService.invalidate(roomId);
+        if (action.type === "remove" || action.type === "end") managedRoomEnforcer.kick();
+      } else if (command.type === "guest-access" || command.type === "revoke-administrator") {
+        mediaScreenService.invalidate(roomId);
+        managedRoomEnforcer.kick();
+      } else if (command.type === "assign-administrator" || command.type === "set-flag") mediaScreenService.invalidate(roomId);
+    }
+  })) return;
+  if (isRoomReadKey) return json(response, 404, { error: "room_not_found" });
   // Before storage, plugin, session, boundary or room lookups; preflight keeps its CORS response.
   if (method !== "OPTIONS") assertVirtualDataPath(url.pathname);
+  if (method === "GET" && SESSION_CONTROL_ROUTE.test(url.pathname) && getBearerToken(request)?.startsWith("rs2.")) {
+    try { return await withRoomSessionPollBudget(() => handleApiRequest(request, response, url, method, requestId)); }
+    catch (error) {
+      if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
+      throw error;
+    }
+  }
+  return handleApiRequest(request, response, url, method, requestId);
+}
+
+async function handleApiRequest(request: IncomingMessage, response: ServerResponse, url: URL, method: string, requestId: string): Promise<void> {
   const storage = await storagePromise;
 
   // This optional protocol family owns its admission/response boundary. At
   // floor 1 it denies before legacy actors, artifact buffering or blob IO.
   if (method !== "OPTIONS" && await handleRoomPluginHttp(request, response, url, {
     storage, getBlobs: () => configuredRoomPluginBlobStorage(runtimePublicRoot, request, publicBaseUrlFromRequest),
-    resolveActor: resolveRoomPluginActor
+    resolveActor: resolveRoomPluginActor, logEvent
   })) return;
 
   // Only v2 Bearers defer classification to handlers with body-bound identity.
@@ -2439,6 +2523,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
         postgresEnabled: Boolean(process.env.POSTGRES_URL),
         controlPlaneAuthEnabled: Boolean(getControlPlaneAdminToken()),
         portalManaged: isPortalManagedDeployment(),
+        roomPageAdminLoginAvailable: !isPortalManagedDeployment() || Boolean(portalPageLoginConfig()),
         adhocRoomsEnabled: isAdhocRoomsAllowed()
       },
       dependencies: {
@@ -2631,7 +2716,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       ...(room.managed?.kind === "custom" ? { sceneEffectVersionId: room.managed.publishedVersionId } : {}),
       ...(payload.includeSceneContext === true ? {
         sceneMediaSurfaces: context?.surfaces
-          ?? await loadSceneMediaSurfaces(room.sceneBundleUrl, `http://127.0.0.1:${request.socket.localPort ?? process.env.API_PORT ?? "4000"}`),
+          ?? await loadBoundSceneMediaSurfaces(storage, room, `http://127.0.0.1:${request.socket.localPort ?? process.env.API_PORT ?? "4000"}`),
         sceneEffectSwitches: await privateSceneSwitchDefaults(storage, room),
         ...(context ? { roomTemplate: context } : {})
       } : {})
@@ -2683,10 +2768,12 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   if (method === "GET" && url.pathname === "/api/rooms") {
     const actorResult = resolveControlPlaneActor(request);
     const canListPrivate = actorResult.ok && actorResult.actor.actorType === "admin-token";
-    const listed = await storage.listRooms();
+    const listed = await storage.listRooms(canListPrivate ? undefined : { hideAuthenticatedPages: true });
     const hidden = canListPrivate ? new Set<string>() : await managedTenantIds(storage, listed.map((room) => room.tenantId));
-    const rooms = listed.filter((room) => canListPrivate || (!hidden.has(room.tenantId) && !isRoomDisabled(room) && (!isRoomAccessPolicyEnabled() || sanitizeRoomVisibility(room.visibility) === "public")));
-    json(response, 200, { items: rooms.map((room) => ({ ...roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request) })) });
+    const rooms = listed.filter((room) => canListPrivate || (!hidden.has(room.tenantId) && !isRoomDisabled(room)
+      && sanitizeRoomVisibility(room.visibility) === "public"));
+    json(response, 200, { items: rooms.map(({ listedPageVisibility, ...room }) => ({ ...roomResponseRecord(request, room),
+      ...(canListPrivate ? roomLinks(room.roomId, request) : listedRoomLinks({ ...room, listedPageVisibility }, request)) })) });
     return;
   }
 
@@ -2933,7 +3020,11 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   if (method === "POST" && url.pathname === "/api/rooms") {
     const actor = await requireControlPlanePermission(request, response, { permission: "room.create", action: "room.create", objectType: "room" });
     if (!actor) return;
-    const rawPayload = normalizeRoomAvatarOverrides((await parseBody<RoomPayloadInput>(request)) ?? {});
+    const { pageVisibility, ...roomPayload } = (await parseBody<RoomPayloadInput>(request)) ?? {};
+    if (pageVisibility !== undefined && pageVisibility !== "public" && pageVisibility !== "authenticated") {
+      return json(response, 400, { error: "invalid_page_visibility" });
+    }
+    const rawPayload = normalizeRoomAvatarOverrides(roomPayload);
     if (rawPayload.remoteBrowserUrlPolicy !== undefined) return json(response, 400, { error: "room_remote_browser_url_policy_requires_patch" });
     if (await isManagedTenant(storage, rawPayload.tenantId)) return writeManagedResourceDenied(request, response, "tenant", String(rawPayload.tenantId));
     const allowUnownedPersonal = await legacyIdentityBoundary.minimum() >= 2;
@@ -2965,7 +3056,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     }
     let room: RoomRecord;
     try {
-      room = await storage.createAdministrativeRoom(payload);
+      room = await storage.createAdministrativeRoom(payload, pageVisibility);
     } catch (error) {
       if (error instanceof IdentityBoundaryError) throw error;
       if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
@@ -2984,7 +3075,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       return json(response, reason === "room_slug_conflict" ? 409 : 400, { error: reason });
     }
     incrementCounter(metrics.roomsCreatedTotal, `control-plane:${sanitizeRoomVisibility(room.visibility)}`);
-    json(response, 201, { ...room, roomLink: createRoomLink(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) });
+    json(response, 201, { ...room, ...roomLinks(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) });
     return;
   }
 
@@ -2994,9 +3085,12 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       const personalBearer = getBearerToken(request);
       if (personalBearer && !personalBearer.startsWith("rs2.")) throw new IdentityBoundaryError(409, "identity_upgrade_required");
       const payload = (await parseBody<{ identityProtocolVersion?: unknown; participantId?: unknown; displayName?: unknown;
-        tenantId?: unknown; roomId?: unknown; identityCredential?: unknown }>(request)) ?? {};
+        tenantId?: unknown; roomId?: unknown; identityCredential?: unknown; pageVisibility?: unknown }>(request)) ?? {};
       if (payload.identityProtocolVersion !== 2) throw new IdentityBoundaryError(409, "identity_upgrade_required");
       if (personalBearer) return json(response, 426, { error: "identity_required", reason: "identity_upgrade_required" });
+      if (payload.pageVisibility !== undefined && payload.pageVisibility !== "authenticated") {
+        return json(response, 400, { error: "invalid_page_visibility" });
+      }
       const tenantId = typeof payload.tenantId === "string" && payload.tenantId.trim() ? payload.tenantId.trim() : "demo-tenant";
       if (!(await storage.listTenants()).some(item => item.tenantId === tenantId)) return json(response, 400, { error: "invalid_tenant" });
       // Personal rooms of a portal-managed tenant come only from the integration API (ownerSubject), on every floor.
@@ -3014,10 +3108,10 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
         const proof = codec.verify(payload.identityCredential, scope);
         if (!proof) throw new IdentityBoundaryError(409, "identity_recovery_required");
         try {
-          const roomLink = createRoomLink(existing.roomId, request);
+          const links = roomLinks(existing.roomId, request);
           await storage.releasePersonalRoomOwnerResponse(proof, (room, identity) => {
             const identityCredential = codec.sign(identity, { nowSeconds: Math.floor(Date.now() / 1000), lifetimeSeconds: 86_400 });
-            json(response, 200, { created: false, room: roomResponseRecord(request, room), roomLink,
+            json(response, 200, { created: false, room: roomResponseRecord(request, room), ...links,
               identityProtocolVersion: 2, participantId: identity.participantId, identityCredential });
           });
           return;
@@ -3046,14 +3140,15 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
         ? "personal-room-basic" : "personal-workspace-basic";
       let owned: Awaited<ReturnType<typeof storage.createPersonalOwnedRoom>>;
       try {
-        owned = await storage.createPersonalOwnedRoom({ tenantId, templateId, displayName, name: personalRoomName(displayName) });
+        owned = await storage.createPersonalOwnedRoom({ tenantId, templateId, displayName, name: personalRoomName(displayName) },
+          payload.pageVisibility);
       } catch (error) {
         if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
         throw error;
       }
       const { room, identity } = owned;
       const identityCredential = createRoomIdentityCodec(getStateTokenSecret()).sign(identity, { lifetimeSeconds: 86_400 });
-      return json(response, 201, { created: true, room: roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request),
+      return json(response, 201, { created: true, room: roomResponseRecord(request, room), ...roomLinks(room.roomId, request),
         identityProtocolVersion: 2, participantId: identity.participantId, identityCredential });
     }
     const payload = (await parseBody<{ participantId?: unknown; displayName?: unknown; tenantId?: unknown }>(request)) ?? {};
@@ -3575,7 +3670,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       if (assetValidationError) return json(response, 400, { error: assetValidationError });
     }
     if (Object.keys(payload).length === 0) {
-      json(response, 200, { ...roomResponseRecord(request, existingRoom), roomLink: createRoomLink(existingRoom.roomId, request), manifest: await buildManifest(existingRoom.roomId, request, existingRoom) });
+      json(response, 200, { ...roomResponseRecord(request, existingRoom), ...roomLinks(existingRoom.roomId, request), manifest: await buildManifest(existingRoom.roomId, request, existingRoom) });
       return;
     }
     let updated: RoomRecord | null;
@@ -3593,7 +3688,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       throw error;
     }
     if (!updated) return json(response, 404, { error: "room_not_found" });
-    json(response, 200, { ...roomResponseRecord(request, updated), roomLink: createRoomLink(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
+    json(response, 200, { ...roomResponseRecord(request, updated), ...roomLinks(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
     return;
   }
 
@@ -3612,9 +3707,9 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (!updated) return json(response, 404, { error: "room_not_found" });
     if (lifecycleAction === "disable") {
       metrics.roomsDisabledTotal += 1;
-      presenceByRoom.delete(roomId);
+      clearRoomPresence(roomId);
     }
-    json(response, 200, { ...updated, roomLink: createRoomLink(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
+    json(response, 200, { ...updated, ...roomLinks(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
     return;
   }
 
@@ -3752,7 +3847,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     return;
   }
 
-  const sessionControlMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/session-control$/);
+  const sessionControlMatch = SESSION_CONTROL_ROUTE.exec(url.pathname);
   if (method === "GET" && sessionControlMatch) {
     const roomId = decodeURIComponent(sessionControlMatch[1]);
     const room = await storage.getRoom(roomId);
@@ -3776,24 +3871,34 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       const managedBlock = getManagedAccessBlockReason(room);
       if (managedBlock) return json(response, sessionBlockStatusCode(managedBlock), { error: "room_access_denied", reason: managedBlock, requestId });
       const expiresAtSeconds = verified.expiresAtSeconds;
-      const view = await readParticipantSessionViewV2(storage, verified);
-      const mediaScreenReconciliation = await mediaScreenService.status(roomId, view.authorityRevision);
+      // Revision zero already means the standard-room roster is supported, even before the first assignment.
+      const standardRoomRoster = room.roomType === "standard" && verified.roomAdministratorRevision !== undefined;
+      const view = standardRoomRoster ? null : await readParticipantSessionViewV2(storage, verified);
+      // For the fenced view, defer the revision comparison until its snapshot is available.
+      const mediaScreenReconciliation = await mediaScreenService.status(roomId, view?.authorityRevision);
       // A change hint for the plugin runtime refresh, not plugin authority: omitted on a plugin storage failure or a slow read.
-      const pluginBindingsRevision = await readPluginBindingsRevisionHint(storage, { tenantId: room.tenantId, roomId });
+      const pluginBindingsRevision = await storage.roomPlugins.readRevision({ tenantId: room.tenantId, roomId }).catch(() => undefined);
       assertParticipantViewDeadline(expiresAtSeconds);
-      const send = () => {
-        const { removeProtectedParticipantIds, ...sessionView } = view;
-        const protectedTargets = removeProtectedParticipantIds && new Set(removeProtectedParticipantIds);
-        const present = protectedTargets && getPresence(roomId).map(item => item.participantId).filter(id => protectedTargets.has(id));
-        json(response, 200, { ...sessionView, mediaScreenReconciliation,
-          ...(present?.length ? { removeProtectedParticipantIds: present } : {}),
+      const send = ({ removeProtectedParticipantIds, ...sessionView }: NonNullable<typeof view>) => {
+        const protectedTargets = new Set(removeProtectedParticipantIds);
+        const present = protectedTargets.size ? getPresence(roomId).map(item => item.participantId).filter(id => protectedTargets.has(id)) : [];
+        const mediaStatus = standardRoomRoster
+          ? mediaScreenService.statusForActiveSession(mediaScreenReconciliation, sessionView.authorityRevision)
+          : mediaScreenReconciliation;
+        json(response, 200, { ...sessionView, mediaScreenReconciliation: mediaStatus,
+          ...(present.length ? { removeProtectedParticipantIds: present } : {}),
           ...(pluginBindingsRevision === undefined ? {} : { pluginBindingsRevision }) });
       };
-      if (verified.identity.provenance.kind === "managed-room-administrator") {
-        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => { scoped.releaseResponse(send); });
+      if (!view) {
+        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join",
+          scoped => releaseParticipantSessionViewV2(scoped, verified, send), { pollingRead: true });
         return;
       }
-      return send();
+      if (verified.identity.provenance.kind === "managed-room-administrator") {
+        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => { scoped.releaseResponse(() => send(view)); });
+        return;
+      }
+      return send(view);
     }
 
     // Platform administrators have no participant identity. Keep their existing
@@ -3985,7 +4090,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   const administratorsMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/administrators(?:\/([^/]+)\/revoke)?$/);
   if (administratorsMatch && (method === "POST" || (method === "GET" && !administratorsMatch[2]))) {
     const session = v2SessionsByRequest.get(request);
-    if (!session?.isOwner || session.room.roomType !== "personal" || session.room.managed) {
+    if (!session || session.room.managed || (!session.isOwner && !supportsStandardRoomOwner(session.room, false))) {
       return json(response, 403, { error: "identity_forbidden" });
     }
     let command: RoomAdministratorCommand = { type: "list" };
@@ -4014,6 +4119,31 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       return json(response, 200, { assignmentId, revokedAt: result.revokedAt, revision: result.revision });
     } catch (error) {
       if (error instanceof RoomAdministratorNotFound) return json(response, 404, { error: error.code });
+      const failure = lifecycleV2Error(error);
+      if (failure) return json(response, failure.status, { error: failure.error });
+      if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
+      throw error;
+    }
+  }
+
+  const firstOwnerMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/owner\/assign-first$/);
+  if (method === "POST" && firstOwnerMatch) {
+    const roomId = decodeURIComponent(firstOwnerMatch[1]);
+    const actor = await requireControlPlanePermission(request, response, {
+      permission: "room.update", action: "room.owner.assign-first", objectType: "room", objectId: roomId
+    });
+    if (actor?.actorType !== "admin-token") return;
+    const payload = await parseBody<{ participantId?: unknown; expectedRevision?: unknown }>(request).catch(() => null);
+    if (!validId(payload?.participantId) || !validCounter(payload.expectedRevision)) {
+      return json(response, 400, { error: "invalid_identity_input" });
+    }
+    const room = await storage.getRoom(roomId);
+    if (!room) return json(response, 404, { error: "room_not_found" });
+    try {
+      const result = await storage.roomIdentities.assignFirstOwner(room, roomIdentityActorFromHttp(actor, room), payload.participantId, payload.expectedRevision);
+      if (result.changed) logEvent({ service: "api", event: "room_first_owner_assigned", roomId, revision: result.revision });
+      return json(response, result.changed ? 201 : 200, { ownerParticipantId: payload.participantId, ...result });
+    } catch (error) {
       const failure = lifecycleV2Error(error);
       if (failure) return json(response, failure.status, { error: failure.error });
       if (identityFenceUnavailable(error)) throw new IdentityBoundaryError(503, "identity_authority_unavailable", error);
@@ -4140,7 +4270,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       return json(response, failure.status, { error: failure.code });
     }
     if (!room) return json(response, 404, { error: "room_not_found" });
-    json(response, 200, { ...roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request), sceneBundle: bundle, currentVersion: getCurrentSceneBundleVersion(bundle) });
+    json(response, 200, { ...roomResponseRecord(request, room), ...roomLinks(room.roomId, request), sceneBundle: bundle, currentVersion: getCurrentSceneBundleVersion(bundle) });
     return;
   }
 
@@ -4261,15 +4391,18 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (blockReason) {
       return json(response, sessionBlockStatusCode(blockReason), { error: "room_access_denied", reason: blockReason });
     }
-    const publish = (current: RoomEffectActor | null, upsert = upsertPresence) => {
-      upsert(roomId, participantId, {
-        ...payload,
-        participantId,
-        updatedAt: new Date().toISOString(),
-        role: current?.role ?? effectiveRole,
-        permissions: current?.permissions ?? getRoomPermissions(effectiveRole)
-      });
-      json(response, 200, { ok: true });
+    const presenceRecord = (current: RoomEffectActor | null): PresenceRecord => ({
+      ...payload,
+      participantId,
+      updatedAt: new Date().toISOString(),
+      role: current?.role ?? effectiveRole,
+      permissions: current?.permissions ?? getRoomPermissions(effectiveRole)
+    });
+    const mark = roomPresenceMark(url, session.payload);
+    const persist = async (scoped: RoomIdentityEffectStorage, current: RoomEffectActor | null) => {
+      if (await scoped.recordRoomPagePresence(roomId, mark, false)) {
+        scoped.releaseResponse(() => { updateConnection(roomId, mark, presenceRecord(current)); });
+      }
     };
     if (session.payload.identityProtocolVersion === 2) {
       if (!room) return json(response, 404, { error: "room_not_found" });
@@ -4277,17 +4410,15 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       if (!actorResult.ok) return json(response, 403, { error: "forbidden" });
       // Publish before this callback resolves: remove/end must be ordered after
       // the map write, not between a returned authority snapshot and the write.
-      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async (scoped, current) => { scoped.releaseResponse(() => { publish(current); }); });
+      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", persist);
+    } else if (room) {
+      await runLegacyRoomEffect(storage, room, {}, scoped => persist(scoped, null));
     } else {
-      if (!room) {
-        // The original session deadline is checked inside the fence; the virtual map write is its sync release.
-        await runLegacyVirtualRoomEffect(storage, roomId, { expiresAtSeconds: session.payload.exp },
-          async scoped => { scoped.releaseResponse(() => { publish(null, virtualPresence.upsertPresence); }); });
-        return;
-      }
-      await runLegacyRoomEffect(storage, room, {}, async scoped => { scoped.releaseResponse(() => { publish(null); }); });
+      // The original deadline is checked inside the fence; virtual rooms never contribute to a page.
+      await runLegacyVirtualRoomEffect(storage, roomId, { expiresAtSeconds: session.payload.exp },
+        async scoped => { scoped.releaseResponse(() => { virtualPresence.upsertPresence(roomId, participantId, presenceRecord(null)); }); });
     }
-    return;
+    return json(response, 200, { ok: true });
   }
 
   if (method === "DELETE" && presenceItemMatch) {
@@ -4297,19 +4428,25 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (!session.ok) return writeSessionTokenError(response, session);
     const room = await storage.getRoom(roomId);
     // Map removal happens only in the release of the fence matching the room's namespace.
-    const remove = (target = deletePresence) => { target(roomId, participantId); json(response, 200, { ok: true }); };
+    const mark = roomPresenceMark(url, session.payload);
+    const leave = async (scoped: RoomIdentityEffectStorage) => {
+      // A tab registered locally while the shared mark was unavailable still leaves this API's map.
+      if (await scoped.recordRoomPagePresence(roomId, mark, true) || hasPresenceConnection(roomId, mark)) {
+        scoped.releaseResponse(() => { updateConnection(roomId, mark, null); });
+      }
+    };
     if (session.payload.identityProtocolVersion === 2) {
       if (!room) return json(response, 404, { error: "room_not_found" });
       const actorResult = resolveControlPlaneActor(request);
       if (!actorResult.ok) return json(response, 403, { error: "forbidden" });
-      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => { scoped.releaseResponse(() => { remove(); }); });
+      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", leave);
     } else if (room) {
-      await runLegacyRoomEffect(storage, room, {}, async scoped => { scoped.releaseResponse(() => { remove(); }); });
+      await runLegacyRoomEffect(storage, room, {}, leave);
     } else {
       await runLegacyVirtualRoomEffect(storage, roomId, { expiresAtSeconds: session.payload.exp },
-        async scoped => { scoped.releaseResponse(() => { remove(virtualPresence.deletePresence); }); });
+        async scoped => { scoped.releaseResponse(() => { virtualPresence.deletePresence(roomId, participantId); }); });
     }
-    return;
+    return json(response, 200, { ok: true });
   }
 
   const diagnosticsMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/diagnostics$/);
@@ -4426,10 +4563,10 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (!room) return json(response, 404, { error: "room_not_found" });
     if (isRoomDisabled(room) && !canManageDisabledRoom(request)) return json(response, 403, { error: "room_access_denied", reason: "room_disabled" });
     if (!(await canReadRoomDetails(request, room, { managedPrivate: true }))) return json(response, 404, { error: "room_not_found" });
-    const metadata = { ...roomResponseRecord(request, room), roomLink: createRoomLink(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) };
+    const metadata = { ...roomResponseRecord(request, room), ...roomLinks(room.roomId, request), manifest: await buildManifest(room.roomId, request, room) };
     const readActor = resolveControlPlaneActor(request);
-    const owner: { currentOwnerParticipantId?: string | null } = readActor.ok && readActor.actor.actorType === "admin-token"
-      ? { currentOwnerParticipantId: await adminCurrentOwnerParticipantId(storage, room, await legacyIdentityBoundary.minimum()) } : {};
+    const owner = readActor.ok && readActor.actor.actorType === "admin-token"
+      ? await adminRoomOwnership(storage, room, await legacyIdentityBoundary.minimum()) : {};
     await releaseRoomRead(request, storage, room.roomId, room, () => { json(response, 200, { ...metadata, ...owner }); });
     return;
   }
@@ -4837,7 +4974,10 @@ export function startApiServer(port = apiPort) {
       json(response, 500, roomDeletionFailure ? { error: "internal_error" } : { error: "internal_error", message: error instanceof Error ? error.message : "unknown" });
     });
   });
-  server.once("close", () => { mediaScreenService.stop(); void managedRoomEnforcer.stop(); });
+  const presenceCleanup = setInterval(() => {
+    void storagePromise.then(storage => storage.pruneRoomPagePresence()).catch(() => undefined);
+  }, 15_000).unref();
+  server.once("close", () => { clearInterval(presenceCleanup); mediaScreenService.stop(); void managedRoomEnforcer.stop(); });
   return server.listen(port, () => {
     mediaScreenService.start();
     if (isPortalManagedDeployment()) managedRoomEnforcer.start();

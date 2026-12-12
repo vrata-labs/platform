@@ -5,6 +5,7 @@ import type { RuntimePersonalState } from "../../apps/runtime-web/src/index.js";
 import { inlineSceneBundleUrl } from "./scene-bundle-fixtures.js";
 import { confirmPersonAction, openMeetingPanel, openPersonCard, personAction } from "./meeting-tools-acceptance.js";
 import { avatarCard, avatarPickerTrigger, chooseAvatar } from "./avatar-picker";
+import { completeGuestEntry } from "./guest-entry";
 
 test.describe.configure({ mode: "serial" });
 
@@ -74,6 +75,13 @@ function e2eUrl(path: string): string {
 
 function e2eRoomLink(roomLink: string): string {
   return roomLink.replace(/^http:\/\/127\.0\.0\.1:4000/, e2eBaseUrl.replace(/\/$/, ""));
+}
+
+async function publishedRoomEntry(page: Page): Promise<string> {
+  const detail = page.locator("#room-detail");
+  await expect(detail).toContainText('"roomLink"');
+  const { room } = JSON.parse((await detail.textContent())!) as { room: { roomLink: string } };
+  return e2eRoomLink(room.roomLink);
 }
 
 function e2eRoomStateHealthUrl(): string {
@@ -2226,7 +2234,9 @@ test("Room space selector lists guest-safe spaces and marks current room", async
   await openMeetingPanel(page, "room");
   const spaceSelect = page.locator("#space-select");
   await expect(spaceSelect).toBeVisible();
-  await expect(spaceSelect).toHaveValue(/\/rooms\/demo-room$/);
+  await expect(spaceSelect).toHaveValue(/\/rooms\/demo-room\/about$/);
+  await page.locator("#share-space summary").click();
+  await expect(page.locator("#share-space-url")).toHaveValue(/\/rooms\/demo-room\/about$/);
 
   const optionTexts = await spaceSelect.locator("option").allTextContents();
   expect(optionTexts).toContain("Demo Room");
@@ -2247,7 +2257,7 @@ test("Room space selector saves the current private note before navigating", asy
     }
   });
   expect(targetRoomResponse.ok()).toBeTruthy();
-  const targetRoom = (await targetRoomResponse.json()) as { roomId: string; roomLink: string };
+  const targetRoom = (await targetRoomResponse.json()) as { roomId: string; aboutUrl: string };
 
   await page.goto("/rooms/demo-room");
   await openMeetingPanel(page, "notes");
@@ -2263,7 +2273,7 @@ test("Room space selector saves the current private note before navigating", asy
     editor.dispatchEvent(new Event("input", { bubbles: true }));
     selector.value = target;
     selector.dispatchEvent(new Event("change", { bubbles: true }));
-  }, { text, target: targetRoom.roomLink });
+  }, { text, target: targetRoom.aboutUrl });
   await expect(page.locator("#meeting-departure")).toHaveAccessibleName("Switch rooms?");
   const write = page.waitForResponse(response => new URL(response.url()).pathname === "/api/rooms/demo-room/notes/private"
     && response.request().method() === "PUT");
@@ -2271,7 +2281,9 @@ test("Room space selector saves the current private note before navigating", asy
   const saved = await write;
   expect(saved.ok()).toBe(true);
   expect((await saved.json()).note).toMatchObject({ roomId: "demo-room", scope: "private", content: text });
-  await page.waitForURL(`**/rooms/${targetRoom.roomId}`);
+  await page.waitForURL(`**/rooms/${targetRoom.roomId}/about`);
+  await page.locator("#about-join").click();
+  await completeGuestEntry(page, "Switch visitor");
   await expect(page.locator("#room-name")).toContainText(`showroom-basic - ${targetRoom.roomId}`);
 });
 
@@ -3142,10 +3154,10 @@ test("control plane creates a room through the browser UI", async ({ page }) => 
   await expect(page.locator("#publish-status")).toContainText("published");
   await expect(page.locator("#room-link")).not.toHaveText("");
   const href = await page.locator("#room-link").getAttribute("href");
-  expect(href).toContain(`/rooms/${roomSlug}`);
+  expect(new URL(href!).pathname).toBe(`/rooms/${roomSlug}/about`);
   await page.click("#copy-room-link");
   await expect(page.locator("#publish-status")).toContainText("room-url-copied");
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain(`/rooms/${roomSlug}`);
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(href);
   await expect(page.locator("#rooms-list li").first()).toContainText("Control Plane Room");
   await page.locator("#rooms-list button").first().click();
   await expect(page.locator("#room-detail")).toContainText("Control Plane Room");
@@ -3172,8 +3184,7 @@ test("control plane verifies admin session and toggles disabled room access", as
   await page.fill("#room-slug-input", roomSlug);
   await page.click("#create-room");
   await expect(page.locator("#publish-status")).toContainText("published");
-  const roomHref = await page.locator("#room-link").getAttribute("href");
-  expect(roomHref).toBeTruthy();
+  const roomHref = await publishedRoomEntry(page);
 
   await expect(page.locator("#disable-room")).toBeVisible();
   await page.click("#disable-room");
@@ -3196,7 +3207,7 @@ test("control plane verifies admin session and toggles disabled room access", as
 
   const runtimePage = await page.context().newPage();
   try {
-    await runtimePage.goto(e2eRoomLink(String(roomHref)));
+    await runtimePage.goto(roomHref);
     await expect(runtimePage.locator("#status-line")).toContainText("Access denied: room disabled");
   } finally {
     await runtimePage.close();
@@ -3406,9 +3417,7 @@ test("control plane uploads and creates a room with selected scene bundle throug
   await page.click("#create-room");
   await expect(page.locator("#publish-status")).toContainText("published");
 
-  const href = await page.locator("#room-link").getAttribute("href");
-  expect(href).toBeTruthy();
-  const roomUrl = new URL(e2eRoomLink(String(href)));
+  const roomUrl = new URL(await publishedRoomEntry(page));
   roomUrl.searchParams.set("debug", "1");
   await page.goto(roomUrl.toString());
   const loadedDebug = await page.waitForFunction(() => {
@@ -3482,9 +3491,7 @@ test("control plane can attach selected assets to a room", async ({ page }) => {
   await page.click("#create-room");
   await expect(page.locator("#publish-status")).toContainText("published");
   await expect(page.locator("#rooms-list")).toContainText("assets:1");
-  const href = await page.locator("#room-link").getAttribute("href");
-  expect(href).toBeTruthy();
-  await page.goto(String(href));
+  await page.goto(await publishedRoomEntry(page));
   await page.waitForTimeout(2000);
   await expect(page.locator("#branding-line")).toContainText("Attached assets: wall-graphic [validated]");
 });
@@ -3529,9 +3536,7 @@ test("control plane can create themed room", async ({ page }) => {
   await page.fill("#accent-color-input", "#132a46");
   await page.click("#create-room");
   await expect(page.locator("#publish-status")).toContainText("published");
-  const href = await page.locator("#room-link").getAttribute("href");
-  expect(href).toBeTruthy();
-  await page.goto(String(href));
+  await page.goto(await publishedRoomEntry(page));
   await page.waitForTimeout(2000);
   await expect(page.locator("#room-name")).not.toHaveText("");
   await expect(page.locator("#branding-line")).toContainText(/Attached assets|No branded assets attached/);
@@ -3545,9 +3550,7 @@ test("control plane can disable voice and screen share for a room", async ({ pag
   await page.uncheck("#feature-share-input");
   await page.click("#create-room");
   await expect(page.locator("#publish-status")).toContainText("published");
-  const href = await page.locator("#room-link").getAttribute("href");
-  expect(href).toBeTruthy();
-  await page.goto(String(href));
+  await page.goto(await publishedRoomEntry(page));
   await page.waitForTimeout(2000);
   await expect(page.locator("#join-audio")).toBeDisabled();
   await expect(page.locator("#start-share")).toBeDisabled();
@@ -3560,9 +3563,7 @@ test("control plane can disable guest access for a room", async ({ page }) => {
   await page.uncheck("#guest-access-input");
   await page.click("#create-room");
   await expect(page.locator("#publish-status")).toContainText("published");
-  const href = await page.locator("#room-link").getAttribute("href");
-  expect(href).toBeTruthy();
-  await page.goto(String(href));
+  await page.goto(await publishedRoomEntry(page));
   await page.waitForTimeout(2000);
   await expect(page.locator("#guest-access-line")).toContainText("Guest access: members only");
 });
@@ -3595,9 +3596,7 @@ test("control plane can create room with avatar config", async ({ page }) => {
   await expect(page.locator("#room-detail")).toContainText("avatarsEnabled");
   await expect(page.locator("#room-detail")).toContainText("catalog.v1.json");
   await expect(page.locator("#room-detail")).toContainText("\"avatarQualityProfile\": \"xr\"");
-  const href = await page.locator("#room-link").getAttribute("href");
-  expect(href).toBeTruthy();
-  await page.goto(`${String(href)}?avatarsandbox=1&debug=1`);
+  await page.goto(`${await publishedRoomEntry(page)}?avatarsandbox=1&debug=1`);
   await page.waitForFunction(() => {
     const debug = (window as Window & {
       __VRATA_DEBUG__?: { avatarDebug?: { state?: string; presetCount?: number } };

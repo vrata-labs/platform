@@ -10,6 +10,7 @@ const POSTGRES_INIT_ADVISORY_UNLOCK_SQL = "select pg_advisory_unlock(hashtextext
 
 export interface PostgresStorageInitHooks {
 installRoomExtensions(client: PoolClient): Promise<void>;
+installManagedRoomExtensions?(client: PoolClient): Promise<void>;
 seed(client: PoolClient): Promise<void>;
 validateStoredTemplateVersions(client: PoolClient): Promise<void>;
 synchronizeTemplateCatalog(client: PoolClient): Promise<void>;
@@ -60,6 +61,7 @@ async function initWithClient(client: PoolClient, hooks: PostgresStorageInitHook
   await client.query("alter table rooms alter column template_version set not null, alter column template_snapshot set not null");
   await installTemplateVersionImmutabilityTrigger(client);
   await ensureIntegrationStorageSchema(client);
+  await hooks.installManagedRoomExtensions?.(client);
   await installDocumentSurfaceGuards(client);
 }
 

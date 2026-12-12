@@ -63,6 +63,8 @@ An upgrade never raises the room identity floor. Activating identity v2 (and the
 
 ## Rollback
 
+Before returning to a build without room pages, restore scene pointers supported by that build and check which rooms the old anonymous list exposes: it does not apply the newer card visibility setting. Stop the rollback if a room that must stay hidden would be listed. Do not return to `e7a62d1` with a standard-room page owner assigned; that build interprets the ownership slot as VR ownership.
+
 If smoke fails, set `IMAGE_TAG` back to the previous known-good tag and restart:
 
 ```bash

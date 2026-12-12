@@ -52,6 +52,44 @@ async function expectRoomDraftLocked(page: Page) {
   for (const selector of ["#room-name-input", "#primary-color-input", "#accent-color-input", "#feature-voice-input", "#asset-select",
     "#scene-bundle-select", "#avatar-enabled-input", "#avatar-quality-select", "#update-room", "#bind-scene-bundle"]) await expect(page.locator(selector)).toBeDisabled();
 }
+test("operator console assigns the first owner of a saved standard room", async ({ page }) => {
+  let fixture: Fixture | undefined;
+  try {
+    const h = await startIsolatedAuthorApi(2); fixture = h;
+    await h.storage.transitionReferenceTemplateCatalog("active");
+    const slug = await openDraft(page, h);
+    await page.locator("#template-select").selectOption("meeting-room-basic");
+    const ownerForm = page.locator("#standard-owner-form");
+    await expect(ownerForm).toBeHidden();
+    await page.locator("#create-room").click();
+    await expect(ownerForm).toBeVisible();
+    const guest = await h.admit(slug);
+    expect(guest.status).toBe(200);
+    await ownerForm.getByLabel("Confirmed participant ID").fill(guest.json<{ participantId: string }>().participantId);
+    await ownerForm.getByRole("button", { name: "Assign first owner" }).click();
+    await expect(page.locator("#publish-status")).toContainText("identity_forbidden");
+    await expect(ownerForm).toBeVisible();
+
+    await ownerForm.getByRole("button", { name: "Create member invite" }).click();
+    await expect(page.locator("#publish-status")).toContainText("invite-created");
+    const link = await page.locator("#invite-link").getAttribute("href");
+    expect(Boolean(link)).toBe(true);
+    const admitted = await h.admit(slug, { inviteToken: new URL(link!).searchParams.get("invite") });
+    expect(admitted.status).toBe(200);
+    const recipient = admitted.json<{ participantId: string; identityCredential: string; role: string }>();
+    expect(recipient.role).toBe("member");
+    await ownerForm.getByLabel("Confirmed participant ID").fill(recipient.participantId);
+    await ownerForm.getByRole("button", { name: "Assign first owner" }).click();
+    await expect(page.locator("#publish-status")).toContainText("Space owner assigned");
+    await expect(ownerForm).toBeHidden();
+    const exchange = await h.request(`/api/v1/rooms/${slug}/page-session`, "POST", {}, { identityCredential: recipient.identityCredential });
+    expect(exchange.status).toBe(201);
+    const admin = await h.request(`/api/v1/rooms/${slug}/admin`, "GET", bearer(exchange.json<{ token: string }>().token));
+    expect(admin.status).toBe(200);
+    expect(admin.json<{ role: string }>().role).toBe("owner");
+  } finally { await closeFixture(page, fixture); }
+});
+
 for (const floor of [1, 2] as const) test(`administrative personal-room form obeys protocol floor ${floor} without granting identity by ID`, async ({ page }) => {
   let fixture: Fixture | undefined;
   try {
@@ -152,7 +190,7 @@ for (const failure of ["invites", "manifest"] as const) test(`successful room cr
     expect(failedOnce).toBe(true); expect(createdPosts).toBe(1);
     const room = await h.storage.getRoom(slug); expect(Boolean(room)).toBe(true); expect(room!.ownerParticipantId).toBe(null);
     const link = await page.locator("#room-link").getAttribute("href");
-    expect(Boolean(link && new URL(link).pathname === `/rooms/${slug}`)).toBe(true);
+    expect(Boolean(link && new URL(link).pathname === `/rooms/${slug}/about`)).toBe(true);
     await page.locator("#create-invite").click();
     await expect(page.locator("#publish-status")).toContainText("invite-created");
     const invites = await h.storage.listRoomInvites(slug);
@@ -439,7 +477,7 @@ test("a poll overtaking normal room selection cannot leave the previous room's e
       if (route.request().method() !== "GET" || stopped) return route.continue();
       stopped = true; const response = await route.fetch(); held(); await gate; await route.fulfill({ response });
     });
-    await page.route("**/api/rooms/*/manifest", async route => {
+    await page.route(`${h.base}/api/rooms/${slugB}/manifest`, async route => {
       const response = await route.fetch(), payload = await response.json(); await route.fulfill({ response, json: { ...payload, refreshAppliedMarker: marker } });
     });
     await page.locator("#rooms-list button").filter({ hasText: "Second room form data" }).click(); await entered;
@@ -460,7 +498,11 @@ test("a poll overtaking normal room selection cannot leave the previous room's e
     expect(update.request().postDataJSON().name).toBe("Second room form data");
     expect((await h.storage.getRoom(slugB))?.name).toBe("Second room form data");
     expect((await h.storage.getRoom(slugA))?.name).toBe("Owned administrative workspace");
-  } finally { release?.(); await closeFixture(page, fixture); }
+  } finally {
+    release?.();
+    await page.unrouteAll({ behavior: "wait" });
+    await closeFixture(page, fixture);
+  }
 });
 
 test("an edit started before created or reselected room fields hydrate is applied after them and persisted by Update", async ({ page }) => {

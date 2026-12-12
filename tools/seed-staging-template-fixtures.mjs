@@ -11,17 +11,31 @@ export async function seedStagingTemplateFixtures(baseUrl, token, fetcher = fetc
   if (!catalogResponse.ok) throw new Error("staging_fixture_catalog_unavailable");
   const catalog = await catalogResponse.json();
   const rooms = [];
-  for (const [key, templateId] of Object.entries(fixtures)) {
+  for (const [key, rawFixture] of Object.entries(fixtures)) {
+    const fixture = typeof rawFixture === "string" ? { templateId: rawFixture } : rawFixture;
+    const { templateId } = fixture;
     for (const retry of [0, 1]) {
       const roomId = `qa-legacy-${key}-${retry}`;
       let response = await call(`/api/rooms/${roomId}`);
       if (response.status === 404) {
         if (!catalog.items.some(row => row.templateId === templateId && row.currentVersion === "0.1.0")) throw new Error(`staging_fixture_requires_wave2:${roomId}`);
-        response = await call("/api/rooms", { method: "POST", body: JSON.stringify({ roomId, templateId, templateVersion: "0.1.0", tenantId: "demo-tenant", name: `Legacy QA ${key}`, status: "disabled", visibility: "unlisted" }) });
+        const personal = fixture.roomType === "personal";
+        response = await call("/api/rooms", { method: "POST", body: JSON.stringify({
+          roomId, templateId, templateVersion: "0.1.0", tenantId: "demo-tenant", name: `Legacy QA ${key}`,
+          status: "disabled", visibility: personal ? "private" : "unlisted",
+          ...(personal ? {
+            roomType: "personal", ownerParticipantId: fixture.ownerParticipantId,
+            sessionControl: { hostParticipantId: fixture.ownerParticipantId },
+            guestAllowed: false, pageVisibility: fixture.pageVisibility
+          } : {})
+        }) });
       }
       if (!response.ok) throw new Error(`staging_fixture_failed:${roomId}:${response.status}`);
       const room = await response.json();
-      if (room.roomId !== roomId || room.templateId !== templateId || room.templateVersion !== "0.1.0" || room.tenantId !== "demo-tenant") throw new Error(`staging_fixture_binding_mismatch:${roomId}`);
+      if (room.roomId !== roomId || room.templateId !== templateId || room.templateVersion !== "0.1.0" || room.tenantId !== "demo-tenant"
+        || fixture.roomType === "personal" && (room.roomType !== "personal" || room.ownerParticipantId !== fixture.ownerParticipantId)) {
+        throw new Error(`staging_fixture_binding_mismatch:${roomId}`);
+      }
       rooms.push({ roomId, templateId, templateVersion: room.templateVersion });
     }
   }

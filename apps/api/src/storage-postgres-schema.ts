@@ -1,8 +1,156 @@
 import type { PoolClient } from "pg";
+import { MAX_ROOM_SCENE_ZIP_BYTES } from "@vrata/shared-types";
+
+import { MAX_PAGE_IMAGES, MAX_PAGE_IMAGE_BYTES } from "./room-page-images.js";
 
 const DEFAULT_AVATAR_CONFIG_JSON = '{"avatarsEnabled":true,"avatarCatalogUrl":"/assets/avatars/catalog.v1.json","avatarQualityProfile":"desktop-standard","avatarFallbackCapsulesEnabled":true,"avatarSeatsEnabled":true}' as const;
 export const DEFAULT_SESSION_CONTROL_JSON = '{"hostParticipantId":null,"presenterParticipantId":null,"presenterGrantedAt":null,"presenterGrantedBy":null,"presenterRevokedAt":null,"presenterRevokedBy":null,"lockedAt":null,"lockedBy":null,"endedAt":null,"endedBy":null,"removedParticipants":{}}' as const;
 export const DEFAULT_PERSONAL_STATE_JSON = '{}' as const;
+
+export async function installRoomPageSchema(client: PoolClient): Promise<void> {
+  await client.query(`
+    alter table rooms add column if not exists scene_binding_revision uuid not null default gen_random_uuid();
+    create or replace function vrata_version_room_scene_binding() returns trigger language plpgsql as $$
+    begin
+      if old.scene_bundle_url is distinct from new.scene_bundle_url then
+        new.scene_binding_revision := gen_random_uuid();
+      end if;
+      return new;
+    end;
+    $$;
+    create or replace trigger version_room_scene_binding before update of scene_bundle_url on rooms
+      for each row execute function vrata_version_room_scene_binding();
+    create table if not exists room_page_settings (
+      room_id text primary key references rooms(room_id) on delete cascade,
+      visibility text not null check (visibility in ('public', 'authenticated')),
+      description text not null default '',
+      revision integer not null default 1 check (revision > 0)
+    );
+    alter table room_page_settings add column if not exists show_count boolean not null default false;
+    alter table room_page_settings add column if not exists show_names boolean not null default false;
+    create table if not exists room_page_images (
+      room_id text not null references room_page_settings(room_id) on delete cascade,
+      image_id uuid not null,
+      position integer not null check (position >= 0 and position < ${MAX_PAGE_IMAGES}),
+      alt text not null,
+      checksum text not null,
+      added_revision integer not null,
+      thumbnail bytea not null check (octet_length(thumbnail) between 1 and ${MAX_PAGE_IMAGE_BYTES}),
+      primary key (room_id, image_id),
+      unique (room_id, checksum)
+    );
+    create table if not exists room_scene_versions (
+      room_id text not null references rooms(room_id) on delete cascade,
+      tenant_id text not null,
+      version text not null check (version ~ '^[a-zA-Z0-9._-]{1,64}$'),
+      archive_sha256 text not null check (archive_sha256 ~ '^[a-f0-9]{64}$'),
+      size_bytes integer not null check (size_bytes between 1 and ${MAX_ROOM_SCENE_ZIP_BYTES}),
+      warnings text[] not null,
+      archive bytea not null check (octet_length(archive) = size_bytes),
+      uploaded_at timestamptz not null default clock_timestamp(),
+      primary key (room_id, tenant_id, version),
+      unique (room_id, tenant_id, archive_sha256)
+    );
+    create table if not exists room_page_sessions (
+      token_hash text primary key,
+      room_id text not null references rooms(room_id) on delete cascade,
+      tenant_id text not null,
+      identity_id text not null,
+      participant_id text not null,
+      auth_epoch integer not null check (auth_epoch > 0),
+      role text not null check (role in ('viewer', 'owner', 'administrator')),
+      assignment_id text check ((role = 'administrator') = (assignment_id is not null)),
+      expires_at_seconds bigint not null check (expires_at_seconds > 0),
+      issued_at timestamptz not null default clock_timestamp()
+    );
+    create index if not exists room_page_sessions_room_expiry on room_page_sessions (room_id, expires_at_seconds);
+    create index if not exists room_page_sessions_identity on room_page_sessions (room_id, identity_id, issued_at desc, token_hash);
+    create table if not exists managed_room_page_credentials (
+      credential_hash text primary key,
+      room_id text not null references rooms(room_id) on delete cascade,
+      tenant_id text not null,
+      principal text not null,
+      subject text not null,
+      role text not null check (role in ('viewer', 'owner', 'administrator')),
+      assignment_id uuid check ((role = 'administrator') = (assignment_id is not null)),
+      challenge text,
+      return_target text not null check (return_target in ('about', 'admin', 'embedded')),
+      origin text not null,
+      expires_at timestamptz not null,
+      issued_at timestamptz not null default clock_timestamp()
+    );
+    create index if not exists managed_room_page_credentials_room_expiry on managed_room_page_credentials (room_id, expires_at);
+    create index if not exists managed_room_page_credentials_subject
+      on managed_room_page_credentials (room_id, subject, issued_at desc, credential_hash);
+    create table if not exists room_page_presence (
+      room_id text not null references rooms(room_id) on delete cascade,
+      participant_id text not null,
+      connection_id text not null,
+      identity_id text,
+      auth_epoch integer,
+      display_name text check (char_length(display_name) <= 80),
+      expires_at timestamptz not null,
+      departed boolean not null,
+      primary key (room_id, participant_id, connection_id)
+    );
+    create index if not exists room_page_presence_expiry on room_page_presence (expires_at);
+    create table if not exists room_read_keys (
+      token_hash text primary key,
+      room_id text not null references rooms(room_id) on delete cascade,
+      key_id uuid not null,
+      scopes text[] not null check (cardinality(scopes) between 1 and 4 and
+        scopes <@ array['page:read','count:read','names:read','monitor:read']),
+      expires_at timestamptz not null,
+      window_until timestamptz not null default 'epoch',
+      used integer not null default 0 check (used between 0 and 60),
+      unique (room_id, key_id)
+    );
+    create table if not exists room_monitor_changes (
+      room_id text primary key references rooms(room_id) on delete cascade,
+      operation text not null constraint room_monitor_operation_v2
+        check (operation in ('page-settings','page-image','room-controls','scene-version','scene-binding','room-plugin')),
+      result text not null check (result in ('updated','unchanged','conflict','rejected')),
+      at timestamptz not null
+    );
+    do $page$ begin
+      if exists (select 1 from pg_constraint where conrelid='room_monitor_changes'::regclass and conname='room_monitor_changes_operation_check') then
+        alter table room_monitor_changes drop constraint room_monitor_changes_operation_check,
+          add constraint room_monitor_operation_v2
+          check (operation in ('page-settings','page-image','room-controls','scene-version','scene-binding','room-plugin'));
+      end if;
+    end $page$;
+    create or replace function discard_room_read_keys() returns trigger language plpgsql as $page$
+    begin
+      delete from room_read_keys where room_id=old.room_id;
+      if tg_table_name = 'room_identity_authority_v2' then
+        if old.owner_identity_id is distinct from new.owner_identity_id then
+          delete from room_page_sessions where room_id=old.room_id and identity_id=old.owner_identity_id and role='owner';
+        end if;
+      elsif tg_table_name = 'integration_rooms' then
+        if old.owner_subject is distinct from new.owner_subject then
+          delete from managed_room_page_credentials where room_id=old.room_id and subject=old.owner_subject and role='owner';
+        end if;
+      end if;
+      return null;
+    end; $page$;
+    drop trigger if exists discard_room_read_keys_on_authority_change on room_identity_authority_v2;
+    create trigger discard_room_read_keys_on_authority_change
+      after update on room_identity_authority_v2 for each row
+      when (old.owner_identity_id is distinct from new.owner_identity_id or
+        (old.lifecycle->>'endedAt' is null and new.lifecycle->>'endedAt' is not null))
+      execute function discard_room_read_keys();
+  `);
+}
+
+export async function installManagedRoomReadKeyGuard(client: PoolClient): Promise<void> {
+  await client.query(`
+    drop trigger if exists discard_room_read_keys_on_managed_change on integration_rooms;
+    create trigger discard_room_read_keys_on_managed_change
+      after update on integration_rooms for each row
+      when (old.owner_subject is distinct from new.owner_subject or (old.status <> 'closed' and new.status='closed'))
+      execute function discard_room_read_keys();
+  `);
+}
 
 // Keep the SQL text and execution order compatible with existing installations.
 export async function ensurePostgresStorageSchema(client: PoolClient, installRoomExtensions: (client: PoolClient) => Promise<void>): Promise<void> {

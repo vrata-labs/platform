@@ -8,6 +8,7 @@ import { sanitizeRoomVisibility } from "./room-input.js";
 import { privateRoomGuestAccessApproved } from "./private-room-guest-access.js";
 import { isRoomDisabled } from "./room-session-control.js";
 import { referenceTemplateContract } from "@vrata/templates";
+import { activeRoomSceneHash } from "./room-scene-files.js";
 
 export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, "getRoom" | "getTemplateVersion" | "listAssets"> & Partial<Pick<Storage,"getPrivateSceneVersion">>>) {
   async function buildManifest(roomId: string, request?: IncomingMessage, checkedRoom?: RoomRecord | null): Promise<RoomManifest> {
@@ -22,6 +23,7 @@ export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, 
     }
     const roomAssets = (await storage.listAssets()).filter((asset) => room.assetIds.includes(asset.assetId));
     const contract = referenceTemplateContract(room.templateSnapshot);
+    const roomArchiveSha256 = activeRoomSceneHash(room);
     const privateVersion=room.managed?.kind==="custom" && room.managed.publishedVersionId ?
       await storage.getPrivateSceneVersion?.(room.tenantId,room.managed.publishedVersionId) : null;
     const sceneFile=privateVersion?.files.find(f=>f.path==="scene.json"), modelFile=privateVersion?.files.find(f=>f.path==="scene.glb");
@@ -36,7 +38,10 @@ export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, 
       templateSnapshot: room.templateSnapshot,
       ...(privateVersion && sceneFile && modelFile ? {privateScene:{bundleVersionId:privateVersion.bundleVersionId,contentHash:privateVersion.contentHash,
         integrity:{manifestSha256:sceneFile.sha256,assetSha256:modelFile.sha256}}} : {}),
-      sceneBundle: room.sceneBundleUrl ? { url: room.sceneBundleUrl, ...(contract ? { integrity: { manifestSha256: contract.assetLock.sceneManifest.sha256, assetSha256: contract.assetLock.sceneAsset.sha256 } } : {}) } : undefined,
+      sceneBundle: room.sceneBundleUrl ? { url: room.sceneBundleUrl,
+        ...(roomArchiveSha256 ? { roomArchiveSha256 } : {}),
+        ...(contract ? { integrity: { manifestSha256: contract.assetLock.sceneManifest.sha256, assetSha256: contract.assetLock.sceneAsset.sha256 } } : {})
+      } : undefined,
       realtime: {
         roomStateUrl: getDefaultRoomStateUrl(request)
       },

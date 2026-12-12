@@ -218,6 +218,27 @@ test("independent registries retain separate state and TTL values", (t) => {
   assert.equal(second.getPresence("room").length, 1);
 });
 
+test("one runtime tab leaving keeps the other pose and ignores a delayed heartbeat", t => {
+  t.mock.method(Date, "now", () => now);
+  const presence = fixture();
+  const first = { participantId: "p1", connectionId: "tab:first", identityId: "i1", authEpoch: 1,
+    displayName: "Guest", sessionDeadlineMs: now + 60_000 };
+  const second = { ...first, connectionId: "tab:second" };
+  const firstPose = record("p1", 100);
+  const secondPose = record();
+  presence.updateConnection("room", first, firstPose);
+  presence.updateConnection("room", second, secondPose);
+  assert.deepEqual(presence.getPresence("room"), [secondPose]);
+  assert.equal(presence.hasConnection("room", second), true);
+  assert.equal(presence.hasConnection("room", { ...second, connectionId: "tab:unknown" }), false);
+  presence.updateConnection("room", second, null);
+  presence.updateConnection("room", second, secondPose);
+  assert.deepEqual(presence.getPresence("room"), [firstPose]);
+  presence.updateConnection("room", first, null);
+  presence.updateConnection("room", first, firstPose);
+  assert.deepEqual(presence.getPresence("room"), []);
+});
+
 test("timestamp getter failures propagate without discarding remaining entries", (t) => {
   t.mock.method(Date, "now", () => now);
   const presence = fixture();

@@ -4,6 +4,11 @@ import type { PrivateSceneVersion } from "./private-scene-release.js";
 import type { ReferenceCatalogState, TemplateCatalogPointer } from "@vrata/templates";
 import type { SurfaceGuardInput, SurfaceGuardResult, SurfaceMarkBatch, SurfaceMarkResult } from "./document-surface-guard-storage.js";
 
+export type RoomSceneBindingGuard = {
+  revision: string;
+  assertCurrent: () => void;
+};
+
 export interface TenantRecord {
   tenantId: string;
   name: string;
@@ -183,6 +188,41 @@ export interface RoomRecord {
   sessionControl?: RoomSessionControlState;
   personalState?: RoomPersonalState;
   managed?: ManagedRoomState;
+}
+
+export type RoomPageVisibility = "public" | "authenticated";
+
+export interface RoomPageSettings {
+  visibility: RoomPageVisibility;
+  description: string;
+  showCount: boolean;
+  showNames: boolean;
+  revision: number;
+}
+
+export type RoomPageSettingsPatch = Partial<Omit<RoomPageSettings, "revision">> & {
+  expectedRevision: number;
+  images?: import("./room-page-images.js").RoomPageImage[];
+};
+
+/** Snapshot of just the stored fields needed by the page policy. Room visibility is deliberately not defaulted. */
+export interface RoomPageSource {
+  tenantId: string;
+  name: string;
+  roomType: string | null;
+  roomVisibility: string | null;
+  managed: boolean;
+  publicationOptIn?: boolean;
+  guestAllowed: boolean;
+  disabled: boolean;
+  identityBound: boolean;
+  locked: boolean;
+  ended: boolean;
+  managedPageReadOnly?: boolean;
+  settings: RoomPageSettings | null;
+  images: import("./room-page-images.js").StoredPageImage[];
+  presence?: import("./room-page-presence.js").RoomPresenceSummary;
+  monitor?: import("./room-monitor.js").RoomMonitorMetadata;
 }
 
 export type ManagedRoomKind = "reference" | "demo-instance" | "custom";
@@ -523,6 +563,7 @@ export interface Storage extends IntegrationStore {
   readonly roomIdentities: import("./identity/contracts.js").RoomIdentityStorage;
   readonly roomAdministrators: import("./identity/room-administrators.js").RoomAdministratorStorage;
   readonly managedRoomAdministrators?: import("./storage-managed-room-administrators.js").ManagedRoomAdministratorStorage;
+  readonly managedRoomPageSessions?: import("./storage-managed-room-page-sessions.js").ManagedRoomPageSessions;
   readonly identityProtocol: import("./identity/protocol.js").IdentityProtocolPolicy;
   /** Synchronous response release only: no arbitrary DB/network callback or retained facade. */
   releasePersonalRoomOwnerResponse(proof: import("@vrata/shared-types/identity-credential").RoomIdentityCredential,
@@ -552,7 +593,8 @@ export interface Storage extends IntegrationStore {
   /** Absent in every tenant, floor 1, unbound; grants nothing on a persisted room. */
   withLegacyVirtualRoomEffect<T>(roomId: string, options: VirtualRoomEffectOptions,
     effect: (scoped: VirtualRoomEffectStorage) => Promise<T>): Promise<T>;
-  setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string): Promise<RoomRecord | null>;
+  setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string, guard?: RoomSceneBindingGuard): Promise<RoomRecord | null>;
+  readRoomSceneArchive(roomId: string, tenantId: string, archiveSha256: string): Promise<Buffer | null>;
   getPersonalRoomState(tenantId: string, roomId: string): Promise<RoomPersonalState | null>;
   updatePersonalRoomState(tenantId: string, roomId: string, state: RoomPersonalState): Promise<RoomPersonalState | null>;
   reserveIdentityAdmission(input: import("./identity/admission-limits.js").AdmissionLimitInput): Promise<boolean>;
@@ -565,15 +607,26 @@ export interface Storage extends IntegrationStore {
   transitionReferenceTemplateCatalog(target: ReferenceCatalogState): Promise<TemplateCatalogPointer[]>;
   getTemplateVersion(templateId: string, version?: string): Promise<RoomTemplateVersionSnapshotV1 | null>;
   listAssets(): Promise<AssetRecord[]>;
-  listRooms(): Promise<RoomRecord[]>;
+  listRooms(options?: { hideAuthenticatedPages: true; currentRoomId?: string }): Promise<(RoomRecord & {
+    listedPageVisibility?: RoomPageVisibility;
+  })[]>;
   getRoom(roomId: string): Promise<RoomRecord | null>;
+  readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
+  readPublicRoomPage(roomId: string, withPresence: boolean, release: (room: RoomPageSource) => void): Promise<void>;
+  pageParticipants(roomId: string): Promise<import("@vrata/shared-types").RoomPageControls["participants"]>;
+  recordRoomPagePresence(roomId: string, mark: import("./room-page-presence.js").RoomPresenceMark, left: boolean): Promise<boolean>;
+  pruneRoomPagePresence(): Promise<void>;
+  readPublicRoomPageImage(roomId: string, imageId: string, release: (bytes: Buffer) => void): Promise<void>;
+  readonly roomPageSessions: import("./storage-room-page-sessions.js").RoomPageSessions;
+  readonly roomReadKeys: import("./storage-room-read-keys.js").RoomReadKeys;
   getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null>;
   createRoom(input: Partial<RoomRecord>): Promise<RoomRecord>;
   /** Administrative metadata receipt, not a grant; floor 2 rejects raw owner/host/presenter seeds. */
-  createAdministrativeRoom(input: Partial<RoomRecord>): Promise<RoomRecord>;
+  createAdministrativeRoom(input: Partial<RoomRecord>, pageVisibility?: RoomPageVisibility): Promise<RoomRecord>;
   createLegacyPersonalRoom(input: Partial<RoomRecord> & { roomId: string; tenantId: string; ownerParticipantId: string }):
     Promise<{ room: RoomRecord; created: boolean }>;
-  createPersonalOwnedRoom(input: Omit<Partial<RoomRecord>, "ownerParticipantId" | "roomType" | "sessionControl"> & { displayName: string }):
+  createPersonalOwnedRoom(input: Omit<Partial<RoomRecord>, "ownerParticipantId" | "roomType" | "sessionControl"> & { displayName: string },
+    pageVisibility?: "authenticated"):
     Promise<{ room: RoomRecord; identity: import("./identity/contracts.js").RoomIdentityRecord }>;
   updateRoom(roomId: string, input: Partial<RoomRecord>, expectedTemplateBinding?: ExpectedRoomTemplateBinding): Promise<RoomRecord | null>;
   /** `documentStorageKeys`, when given, receives the object keys of the room's documents (deleted ones included) read in
@@ -613,11 +666,11 @@ export interface Storage extends IntegrationStore {
   getDiagnostics(roomId: string): Promise<RuntimeDiagnosticRecord[]>;
   addXrTelemetry(roomId: string, participantId: string, payload: Record<string, unknown>): Promise<void>;
   getXrTelemetry(roomId: string): Promise<XrTelemetryEventRecord[]>;
-  listSceneBundles(): Promise<SceneBundleRecord[]>;
+  listSceneBundles(allVersions?: boolean): Promise<SceneBundleRecord[]>;
   getSceneBundle(bundleId: string): Promise<SceneBundleRecord | null>;
   createSceneBundle(input: SceneBundleCreateInput & { publicUrl: string; provider: SceneBundleRecord["provider"] }): Promise<SceneBundleRecord>;
   updateSceneBundle(bundleId: string, input: SceneBundleUpdateInput): Promise<SceneBundleRecord | null>;
-  listSceneBundleVersions(bundleId: string): Promise<SceneBundleRecord[]>;
+  listSceneBundleVersions(bundleId: string, versionForShare?: string): Promise<SceneBundleRecord[]>;
   setCurrentSceneBundleVersion(bundleId: string, version: string): Promise<SceneBundleRecord | null>;
 }
 
@@ -626,14 +679,19 @@ export interface ExpectedRoomTemplateBinding {
   templateVersion: string;
 }
 
-/** Only DB-only mutations and the tombstone read belong inside a room fence. */
+/** Only database operations belong inside a room fence. */
 export type RoomEffectDatabase = Pick<Storage, "upsertRoomNote" | "deleteRoomNote" | "restoreRoomNoteVersion"
   | "createRoomDocument" | "markRoomDocumentDeleted" | "updateRoomDocumentSurface" | "applyDocumentSurfaceGuard" | "markSurfaceChanges" | "getRoomDocument"
   | "getPersonalRoomState" | "updatePersonalRoomState" | "setRoomSceneBundleUrl"
   | "listRoomInvites" | "revokeRoomInvite" | "listWaitingRoomRequests" | "updateWaitingRoomRequest" | "getRoom"
-  | "addDiagnostic" | "addXrTelemetry">;
+  | "addDiagnostic" | "addXrTelemetry" | "recordRoomPagePresence">;
 
-export type RoomIdentityEffectStorage = RoomEffectDatabase & { releaseResponse(send: () => void): void };
+export type RoomIdentityEffectStorage = RoomEffectDatabase & {
+  /** Reads the fenced actor only. A synchronous result must be released without yielding. */
+  resolveParticipantView?(): import("./identity/contracts.js").RoomIdentityView | null
+    | ReturnType<Storage["roomIdentities"]["resolveView"]>;
+  releaseResponse(send: () => void): void;
+};
 export interface LegacyRoomEffectOptions { roomWrite?: boolean; lockTimeoutMs?: number; idleTimeoutMs?: number }
 export interface LegacyRoomCredentialSelector {
   readonly tenantId: string;

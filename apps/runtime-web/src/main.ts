@@ -149,6 +149,8 @@ import { applySpatialSettings, createSpatialAudioSettings, resolveSpatialAudioMo
 import { captureCanvasDiagnostics, inspectSceneObject } from "./scene-debug.js";
 import { loadSceneBundle } from "./scene-loader.js";
 import { privateSceneSource } from "./private-scene-source.js";
+import { roomSceneSource } from "./room-scene-source.js";
+import { refreshRuntimeSceneBinding } from "./index.js";
 import { createSceneLoadingStatus } from "./scene-loading-status.js";
 import { startSceneBundleSession } from "./scene-session.js";
 import { createSceneFrameReadiness } from "./scene-frame-readiness.js";
@@ -348,6 +350,11 @@ const XR_SESSION_OPTIONS: XRSessionInit = {
   optionalFeatures: ["local-floor", "bounded-floor", "layers"]
 };
 let participantId = getParticipantId();
+// Duplicated tabs may share both the participant id and its session.
+function newPresenceConnection(): string {
+  return globalThis.crypto?.randomUUID?.() ?? fallbackUuid();
+}
+let presenceConnection = newPresenceConnection();
 const roomIdentityTab = createRoomIdentityTab(sessionStorage, roomId);
 const roomReturnTab = createRoomReturnTab(sessionStorage, roomId);
 // Read before anything else touches the address: the one-time portal grant code leaves the URL here.
@@ -427,6 +434,9 @@ const sceneLoadingStatus = createSceneLoadingStatus(
 );
 const sceneAttributionsListEl = mustElement<HTMLUListElement>("#scene-attributions-list");
 const spaceSelect = mustElement<HTMLSelectElement>("#space-select");
+const shareSpace = mustElement<HTMLDetailsElement>("#share-space");
+const shareSpaceUrl = mustElement<HTMLInputElement>("#share-space-url");
+const shareSpaceStatus = mustElement<HTMLElement>("#share-space-status");
 const openPersonalRoomButton = mustElement<HTMLButtonElement>("#open-personal-room");
 const roomRecoveryCredential = mustElement<HTMLInputElement>("#room-recovery-credential");
 const roomRecoverySubmit = mustElement<HTMLButtonElement>("#room-recovery-submit");
@@ -493,6 +503,7 @@ const markdownBoardStatusEl = mustElement<HTMLDivElement>("#markdown-board-statu
 const startShareButton = mustElement<HTMLButtonElement>("#start-share");
 const stopShareButton = mustElement<HTMLButtonElement>("#stop-share");
 const hostControlsEl = mustElement<HTMLDivElement>("#host-controls");
+const roomSpaceAdminLink = mustElement<HTMLAnchorElement>("#room-space-admin");
 const hostControlsStatusEl = mustElement<HTMLDivElement>("#host-controls-status");
 const lockRoomButton = mustElement<HTMLButtonElement>("#lock-room");
 const unlockRoomButton = mustElement<HTMLButtonElement>("#unlock-room");
@@ -1521,6 +1532,7 @@ let runtimeFlags = {
   personalRoomsEnabled: true,
   remoteBrowserEnabled: false,
   remoteBrowserExperimental: true,
+  roomPageAdminLoginAvailable: false,
   ...createInitialAvatarRuntimeFlags(),
   avatarFallbackCapsulesEnabled: true
 };
@@ -1560,7 +1572,7 @@ let roomPluginAuthorReady = false;
 let hostBindings: ReturnType<typeof bindHostControls> | undefined;
 const { renderHostControls, refreshSessionControl, runHostControlAction, canManageHostControls, authorityRevision,
   observeAdmissionRevision, acceptRenewedAuthority, peopleAuthority, participantLabel, refreshDiagnostics,
-  isRoomAdministrator, roomAdministratorAuthorityKey, roomAdministrators, commandSnapshot, participantCommands,
+  isRoomAdministrator, isRoomOwner, isRoomPageAdministrator, roomAdministratorAuthorityKey, roomAdministrators, commandSnapshot, participantCommands,
   offlinePresenter, beginFallbackPresence, observeRealtimePresence, resetCommandPresence } = createHostControlsRuntime({
   apiBaseUrl, roomId,
   get participantId() { return participantId; },
@@ -1579,10 +1591,20 @@ const { renderHostControls, refreshSessionControl, runHostControlAction, canMana
   onAuthorityChanged: () => {
     hostBindings?.sync();
     roomStateRenewal.sync();
+    syncRoomSpaceAdminAccess();
     meetingNavigation?.requestSync(); if (roomPluginAuthorReady) roomPluginAuthor.sync();
   },
   onPluginBindingsRevision: revision => { roomPluginRuntime.observeRevisionHint(revision); if (roomPluginAuthorReady) roomPluginAuthor.observeRevision(revision); }
 });
+function hasRoomPageManagement(): boolean {
+  return activeIdentityProtocolVersion === 2 && runtimeFlags.roomPageAdminLoginAvailable
+    && (isRoomOwner() || isRoomAdministrator() || isRoomPageAdministrator());
+}
+function syncRoomSpaceAdminAccess(): void {
+  const allowed = hasRoomPageManagement() && runtimeBootReady && !sessionControlBlocked && !runtimeSessionGate.reason;
+  roomSpaceAdminLink.hidden = !allowed;
+  roomSpaceAdminLink.href = `/rooms/${encodeURIComponent(roomId)}/admin?${new URLSearchParams({ lang: currentLocale() })}`;
+}
 let sessionControlBlocked = false;
 let meetingTools: ReturnType<typeof createMeetingToolTransition> | null = null;
 let meetingToolsCurrent: (() => MeetingToolContext) | null = null;
@@ -2023,7 +2045,8 @@ async function leaveSpace(destination?: string): Promise<void> {
       // the presence back, but nothing renews it, so it lapses with the API presence TTL (15 s).
       const deadline = Date.now() + 4000;
       while (apiPresenceSyncInFlight && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
-      await Promise.race([removePresence(apiBaseUrl, roomId, participantId, token).catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 1500))]);
+      await Promise.race([removePresence(apiBaseUrl, roomId, participantId, token, presenceConnection).catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 1500))]);
     } else if (step === "stop_session") {
       stopRoomSession("left_space", "left_space");
       debugState.media.audioJoined = false;
@@ -2060,6 +2083,9 @@ const sessionControlPoller = createSessionControlPoller({ intervalMs: SESSION_CO
   refresh: () => refreshSessionControl() });
 window.addEventListener("pagehide", event => {
   roomPageSuspended = true;
+  if (event.isTrusted && !sessionControlBlocked && roomStateAccessToken) {
+    void removePresence(apiBaseUrl, roomId, participantId, roomStateAccessToken, presenceConnection).catch(() => undefined);
+  }
   hostBindings?.invalidate();
   if (event.isTrusted && roomEntered) {
     // The cached page can be painted before pageshow checks this tab's current admission.
@@ -2083,6 +2109,7 @@ window.addEventListener("pageshow", event => {
   }
   roomPageSuspended = false;
   if (event.persisted && !sessionControlBlocked && !runtimeSessionGate.reason) {
+    presenceConnection = newPresenceConnection();
     openPersonalRoomButton.disabled = !runtimeFlags.personalRoomsEnabled;
     if (roomStateRefreshOnRestore && roomStateConnected
       && roomStateRefreshOnRestore.socket.readyState === WebSocket.OPEN) replaceRoomStateSocket(roomStateRefreshOnRestore);
@@ -4620,7 +4647,8 @@ const roomPluginAuthorPanel = createRoomPluginAuthorPanel({ document,
 const roomPluginAuthor = new RoomPluginAuthorSession({
   http: createRoomPluginAuthorHttp({ apiBaseUrl, roomId, token: () => roomStateAccessToken || null }),
   context: () => ({ eligible: activeIdentityProtocolVersion === 2 && runtimeBootReady && !sessionControlBlocked && !runtimeSessionGate.reason
-    && (debugState.access.role === "host" || debugState.personalRoom.isOwner || isRoomAdministrator()), online: navigator.onLine }),
+    && (debugState.access.role === "host" || debugState.personalRoom.isOwner || isRoomAdministrator())
+    && !hasRoomPageManagement(), online: navigator.onLine }),
   render: state => roomPluginAuthorPanel.render(state),
   changed: () => roomPluginRuntime.kick()
 });
@@ -5656,7 +5684,7 @@ function renderSpaceSelector(state: "loading" | "ready" | "empty" | "unavailable
 
   for (const space of spaces) {
     const option = document.createElement("option");
-    option.value = space.roomLink;
+    option.value = space.aboutUrl ?? space.roomLink;
     option.textContent = space.label;
     option.selected = space.roomId === selectedRoomId;
     spaceSelect.appendChild(option);
@@ -5667,6 +5695,7 @@ function renderSpaceSelector(state: "loading" | "ready" | "empty" | "unavailable
 }
 
 async function loadAvailableSpaces(currentRoomId: string): Promise<void> {
+  shareSpace.hidden = true;
   renderSpaceSelector("loading", [], currentRoomId);
   try {
     const search = failSpaces ? "?fail=1" : "";
@@ -5674,6 +5703,8 @@ async function loadAvailableSpaces(currentRoomId: string): Promise<void> {
     availableSpaces = spaces;
     const currentSpace = resolveCurrentSpace(spaces, currentRoomId);
     if (currentSpace?.name.trim()) roomTitleEl.textContent = currentSpace.name;
+    shareSpaceUrl.value = currentSpace?.aboutUrl ?? "";
+    shareSpace.hidden = !shareSpaceUrl.value;
     if (!currentSpace && spaces.length > 0) {
       renderSpaceSelector("ready", spaces, spaces[0].roomId);
       spaceSelectStatusEl.textContent = "Current space not listed";
@@ -7093,7 +7124,7 @@ async function syncPresence(mode: PresenceState["mode"], audioActive: boolean): 
     apiPresenceSyncInFlight = true;
     lastApiPresenceSyncAtMs = nowMs;
     try {
-      await upsertPresence(apiBaseUrl, roomId, presencePayload, roomStateAccessToken);
+      await upsertPresence(apiBaseUrl, roomId, presencePayload, roomStateAccessToken, presenceConnection);
       sentFallbackPresence = true;
     } catch (error) {
       console.error(error);
@@ -7772,10 +7803,20 @@ speakerSelect.addEventListener("change", () => {
   });
 });
 
+mustElement("#copy-space-url").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(shareSpaceUrl.value);
+    shareSpaceStatus.textContent = t("about.copied");
+  } catch {
+    shareSpaceUrl.select();
+    shareSpaceStatus.textContent = t("about.copyManually");
+  }
+});
+
 spaceSelect.addEventListener("change", () => {
   const targetRoomLink = spaceSelect.value;
   spaceSelect.value = displayedSpaceLink;
-  const targetSpace = availableSpaces.find((space) => space.roomLink === targetRoomLink);
+  const targetSpace = availableSpaces.find((space) => (space.aboutUrl ?? space.roomLink) === targetRoomLink);
   if (!targetRoomLink || !targetSpace || targetSpace.roomId === roomId) {
     return;
   }
@@ -7836,7 +7877,8 @@ async function requestPersonalRoom(): ReturnType<typeof openPersonalRoom> {
     sessionStorage.removeItem("vrata.identity.v2.storage-check");
   }
   const result = await openPersonalRoom(apiBaseUrl, { identityProtocolVersion: 2, displayName,
-    ...(existingRoomId && credential ? { roomId: existingRoomId, identityCredential: credential } : {}) });
+    ...(existingRoomId && credential ? { roomId: existingRoomId, identityCredential: credential }
+      : { pageVisibility: "authenticated" }) });
   if (result.identityProtocolVersion !== 2 || !result.identityCredential || !result.participantId) {
     throw new Error("invalid_personal_room_identity_admission");
   }
@@ -8416,7 +8458,6 @@ window.addEventListener("beforeunload", () => {
   disposeRoomMirror();
   activeSceneEffects?.dispose();
   sceneSwitches.bind(undefined);
-  if (!sessionControlBlocked) void removePresence(apiBaseUrl, roomId, participantId, roomStateAccessToken).catch(() => undefined);
   detachVideoTrack();
   for (const surfaceId of Array.from(mediaSurfaceViews.keys())) {
     closeMediaSurfaceRuntimes(surfaceId);
@@ -8726,6 +8767,7 @@ async function main(): Promise<void> {
     personalRoomsEnabled: boot.envFlags.personalRoomsEnabled,
     remoteBrowserEnabled: boot.envFlags.remoteBrowserEnabled,
     remoteBrowserExperimental: boot.envFlags.remoteBrowserExperimental,
+    roomPageAdminLoginAvailable: boot.envFlags.roomPageAdminLoginAvailable,
     spatialAudio: spatialAudioServerEnabled && spatialAudioRoomEnabled && spatialAudioQueryEnabled,
     ...resolveAvatarRuntimeFlags(boot)
   };
@@ -8750,7 +8792,8 @@ async function main(): Promise<void> {
     lastSurfaceCommandAccepted: null
   };
   const verifiedAccess = observeAdmissionRevision(boot.authorityRevision, { participantId: boot.participantId, access: boot.access,
-    isOwner: boot.isOwner, guestWhiteboardDraw: boot.guestWhiteboardDraw,
+    isOwner: boot.isOwner, isRoomPageOwner: boot.isRoomPageOwner, guestWhiteboardDraw: boot.guestWhiteboardDraw,
+    isRoomPageAdministrator: boot.isRoomPageAdministrator,
     isRoomAdministrator: boot.isRoomAdministrator, roomAdministratorRevision: boot.roomAdministratorRevision });
   if (verifiedAccess) Object.assign(debugState.access, verifiedAccess);
   initializeMeetingTools();
@@ -8882,6 +8925,16 @@ async function main(): Promise<void> {
       renderer,
       bundleUrl: boot.sceneBundleUrl,
       ...(boot.privateScene ? {privateFile:privateSceneSource(boot.sceneBundleUrl,boot.roomId,boot.privateScene,()=>roomStateAccessToken)} : {}),
+      ...(boot.roomSceneFiles ? {
+        roomFile: roomSceneSource(boot.sceneBundleUrl, () => roomStateAccessToken),
+        async refreshRoomBinding() {
+          const binding = await refreshRuntimeSceneBinding(apiBaseUrl, boot.roomId, roomStateAccessToken);
+          return binding && {
+            bundleUrl: binding.bundleUrl, integrity: binding.integrity,
+            roomFile: binding.roomSceneFiles ? roomSceneSource(binding.bundleUrl, () => roomStateAccessToken) : undefined
+          };
+        }
+      } : {}),
       integrity: boot.sceneIntegrity,
       requiredSurfaces: boot.templateSurfaces,
       requestedCleanSceneMode,
@@ -9087,6 +9140,7 @@ async function main(): Promise<void> {
   runtimeBootReady = !sessionControlBlocked;
   if (runtimeBootReady) offerVrEntryIfChosen();
   notifyRoomPluginBootReady();
+  syncRoomSpaceAdminAccess();
   roomPluginAuthor.sync();
   reportRuntimeBootDiagnostics(reportDiagnostics);
 }
@@ -9104,7 +9158,7 @@ const sessionUpgradeUi = mountSessionUpgradeUi({
   },
   confirmDiscard: () => window.confirm(t("notes.updateWithoutDraft"))
 });
-onLocaleChange(() => { syncNotesAccessUi(); renderHostControls(); syncRemoteMicStatus(); });
+onLocaleChange(() => { syncNotesAccessUi(); renderHostControls(); syncRoomSpaceAdminAccess(); syncRemoteMicStatus(); });
 
 meetingNavigation = createMeetingNavigationRuntime({
   document, selectSurface: selectMediaSurface, authority: peopleAuthority, participantCommands, offlinePresenter, roomAdministrators,

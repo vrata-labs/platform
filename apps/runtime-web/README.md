@@ -2,6 +2,10 @@
 
 Entry point for the immersive client runtime.
 
+## Space pages
+
+`/rooms/{roomId}/about` opens the visitor card without loading the 3D runtime. Enter uses the existing guest onboarding; direct room and invitation links still work. `/rooms/{roomId}/admin` and the embedded build share the admin UI and use a separate room-page session. See the [room pages API and embed contract](../../docs/room-pages-api.md).
+
 ## Guest onboarding
 
 External invite links without an explicit `?name=` show a pre-join screen before the runtime requests a room session token. The same screen can be forced with `?onboard=1` and disabled for technical links with `?prejoin=0`.

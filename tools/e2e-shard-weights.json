@@ -52,6 +52,7 @@
   "tests/e2e/public-diagnostics-identity.spec.ts": 1,
   "tests/e2e/reference-templates-staging.spec.ts": 0,
   "tests/e2e/reference-templates.spec.ts": 106,
+  "tests/e2e/room-pages-staging.spec.ts": 0,
   "tests/e2e/room-plugin-author-ui.spec.ts": 71,
   "tests/e2e/room-plugin-auto-seat.spec.ts": 130,
   "tests/e2e/room-plugin-runtime.spec.ts": 30,

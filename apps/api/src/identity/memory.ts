@@ -5,9 +5,12 @@ import type { RoomInviteRecord, RoomRecord, WaitingRoomRequestRecord } from "../
 import { createRoomIdentityStorage, emptyIdentityAuthority } from "./store.js";
 import { admissionWindows, assertAdmissionLimitInput, type AdmissionLimitInput } from "./admission-limits.js";
 import { assertMemoryEffect, type RoomEffectGuard } from "./effect-write-guard.js";
-import { assertActorSession, fail } from "./authority.js";
+import { assertActorSession, fail, identityIsActive, isRuntimeOwner, supportsStandardRoomOwner } from "./authority.js";
 import { assertPersonalOwnerResponse } from "./personal-owner-response.js";
+import { participantViewSelection, projectParticipantView } from "./participant-view.js";
 import type { RoomIdentityCredential } from "@vrata/shared-types/identity-credential";
+import { resolveRoomPageAuthority } from "../room-page-authority.js";
+import type { RoomIdentityProof } from "./contracts.js";
 import {
   assertRoomAdministratorOwner, assertRoomAdministratorPin, assignRoomAdministrator, checkRosterRevision, revokeRoomAdministrator,
   roomAdministratorItem, roomAdministratorTarget,
@@ -19,7 +22,8 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
   getInviteById: (id: string) => RoomInviteRecord | undefined = () => undefined,
   getWaitingRequest: (id: string) => WaitingRoomRequestRecord | undefined = () => undefined,
   saveWaitingRequest: (request: WaitingRoomRequestRecord) => void = () => undefined,
-  getMediaIncarnation: (roomId: string) => string | undefined = () => undefined) {
+  getMediaIncarnation: (roomId: string) => string | undefined = () => undefined,
+  onRoomOwnerChangedOrEnded: (roomId: string, previousOwner: string | null) => void = () => undefined) {
   const identities = new Map<string, Map<string, RoomIdentityRecord>>();
   const authorities = new Map<string, RoomIdentityAuthority>();
   const recoveries = new Map<string, Map<string, RoomIdentityRecovery>>();
@@ -53,14 +57,16 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
     const mediaIncarnation = getMediaIncarnation(scope.roomId);
     const minimumProtocol = getMinimumProtocol();
     const allAdministrators = selection.screenPublishers || selection.administratorTargets;
-    const roomAdministratorAssignments = (selection.roomAdministrators || allAdministrators) && minimumProtocol >= 2 && room.roomType === "personal" && !room.managed
+    const needsAdministrators = room.roomType === "personal" && (selection.roomAdministrators || allAdministrators || selection.pageAdministrators)
+      || selection.pageAdministrators && supportsStandardRoomOwner(room, Boolean(room.managed));
+    const roomAdministratorAssignments = needsAdministrators && minimumProtocol >= 2 && !room.managed
       ? new Map([...(administratorRosters.get(scope.roomId)?.assignments.values() ?? [])]
         .filter(assignment => assignment.revokedAt === null)
         .map(assignment => [assignment.identityId, assignment.assignmentId])) : undefined;
     if (allAdministrators) for (const id of roomAdministratorAssignments?.keys() ?? []) selected.add(id);
     const roomAdministratorRevision = selection.roomAdministratorRevision && roomAdministratorAssignments
       ? administratorRosters.get(scope.roomId)?.revision ?? 0 : undefined;
-    return structuredClone({ room, roomObservationVersion, ...(mediaIncarnation ? { mediaIncarnation } : {}), minimumProtocol,
+    return structuredClone({ room, roomManaged: Boolean(room.managed), roomObservationVersion, ...(mediaIncarnation ? { mediaIncarnation } : {}), minimumProtocol,
       roomAdministratorAssignments, roomAdministratorRevision, authority: authorities.get(scope.roomId) ?? emptyIdentityAuthority(scope, room.sessionControl), recovery, invite, pending, waitingRequest, waitingRequestNew: false, pendingCapacity,
       identityCount: selection.admissionCount ? identities.get(scope.roomId)?.size ?? 0 : null,
       identities: new Map([...(identities.get(scope.roomId) ?? new Map<string, RoomIdentityRecord>())].filter(([id, identity]) =>
@@ -84,7 +90,13 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
       }
       for (const record of state.identities.values()) roomIdentities.set(record.identityId, structuredClone(record));
       identities.set(scope.roomId, roomIdentities);
+      const previous = authorities.get(scope.roomId);
       authorities.set(scope.roomId, structuredClone(state.authority));
+      const previousOwner = previous?.ownerIdentityId ?? null;
+      const ownerChanged = previousOwner !== state.authority.ownerIdentityId;
+      if (ownerChanged || (!previous?.lifecycle.endedAt && state.authority.lifecycle.endedAt)) {
+        onRoomOwnerChangedOrEnded(scope.roomId, ownerChanged ? previousOwner : null);
+      }
       if (state.recovery) {
         const roomRecoveries = recoveries.get(scope.roomId) ?? new Map<string, RoomIdentityRecovery>();
         roomRecoveries.set(state.recovery.recoveryId, structuredClone(state.recovery));
@@ -108,7 +120,7 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
         identityIds: [identityId], participantId: command.type === "assign" ? command.participantId : undefined
       });
       const at = now();
-      assertRoomAdministratorOwner(state, owner, Boolean(getRoom(roomId)?.managed), at);
+      assertRoomAdministratorOwner(state, owner, at);
       if (command.type === "list") {
         const items = [...roster.assignments.values()].filter(assignment => assignment.revokedAt === null)
           .sort((a, b) => a.assignedAt.localeCompare(b.assignedAt) || a.assignmentId.localeCompare(b.assignmentId))
@@ -137,8 +149,15 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
   return {
     storage: createRoomIdentityStorage(persistence, now),
     administrators,
+    roomPageAuthority(proof: RoomIdentityProof) {
+      return resolveRoomPageAuthority(snapshot(proof, { identityIds: [proof.identityId], pageAdministrators: true }), proof);
+    },
     assertPersonalOwnerResponse(proof: RoomIdentityCredential) {
       return assertPersonalOwnerResponse(snapshot(proof, { identityIds: [proof.identityId] }), proof, now());
+    },
+    resolveParticipantView(proof: RoomIdentityProof) {
+      const state = snapshot(proof, participantViewSelection(proof.identityId));
+      return state ? projectParticipantView(state, proof) : null;
     },
     assertCurrentEffect(guard: RoomEffectGuard) {
       const room = getRoom(guard.roomId);
@@ -146,6 +165,13 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
         roomAdministrators: guard.roomAdministratorAssignmentId !== undefined });
       if (!state || state.minimumProtocol < 2) throw new IdentityStorageError("room_not_found");
       return assertMemoryEffect(state, guard, now());
+    },
+    isCurrentPresenceIdentity(proof: RoomIdentityProof): boolean {
+      const state = snapshot(proof, { identityIds: [proof.identityId] });
+      if (!state || state.minimumProtocol < 2) return false;
+      const identity = state.identities.get(proof.identityId);
+      return !!identity && identity.participantId === proof.participantId && identity.authEpoch === proof.authEpoch
+        && identityIsActive(state, identity);
     },
     authorizeInvite(roomId: string, actor: RoomIdentityActor, create: (atMs: number) => RoomInviteRecord): RoomInviteRecord {
       const room = getRoom(roomId);
@@ -162,7 +188,7 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
           || proof.tenantId !== room.tenantId || proof.roomId !== roomId
           || identity.participantId !== proof.participantId || identity.authEpoch !== proof.authEpoch) fail("identity_forbidden");
         const delegated = assertRoomAdministratorPin(actor.roomAdministratorAssignmentId, state.roomAdministratorAssignments?.get(identity.identityId));
-        if (!delegated && ![state.authority.hostIdentityId, state.authority.ownerIdentityId].includes(identity.identityId)) fail("identity_forbidden");
+        if (!delegated && state.authority.hostIdentityId !== identity.identityId && !isRuntimeOwner(state, identity.identityId)) fail("identity_forbidden");
       } else if (actor.role !== "admin" || !actor.actorId) throw new IdentityStorageError("identity_forbidden");
       return create(at);
     },
@@ -182,6 +208,10 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
       return structuredClone(identity);
     },
     hasRoomBindings(roomId: string) { return authorities.has(roomId); },
+    roomLifecycle(roomId: string) {
+      const lifecycle = authorities.get(roomId)?.lifecycle;
+      return lifecycle && { lockedAt: lifecycle.lockedAt, endedAt: lifecycle.endedAt };
+    },
     deleteRoom(roomId: string) {
       identities.delete(roomId); authorities.delete(roomId); recoveries.delete(roomId); pendingByRoom.delete(roomId);
       administratorRosters.delete(roomId);

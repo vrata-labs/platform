@@ -3,6 +3,11 @@ import { roomFenceTransaction } from "../identity/fence-transaction.js";
 import { assertPostgresEffect } from "../identity/postgres.js";
 import { IdentityStorageError, type IdentityManagedAccessWindow } from "../identity/contracts.js";
 import { assertManagedAccessWindow } from "../identity/authority.js";
+import type { RoomPageSource } from "../storage-contracts.js";
+import { assertPostgresRoomPagePluginAuthor, type RoomPagePluginAccess } from "../storage-room-page-sessions.js";
+import { assertPostgresManagedRoomPagePluginAuthor } from "../storage-managed-room-page-sessions.js";
+import { saveMonitorChange } from "../storage-room-monitor.js";
+import { ApiPostgresPool } from "../room-session-poll-pool.js";
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginPackageState, type RoomPluginScope,
   type RoomPluginRepository, type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
 import { createRoomPluginStorage } from "./storage.js";
@@ -33,11 +38,16 @@ export function createPostgresRoomPlugins(pool: Pool, now = Date.now) {
   return createPostgresRoomPluginAdapter(pool, now).storage;
 }
 
-export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now) {
+export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
+  pageSource?: (client: PoolClient, roomId: string) => Promise<RoomPageSource | null>) {
   const repository: RoomPluginRepository = {
     // No BEGIN or parent FOR SHARE: session-control polls this at 1 Hz per participant.
     async readRevision(scope) {
-      const row = (await pool.query("select revision from room_plugin_state where tenant_id=$1 and room_id=$2", [scope.tenantId, scope.roomId])).rows[0];
+      const text = "select revision from room_plugin_state where tenant_id=$1 and room_id=$2";
+      const values = [scope.tenantId, scope.roomId];
+      const { rows: [row] } = pool instanceof ApiPostgresPool
+        ? await pool.queryPollHint(text, values)
+        : await pool.query(text, values);
       return row ? number(row.revision) : 0;
     },
     transaction: (scope, operation, options) => roomFenceTransaction(pool, {}, async (client, checkAlive) => {
@@ -53,10 +63,24 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now) {
       }
       const actor = options?.access?.actor;
       let managedAccess: IdentityManagedAccessWindow | undefined;
+      let pageAccess: RoomPagePluginAccess | undefined;
       if (actor?.actorType === "room-session") {
         const current = await assertPostgresEffect(client, pluginSessionGuard(actor, options?.access?.author), now);
         managedAccess = current.managedAccess;
         if (options?.access?.author) assertPluginAuthor(current, parent.rows[0].room_type);
+      } else if (actor?.actorType === "page-session") {
+        if (!options?.access?.author || actor.scope.tenantId !== scope.tenantId || actor.scope.roomId !== scope.roomId) {
+          throw new IdentityStorageError("identity_forbidden");
+        }
+        if (!pageSource) throw new Error("plugin_page_access_not_configured");
+        pageAccess = actor.portal
+          ? await assertPostgresManagedRoomPagePluginAuthor(client, actor, pageSource, now, !options?.readOnly)
+          : await assertPostgresRoomPagePluginAuthor(client, actor, pageSource, now);
+        const authority = (await client.query("select lifecycle from room_identity_authority_v2 where tenant_id=$1 and room_id=$2", [scope.tenantId, scope.roomId])).rows[0];
+        const room = parent.rows[0];
+        if (room.status === "disabled" || room.disabled_at || (authority?.lifecycle ?? room.session_control)?.endedAt) {
+          throw new IdentityStorageError("room_blocked");
+        }
       } else if (actor) {
         if (actor.actorType !== "administrator" || !options?.access?.author || actor.scope.tenantId !== scope.tenantId || actor.scope.roomId !== scope.roomId) {
           throw new IdentityStorageError("identity_forbidden");
@@ -67,7 +91,9 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now) {
           throw new IdentityStorageError("room_blocked");
         }
       }
-      const checkAccess = () => { checkAlive(); assertPluginClock(actor, now); assertManagedAccessWindow(managedAccess, now()); };
+      const checkAccess = () => {
+        checkAlive(); assertPluginClock(actor, now); assertManagedAccessWindow(managedAccess, now()); pageAccess?.assertCurrent();
+      };
       checkAccess();
       const stored = (await client.query("select revision,deleting,deletion_id,cleanup_package_ids from room_plugin_state where tenant_id=$1 and room_id=$2", [scope.tenantId, scope.roomId])).rows[0];
       const state = stored ? { revision: number(stored.revision), deleting: stored.deleting as boolean, deletionId: stored.deletion_id as string | null,
@@ -87,6 +113,13 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now) {
       };
       const tx: RoomPluginTransaction = {
         state,
+        actorId: pageAccess?.actorId ?? (actor?.actorType === "room-session" ? actor.proof.identityId : undefined),
+        ...((pageAccess || options?.pageDeletion) && !options?.readOnly ? {
+          async recordPageChange(result) {
+            checkAccess();
+            await saveMonitorChange(client, scope.roomId, { operation: "room-plugin", result, at: new Date(now()).toISOString() });
+          }
+        } : {}),
         checkAccess,
         async saveState() { await write("update room_plugin_state set revision=$3,deleting=$4,deletion_id=$5,cleanup_package_ids=$6::jsonb where tenant_id=$1 and room_id=$2",
           [state.revision, state.deleting, state.deletionId, JSON.stringify(state.cleanupPackageIds)]); },
