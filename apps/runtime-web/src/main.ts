@@ -1612,17 +1612,11 @@ let meetingActiveShows: ReturnType<typeof createMeetingActiveShows> | null = nul
 const pendingShowStops = new Set<string>();
 const unconfirmedSurfaceStops = new Map<string, SurfaceObjectAddress>();
 const roomStateRenewal = createRoomStateRenewalCutover<RoomStateClient, object>({
-  current: () => {
-    const transition = meetingTools?.snapshot();
-    // Keep priority for an in-flight screen handoff; don't hold a socket for a picker.
-    const finishingScreen = transition?.plan?.intent.kind === "screen"
-      && (transition.phase === "stopping" || transition.phase === "starting") ? transition.plan : null;
-    return {
-      connection: roomStateClient,
-      authority: roomStateAuthorityKey(),
-      transition: roomStateConnected ? finishingScreen ?? hostBindings?.participantConfirmation() ?? null : null
-    };
-  },
+  current: () => ({
+    connection: roomStateClient,
+    authority: roomStateAuthorityKey(),
+    transition: roomStateConnected ? meetingTools?.screenHandoff() ?? hostBindings?.participantConfirmation() ?? null : null
+  }),
   replace: replaceRoomStateSocket,
   now: () => performance.now(),
   schedule: (run, delayMs) => {

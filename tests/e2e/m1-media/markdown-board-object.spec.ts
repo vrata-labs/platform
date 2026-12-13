@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { installFunctionalFrameBudget } from "../functional-frame-budget";
 import { openMeetingPanel } from "../meeting-tools-acceptance";
 
 type MarkdownBoardDebug = {
@@ -104,6 +105,10 @@ test("M1.6 markdown sticky board syncs notes, movement, reload and safe renderin
   const member = await browser.newPage();
   const guest = await browser.newPage();
   try {
+    // Leave CPU time for room-state delivery while all three pages render.
+    for (const page of [host, member, guest]) {
+      await installFunctionalFrameBudget(page, 300);
+    }
     await host.goto(roomUrl(roomId, "host"));
     await member.goto(roomUrl(roomId, "member"));
     await guest.goto(roomUrl(roomId, "guest"));
