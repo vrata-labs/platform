@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 
-import { loadIntegrationKeyring, parseIntegrationKeys, verifyIntegrationAssertion } from "./integration-auth.js";
+import { ACCOUNT_ROOM_ADMINISTRATOR_SCOPES, loadIntegrationKeyring, parseIntegrationKeys, verifyIntegrationAssertion } from "./integration-auth.js";
 import { createIntegrationTestKey, integrationKeysEnv, signIntegrationAssertion } from "./testing/integration-assertions.js";
 
 const current = createIntegrationTestKey("portal-stage-2", "portal:stage");
@@ -100,4 +100,46 @@ test("room administrator scopes extend only explicitly configured integration ke
     assert.throws(() => loadIntegrationKeyring({ ...env, VRATA_ROOM_ADMINISTRATOR_SCOPES: JSON.stringify({ [kid]: [scope] }) }),
       /invalid_room_administrator_scopes/);
   }
+});
+
+test("account administrator assertions use separate keys and cannot acquire owner or page scopes", () => {
+  const worker = createIntegrationTestKey("room-administrator-worker", "portal:stage");
+  const portalEnv = {
+    VRATA_INTEGRATION_KEYS: integrationKeysEnv([current]),
+    VRATA_ROOM_ADMINISTRATOR_SCOPES: JSON.stringify({ [current.kid]: ["assignRoomAdministrator"] }),
+    VRATA_ROOM_PAGE_SCOPES: JSON.stringify({ [current.kid]: ["issueRoomPageCode"] })
+  };
+  const workerEnv = { ...portalEnv, VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: integrationKeysEnv([worker], ACCOUNT_ROOM_ADMINISTRATOR_SCOPES) };
+  const keyring = loadIntegrationKeyring(workerEnv);
+  const scope = [...ACCOUNT_ROOM_ADMINISTRATOR_SCOPES, "getRoom", "assignRoomAdministrator", "issueRoomPageCode"];
+  const portalAssertion = verifyIntegrationAssertion(signIntegrationAssertion(current, { scope }), keyring);
+  assert(portalAssertion.ok);
+  assert.deepEqual([...portalAssertion.value.scopes], ["getRoom", "assignRoomAdministrator", "issueRoomPageCode"]);
+  const workerAssertion = verifyIntegrationAssertion(signIntegrationAssertion(worker, { scope }), keyring);
+  assert(workerAssertion.ok);
+  assert.deepEqual([...workerAssertion.value.scopes], [...ACCOUNT_ROOM_ADMINISTRATOR_SCOPES]);
+  assert.equal(loadIntegrationKeyring(portalEnv).has(worker.kid), false);
+
+  assert.throws(() => loadIntegrationKeyring({
+    ...workerEnv, VRATA_INTEGRATION_KEYS: integrationKeysEnv([current], ACCOUNT_ROOM_ADMINISTRATOR_SCOPES)
+  }), /invalid_integration_keys:scopes/);
+  for (const [setting, error] of [
+    ["VRATA_ROOM_ADMINISTRATOR_SCOPES", "invalid_room_administrator_scopes"],
+    ["VRATA_ROOM_PAGE_SCOPES", "invalid_room_page_scopes"]
+  ] as const) {
+    assert.throws(() => loadIntegrationKeyring({
+      ...workerEnv, [setting]: JSON.stringify({ [current.kid]: ACCOUNT_ROOM_ADMINISTRATOR_SCOPES })
+    }), new RegExp(`${error}:key_or_scope`));
+  }
+  for (const scope of ["getRoom", "assignRoomAdministrator", "issueRoomPageCode"]) {
+    assert.throws(() => loadIntegrationKeyring({
+      ...portalEnv, VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: integrationKeysEnv([worker], [scope])
+    }), /invalid_account_room_administrator_keys:scopes/);
+  }
+  assert.throws(() => loadIntegrationKeyring({
+    ...portalEnv, VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: integrationKeysEnv([current], ACCOUNT_ROOM_ADMINISTRATOR_SCOPES)
+  }), /invalid_account_room_administrator_keys:duplicate_kid/);
+  assert.throws(() => loadIntegrationKeyring({
+    ...portalEnv, VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: integrationKeysEnv([{ ...current, kid: worker.kid }], ACCOUNT_ROOM_ADMINISTRATOR_SCOPES)
+  }), /invalid_account_room_administrator_keys:shared_public_key/);
 });

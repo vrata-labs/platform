@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { on, once } from "node:events";
 import { request } from "node:http";
 import test, { type TestContext } from "node:test";
@@ -32,6 +32,8 @@ const stateSecret = "managed-room-administrator-postgres-secret";
 const internalToken = "managed-room-administrator-internal";
 const operatorToken = "managed-room-administrator-operator";
 const assetOrigin = "https://assets.example.test";
+// The custom key derivation used before the common boundary.
+const legacyAdministratorKey = createHmac("sha256", stateSecret).update("vrata/managed-room-administrator/v1").digest("base64url");
 
 async function fixture(t: TestContext, migrate = false) {
   assert.ok(postgresUrl, "VRATA_TEST_POSTGRES_URL is required in CI");
@@ -357,6 +359,8 @@ test("room admin revocation: assignment-only visits, sessions and private delive
     token: owner.body.sessionToken, body: { expectedRevision: lockedRevision }
   })).status, 200);
   const code = codeOf(entryUrl);
+  assert.equal((await pool.query("select code_hash from integration_grants where grant_id=$1", [visit.body.grantId])).rows[0]?.code_hash,
+    grantCodeHash(legacyAdministratorKey, code));
   assert.deepEqual(await storage.consumeManagedRoomGrant(roomId, grantCodeHash(stateSecret, code)), { ok: false, code: "grant_invalid" });
   assertError(await exchange(code), 410, "room_closed");
   assert.equal((await call("POST", `${apiRoom}/session-control/unlock`, {
@@ -369,6 +373,8 @@ test("room admin revocation: assignment-only visits, sessions and private delive
   const { sessionToken, identityCredential } = admitted.body;
   assert.equal(createRoomIdentityCodec(stateSecret).verify(identityCredential, scope, Math.floor(Date.now() / 1000)), null);
   assert.equal(createRoomSessionV2Codec(stateSecret).verify(sessionToken, scope, Math.floor(Date.now() / 1000)), null);
+  assert.ok(createRoomIdentityCodec(legacyAdministratorKey).verify(identityCredential, scope));
+  assert.ok(createRoomSessionV2Codec(legacyAdministratorKey).verify(sessionToken, scope));
   const confirmed = await verify(admitted.body);
   assert.deepEqual([confirmed.status, confirmed.body.roomAdministratorAssignmentId, confirmed.body.role], [200, assignmentId, "member"]);
   assert.deepEqual(confirmed.body.sceneEffectSwitches.switches, [{ id: "hearth", enabled: false }]);
@@ -409,7 +415,10 @@ test("room admin revocation: assignment-only visits, sessions and private delive
     call("POST", `${apiRoom}/session-control/${action}`, { token, body: { expectedRevision } });
   assert.equal((await command("lock", sessionToken, current.body.authorityRevision)).status, 200);
   assert.equal((await command("unlock", sessionToken, current.body.authorityRevision + 1)).status, 200);
-  assert.equal((await renew(identityCredential)).body.isRoomAdministrator, true);
+  const renewed = await renew(identityCredential);
+  assert.equal(renewed.body.isRoomAdministrator, true);
+  assert.ok(createRoomIdentityCodec(legacyAdministratorKey).verify(renewed.body.identityCredential, scope));
+  assert.deepEqual((await verify({ participantId: renewed.body.participantId, sessionToken: renewed.body.token })).body.roomAdministratorAssignmentId, assignmentId);
   assert.equal((await call("GET", `${apiRoom}/manifest`, { token: sessionToken })).status, 200);
   const privateFiles = await descriptor(sessionToken);
   assert.equal(privateFiles.status, 200, logs());
@@ -445,10 +454,13 @@ test("room admin revocation: assignment-only visits, sessions and private delive
   const independentVisit = await entry(secondSubject, independentAssignment);
   const resumed = await exchange(codeOf(independentVisit.body.entryUrl));
   assert.deepEqual([resumed.status, resumed.body.participantId], [200, independent.body.participantId]);
+  assert.ok(createRoomIdentityCodec(stateSecret).verify(resumed.body.identityCredential, scope));
+  assert.ok(createRoomSessionV2Codec(stateSecret).verify(resumed.body.sessionToken, scope));
   assert.equal((await verify(independent.body)).body.roomAdministratorAssignmentId, independentAssignment);
 
   const pending = await entry(firstSubject, assignmentId);
   assert.equal(pending.status, 201);
+  const mediaEpoch = await storage.getRoom(roomId).then(room => room!.managed!.accessEpoch);
   const resolveIdentity = storage.roomIdentities.resolve.bind(storage.roomIdentities);
   let renewalReads = 0;
   const renewing = t.mock.method(storage.roomIdentities, "resolve", async (proof: Parameters<typeof resolveIdentity>[0]) => {
@@ -469,6 +481,10 @@ test("room admin revocation: assignment-only visits, sessions and private delive
     renewing.mock.restore();
   }
   assert.equal((await verify(admitted.body)).status, 401);
+  const afterRevocation = await readMediaScreenAuthority(storage, roomId, [admitted.body.participantId, independent.body.participantId]);
+  assert.equal(afterRevocation.accessEpoch, mediaEpoch);
+  assert.equal(mustEvictUserMedia(afterRevocation.authority, admitted.body), true);
+  assert.equal(mustEvictUserMedia(afterRevocation.authority, independent.body), false);
   assert.equal((await command("lock", sessionToken, current.body.authorityRevision + 2)).status, 409);
   assert.equal((await renew(identityCredential)).status, 409);
   assert.equal((await descriptor(sessionToken)).status, 409);
@@ -511,6 +527,15 @@ test("room admin revocation: assignment-only visits, sessions and private delive
     assert.deepEqual([stillAdmitted.status, stillAdmitted.body.role, stillAdmitted.body.roomAdministratorAssignmentId], [200, "presenter", undefined]);
     assert.equal((await descriptor(session.sessionToken)).status, 403);
   }
+  const independentProof = createRoomIdentityCodec(stateSecret).verify(resumed.body.identityCredential, scope)!;
+  const legacySessionToken = createRoomSessionV2Codec(legacyAdministratorKey).sign(independentProof);
+  const legacyCredential = createRoomIdentityCodec(legacyAdministratorKey).sign(independentProof);
+  const legacySession = await verify({ participantId: independentProof.participantId, sessionToken: legacySessionToken });
+  assert.deepEqual([legacySession.status, legacySession.body.role, legacySession.body.roomAdministratorAssignmentId], [200, "presenter", undefined]);
+  const fromLegacy = await renew(legacyCredential);
+  assert.equal(fromLegacy.status, 200);
+  assert.ok(createRoomIdentityCodec(stateSecret).verify(fromLegacy.body.identityCredential, scope));
+  assert.ok(createRoomSessionV2Codec(stateSecret).verify(fromLegacy.body.token, scope));
   assert.equal((await verify(owner.body)).status, 200);
   const participantIds = [newAdmission.body.participantId, owner.body.participantId];
   const liveMedia = await readMediaScreenAuthority(storage, roomId, participantIds);
@@ -525,7 +550,7 @@ test("room admin revocation: assignment-only visits, sessions and private delive
   assert.equal((await audioToken(newAdmission.body)).body.reason, "media_publish_not_allowed");
   assert.equal((await audioToken(owner.body)).status, 503, "an independently admitted participant still reaches LiveKit setup");
 
-  const rollbackApi = process.env.VRATA_ROOM_ADMIN_ROLLBACK_API_ENTRY;
+  const rollbackApi = process.env.VRATA_ROOM_ADMIN_LEGACY_ROLLBACK_API_ENTRY;
   if (process.env.CI) assert.ok(rollbackApi, "CI requires the API build from before room administrators");
   if (rollbackApi) {
     const freshGrant = await entry(firstSubject, replacementId);
@@ -571,6 +596,74 @@ test("room admin revocation: assignment-only visits, sessions and private delive
   assert.ok(await storage.updateManagedRoomAccess(roomId, pausedRoom.revision,
     { status: "active", accessUntil: new Date(Date.now() - 10_000).toISOString() }, randomUUID()));
   await assert.rejects(storage.withRoomIdentityEffect(guard, async () => assert.fail("expired access must not apply an effect")), roomBlocked);
+});
+
+test("room admin entry: PostgreSQL releases the code only before the first identity credential is signed", postgres, async t => {
+  const { pool, storage, roomId, roomPath, call, assign } = await fixture(t);
+  const assigned = await assign(firstSubject, 0);
+  assert.equal(assigned.status, 201);
+  const { assignmentId } = assigned.body.assignment;
+  const scope = { tenantId, roomId };
+  const issue = async () => {
+    const grant = await call("POST", `${roomPath}/administration/entry-grants`, {
+      token: signIntegrationAssertion(portal, { sub: firstSubject }), key: newKey(), body: { expectedAssignmentId: assignmentId }
+    });
+    assert.equal(grant.status, 201);
+    return { grantId: grant.body.grantId as string, code: new URL(grant.body.entryUrl).hash.slice("#grant=".length) };
+  };
+  const exchange = (code: string, options: Pick<Parameters<typeof exchangeRoomGrant>[0], "now" | "release"> = {}) =>
+    exchangeRoomGrant({ storage, secret: stateSecret, requestId: "entry-signing-boundary", payload: { roomId, code },
+      reserveAdmission: async () => true, ...options });
+  const used = async (grantId: string) => (await pool.query<{ used_count: number }>(
+    "select used_count from integration_grants where grant_id=$1", [grantId])).rows[0]!.used_count;
+  const assertSpent = async ({ grantId, code }: Awaited<ReturnType<typeof issue>>) => {
+    assert.equal(await used(grantId), 1);
+    const replay = await exchange(code);
+    assert.equal(replay.status, 409);
+    assert.equal((replay.body.error as { code: string }).code, "grant_invalid");
+    assert.equal(await used(grantId), 1);
+  };
+
+  const before = await issue();
+  let samples = 0;
+  // The expiry preflight succeeds; the signer receives an invalid clock after the identity transaction commits.
+  await assert.rejects(exchange(before.code, { now: () => ++samples === 1 ? Date.now() : Number.NaN }), /invalid_identity_credential/);
+  assert.equal(await used(before.grantId), 0);
+  assert.equal((await exchange(before.code)).status, 200, "the same code can be retried before signing");
+  await assertSpent(before);
+
+  const linkFailure = await issue();
+  await pool.query(`create function reject_entry_link() returns trigger language plpgsql as $$
+    begin raise exception 'test: entry link failed'; end $$;
+    create trigger reject_entry_link before insert on integration_grant_identities
+    for each row execute function reject_entry_link()`);
+  try {
+    await assert.rejects(exchange(linkFailure.code), /entry link failed/);
+    assert.deepEqual(await storage.listManagedRoomGrantIdentities(linkFailure.grantId), []);
+    await assertSpent(linkFailure);
+  } finally { await pool.query("drop trigger reject_entry_link on integration_grant_identities"); }
+
+  const sessionFailure = await issue();
+  const brokenSession = t.mock.method(storage.roomIdentities, "resolve", async () => {
+    assert.equal((await storage.listManagedRoomGrantIdentities(sessionFailure.grantId)).length, 1);
+    throw new Error("test: session authority unavailable");
+  });
+  try { await assert.rejects(exchange(sessionFailure.code), /session authority unavailable/); }
+  finally { brokenSession.mock.restore(); }
+  await assertSpent(sessionFailure);
+
+  const lostResponse = await issue();
+  await assert.rejects(exchange(lostResponse.code, { release: result => {
+    assert.equal(result.status, 200);
+    assert.ok(createRoomIdentityCodec(legacyAdministratorKey).verify(result.body.identityCredential, scope));
+    assert.ok(createRoomSessionV2Codec(legacyAdministratorKey).verify(result.body.sessionToken, scope));
+    throw new Error("test: response lost");
+  } }), /response lost/);
+  await assertSpent(lostResponse);
+  const replacement = await issue();
+  const concurrent = await Promise.all([exchange(replacement.code), exchange(replacement.code)]);
+  assert.deepEqual(concurrent.map(result => result.status).sort(), [200, 409]);
+  assert.equal(await used(replacement.grantId), 1);
 });
 
 test("room admin revocation: removing an assignment-only participant retires its media epoch", postgres, async t => {

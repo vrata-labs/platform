@@ -26,8 +26,13 @@ export function createRoomIdentityTab(storage: RoomIdentityTabStorage, roomId: s
       if (!credentialPattern.test(credential) || credential.length > 4096) throw new Error("invalid_room_identity_credential");
       inMemoryIdentity = credential;
       inMemoryWaiting = null;
-      try { storage.setItem(base, credential); storage.removeItem(`${base}.waiting`); }
-      catch { /* A storage-denied tab retains only the in-memory identity. */ }
+      try { storage.setItem(base, credential); }
+      catch {
+        // A storage-denied tab retains only the in-memory identity.
+        return false;
+      }
+      try { storage.removeItem(`${base}.waiting`); } catch { /* ignored */ }
+      return true;
     },
     rememberWaiting(credential: string) {
       if (!waitingPattern.test(credential)) throw new Error("invalid_waiting_identity_credential");

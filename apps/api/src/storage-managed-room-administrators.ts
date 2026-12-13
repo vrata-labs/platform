@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { roomFenceTransaction } from "./identity/fence-transaction.js";
-import { revokeManagedAdministratorIdentities } from "./identity/postgres.js";
+import { revokePostgresAdministratorIdentities } from "./identity/postgres.js";
 import type { PrivateRoomGuestAccess } from "./private-room-guest-access.js";
-import type { IntegrationOperationWriter, IntegrationStore, ManagedRoomGrantInput, ManagedRoomGrantIssueResult, RoomRecord } from "./storage-contracts.js";
+import type { IntegrationOperationWriter, IntegrationStore, ManagedRoomBlockReason, ManagedRoomGrantInput, ManagedRoomGrantIssueResult, ManagedRoomGrantRecord, RoomRecord } from "./storage-contracts.js";
 import { PostgresIntegrationOperations } from "./storage-integration-operations.js";
-import { insertManagedRoomGrant } from "./storage-managed-rooms.js";
+import { insertManagedRoomGrant, managedRoomAccessBlockSql } from "./storage-managed-rooms.js";
+import { createStandaloneEntryStorage, readStandaloneOperatorTarget, standaloneOperatorRoster, standaloneRoomEndedSql,
+  standaloneTargetSlugSql, standaloneV2TargetSql } from "./storage-standalone-room-administrators.js";
 
 export type ManagedRosterCommand =
   | { type: "list" }
@@ -20,7 +22,7 @@ interface AssignmentItem {
   assignedAt: string;
 }
 
-type RosterResult =
+export type RosterResult =
   | { type: "list"; revision: number; items: AssignmentItem[] }
   | { type: "assign"; revision: number; assignment: AssignmentItem; created: boolean }
   | { type: "revoke"; revision: number; assignmentId: string; revokedAt: string }
@@ -39,6 +41,38 @@ interface OwnerRoster {
   operations: IntegrationOperationWriter;
 }
 
+export type AccountAdministratorTargetKind = "custom" | "demo-instance" | "standalone-standard";
+interface OperatorScope extends AdministrationScope {
+  kind: AccountAdministratorTargetKind;
+  kid: string;
+}
+
+const operatorFixturePermitted = (keyParam: string) => `not exists (
+  select 1 from integration_tenants fixture where fixture.tenant_id=r.tenant_id
+    and fixture.account_admin_fixture_key_id <> ${keyParam})`;
+
+export interface OperatorTarget {
+  tenantId: string;
+  roomId: string;
+  kind: AccountAdministratorTargetKind;
+  externalSlug: string | null;
+}
+
+export type AdministratorEntryMetadata = Pick<ManagedRoomGrantRecord,
+  "grantId" | "roomId" | "role" | "subject" | "purpose" | "maxUses" | "usedCount" | "expiresAt" | "revokedAt" | "revision">;
+export interface OperatorRoster {
+  target: OperatorTarget;
+  operations: IntegrationOperationWriter;
+  accessBlock(): Promise<ManagedRoomBlockReason | null>;
+  execute(command: { type: "assign"; expectedRevision: number; displayName?: string } | Extract<ManagedRosterCommand, { type: "revoke" }>): Promise<RosterResult>;
+  read(assignmentId: string): Promise<(OperatorTarget & AssignmentItem & {
+    state: "active" | "revoked"; revokedAt: string | null; revision: number;
+    identityId?: string; participantId?: string;
+  }) | null>;
+  entryBlock(assignmentId: string): Promise<"room_administrator_assignment_not_found" | "scene_not_published" | "room_closed" | null>;
+  issue(input: GrantInput, assignmentId: string): Promise<AdministratorEntryMetadata | Exclude<ManagedRoomGrantIssueResult, ManagedRoomGrantRecord>>;
+}
+
 type ScopedResult<T> = { value: T } | "room_not_found" | "room_administrator_forbidden";
 type UpdateGuestAccessResult = ReturnType<IntegrationStore["updateManagedRoomAccess"]>;
 type GrantInput = Pick<ManagedRoomGrantInput, "grantId" | "codeHash" | "expiresAt" | "returnContext" | "operationId">;
@@ -52,7 +86,10 @@ interface RoomAdministration {
 }
 
 export interface ManagedRoomAdministratorStorage {
+  readonly standaloneEntries: ReturnType<typeof createStandaloneEntryStorage>;
   withOwnerRoster<T>(scope: AdministrationScope, command: ManagedRosterCommand, call: (roster: OwnerRoster) => Promise<T>): Promise<ScopedResult<T>>;
+  listOperatorTargets(operator: { principal: string; kid: string }): Promise<Array<OperatorTarget & { revision: number }>>;
+  withOperatorRoster<T>(scope: OperatorScope, write: boolean, call: (roster: OperatorRoster) => Promise<T>): Promise<{ value: T } | "room_not_found">;
   withEntryAssignment<T>(scope: AdministrationScope, assignmentId: string, call: (entry: {
     operations: IntegrationOperationWriter;
     issue(input: GrantInput): Promise<ManagedRoomGrantIssueResult>;
@@ -104,12 +141,22 @@ export async function activeAssignmentId(client: PoolClient, scope: Pick<Adminis
   return active?.assignment_id ?? null;
 }
 
-/** Caller holds the room and integration fences and has verified the current owner. */
-export async function executeManagedOwnerRoster(client: PoolClient, scope: Pick<AdministrationScope, "tenantId" | "roomId">,
-  command: ManagedRosterCommand): Promise<RosterResult> {
-  const { roomId } = scope;
+async function rosterRevision(client: PoolClient, roomId: string): Promise<number> {
   const { rows: [{ revision }] } = await client.query<{ revision: number }>(`
     select coalesce(max(revision), 0) as revision from integration_room_administrators where room_id = $1`, [roomId]);
+  return revision;
+}
+
+/** Caller holds the room and integration fences and has verified the current owner. */
+export function executeManagedOwnerRoster(client: PoolClient, scope: Pick<AdministrationScope, "tenantId" | "roomId">,
+  command: ManagedRosterCommand): Promise<RosterResult> {
+  return executeManagedRoster(client, scope, command);
+}
+
+async function executeManagedRoster(client: PoolClient, scope: Pick<AdministrationScope, "tenantId" | "roomId">,
+  command: ManagedRosterCommand, revokeSubject: string | null = null): Promise<RosterResult> {
+  const { roomId } = scope;
+  const revision = await rosterRevision(client, roomId);
   if (command.type === "list") {
     const { rows } = await client.query<AssignmentRow>(`
       select assignment_id, subject, assigned_at from integration_room_administrators
@@ -129,7 +176,8 @@ export async function executeManagedOwnerRoster(client: PoolClient, scope: Pick<
     return { type: "assign", revision: revision + 1, assignment: assignmentItem(created), created: true };
   }
   const { rows: [existing] } = await client.query<{ revoked_at: Date | null }>(`
-    select revoked_at from integration_room_administrators where room_id = $1 and assignment_id = $2`, [roomId, command.assignmentId]);
+    select revoked_at from integration_room_administrators
+    where room_id = $1 and assignment_id = $2 and ($3::text is null or subject = $3)`, [roomId, command.assignmentId, revokeSubject]);
   if (!existing) return { type: "room_administrator_assignment_not_found" };
   if (existing.revoked_at) {
     return { type: "revoke", revision, assignmentId: command.assignmentId, revokedAt: existing.revoked_at.toISOString() };
@@ -138,7 +186,7 @@ export async function executeManagedOwnerRoster(client: PoolClient, scope: Pick<
     update integration_room_administrators set revoked_at = clock_timestamp(), revision = $3
     where room_id = $1 and assignment_id = $2 returning revoked_at`, [roomId, command.assignmentId, revision + 1]);
   const revokedAt = revoked.revoked_at.toISOString();
-  await revokeManagedAdministratorIdentities(client, scope, command.assignmentId, revokedAt);
+  await revokePostgresAdministratorIdentities(client, scope, "managed-room-administrator", command.assignmentId, revokedAt);
   return { type: "revoke", revision: revision + 1, assignmentId: command.assignmentId, revokedAt };
 }
 
@@ -148,6 +196,7 @@ export function createPostgresManagedRoomAdministrators(pool: Pool, storage: {
     operationId: string): UpdateGuestAccessResult;
 }): ManagedRoomAdministratorStorage {
   return {
+    standaloneEntries: createStandaloneEntryStorage(pool),
     withOwnerRoster(scope, command, call) {
       return roomFenceTransaction(pool, {}, async client => {
         const write = command.type !== "list";
@@ -161,6 +210,74 @@ export function createPostgresManagedRoomAdministrators(pool: Pool, storage: {
           operations: operationWriter(client)
         });
         return { value };
+      });
+    },
+    async listOperatorTargets({ principal, kid }) {
+      // One statement gives the worker a single snapshot of current targets and their roster revisions.
+      const { rows } = await pool.query<OperatorTarget & { revision: number }>(`
+        select ir.tenant_id as "tenantId", ir.room_id as "roomId", ir.kind, null as "externalSlug",
+          coalesce((select max(a.revision) from integration_room_administrators a where a.room_id=ir.room_id), 0) as revision
+        from integration_rooms ir
+        join rooms r on r.room_id=ir.room_id and r.tenant_id=ir.tenant_id
+        join integration_tenants t on t.tenant_id=ir.tenant_id and t.managed_by=ir.managed_by
+        where ir.managed_by=$1 and ir.kind in ('custom', 'demo-instance')
+          and ir.status='active' and ir.access_until + ir.grace_seconds * interval '1 second' > statement_timestamp()
+          and ${operatorFixturePermitted("$2")}
+        union all
+        select r.tenant_id, r.room_id, 'standalone-standard', ${standaloneTargetSlugSql},
+          coalesce((select max(roster.revision) from room_administrator_assignments_v2 roster
+            where roster.tenant_id=r.tenant_id and roster.room_id=r.room_id), 0)
+        from rooms r left join room_identity_authority_v2 a using (tenant_id,room_id)
+        where ${standaloneV2TargetSql} and r.status='active' and r.disabled_at is null and not (${standaloneRoomEndedSql})
+          and ${operatorFixturePermitted("$2")}
+        order by "tenantId", "roomId"`, [principal, kid]);
+      return rows;
+    },
+    withOperatorRoster(scope, write, call) {
+      const { tenantId, roomId, kind, principal, kid, accountSubject } = scope;
+      return roomFenceTransaction(pool, {}, async client => {
+        const parent = await client.query(`select 1 from rooms r where r.tenant_id=$1 and r.room_id=$2
+          and ${operatorFixturePermitted("$3")} ${write ? "for update" : "for share"}`, [tenantId, roomId, kid]);
+        if (!parent.rowCount) return "room_not_found";
+        if (kind === "standalone-standard") {
+          const room = await readStandaloneOperatorTarget(client, scope);
+          if (!room) return "room_not_found";
+          return { value: await call(standaloneOperatorRoster(client, { tenantId, roomId, kind, externalSlug: room.externalSlug },
+            room, accountSubject, write, operationWriter(client))) };
+        }
+        const target = await client.query(`select 1 from integration_rooms ir
+          join integration_tenants t on t.tenant_id=ir.tenant_id and t.managed_by=ir.managed_by
+          where ir.tenant_id=$1 and ir.room_id=$2 and ir.managed_by=$3 and ir.kind=$4 and ir.kind in ('custom', 'demo-instance')
+          ${write ? "for no key update of ir" : "for share of ir"}`, [tenantId, roomId, principal, kind]);
+        if (!target.rowCount) return "room_not_found";
+        return { value: await call({
+          target: { tenantId, roomId, kind, externalSlug: null },
+          operations: operationWriter(client),
+          async accessBlock() {
+            const { rows: [room] } = await client.query<{ block: ManagedRoomBlockReason | null }>(
+              `select ${managedRoomAccessBlockSql} as block from integration_rooms ir where ir.room_id=$1`, [roomId]);
+            return room.block;
+          },
+          execute: command => executeManagedRoster(client, scope,
+            command.type === "assign" ? { ...command, subject: accountSubject } : command, accountSubject),
+          async read(assignmentId) {
+            const { rows: [assignment] } = await client.query<AssignmentRow & { revoked_at: Date | null }>(`
+              select assignment_id, subject, assigned_at, revoked_at from integration_room_administrators
+              where room_id=$1 and assignment_id=$2 and subject=$3`, [roomId, assignmentId, accountSubject]);
+            if (!assignment) return null;
+            return { tenantId, roomId, kind, externalSlug: null, ...assignmentItem(assignment),
+              state: assignment.revoked_at ? "revoked" : "active", revokedAt: assignment.revoked_at?.toISOString() ?? null,
+              revision: await rosterRevision(client, roomId) };
+          },
+          async entryBlock(assignmentId) {
+            if (await activeAssignmentId(client, scope) !== assignmentId) return "room_administrator_assignment_not_found";
+            if (kind === "custom" && !(await client.query(
+              "select 1 from integration_private_room_versions where room_id=$1 and published", [roomId])).rowCount) return "scene_not_published";
+            return null;
+          },
+          issue: (input, assignmentId) => insertManagedRoomGrant(client, { ...input, roomId, subject: accountSubject,
+            role: "member", purpose: "visit", maxUses: 1 }, assignmentId)
+        }) };
       });
     },
     withEntryAssignment(scope, assignmentId, call) {

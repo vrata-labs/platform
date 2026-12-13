@@ -60,6 +60,8 @@ test("the exchange returns the identity credential and turns refusals into acces
     (error: unknown) => error instanceof RuntimeAccessError && error.status === 409 && error.reason === "grant_invalid" && error.requestId === "req_1");
   await assert.rejects(exchangeRoomGrant("https://app.example.test", roomId, code, null, answer(500, "oops")),
     (error: unknown) => error instanceof RuntimeAccessError && error.reason === "grant_exchange_failed");
+  await assert.rejects(exchangeRoomGrant("https://app.example.test", roomId, code, null, answer(200, null)),
+    (error: unknown) => error instanceof RuntimeAccessError && error.reason === "grant_exchange_failed");
   await assert.rejects(exchangeRoomGrant("https://app.example.test", roomId, code, null, answer(200, { roomId: "other", participantId: "p", identityCredential: "ri2.x.y" })),
     (error: unknown) => error instanceof RuntimeAccessError && error.reason === "grant_exchange_failed");
 });
@@ -69,4 +71,28 @@ test("final access outcomes have their own screen; transient ones do not", () =>
     assert.ok(describeRoomAccessEnded(reason)?.title, reason);
   }
   for (const reason of ["room_paused", "rate_limited", "room_locked", "waiting_room_pending"]) assert.equal(describeRoomAccessEnded(reason), null, reason);
+});
+
+test("standalone exchange pins the original entry address and returns the canonical identity scope without a cutoff", async () => {
+  const slug = "lobby-east";
+  const response = { roomId, requestedRoomId: slug, participantId: "member", identityCredential: "ri2.x.y" };
+  const exchange = (address: string, body: object) => exchangeRoomGrant("https://app.example.test", address, code, null, async (_url, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)), { roomId: address, code });
+    return Response.json(body);
+  });
+  assert.deepEqual(await exchange(slug, response), response);
+  assert.deepEqual(await exchange(roomId, { ...response, requestedRoomId: roomId }), { ...response, requestedRoomId: roomId });
+  const legacyCutoff = "2026-10-23T12:00:00Z";
+  for (const body of [
+    { ...response, requestedRoomId: "lobby-west" },
+    { ...response, requestedRoomId: undefined },
+    { ...response, requestedRoomId: undefined, roomId: slug, cutoff: legacyCutoff },
+    { ...response, cutoff: legacyCutoff },
+    { ...response, roomId: "../other" }
+  ]) {
+    await assert.rejects(exchange(slug, body),
+      (error: unknown) => error instanceof RuntimeAccessError && error.status === 502 && error.reason === "grant_exchange_failed");
+  }
+  await assert.rejects(exchange(roomId, { ...response, requestedRoomId: undefined }),
+    (error: unknown) => error instanceof RuntimeAccessError && error.reason === "grant_exchange_failed");
 });

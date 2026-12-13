@@ -69,9 +69,15 @@ async function roomApi(t: TestContext, connection: URL, env: Record<string, stri
 
 test("room admin schema: additive migration and rerun preserve owners and assignments", postgres, async t => {
   const { pool, storage } = await fixture(t);
+  const operator = storage.managedRoomAdministrators;
+  assert.ok(operator);
+  assert.deepEqual(await operator.listOperatorTargets({ principal: "portal:stage", kid: "operator" }), []);
+  assert.equal(await operator.withOperatorRoster({ tenantId, roomId: "demo-room", principal: "portal:stage", kid: "operator",
+    kind: "standalone-standard", accountSubject: `acct_${"A".repeat(26)}` }, true, async () => assert.fail("identity v1 cannot provision")),
+  "room_not_found");
   // Only the new table differs from the pre-feature schema. Remove it before
   // writing old records to exercise a migration with existing owners.
-  await pool.query("drop table room_administrator_assignments_v2");
+  await pool.query("drop table room_administrator_entry_grants_v2; drop table room_administrator_assignments_v2");
   const legacy = await storage.createRoom({ tenantId, templateId, roomType: "personal", ownerParticipantId: "legacy-owner" });
   await storage.identityProtocol.raise(2);
   const { room, identity } = await storage.createPersonalOwnedRoom({ tenantId, templateId, displayName: "Existing owner" });
@@ -86,12 +92,21 @@ test("room admin schema: additive migration and rerun preserve owners and assign
   const assigned = await storage.roomAdministrators.execute(owner, { type: "assign", participantId: other.participantId, expectedRevision: 0 });
   assert.equal(assigned.type, "assign");
 
+  // Restore the shape before the account-bound extension, with a legacy assignment already persisted.
+  await pool.query("drop table room_administrator_entry_grants_v2; alter table room_administrator_assignments_v2 drop column subject");
+  await storage.init();
   await storage.init();
   assert.equal((await storage.getRoom(legacy.roomId))?.ownerParticipantId, "legacy-owner");
   assert.deepEqual(await storage.roomIdentities.authority(room), authority);
   assert.deepEqual(await storage.roomIdentities.get(room, identity.identityId), identity);
   assert.deepEqual(await storage.roomAdministrators.execute(owner, { type: "list" }),
     { type: "list", revision: 1, items: [assigned.assignment] });
+  assert.deepEqual((await pool.query("select subject from room_administrator_assignments_v2 where room_id=$1", [room.roomId])).rows, [{ subject: null }]);
+  await pool.query(`drop index room_administrator_active_subject_idx;
+    create index room_administrator_active_subject_idx on room_administrator_assignments_v2 (subject)`);
+  await assert.rejects(storage.init(), /room_identity_schema_mismatch/);
+  await pool.query("drop index room_administrator_active_subject_idx");
+  await storage.init();
   assert.equal(await storage.deleteRoom(room.roomId), true);
   assert.equal((await pool.query("select 1 from room_administrator_assignments_v2 where room_id=$1", [room.roomId])).rowCount, 0);
 });
@@ -190,6 +205,31 @@ test("room admin compat: roster revisions, retries and room ownership through HT
     { service: "api", event: "room_administrator_changed", action: "revoke", roomId: room.roomId, assignmentId: first.assignment.assignmentId, revision: 3 },
     { service: "api", event: "room_administrator_changed", action: "assign", roomId: room.roomId, assignmentId: replacement.assignment.assignmentId, revision: 4 }
   ]);
+});
+
+test("legacy standard room-page administrators do not inherit runtime permissions", postgres, async t => {
+  const { storage, connection } = await fixture(t);
+  await storage.identityProtocol.raise(2);
+  const { call, join } = await roomApi(t, connection);
+  const room = await storage.createRoom({ tenantId, name: "Standard room with a page" });
+  const host = await storage.roomIdentities.create({ tenantId, roomId: room.roomId, displayName: "Owner",
+    baseRole: "member", provenance: { kind: "invite", inviteId: randomUUID(), role: "member" } });
+  const guest = await storage.roomIdentities.create({ tenantId, roomId: room.roomId, displayName: "Page editor",
+    baseRole: "guest", provenance: { kind: "guest" } });
+  await storage.roomIdentities.assignFirstOwner(room, { actorType: "admin-token", role: "admin", actorId: "test" }, host.participantId, 0);
+  const ownerSession = await join(host);
+  const path = `/api/rooms/${room.roomId}`;
+  const assigned = await call(`${path}/administrators`, ownerSession.token, { participantId: guest.participantId, expectedRevision: 0 });
+  assert.equal(assigned.status, 201);
+  const { assignment } = await assigned.json() as { assignment: RoomAdministratorItem };
+  const session = await join(guest);
+  assert.equal(session.isRoomAdministrator, undefined);
+  assert.deepEqual((await storage.roomIdentities.resolve(guest))?.isRoomPageAdministrator, true);
+  assert.equal((await call(`${path}/plugins/packages`, session.token)).status, 403);
+  assert.equal((await storage.roomIdentities.screenSourceAuthority(room))?.screenAdministratorAssignments, undefined);
+  await assert.rejects(storage.withRoomIdentityEffect({ ...guest, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60,
+    roomAdministratorAssignmentId: assignment.assignmentId, permission: "screen-share.start" },
+  async () => assert.fail("page assignment must not authorize a runtime effect")), { code: "identity_forbidden" });
 });
 
 test("room admin revocation: moderation protects the roster and preserves independent host authority", postgres, async t => {

@@ -5,7 +5,14 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
+import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
+import { assignmentOnlyAdministratorKey } from "./assignment-only-administrator-key.js";
+import { IdentityStorageError, type IdentityProvenance } from "./identity/contracts.js";
+import { admitV2RoomSession } from "./identity/http-admission.js";
+import { resolveRoomRequestV2 } from "./identity/http-authority.js";
+import { IdentityBoundaryError } from "./identity/legacy-boundary.js";
+import { createRoomIdentityService } from "./identity/service.js";
 import { createIntegrationRoutes } from "./integration-routes.js";
 import { completeGrantRevocation } from "./grant-revocation.js";
 import { exchangeRoomGrant } from "./room-grant-exchange.js";
@@ -261,7 +268,17 @@ test("a guest of a grant never becomes host, by the host's transfer or an admini
       const entry = await exchangeRoomGrant({ storage: h.storage, secret, requestId: "req_host", reserveAdmission: async () => true,
         payload: { roomId: meeting.roomId, code: new URL(grant.body!.entryUrl).hash.slice("#grant=".length) } });
       assert.equal(entry.status, 200, JSON.stringify(entry.body));
-      return { participantId: entry.body.participantId as string, proof: createRoomIdentityCodec(secret).verify(entry.body.identityCredential, scope)! };
+      const { identityCredential, sessionToken } = entry.body;
+      const proof = createRoomIdentityCodec(secret).verify(identityCredential, scope);
+      assert.ok(proof);
+      const state = await resolveRoomRequestV2({ storage: h.storage, secret, token: sessionToken });
+      assert.equal(state?.role, entry.body.role);
+      const renewed = await admitV2RoomSession({ storage: h.storage, room: state!.room, secret,
+        payload: { ...scope, identityProtocolVersion: 2, identityCredential }, hashInvite: () => assert.fail("not an invite") });
+      assert.equal(renewed.status, 200);
+      assert.ok(createRoomIdentityCodec(secret).verify(renewed.body.identityCredential, scope));
+      assert.ok(createRoomSessionV2Codec(secret).verify(renewed.body.token, scope));
+      return { participantId: proof.participantId, proof };
     };
     const host = await enter({ role: "host", subject: "acct_01JBQ7Z8K3M4N5P6Q7R8S9T0VW" });
     const member = await enter({ role: "member", subject: "acct_01JBQ7Z8K3M4N5P6Q7R8S9T0VX" });
@@ -348,12 +365,77 @@ test("an account revoke has one boundary: late finishers, stalled exchanges and 
       const value = Reflect.get(target, property, receiver);
       return typeof value === "function" ? value.bind(target) : value;
     } }) as typeof h.storage;
-    await assert.rejects(exchange((await issue()).code, flaky), /link_failed/);
-    const resumed = await exchange((await issue()).code);
+    const retryable = await issue();
+    await assert.rejects(exchange(retryable.code, flaky), /link_failed/);
+    assert.equal((await h.storage.getManagedRoomGrant(retryable.grantId))?.usedCount, 0);
+    const resumed = await exchange(retryable.code);
     assert.deepEqual([resumed.body.participantId, await active(newest)], [newest.body.participantId, true]);
   } finally {
     await h.close();
   }
+});
+
+test("the assignment credential boundary uses current provenance and the exact assignment outside custom rooms", async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  await h.storage.identityProtocol.raise(2);
+  const demo = await h.room({ kind: "demo-instance", demoPolicyId: "qa-demo-v1" });
+  const standalone = await h.storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Standalone" });
+  const subject = "acct_01JBQ7Z8K3M4N5P6Q7R8S9T0VW";
+  const assignmentId = randomUUID();
+  const administratorKey = assignmentOnlyAdministratorKey(secret);
+  const service = createRoomIdentityService(h.storage.roomIdentities, secret);
+
+  for (const [roomId, provenance] of [
+    [demo.roomId, { kind: "managed-room-administrator", grantId: randomUUID(), subject, assignmentId }],
+    [standalone.roomId, { kind: "standalone-room-administrator", subject, assignmentId }]
+  ] satisfies [string, IdentityProvenance][]) await t.test(provenance.kind, async sub => {
+    const room = await h.storage.getRoom(roomId);
+    assert.ok(room);
+    const scope = { tenantId: room.tenantId, roomId };
+    const account = await h.storage.roomIdentities.admitAccount({ ...scope, subject, role: "member", grantId: randomUUID(), displayName: "Account" });
+    const ordinary = await h.storage.roomIdentities.resolve(account.identity);
+    assert.ok(ordinary);
+    // Future storage implementations will supply this resolved authority snapshot.
+    const identity = { ...account.identity, provenance };
+    let current: NonNullable<Awaited<ReturnType<typeof h.storage.roomIdentities.resolve>>> =
+      { ...ordinary, identity, roomAdministratorAssignmentId: assignmentId };
+    sub.mock.method(h.storage.roomIdentities, "resolve", async () => current);
+    const credential = createRoomIdentityCodec(administratorKey).sign(identity);
+    const baseCredential = createRoomIdentityCodec(secret).sign(identity);
+    const baseSession = createRoomSessionV2Codec(secret).sign(identity);
+    const read = (token: unknown, now?: () => number) => resolveRoomRequestV2({ storage: h.storage, secret, token, expectedRoomId: roomId, now });
+    const renew = (identityCredential: string) => admitV2RoomSession({ storage: h.storage, room, secret,
+      payload: { roomId, identityProtocolVersion: 2, identityCredential }, hashInvite: () => assert.fail("not an invite") });
+
+    const session = await service.issueSession(credential, scope);
+    assert.ok(createRoomSessionV2Codec(administratorKey).verify(session.sessionToken, scope));
+    assert.equal((await read(session.sessionToken))?.roomAdministratorAssignmentId, assignmentId);
+    const afterExpiry = () => session.expiresAtSeconds * 1000;
+    await assert.rejects(read(session.sessionToken, afterExpiry),
+      (error: unknown) => error instanceof IdentityBoundaryError && error.reason === "identity_session_expired");
+    const fence = sub.mock.method(h.storage, "withRoomIdentityEffect", async (guard: Parameters<typeof h.storage.withRoomIdentityEffect>[0]) => {
+      assert.equal(guard.roomAdministratorAssignmentId, assignmentId);
+      throw new IdentityStorageError("identity_not_active");
+    });
+    assert.equal((await renew(credential)).status, 409);
+    assert.equal(fence.mock.callCount(), 1, "an otherwise valid renewal reaches the assignment fence");
+    assert.equal(await read(baseSession), null);
+    assert.equal((await renew(baseCredential)).status, 409);
+    assert.equal(fence.mock.callCount(), 1, "a different signing context never reaches the fence");
+
+    for (const pin of [undefined, randomUUID()]) {
+      current.roomAdministratorAssignmentId = pin;
+      assert.equal(await read(session.sessionToken), null);
+      assert.equal(await read(session.sessionToken, afterExpiry), null);
+      assert.equal((await renew(credential)).status, 409);
+    }
+    current = { ...ordinary, roomAdministratorAssignmentId: assignmentId };
+    assert.equal(await read(session.sessionToken), null, "an independent account must not accept derived proofs in these rooms");
+    assert.equal((await renew(credential)).status, 409);
+    assert.ok(await read(baseSession));
+    assert.equal((await renew(baseCredential)).status, 200);
+  });
 });
 
 test("close and revoke are idempotent, tenant-bound and signal the enforcer; usage reads only an owned tenant", async () => {
@@ -395,15 +477,20 @@ test("a grant exchange needs identity v2, a valid body and admission budget", as
   const code = "A".repeat(43);
   assert.equal((await exchangeRoomGrant({ ...base, payload: { roomId, code } })).status, 503, "no grant exchange before identity v2");
   await storage.identityProtocol.raise(2);
-  for (const payload of [null, [], { roomId: "room", code }, { roomId, code: "short" }, { roomId, code, displayName: " " }, { roomId, code, extra: 1 }]) {
+  for (const payload of [null, [], { roomId: "not/a/slug", code }, { roomId, code: "short" }, { roomId, code, displayName: " " }, { roomId, code, extra: 1 }]) {
     assert.equal((await exchangeRoomGrant({ ...base, payload })).status, 400, JSON.stringify(payload));
   }
   assert.equal((await exchangeRoomGrant({ ...base, payload: { roomId, code } })).status, 404);
+  assert.equal((await exchangeRoomGrant({ ...base, payload: { roomId: "unknown-slug", code } })).status, 404);
   const room = await storage.createManagedRoom({ roomId, tenantId: "pt_01JBQ7Z8K3M4N5P6Q7R8S9T0VW", name: "Demo", visibility: "private" }, {
     managedBy: "portal:stage", kind: "demo-instance", accessUntil: future(), graceSeconds: 0, operationId: randomUUID(), maxParticipants: 2 });
   const limited = await exchangeRoomGrant({ ...base, reserveAdmission: async () => false, payload: { roomId: room.roomId, code } });
   assert.deepEqual([limited.status, limited.retryAfterSeconds, (limited.body.error as { code: string }).code], [429, 60, "rate_limited"]);
   assert.equal(((await exchangeRoomGrant({ ...base, payload: { roomId: room.roomId, code } })).body.error as { code: string }).code, "grant_invalid");
+  const managedSlug = "managed-slug";
+  await storage.createManagedRoom({ roomId: managedSlug, tenantId: room.tenantId, name: "Managed slug fixture" }, {
+    managedBy: "portal:stage", kind: "demo-instance", accessUntil: future(), graceSeconds: 0, operationId: randomUUID(), maxParticipants: 2 });
+  assert.equal((await exchangeRoomGrant({ ...base, payload: { roomId: managedSlug, code } })).status, 400);
 });
 
 test("a grant exchange gives the way back that the portal allowlist makes of the grant's return context", async () => {

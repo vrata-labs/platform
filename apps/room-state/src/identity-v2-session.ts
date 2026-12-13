@@ -73,7 +73,9 @@ export function latestVerifiedParticipantAuthority(previous: VerifiedParticipant
 export function latestVerifiedRoomSession(previous: VerifiedRoomSessionV2 | null, incoming: VerifiedRoomSessionV2): VerifiedRoomSessionV2 {
   if (!previous) return incoming;
   if (incoming.identityId !== previous.identityId || incoming.participantId !== previous.participantId
-    || incoming.authEpoch !== previous.authEpoch || incoming.sessionId !== previous.sessionId) {
+    || incoming.authEpoch !== previous.authEpoch || incoming.sessionId !== previous.sessionId
+    || incoming.roomAdministratorAdmission !== previous.roomAdministratorAdmission
+    || (previous.roomAdministratorAdmission && incoming.roomAdministratorAssignmentId !== previous.roomAdministratorAssignmentId)) {
     throw new SocketAuthorityError(1008, "invalid_session_token");
   }
   if (incoming.authorityRevision < previous.authorityRevision) {
@@ -97,7 +99,7 @@ function validSession(value: unknown, roomId: string, participantId: string): va
       : Number.isSafeInteger(result.roomAdministratorRevision) && result.roomAdministratorRevision >= 0
         && (result.roomAdministratorAssignmentId === undefined || isRoomAdministratorAssignmentId(result.roomAdministratorAssignmentId)))
     && (result.roomAdministratorAdmission === undefined
-      || result.roomAdministratorAdmission === true && result.roomAdministratorAssignmentId !== undefined)
+      || result.roomAdministratorAdmission === true && result.role === "member" && result.roomAdministratorAssignmentId !== undefined)
     && (result.guestWhiteboardDraw === undefined || result.guestWhiteboardDraw === true && result.role === "guest")
     && (result.guestSceneSwitchAccess === undefined || (result.role === "guest" &&
       isGuestSceneSwitchAccess(result.guestSceneSwitchAccess) && result.guestSceneSwitchAccess.versionId === result.sceneEffectVersionId))

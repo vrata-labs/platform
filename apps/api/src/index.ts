@@ -7,7 +7,7 @@ import { createManagedMediaControl } from "./managed-media.js";
 import { currentMediaRoomName } from "./managed-media-names.js";
 import { createManagedRoomEnforcer } from "./managed-room-enforcer.js";
 import { exchangeRoomGrant } from "./room-grant-exchange.js";
-import { loadIntegrationKeyring } from "./integration-auth.js";
+import { loadIntegrationKeyring, parseIntegrationKeys } from "./integration-auth.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -59,7 +59,7 @@ import {
   isPortalManagedDeployment,
   isAdhocRoomsAllowed
 } from "./feature-flags.js";
-import { effectiveRoomMediaPolicy, roomAllowsDocument } from "./room-media-policy.js";
+import { effectiveRoomMediaPolicy, roomAllowsDocument, roomAllowsScreenShare } from "./room-media-policy.js";
 import { isRemoteBrowserUrlPolicy, readRemoteBrowserRoomPolicy } from "./room-browser-url-policy.js";
 import { createLegacyIdentityBoundary, IdentityBoundaryError, legacyBoundaryApplies, legacyBoundaryAllowsAdministrator } from "./identity/legacy-boundary.js";
 import { assertVirtualRoomId, InvalidVirtualRoomId } from "./identity/virtual-effect-facade.js";
@@ -72,7 +72,7 @@ import { applyRoomLifecycleV2, lifecycleV2Error, roomIdentityActorFromHttp } fro
 import { hashInviteTokenWithSecret } from "./identity/invite-policy.js";
 import { RoomAdministratorNotFound, type RoomAdministratorCommand } from "./identity/room-administrators.js";
 import { createMediaScreenService } from "./media-screen-service.js";
-import { IdentityStorageError } from "./identity/contracts.js";
+import { IdentityStorageError, isAssignmentOnlyAdministratorIdentity, isManagedRoomAdministratorProvenance } from "./identity/contracts.js";
 import { PersonalOwnerRoomBlocked } from "./identity/personal-owner-response.js";
 import { MediaBoundaryChanged, type MediaGrantPin, type RoomEffectGuard, type RoomEffectActor } from "./identity/effect-write-guard.js";
 import type { Storage, RoomIdentityEffectStorage, VirtualRoomEffectStorage, LegacyRoomCredentialSelector, LegacyRoomCredentialSnapshot,
@@ -448,10 +448,12 @@ export function validateProductionApiEnv(env: NodeJS.ProcessEnv = process.env): 
     throw new Error(`invalid_livekit_config:${livekitConfigError}`);
   }
   // Ad-hoc rooms on a managed deployment are rejected by the deploy preflight (tools/validate-production-config.mjs).
-  if (isPortalManagedDeployment(env) && loadIntegrationKeyring(env).size === 0) {
-    throw new Error("invalid_portal_managed_config:integration_keys_required");
-  }
   if (isPortalManagedDeployment(env)) {
+    loadIntegrationKeyring(env);
+    // The operator keys cannot stand in for the ordinary Portal integration.
+    if (parseIntegrationKeys(env.VRATA_INTEGRATION_KEYS).size === 0) {
+      throw new Error("invalid_portal_managed_config:integration_keys_required");
+    }
     loadDemoPolicies(env);
     portalPageLoginConfig(env);
     portalPageEntryUrl(env);
@@ -959,7 +961,7 @@ async function verifyRoomSessionRequest(
       identityProtocolVersion: 2, identityId: current.identity.identityId,
       authEpoch: current.identity.authEpoch, isOwner: current.isOwner,
       roomAdministratorAssignmentId: current.roomAdministratorAssignmentId,
-      roomAdministratorAdmission: current.identity.provenance.kind === "managed-room-administrator"
+      roomAdministratorAdmission: current.roomAdministratorAdmission
     } };
   }
   await legacyIdentityBoundary.assertCompatible(input.roomId);
@@ -1529,6 +1531,10 @@ function resolveRoomDocumentsActor(
   }
   const managedBlock = getManagedAccessBlockReason(input.room);
   if (managedBlock) return deny(managedBlock);
+  if (input.room.managed?.kind === "demo-instance"
+    && (input.permission === "document.upload" || input.room.managed.features?.documents === false)) {
+    return deny("permission_denied");
+  }
   if (isRoomDisabled(input.room) && actor.actorType !== "admin-token") {
     return deny("room_disabled");
   }
@@ -2695,7 +2701,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     if (!session || session.identity.participantId !== payload.participantId) {
       return json(response, 401, { error: "identity_required", reason: "identity_recovery_required" });
     }
-    const { room } = session;
+    const { room, identity } = session;
+    const assignmentOnly = isAssignmentOnlyAdministratorIdentity(identity);
     managedRoomEnforcer.observe(room, session.identity.identityId);
     const context = payload.includeSceneContext === true ? roomTemplateSessionContext(room) : null;
     const mediaPolicy = effectiveRoomMediaPolicy(room);
@@ -2707,7 +2714,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       role: session.role, permissions: session.permissions,
       ...(session.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: session.roomAdministratorRevision }),
       ...(session.roomAdministratorAssignmentId ? { roomAdministratorAssignmentId: session.roomAdministratorAssignmentId } : {}),
-      ...(session.identity.provenance.kind === "managed-room-administrator" ? { roomAdministratorAdmission: true } : {}),
+      ...(assignmentOnly ? { roomAdministratorAdmission: true } : {}),
       ...(session.role === "guest" && session.privateGuest ? {
         guestWhiteboardDraw: true,
         guestSceneSwitchAccess: await privateGuestSceneSwitchAccess(storage, room)
@@ -2721,9 +2728,10 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
         ...(context ? { roomTemplate: context } : {})
       } : {})
     };
-    if (session.identity.provenance.kind !== "managed-room-administrator") return json(response, 200, body);
+    if (!assignmentOnly) return json(response, 200, body);
     try {
-      await storage.withRoomIdentityEffect({ ...session.identity, permission: "room.join", expiresAtSeconds: session.expiresAtSeconds },
+      await storage.withRoomIdentityEffect({ ...identity, permission: "room.join",
+        roomAdministratorAssignmentId: identity.provenance.assignmentId, expiresAtSeconds: session.expiresAtSeconds },
         async scoped => {
           if (getManagedAccessBlockReason(await scoped.getRoom(room.roomId))) throw new IdentityStorageError("room_blocked");
           scoped.releaseResponse(() => json(response, 200, body));
@@ -2826,7 +2834,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     const items = await listRuntimeSpaces(storage, roomId, request);
     const session = v2SessionsByRequest.get(request);
     const send = () => { json(response, 200, { items }); };
-    if (session?.room.roomType === "personal" && (!session.room.managed || session.identity.provenance.kind === "managed-room-administrator")) {
+    if (session && (session.roomAdministratorAdmission || session.room.roomType === "personal" && !session.room.managed)) {
       await releaseRoomRead(request, storage, roomId, session.room, send);
     } else send();
     return;
@@ -3317,7 +3325,6 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     if (!actor) return;
     const audit = documentAudit(request, actor, method === "GET" ? "documents.list" : "documents.upload", roomId);
     try {
-
       let uploadPolicy: ReturnType<typeof getDocumentUploadPolicy> | undefined;
       try { uploadPolicy = getDocumentUploadPolicy(); }
       catch { if (method === "POST") return json(response, 503, { error: "document_upload_limits_unavailable" }); }
@@ -3565,8 +3572,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       }
 
       const verified = v2SessionsByRequest.get(request);
-      const guardActor = actor.actorType === "room-session" && verified?.identity.provenance.kind === "managed-room-administrator"
-        ? { ...actor, roomAdministratorAssignmentId: verified.identity.provenance.assignmentId } : actor;
+      const guardActor = actor.actorType === "room-session" && verified?.roomAdministratorAdmission
+        ? { ...actor, roomAdministratorAssignmentId: verified.roomAdministratorAssignmentId } : actor;
       if ((method === "GET" || method === "POST") && actionPath === "surface-guard") {
         if (!(storage instanceof PostgresStorage)) return json(response, 503, { error: "surface_guard_unavailable" });
         if (!isPresentableDocument(document)) return json(response, 422, { error: "document_not_presentable" });
@@ -3728,6 +3735,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     if (!actor) return;
     const room = await storage.getRoom(roomId);
     if (!room) return json(response, 404, { error: "room_not_found" });
+    if (room.managed?.kind === "demo-instance") return writeManagedResourceDenied(request, response, "room", roomId);
     if (method === "GET") {
       await runGuardedRoomEffect(storage, actor, room, "room.join", async scoped => {
         const items = (await scoped.listRoomInvites(roomId)).map((invite) => sanitizeRoomInvite(invite));
@@ -3782,6 +3790,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     if (!actor) return;
     const room = await storage.getRoom(roomId);
     if (!room) return json(response, 404, { error: "room_not_found" });
+    if (room.managed?.kind === "demo-instance") return writeManagedResourceDenied(request, response, "room", roomId);
     const invite = await runGuardedRoomEffect(storage, actor, room, "room.join",
       scoped => scoped.revokeRoomInvite(roomId, inviteId, new Date().toISOString(), actor.actorId), { hostOrOwner: true });
     if (!invite) return json(response, 404, { error: "invite_not_found" });
@@ -3829,6 +3838,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     if (!actor) return;
     const room = await storage.getRoom(roomId);
     if (!room) return json(response, 404, { error: "room_not_found" });
+    if (room.managed?.kind === "demo-instance") return writeManagedResourceDenied(request, response, "room", roomId);
     let waitingRequest: WaitingRoomRequestRecord | null;
     try {
       waitingRequest = await runGuardedRoomEffect(storage, actor, room, "room.join", scoped => scoped.updateWaitingRoomRequest(roomId, waitingRequestId, {
@@ -3873,7 +3883,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       const expiresAtSeconds = verified.expiresAtSeconds;
       // Revision zero already means the standard-room roster is supported, even before the first assignment.
       const standardRoomRoster = room.roomType === "standard" && verified.roomAdministratorRevision !== undefined;
-      const view = standardRoomRoster ? null : await readParticipantSessionViewV2(storage, verified);
+      const fencedView = standardRoomRoster || verified.roomAdministratorAdmission;
+      const view = fencedView ? null : await readParticipantSessionViewV2(storage, verified);
       // For the fenced view, defer the revision comparison until its snapshot is available.
       const mediaScreenReconciliation = await mediaScreenService.status(roomId, view?.authorityRevision);
       // A change hint for the plugin runtime refresh, not plugin authority: omitted on a plugin storage failure or a slow read.
@@ -3882,7 +3893,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       const send = ({ removeProtectedParticipantIds, ...sessionView }: NonNullable<typeof view>) => {
         const protectedTargets = new Set(removeProtectedParticipantIds);
         const present = protectedTargets.size ? getPresence(roomId).map(item => item.participantId).filter(id => protectedTargets.has(id)) : [];
-        const mediaStatus = standardRoomRoster
+        const mediaStatus = fencedView
           ? mediaScreenService.statusForActiveSession(mediaScreenReconciliation, sessionView.authorityRevision)
           : mediaScreenReconciliation;
         json(response, 200, { ...sessionView, mediaScreenReconciliation: mediaStatus,
@@ -3890,12 +3901,10 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
           ...(pluginBindingsRevision === undefined ? {} : { pluginBindingsRevision }) });
       };
       if (!view) {
-        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join",
+        const actor = verified.roomAdministratorAdmission
+          ? { ...actorResult.actor, roomAdministratorAssignmentId: verified.roomAdministratorAssignmentId } : actorResult.actor;
+        await runGuardedRoomEffect(storage, actor, room, "room.join",
           scoped => releaseParticipantSessionViewV2(scoped, verified, send), { pollingRead: true });
-        return;
-      }
-      if (verified.identity.provenance.kind === "managed-room-administrator") {
-        await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", async scoped => { scoped.releaseResponse(() => send(view)); });
         return;
       }
       return send(view);
@@ -4256,6 +4265,9 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     const existingRoom = await storage.getRoom(roomId);
     if (!existingRoom) return json(response, 404, { error: "room_not_found" });
     if (existingRoom.managed) return writeManagedResourceDenied(request, response, "room", roomId);
+    if (existingRoom.roomType !== "personal" && actor.roomAdministratorAssignmentId) {
+      return json(response, 403, { error: "forbidden", reason: "permission_denied" });
+    }
     const payload = (await parseBody<{ bundleId?: string; version?: string }>(request)) ?? {};
     if (!payload.bundleId) return json(response, 400, { error: "missing_scene_bundle_id" });
     const bundle = payload.version
@@ -4313,7 +4325,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     if (!session || !actor.ok || actor.actor.actorType!=="room-session") return json(response,403,{error:"forbidden"});
     const {room,identity}=session, m=room.managed, provenance=identity.provenance;
     if (room.roomId!==descriptorMatch[1] || m?.kind!=="custom" || !m.publishedVersionId) return json(response,404,{error:"room_not_found"});
-    if (provenance.kind !== "grant" && provenance.kind !== "managed-room-administrator") return json(response,403,{error:"forbidden"});
+    if (provenance.kind !== "grant" && !isManagedRoomAdministratorProvenance(provenance)) return json(response,403,{error:"forbidden"});
     const guest = provenance.kind === "grant" && provenance.role === "guest";
     const version=await storage.getPrivateSceneVersion(room.tenantId,m.publishedVersionId);
     const grant=await storage.getManagedRoomGrant(provenance.grantId);
@@ -4679,7 +4691,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     // A demo policy can withdraw voice from the whole room.
     const voiceAllowed = initialRoom?.managed?.features?.voice !== false;
     const canPublishAudio = voiceAllowed && hasRoomPermission(effectivePermissions, "audio.join") && requestedAudio;
-    const canPublishVideo = requestedVideo && (hasRoomPermission(effectivePermissions, "screen-share.start") || !!roomAdministratorAssignmentId);
+    const canPublishVideo = requestedVideo && roomAllowsScreenShare(initialRoom)
+      && (hasRoomPermission(effectivePermissions, "screen-share.start") || !!roomAdministratorAssignmentId);
     if (requestedAudio && !canPublishAudio || requestedVideo && !canPublishVideo || !canPublishAudio && !canPublishVideo) return writeMediaPublishNotAllowed(response);
     const publishSources: MediaPublishSource[] = [];
     const publishPermissions: RoomPermission[] = [];

@@ -10,6 +10,7 @@ export function resolveRoomPageAuthority(state: IdentityTransaction | null, proo
   if (!state || state.minimumProtocol < 2) return null;
   try {
     const identity = activeIdentity(state, proof);
+    if (identity.provenance.kind === "standalone-room-administrator") return null;
     if (state.authority.ownerIdentityId === identity.identityId
       && (state.room.roomType === "personal" || supportsStandardRoomOwner(state.room, state.roomManaged))) {
       return { role: "owner", assignmentId: null };

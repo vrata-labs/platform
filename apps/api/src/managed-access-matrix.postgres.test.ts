@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { Pool } from "pg";
 
+import { ACCOUNT_ROOM_ADMINISTRATOR_SCOPES } from "./integration-auth.js";
 import { PostgresStorage } from "./storage.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
 import { createIntegrationTestKey, integrationKeysEnv, signIntegrationAssertion } from "./testing/integration-assertions.js";
@@ -22,11 +23,12 @@ const idempotencyKey = () => `key_${randomUUID().replaceAll("-", "")}`;
 const adminToken = "matrix-admin";
 const internalToken = "matrix-internal-token";
 const key = createIntegrationTestKey("portal-stage-1", "portal:stage");
+const operatorKey = createIntegrationTestKey("matrix-operator", key.issuer);
 const SHARED_SECRET = "SECRET-A-SHARED-NOTE";
 const PRIVATE_SECRET = "SECRET-A-PRIVATE-NOTE";
 
-type Caller = "anonymous" | "otherTenant" | "otherRoom" | "revoked" | "guest" | "member" | "host";
-const OUTSIDERS: readonly Caller[] = ["anonymous", "otherTenant", "otherRoom", "revoked"];
+type Caller = "anonymous" | "otherTenant" | "otherRoom" | "foreignAdministrator" | "revoked" | "guest" | "member" | "host";
+const OUTSIDERS: readonly Caller[] = ["anonymous", "otherTenant", "otherRoom", "foreignAdministrator", "revoked"];
 const INSIDERS: readonly Caller[] = ["guest", "member", "host"];
 
 /**
@@ -182,6 +184,10 @@ test("managed room entry points refuse every caller outside the room, its role o
     api = await startApiProcess({
       POSTGRES_URL: connectionUrl.toString(), CONTROL_PLANE_ADMIN_TOKEN: adminToken, STATE_TOKEN_SECRET: "matrix-state-secret-0123456789abcdef",
       VRATA_INTERNAL_SERVICE_TOKEN: internalToken, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]),
+      VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: integrationKeysEnv([operatorKey], ACCOUNT_ROOM_ADMINISTRATOR_SCOPES),
+      VRATA_DEMO_POLICIES: JSON.stringify([{ policyId: "matrix-demo", templates: ["meeting-room-basic"],
+        absoluteLifetimeSeconds: 1800, idleTimeoutSeconds: 600, maxParticipants: 4,
+        features: { voice: true, screenShare: false, documents: false, upload: false, remoteBrowser: false } }]),
       // The final assertion checks that unauthorized callers did not remove the seeded presence, not its expiry.
       PRESENCE_TTL_MS: String(MATRIX_TIMEOUT_MS),
       RUNTIME_BASE_URL: "https://app.example.test", VRATA_PORTAL_PAGE_ENTRY_URL: "https://portal.example.test/meeting/enter", LIVEKIT_URL: ""
@@ -232,9 +238,27 @@ test("managed room entry points refuse every caller outside the room, its role o
     const otherRoom = await enter(tenantA, roomA2, { role: "host", subject: `acct_${ulid()}` });
     const otherTenant = await enter(tenantB, roomB, { role: "host", subject: `acct_${ulid()}` });
     const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+    const demo = await call("POST", `/integration/v1/tenants/${tenantA}/rooms`, { integration: true, body: {
+      kind: "demo-instance", name: "Demo", template: { templateId: "meeting-room-basic", version: "2.0.0" },
+      demoPolicyId: "matrix-demo", accessUntil: new Date(Date.now() + 600_000).toISOString()
+    } });
+    assert.equal(demo.status, 201, demo.text);
+    const demoTarget = { tenantId: tenantA, roomId: demo.body!.roomId as string, kind: "demo-instance", subject: `acct_${ulid()}` };
+    const operatorCall = (suffix: string, body: object) => call("POST", `/integration/v1/account-room-administrators/assignments${suffix}`, {
+      headers: { ...bearer(signIntegrationAssertion(operatorKey)), "idempotency-key": idempotencyKey() }, body
+    });
+    const assigned = await operatorCall("", { ...demoTarget, expectedRevision: 0 });
+    assert.equal(assigned.status, 201, assigned.text);
+    const invited = await operatorCall(`/${assigned.body!.assignment.assignmentId}/entry`, demoTarget);
+    assert.equal(invited.status, 201, invited.text);
+    const administrator = await call("POST", "/api/room-grants/exchange", { body: {
+      roomId: demoTarget.roomId, code: new URL(invited.body!.entryUrl).hash.slice("#grant=".length)
+    } });
+    assert.equal(administrator.status, 200, administrator.text);
     const callers: Record<Caller, Record<string, string>> = {
       anonymous: {}, otherTenant: bearer(otherTenant.token), otherRoom: bearer(otherRoom.token), revoked: bearer(revoked.token),
-      guest: bearer(guest.token), member: bearer(member.token), host: bearer(host.token)
+      guest: bearer(guest.token), member: bearer(member.token), host: bearer(host.token),
+      foreignAdministrator: bearer(administrator.body!.sessionToken)
     };
 
     // The room's own data: a shared note, a private note of the member, the host's presence.

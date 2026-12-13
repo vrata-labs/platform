@@ -7,6 +7,17 @@ export type { RoomIdentityScope, RoomIdentityProof };
 /** Original MAC-verified RI2 deadline, checked after loading under the mutation lock. */
 export type RoomIdentityMutationProof = RoomIdentityProof & { readonly expiresAtSeconds: number };
 
+type ManagedRoomAdministratorProvenance = {
+  kind: "managed-room-administrator" | "operator-custom-room-administrator";
+  grantId: string;
+  subject: string;
+  assignmentId: string;
+};
+
+type AssignmentOnlyAdministratorProvenance =
+  | ManagedRoomAdministratorProvenance
+  | { kind: "standalone-room-administrator"; subject: string; assignmentId: string };
+
 export type IdentityProvenance =
   | { kind: "guest" }
   | { kind: "invite"; inviteId: string; role: "guest" | "member" | "presenter" | "host" }
@@ -16,7 +27,7 @@ export type IdentityProvenance =
   | { kind: "grant"; grantId: string; role: "guest" }
   // A portal account: subject is the portal's acct_<ULID>, kept inside the platform, never a participant id.
   | { kind: "grant"; grantId: string; role: "member" | "presenter" | "host"; subject: string }
-  | { kind: "managed-room-administrator"; grantId: string; subject: string; assignmentId: string };
+  | AssignmentOnlyAdministratorProvenance;
 
 export interface RoomIdentityRecord extends RoomIdentityProof {
   displayName: string;
@@ -24,6 +35,15 @@ export interface RoomIdentityRecord extends RoomIdentityProof {
   provenance: IdentityProvenance;
   createdAt: string;
   revokedAt: string | null;
+}
+
+export function isManagedRoomAdministratorProvenance(provenance: IdentityProvenance): provenance is ManagedRoomAdministratorProvenance {
+  return provenance.kind === "managed-room-administrator" || provenance.kind === "operator-custom-room-administrator";
+}
+
+export function isAssignmentOnlyAdministratorIdentity(identity: RoomIdentityRecord):
+  identity is RoomIdentityRecord & { provenance: AssignmentOnlyAdministratorProvenance } {
+  return isManagedRoomAdministratorProvenance(identity.provenance) || identity.provenance.kind === "standalone-room-administrator";
 }
 
 export interface RoomIdentityAuthority extends RoomIdentityScope {
@@ -134,7 +154,7 @@ export interface RoomIdentityStorage {
   admit(input: RoomIdentityScope & { displayName: string; inviteTokenHash?: string }): Promise<RoomIdentityRecord>;
   /** The current generation of a portal account in the room, or a new one when it has none active; the grant was consumed before. */
   admitAccount(input: RoomIdentityScope & { displayName: string; grantId: string; role: "member" | "presenter" | "host"; subject: string; owner?: boolean;
-    administratorAssignmentId?: string }): Promise<{ identity: RoomIdentityRecord; resumed: boolean }>;
+     administratorAssignmentId?: string; operatorCustomEntry?: true }): Promise<{ identity: RoomIdentityRecord; resumed: boolean }>;
   beginWaiting(input: RoomIdentityScope & { inviteTokenHash: string; displayName: string; pendingId: string; secretHash: string; expiresAt: string }): Promise<RoomIdentityPending>;
   redeemWaiting(scope: RoomIdentityScope, pendingId: string, secretHash: string): Promise<RoomIdentityRecord>;
   get(scope: RoomIdentityScope, identityId: string): Promise<RoomIdentityRecord | null>;
@@ -170,6 +190,7 @@ export interface IdentityManagedAccessWindow {
 export interface IdentityTransaction {
   room: IdentityRoomBinding;
   roomManaged: boolean;
+  standaloneStandard?: boolean;
   /** Volatile row/object observation token, not a credential or durable room incarnation. */
   roomObservationVersion?: string;
   /** Durable room generation: new on every insert of the room record, unchanged by updates. */
@@ -181,7 +202,7 @@ export interface IdentityTransaction {
   roomAdministratorAssignments?: ReadonlyMap<string, string>;
   roomAdministratorRevision?: number;
   managedAccess?: IdentityManagedAccessWindow;
-  managedAdministratorAdmission?: boolean;
+  managedAdministratorAdmission?: "custom" | "demo-instance";
   requestManagedMediaRotation?: boolean;
   identityCount: number | null;
   recovery: RoomIdentityRecovery | null;

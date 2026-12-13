@@ -1,6 +1,6 @@
 import { activeIdentity, assertActorSession, assertManagedAccessWindow, assertRoomActive, bumpAuthority, checkRevision, fail, markIdentityRevoked, portalGuest, validId } from "./authority.js";
-import type { IdentityTransaction, RoomIdentityActor, RoomIdentityCommand } from "./contracts.js";
-import { assertRoomAdministratorPin } from "./room-administrators.js";
+import { isAssignmentOnlyAdministratorIdentity, type IdentityTransaction, type RoomIdentityActor, type RoomIdentityCommand } from "./contracts.js";
+import { assertRoomAdministratorPin, runtimeRoomAdministratorAssignment } from "./room-administrators.js";
 
 /** Only the page façade constructs this actor, while holding the room and page-session fences. */
 export type RoomPageTransitionActor = {
@@ -22,12 +22,13 @@ export function transitionIdentityAuthority(state: IdentityTransaction, actor: R
   if (!admin && !identity && !page) fail("identity_forbidden");
   if (!command || !["lock", "unlock", "end", "grant-presenter", "revoke-presenter", "transfer-host", "transfer-owner", "remove"].includes(command.type)) fail("invalid_identity_input");
   const slot = command.type === "transfer-owner" ? state.authority.ownerIdentityId : state.authority.hostIdentityId;
-  const personalOwner = state.room.roomType === "personal" && identity?.identityId === state.authority.ownerIdentityId;
-  const delegated = actor?.actorType === "room-session" &&
-    assertRoomAdministratorPin(actor.roomAdministratorAssignmentId, state.roomAdministratorAssignments?.get(actor.proof.identityId));
-  if (page || delegated || identity?.provenance.kind === "managed-room-administrator") assertManagedAccessWindow(state.managedAccess, Date.parse(now));
+  const assignmentOnly = identity !== null && isAssignmentOnlyAdministratorIdentity(identity);
+  const personalOwner = !assignmentOnly && state.room.roomType === "personal" && identity?.identityId === state.authority.ownerIdentityId;
+  const delegated = actor?.actorType === "room-session" && identity !== null &&
+    assertRoomAdministratorPin(actor.roomAdministratorAssignmentId, runtimeRoomAdministratorAssignment(state, identity));
+  if (page || delegated || assignmentOnly) assertManagedAccessWindow(state.managedAccess, Date.parse(now));
   if (delegated && command.type === "transfer-owner") fail("identity_forbidden");
-  if (!page && !admin && !delegated && identity?.identityId !== slot && !personalOwner) fail("identity_forbidden");
+  if (!page && !admin && !delegated && !personalOwner && (assignmentOnly || identity?.identityId !== slot)) fail("identity_forbidden");
   if (!page && command.type === "end" && state.room.roomType === "personal" && !admin && !personalOwner && !delegated) fail("identity_forbidden");
   if (page && command.type === "transfer-owner" && (page.role !== "owner" || state.roomManaged)) fail("identity_forbidden");
   const actorId = identity?.participantId ?? (actor as { actorId: string }).actorId;
@@ -49,6 +50,11 @@ export function transitionIdentityAuthority(state: IdentityTransaction, actor: R
     const target = [...state.identities.values()].find(value => value.participantId === command.targetParticipantId);
     if (!target) fail("identity_not_active");
     activeIdentity(state, target);
+    // Account-bound admission never occupies an owner, host or presenter slot.
+    if (isAssignmentOnlyAdministratorIdentity(target) && (command.type === "grant-presenter" || command.type === "transfer-host"
+      || command.type === "transfer-owner" || command.type === "remove" && target.provenance.kind === "standalone-room-administrator")) {
+      fail("identity_forbidden");
+    }
     // Protect the target regardless of how the current host got authority.
     const protectedAdministrator = !admin && !personalOwner && page?.role !== "owner" && state.roomAdministratorAssignments?.has(target.identityId);
     if (protectedAdministrator && (command.type === "grant-presenter" || command.type === "transfer-host" || command.type === "remove")) {
@@ -72,8 +78,7 @@ export function transitionIdentityAuthority(state: IdentityTransaction, actor: R
         if (target.identityId === state.authority.presenterIdentityId) revokePresenter();
         break;
       case "transfer-owner":
-        if (state.room.roomType !== "personal" || target.provenance.kind === "managed-room-administrator"
-          || target.identityId === state.authority.ownerIdentityId) fail("identity_forbidden");
+        if (state.room.roomType !== "personal" || target.identityId === state.authority.ownerIdentityId) fail("identity_forbidden");
         state.authority.ownerIdentityId = target.identityId;
         break;
       case "remove": {

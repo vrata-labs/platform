@@ -1,5 +1,6 @@
+import type { RoomRole } from "@vrata/shared-types";
 import type { RoomSessionControlState } from "../storage-contracts.js";
-import { IdentityStorageError, type IdentityManagedAccessWindow, type IdentityTransaction, type RoomIdentityActor, type RoomIdentityLifecycle, type RoomIdentityProof, type RoomIdentityRecord } from "./contracts.js";
+import { IdentityStorageError, isAssignmentOnlyAdministratorIdentity, isManagedRoomAdministratorProvenance, type IdentityManagedAccessWindow, type IdentityTransaction, type RoomIdentityActor, type RoomIdentityLifecycle, type RoomIdentityProof, type RoomIdentityRecord } from "./contracts.js";
 
 export function fail(code: ConstructorParameters<typeof IdentityStorageError>[0]): never { throw new IdentityStorageError(code); }
 export const validId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\u0000-\u001f]/.test(value);
@@ -23,6 +24,12 @@ export function isRuntimeOwner(state: IdentityTransaction, identityId: string): 
   return state.room.roomType === "personal" && state.authority.ownerIdentityId === identityId;
 }
 
+export function runtimeIdentityRole(state: IdentityTransaction, identity: RoomIdentityRecord): RoomRole {
+  if (isAssignmentOnlyAdministratorIdentity(identity)) return identity.baseRole;
+  return state.authority.hostIdentityId === identity.identityId ? "host"
+    : state.authority.presenterIdentityId === identity.identityId ? "presenter" : identity.baseRole;
+}
+
 export function hostSlotIsPristine(state: IdentityTransaction): boolean {
   const { hostIdentityId, ownerIdentityId, revision } = state.authority;
   // An owner-only bootstrap can be the sole authority change before the first host invite.
@@ -33,7 +40,7 @@ export function markIdentityRevoked(state: IdentityTransaction, target: RoomIden
   if (!validCounter(target.authEpoch) || target.authEpoch === 2_147_483_647) fail("identity_not_active");
   target.authEpoch++;
   target.revokedAt = at;
-  if (target.provenance.kind === "managed-room-administrator") state.requestManagedMediaRotation = true;
+  if (isManagedRoomAdministratorProvenance(target.provenance)) state.requestManagedMediaRotation = true;
 }
 
 export function identityLifecycle(input?: RoomSessionControlState | null): RoomIdentityLifecycle {
@@ -53,9 +60,10 @@ export function identityWasRemoved(state: IdentityTransaction, participantId: st
 }
 
 export function identityIsActive(state: IdentityTransaction, identity: RoomIdentityRecord): boolean {
-  const provenance = identity.provenance;
   return !identity.revokedAt && !identityWasRemoved(state, identity.participantId)
-    && (provenance.kind !== "managed-room-administrator" || state.roomAdministratorAssignments?.get(identity.identityId) === provenance.assignmentId);
+    && (!isAssignmentOnlyAdministratorIdentity(identity)
+      || (Boolean(identity.provenance.assignmentId)
+        && state.roomAdministratorAssignments?.get(identity.identityId) === identity.provenance.assignmentId));
 }
 
 export function assertRoomActive(state: IdentityTransaction): void {

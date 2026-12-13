@@ -321,10 +321,12 @@ export function createDocumentSurfaceGuard(options: { baseUrl?: string; token: s
         if (before !== after) {
           const surfaces = new Set([...Object.keys(before?.mediaObjects.surfaces ?? {}), ...Object.keys(after?.mediaObjects.surfaces ?? {})]);
           for (const surfaceId of surfaces) {
-            // Admission may register an empty slot from server-owned scene context.
-            // Its first content change can use the initial stamp; room.join only records a room receipt.
-            if (options?.deferEmptySurfaceMarks && !Object.hasOwn(before?.mediaObjects.surfaces ?? {}, surfaceId)
-              && after?.mediaObjects.surfaces[surfaceId]?.activeObjectId === null && stamp(roomId, surfaceId) === initialStamp) continue;
+            // Admission can add empty slots or replace unused defaults with the server-owned template.
+            // A room.join receipt must not change a surface binding or retire a stamped slot.
+            const previousSurface = before?.mediaObjects.surfaces[surfaceId];
+            const nextSurface = after?.mediaObjects.surfaces[surfaceId];
+            if (options?.deferEmptySurfaceMarks && (!previousSurface || !nextSurface)
+              && !previousSurface?.activeObjectId && !nextSurface?.activeObjectId && stamp(roomId, surfaceId) === initialStamp) continue;
             const previous = activeObject(before, surfaceId);
             const next = activeObject(after, surfaceId);
             const acceptedChange = options?.changedSurface === surfaceId && previous?.revision !== next?.revision;

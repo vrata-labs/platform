@@ -257,6 +257,22 @@ test("room admin revocation: sockets fence applying commands and never rebase qu
     assert.ok(!messages.some(message => message.room?.seatOccupancy["seat-after-revocation"]));
     assert.ok(!messages.some(message => message.room?.participants.some(participant => participant.displayName === "Unpublished presence")));
     assert.ok(!messages.some(message => message.reliableState?.avatarId === "unpublished-avatar"));
+    assignmentId = firstAssignment;
+    assignmentOnlyRevoked = false;
+    roomAdministratorRevision++;
+    assignmentOnlySocket = new WebSocket(`${url}&participantId=replaced&accessToken=rs2.assignment-only`);
+    const replaced = once(assignmentOnlySocket, "close");
+    await new Promise<void>((resolve, reject) => {
+      assignmentOnlySocket!.once("error", reject);
+      assignmentOnlySocket!.on("message", bytes => { if (JSON.parse(String(bytes)).type === "room_state") resolve(); });
+    });
+    // Even an inconsistent verifier returning a different assignment with the
+    // same identity, epoch and token cannot rebase an assignment-only socket.
+    assignmentId = nextAssignment;
+    roomAdministratorRevision++;
+    assert.equal((await replaced)[0], 1008);
+    assignmentId = undefined;
+    roomAdministratorRevision++;
     sceneSwitch(true);
     send({ type: "surface_stop_object", commandId: "after-revocation", objectId: secondBoard.objectId, expectedRevision: 0 });
     assert.equal((await result("after-revocation")).blockedReason, "missing-permission");

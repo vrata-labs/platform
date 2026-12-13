@@ -11,7 +11,12 @@ export const ROOM_ADMINISTRATOR_SCOPES = [
   "getRoomAdministration", "updateRoomAdministrationSettings", "issueRoomAdministrationGuestInvite"
 ] as const;
 export const ROOM_PAGE_SCOPES = ["issueRoomPageCode"] as const;
-export const INTEGRATION_SCOPES = [...LEGACY_INTEGRATION_SCOPES, ...ROOM_ADMINISTRATOR_SCOPES, ...ROOM_PAGE_SCOPES] as const;
+export const ACCOUNT_ROOM_ADMINISTRATOR_SCOPES = [
+  "readAccountRoomAdministratorTargets", "assignAccountRoomAdministrator", "revokeAccountRoomAdministrator", "issueAccountRoomAdministratorEntry"
+] as const;
+export const INTEGRATION_SCOPES = [
+  ...LEGACY_INTEGRATION_SCOPES, ...ROOM_ADMINISTRATOR_SCOPES, ...ROOM_PAGE_SCOPES, ...ACCOUNT_ROOM_ADMINISTRATOR_SCOPES
+] as const;
 export type IntegrationScope = typeof INTEGRATION_SCOPES[number];
 export const SUBJECT_PATTERN = /^acct_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -50,45 +55,54 @@ function isScope(value: unknown): value is IntegrationScope {
   return typeof value === "string" && (INTEGRATION_SCOPES as readonly string[]).includes(value);
 }
 
-// VRATA_INTEGRATION_KEYS is a JSON array of public keys only:
+// Both key settings are JSON arrays of public keys only:
 // [{ "kid": "...", "issuer": "portal:stage", "scopes": ["createRoom"], "publicKey": { "kty": "OKP", "crv": "Ed25519", "x": "..." } }]
-export function parseIntegrationKeys(raw: string | undefined): Map<string, IntegrationKey> {
+function parsePublicKeys(raw: string | undefined, allowedScopes: readonly IntegrationScope[], error: string): Map<string, IntegrationKey> {
   const keyring = new Map<string, IntegrationKey>();
   if (raw === undefined || raw.trim() === "") return keyring;
   let entries: unknown;
   try {
     entries = JSON.parse(raw);
   } catch {
-    throw new Error("invalid_integration_keys:json");
+    throw new Error(`${error}:json`);
   }
-  if (!Array.isArray(entries)) throw new Error("invalid_integration_keys:not_array");
+  if (!Array.isArray(entries)) throw new Error(`${error}:not_array`);
   for (const entry of entries) {
-    if (!entry || typeof entry !== "object") throw new Error("invalid_integration_keys:entry");
+    if (!entry || typeof entry !== "object") throw new Error(`${error}:entry`);
     const { kid, issuer, scopes, publicKey } = entry as Record<string, unknown>;
-    if (typeof kid !== "string" || !KID_PATTERN.test(kid)) throw new Error("invalid_integration_keys:kid");
-    if (keyring.has(kid)) throw new Error(`invalid_integration_keys:duplicate_kid:${kid}`);
-    if (typeof issuer !== "string" || !ISSUER_PATTERN.test(issuer)) throw new Error(`invalid_integration_keys:issuer:${kid}`);
-    if (!Array.isArray(scopes) || scopes.length === 0
-      || !scopes.every(scope => (LEGACY_INTEGRATION_SCOPES as readonly unknown[]).includes(scope))) {
-      throw new Error(`invalid_integration_keys:scopes:${kid}`);
+    if (typeof kid !== "string" || !KID_PATTERN.test(kid)) throw new Error(`${error}:kid`);
+    if (keyring.has(kid)) throw new Error(`${error}:duplicate_kid:${kid}`);
+    if (typeof issuer !== "string" || !ISSUER_PATTERN.test(issuer)) throw new Error(`${error}:issuer:${kid}`);
+    if (!Array.isArray(scopes) || scopes.length === 0 || !scopes.every(scope => allowedScopes.includes(scope))) {
+      throw new Error(`${error}:scopes:${kid}`);
     }
-    if (!publicKey || typeof publicKey !== "object") throw new Error(`invalid_integration_keys:public_key:${kid}`);
+    if (!publicKey || typeof publicKey !== "object") throw new Error(`${error}:public_key:${kid}`);
     const jwk = publicKey as Record<string, unknown>;
-    if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof jwk.x !== "string") throw new Error(`invalid_integration_keys:public_key:${kid}`);
-    if ("d" in jwk) throw new Error(`invalid_integration_keys:private_key_material:${kid}`);
+    if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof jwk.x !== "string") throw new Error(`${error}:public_key:${kid}`);
+    if ("d" in jwk) throw new Error(`${error}:private_key_material:${kid}`);
     let keyObject: KeyObject;
     try {
       keyObject = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: jwk.x }, format: "jwk" });
     } catch {
-      throw new Error(`invalid_integration_keys:public_key:${kid}`);
+      throw new Error(`${error}:public_key:${kid}`);
     }
-    if (keyObject.asymmetricKeyType !== "ed25519") throw new Error(`invalid_integration_keys:public_key:${kid}`);
+    if (keyObject.asymmetricKeyType !== "ed25519") throw new Error(`${error}:public_key:${kid}`);
     keyring.set(kid, { kid, issuer, scopes: new Set(scopes), publicKey: keyObject });
   }
   return keyring;
 }
 
-let cachedKeyring: { raw: string | undefined; administratorScopes: string | undefined; pageScopes: string | undefined; keyring: IntegrationKeyring } | null = null;
+export function parseIntegrationKeys(raw: string | undefined): Map<string, IntegrationKey> {
+  return parsePublicKeys(raw, LEGACY_INTEGRATION_SCOPES, "invalid_integration_keys");
+}
+
+let cachedKeyring: {
+  raw: string | undefined;
+  administratorScopes: string | undefined;
+  pageScopes: string | undefined;
+  accountAdministratorKeys: string | undefined;
+  keyring: IntegrationKeyring;
+} | null = null;
 
 function addExtensionScopes(keyring: Map<string, IntegrationKey>, raw: string | undefined, allowed: readonly IntegrationScope[], error: string): void {
   if (raw?.trim()) {
@@ -110,12 +124,23 @@ export function loadIntegrationKeyring(env: NodeJS.ProcessEnv = process.env): In
   const raw = env.VRATA_INTEGRATION_KEYS;
   const administratorScopes = env.VRATA_ROOM_ADMINISTRATOR_SCOPES;
   const pageScopes = env.VRATA_ROOM_PAGE_SCOPES;
+  const accountAdministratorKeys = env.VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS;
   if (cachedKeyring && cachedKeyring.raw === raw && cachedKeyring.administratorScopes === administratorScopes
-    && cachedKeyring.pageScopes === pageScopes) return cachedKeyring.keyring;
+    && cachedKeyring.pageScopes === pageScopes && cachedKeyring.accountAdministratorKeys === accountAdministratorKeys) return cachedKeyring.keyring;
   const keyring = parseIntegrationKeys(raw);
   addExtensionScopes(keyring, administratorScopes, ROOM_ADMINISTRATOR_SCOPES, "invalid_room_administrator_scopes");
   addExtensionScopes(keyring, pageScopes, ROOM_PAGE_SCOPES, "invalid_room_page_scopes");
-  cachedKeyring = { raw, administratorScopes, pageScopes, keyring };
+  const workerKeyError = "invalid_account_room_administrator_keys";
+  const workerKeys = parsePublicKeys(accountAdministratorKeys, ACCOUNT_ROOM_ADMINISTRATOR_SCOPES, workerKeyError);
+  const portalKeys = [...keyring.values()];
+  for (const [kid, key] of workerKeys) {
+    if (keyring.has(kid)) throw new Error(`${workerKeyError}:duplicate_kid:${kid}`);
+    if (portalKeys.some(portalKey => portalKey.publicKey.equals(key.publicKey))) {
+      throw new Error(`${workerKeyError}:shared_public_key:${kid}`);
+    }
+    keyring.set(kid, key);
+  }
+  cachedKeyring = { raw, administratorScopes, pageScopes, accountAdministratorKeys, keyring };
   return keyring;
 }
 

@@ -1,6 +1,7 @@
 import { RoomServiceClient } from "livekit-server-sdk";
 import type { RoomRecord, RoomSessionControlState, Storage } from "./storage-contracts.js";
 import { getLivekitCredentials, getMediaTokenConfigError } from "./livekit-config.js";
+import { roomAllowsScreenShare } from "./room-media-policy.js";
 import { createMediaScreenReconciler, MEDIA_RECONCILIATION_VERSION, type ExecutorAuthorityAnswer, type MediaScreenAuthority, type MediaScreenReconciliationStatus } from "./media-screen-reconciler.js";
 
 /** Room-state's classified binding for one executor instance. Any transport or format problem is unknown (null),
@@ -34,6 +35,9 @@ export async function readMediaScreenAuthority(storage: Storage, roomId: string,
     const participants = authority.participants && Object.fromEntries(Object.entries(authority.participants)
       .map(([id, state]) => [id, state.roomAdministratorAdmission ? { ...state, active: false } : state]));
     authority = { ...authority, screenAdministratorAssignments: undefined, participants };
+  }
+  if (authority && !roomAllowsScreenShare(room)) {
+    authority = { ...authority, publisherParticipantIds: [], screenAdministratorAssignments: undefined };
   }
   return { tenantId: room.tenantId, authority,
     accessEpoch: room.managed?.accessEpoch ?? null };

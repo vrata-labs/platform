@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
-import { IdentityStorageError, type IdentityPersistence, type IdentitySelection, type IdentityTransaction, type RoomIdentityPending, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityRecovery, type RoomIdentityScope } from "./contracts.js";
-import { createRoomIdentityStorage, emptyIdentityAuthority, revokeIdentityInTransaction } from "./store.js";
+import { IdentityStorageError, isAssignmentOnlyAdministratorIdentity, type IdentityPersistence, type IdentitySelection, type IdentityTransaction, type RoomIdentityPending, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityRecovery, type RoomIdentityScope } from "./contracts.js";
+import { createRoomIdentityStorage, emptyIdentityAuthority, provisionStandaloneAdministrator, revokeIdentityInTransaction } from "./store.js";
 import { defaultSessionControl } from "../storage-room-records.js";
 import { mapRoomInviteRow, mapWaitingRoomRequestRow } from "../storage-row-mappers.js";
 import { assertMemoryEffect, type RoomEffectGuard, type RoomEffectActor } from "./effect-write-guard.js";
@@ -16,23 +16,47 @@ export async function loadPostgresRoomPageAuthority(client: PoolClient, proof: R
 
 const iso = (date: Date | string) => new Date(date).toISOString();
 const nullableIso = (date: Date | string | null) => date === null ? null : iso(date);
+export const standaloneStandardRoomSql = `r.room_type='standard'
+  and not exists (select 1 from integration_rooms m where m.room_id=r.room_id)`;
+
+/** Caller holds the room write lock and saves the assignment in the same transaction. */
+export async function provisionPostgresStandaloneAdministrator(client: PoolClient, scope: RoomIdentityScope,
+  input: Parameters<typeof provisionStandaloneAdministrator>[1]): Promise<RoomIdentityRecord> {
+  const nowMs = Date.now();
+  const state = await load(client, scope, { admissionCount: true }, false, new Date(nowMs).toISOString());
+  if (!state) throw new IdentityStorageError("room_not_found");
+  const identity = provisionStandaloneAdministrator(state, input, nowMs);
+  await saveIdentity(client, identity);
+  return identity;
+}
 
 /** Caller holds the parent-room share lock. No second pool client is acquired. */
 export function loadPostgresRoomOwner(client: PoolClient, proof: RoomIdentityScope & { identityId: string }, participantId?: string): Promise<IdentityTransaction | null> {
   return load(client, proof, { identityIds: [proof.identityId], participantId }, false, new Date().toISOString());
 }
 
+export async function readPostgresRoomAdministratorRevision(client: PoolClient, scope: RoomIdentityScope): Promise<number> {
+  const { rows: [{ revision }] } = await client.query<{ revision: number }>(`select coalesce(max(revision),0) as revision
+    from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2`, [scope.tenantId, scope.roomId]);
+  return revision;
+}
+
 /** Caller uses a consistent read snapshot or already holds the room fence. */
 export async function loadPostgresRoomAdministratorAssignments(client: PoolClient, scope: RoomIdentityScope, identityIds: readonly string[] | null): Promise<Map<string, string>> {
-  const { rows } = await client.query<{ identity_id: string; assignment_id: string }>(`select identity_id,assignment_id
-    from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2 and ($3::text[] is null or identity_id=any($3))
-    and revoked_at is null and not exists (select 1 from integration_rooms where room_id=$2)`,
+  const { rows } = await client.query<{ identity_id: string; assignment_id: string }>(`select a.identity_id,a.assignment_id
+    from room_administrator_assignments_v2 a join rooms r using (tenant_id,room_id)
+    where a.tenant_id=$1 and a.room_id=$2 and ($3::text[] is null or a.identity_id=any($3))
+    and a.revoked_at is null and not exists (select 1 from integration_rooms where room_id=$2)
+    and (a.subject is null or (r.room_type='standard' and exists (
+      select 1 from room_identities_v2 i where i.tenant_id=a.tenant_id and i.room_id=a.room_id and i.identity_id=a.identity_id
+        and i.provenance->>'kind'='standalone-room-administrator' and i.provenance->>'subject'=a.subject
+        and i.provenance->>'assignmentId'=a.assignment_id::text)))`,
   [scope.tenantId, scope.roomId, identityIds]);
   return new Map(rows.map(row => [row.identity_id, row.assignment_id]));
 }
 
 async function loadManagedRoomAdministratorAssignments(client: PoolClient, scope: RoomIdentityScope,
-  identityIds: readonly string[] | null): Promise<Map<string, string>> {
+  identityIds: readonly string[] | null, includeIndependentAccounts: boolean): Promise<Map<string, string>> {
   const { rows } = await client.query<{ identity_id: string; assignment_id: string }>(`
     select i.identity_id, a.assignment_id from room_identities_v2 i
     join integration_room_administrators a on a.room_id = i.room_id and a.subject = i.provenance->>'subject' and a.revoked_at is null
@@ -40,23 +64,28 @@ async function loadManagedRoomAdministratorAssignments(client: PoolClient, scope
       and g.grant_id::text = i.provenance->>'grantId' and g.subject = a.subject
     where i.tenant_id = $1 and i.room_id = $2 and i.revoked_at is null and g.revoked_at is null
       and ($3::text[] is null or i.identity_id = any($3))
-      and ((i.provenance->>'kind' = 'grant' and g.administrator_assignment_id is null)
-        or (i.provenance->>'kind' = 'managed-room-administrator' and g.administrator_assignment_id = a.assignment_id
+      and (($4 and i.provenance->>'kind' = 'grant' and g.administrator_assignment_id is null)
+         or (i.provenance->>'kind' in ('managed-room-administrator', 'operator-custom-room-administrator')
+           and g.administrator_assignment_id = a.assignment_id
           and i.provenance->>'assignmentId' = a.assignment_id::text))`,
-  [scope.tenantId, scope.roomId, identityIds]);
+  [scope.tenantId, scope.roomId, identityIds, includeIndependentAccounts]);
   return new Map(rows.map(row => [row.identity_id, row.assignment_id]));
 }
 
 /** Revoke assignment-only identities in the roster transaction. Ordinary account
  * identities and their authority slots do not depend on the assignment. */
-export async function revokeManagedAdministratorIdentities(client: PoolClient, scope: RoomIdentityScope, assignmentId: string, revokedAt: string) {
+export async function revokePostgresAdministratorIdentities(client: PoolClient, scope: RoomIdentityScope,
+  kind: "managed-room-administrator" | "standalone-room-administrator", assignmentId: string, revokedAt: string) {
+  const kinds = kind === "managed-room-administrator" ? [kind, "operator-custom-room-administrator"] : [kind];
   const { rows } = await client.query<{ identity_id: string }>(`select identity_id from room_identities_v2
-    where tenant_id=$1 and room_id=$2 and revoked_at is null and provenance->>'kind'='managed-room-administrator'
-      and provenance->>'assignmentId'=$3`, [scope.tenantId, scope.roomId, assignmentId]);
+    where tenant_id=$1 and room_id=$2 and revoked_at is null and provenance->>'kind'=any($3::text[])
+      and provenance->>'assignmentId'=$4`, [scope.tenantId, scope.roomId, kinds, assignmentId]);
   if (!rows.length) return;
   const state = await load(client, scope, { identityIds: rows.map(row => row.identity_id) }, false, revokedAt);
   if (!state) throw new IdentityStorageError("room_not_found");
   for (const identity of state.identities.values()) revokeIdentityInTransaction(state, identity, identity.authEpoch, revokedAt);
+  // The media reconciler evicts this lineage without retiring the room of independent participants.
+  state.requestManagedMediaRotation = false;
   await save(client, state);
 }
 
@@ -73,10 +102,11 @@ export async function assertPostgresEffect(client: PoolClient, guard: RoomEffect
 async function load(client: PoolClient, scope: RoomIdentityScope, selection: IdentitySelection, lock: boolean, currentAt: string): Promise<IdentityTransaction | null> {
   const binding = await client.query(`select r.tenant_id, r.room_id, room_type, owner_participant_id, visibility, guest_allowed, r.status, disabled_at, session_control,
     r.xmin::text as media_observation_version, media_incarnation,
+    (${standaloneStandardRoomSql}) as standalone_standard,
     (exists (select 1 from integration_rooms m where m.room_id=r.room_id)
       or (r.room_type='standard' and exists (select 1 from integration_tenants t where t.tenant_id=r.tenant_id))) as managed,
-    exists (select 1 from integration_rooms m where m.room_id=r.room_id and m.tenant_id=r.tenant_id and m.kind='custom'
-      and m.owner_subject is not null) as managed_custom
+    (select m.kind from integration_rooms m where m.room_id=r.room_id and m.tenant_id=r.tenant_id
+      and (m.kind='demo-instance' or (m.kind='custom' and m.owner_subject is not null))) as managed_roster_kind
     from rooms r where r.tenant_id = $1 and r.room_id = $2 ${lock ? "for update of r" : ""}`, [scope.tenantId, scope.roomId]);
   const room = binding.rows[0];
   if (!room) return null;
@@ -109,12 +139,18 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     expectedAuthEpoch: raw.expected_auth_epoch, expectedAuthorityRevision: raw.expected_authority_revision,
     secretHash: raw.secret_hash, issuedBy: raw.issued_by, createdAt: iso(raw.created_at), expiresAt: iso(raw.expires_at), consumedAt: nullableIso(raw.consumed_at)
   } : null;
-  const personalV2 = protocol.minimum_protocol >= 2 && room.room_type === "personal";
-  const standardPageRoster = selection.pageAdministrators && protocol.minimum_protocol >= 2
+  const identityV2 = protocol.minimum_protocol >= 2;
+  const personalV2 = identityV2 && room.room_type === "personal";
+  const standardPageRoster = selection.pageAdministrators && identityV2
     && supportsStandardRoomOwner({ roomId: scope.roomId, roomType: room.room_type }, room.managed);
-  const managedCustom = personalV2 && room.managed_custom;
-  const loadAssignments = managedCustom ? loadManagedRoomAdministratorAssignments : loadPostgresRoomAdministratorAssignments;
-  const selectedAdministrators = (selection.screenPublishers && personalV2) || (selection.administratorTargets && (personalV2 || standardPageRoster))
+  const managedCustom = room.managed_roster_kind === "custom";
+  const managedRoster = identityV2 && (managedCustom || room.managed_roster_kind === "demo-instance");
+  const accountRoster = managedRoster || identityV2 && room.standalone_standard;
+  const loadAssignments = managedRoster
+    ? (db: PoolClient, room: RoomIdentityScope, ids: readonly string[] | null) => loadManagedRoomAdministratorAssignments(db, room, ids, managedCustom)
+    : loadPostgresRoomAdministratorAssignments;
+  const selectedAdministrators = (selection.screenPublishers && (personalV2 || accountRoster))
+    || (selection.administratorTargets && (personalV2 || standardPageRoster || accountRoster))
     ? await loadAssignments(client, scope, null) : undefined;
   const ids = [...(selection.identityIds ?? []), ...(recovery?.targetIdentityId ? [recovery.targetIdentityId] : []),
     ...(selectedAdministrators?.keys() ?? []),
@@ -126,17 +162,18 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   const rows = ids.length || participantId !== null || participantIds.length || accountSubject !== null ? (await client.query(`select * from room_identities_v2
     where tenant_id=$1 and room_id=$2 and (identity_id=any($3::text[]) or participant_id=$4 or participant_id=any($5::text[])
       or (provenance->>'subject' = $6 and (provenance->>'kind' = 'grant'
-        or (provenance->>'kind' = 'managed-room-administrator' and provenance->>'assignmentId' = $7))))`,
+         or (provenance->>'kind' in ('managed-room-administrator', 'operator-custom-room-administrator')
+           and provenance->>'assignmentId' = $7))))`,
   [scope.tenantId, scope.roomId, ids, participantId, participantIds, accountSubject, selection.managedAdministratorAssignmentId ?? null])).rows : [];
   const identities = new Map<string, RoomIdentityRecord>(rows.map(row => [row.identity_id, {
     tenantId: row.tenant_id, roomId: row.room_id, identityId: row.identity_id, participantId: row.participant_id,
     authEpoch: row.auth_epoch, baseRole: row.base_role, provenance: row.provenance, displayName: row.display_name,
     createdAt: iso(row.created_at), revokedAt: nullableIso(row.revoked_at)
   }]));
-  const assignmentOnly = managedCustom && [...identities.values()].some(identity => identity.provenance.kind === "managed-room-administrator");
+  const assignmentOnly = accountRoster && [...identities.values()].some(isAssignmentOnlyAdministratorIdentity);
   // Effects already hold a parent-room lock; transitions acquire it in load.
   // Access settings can change independently of that lock.
-  const checkManagedAccess = managedCustom && (selection.roomAdministrators || assignmentOnly) && selection.checkManagedAccess;
+  const checkManagedAccess = managedRoster && (managedCustom && selection.roomAdministrators || assignmentOnly) && selection.checkManagedAccess;
   const managedAccess = checkManagedAccess
     ? (await client.query<{ status: string; cutoff: Date; owner_subject: string | null }>(`select status, owner_subject, access_until + grace_seconds * interval '1 second' as cutoff
         from integration_rooms where room_id=$1 and tenant_id=$2 for share${checkManagedAccess === "nowait" ? " nowait" : ""}`,
@@ -146,18 +183,22 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   const roomAdministratorAssignments = selectedAdministrators ?? (((selection.roomAdministrators || selection.pageAdministrators) && personalV2
     || standardPageRoster || assignmentOnly) && identities.size
     ? await loadAssignments(client, scope, [...identities.keys()]) : undefined);
-  const roomAdministratorRevision = selection.roomAdministratorRevision && (personalV2 || standardPageRoster)
-    ? (managedCustom
-      ? await client.query<{ revision: number }>("select coalesce(max(revision),0) as revision from integration_room_administrators where room_id=$1", [scope.roomId])
-      : await client.query<{ revision: number }>("select coalesce(max(revision),0) as revision from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2",
-        [scope.tenantId, scope.roomId])).rows[0].revision
+  const roomAdministratorRevision = selection.roomAdministratorRevision && (personalV2 || standardPageRoster || managedRoster || assignmentOnly)
+    ? (managedRoster
+      ? (await client.query<{ revision: number }>("select coalesce(max(revision),0) as revision from integration_room_administrators where room_id=$1",
+        [scope.roomId])).rows[0].revision
+      : await readPostgresRoomAdministratorRevision(client, scope))
     : undefined;
-  const managedAdministratorAdmission = managedCustom && selection.managedAdministratorAssignmentId !== undefined
-    && Boolean((await client.query(`select 1 from integration_room_administrators a
-      join integration_rooms m using (room_id) join integration_private_room_versions v using (room_id)
-      where a.room_id=$1 and a.subject=$2 and a.assignment_id=$3 and a.revoked_at is null
-        and m.status='active' and m.access_until + m.grace_seconds * interval '1 second' > clock_timestamp() and v.published`,
-    [scope.roomId, accountSubject, selection.managedAdministratorAssignmentId])).rowCount);
+  const managedAdministratorAdmission = managedRoster && selection.managedAdministratorAssignmentId !== undefined
+    ? (await client.query<{ kind: "custom" | "demo-instance" }>(`select m.kind from integration_room_administrators a
+        join integration_rooms m using (room_id)
+        where a.room_id=$1 and a.subject=$2 and a.assignment_id=$3 and a.revoked_at is null
+          and m.status='active' and m.access_until + m.grace_seconds * interval '1 second' > clock_timestamp()
+          and (m.kind='demo-instance' or (m.kind='custom' and exists (
+            select 1 from integration_private_room_versions v where v.room_id=a.room_id and v.published)))
+        for share of m`,
+      [scope.roomId, accountSubject, selection.managedAdministratorAssignmentId])).rows[0]?.kind
+    : undefined;
   const identityCount = selection.admissionCount ? (await client.query(`select count(*)::integer as total from room_identities_v2
     where tenant_id=$1 and room_id=$2`, [scope.tenantId, scope.roomId])).rows[0]?.total as number : null;
   return {
@@ -165,6 +206,7 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     mediaIncarnation: room.media_incarnation,
     minimumProtocol: protocol.minimum_protocol,
     roomManaged: room.managed,
+    standaloneStandard: room.standalone_standard,
     room: { tenantId: room.tenant_id, roomId: room.room_id, roomType: room.room_type, ownerParticipantId: room.owner_participant_id,
       visibility: room.visibility, guestAllowed: room.guest_allowed,
       status: room.status, disabledAt: nullableIso(room.disabled_at), sessionControl: room.session_control },
@@ -179,6 +221,13 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   };
 }
 
+async function saveIdentity(client: PoolClient, identity: RoomIdentityRecord): Promise<void> {
+  await client.query(`insert into room_identities_v2 (tenant_id,room_id,identity_id,participant_id,display_name,base_role,provenance,auth_epoch,created_at,revoked_at)
+    values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (tenant_id,room_id,identity_id)
+    do update set auth_epoch=excluded.auth_epoch, revoked_at=excluded.revoked_at`, [identity.tenantId, identity.roomId, identity.identityId,
+    identity.participantId, identity.displayName, identity.baseRole, JSON.stringify(identity.provenance), identity.authEpoch, identity.createdAt, identity.revokedAt]);
+}
+
 async function save(client: PoolClient, state: IdentityTransaction): Promise<void> {
   // Canonicalise legacy defaults before installing the v2 authority boundary.
   // Later name/theme edits must not appear to mutate lifecycle merely because
@@ -188,12 +237,7 @@ async function save(client: PoolClient, state: IdentityTransaction): Promise<voi
       and not exists (select 1 from room_identity_authority_v2 where tenant_id=$1 and room_id=$2)`,
     [state.room.tenantId, state.room.roomId, JSON.stringify(defaultSessionControl(state.room.sessionControl))]);
   }
-  for (const identity of state.identities.values()) {
-    await client.query(`insert into room_identities_v2 (tenant_id,room_id,identity_id,participant_id,display_name,base_role,provenance,auth_epoch,created_at,revoked_at)
-      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (tenant_id,room_id,identity_id)
-      do update set auth_epoch=excluded.auth_epoch, revoked_at=excluded.revoked_at`, [identity.tenantId, identity.roomId, identity.identityId,
-      identity.participantId, identity.displayName, identity.baseRole, JSON.stringify(identity.provenance), identity.authEpoch, identity.createdAt, identity.revokedAt]);
-  }
+  for (const identity of state.identities.values()) await saveIdentity(client, identity);
   if (state.requestManagedMediaRotation) {
     // Removing access and retiring already-issued media credentials must commit together.
     await client.query("update integration_rooms set rotate_requested_at=clock_timestamp() where room_id=$1 and tenant_id=$2",

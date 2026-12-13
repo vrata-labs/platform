@@ -21,7 +21,7 @@ import {
   isRemoteBrowserSiteIssue,
   parseRoomRole,
   remoteBrowserDisplayUrl,
-  roomAllowsMediaObject,
+  roomMediaPolicyAllowsObject,
   type MediaObjectCommandBlockedReason,
   type MediaObjectCommandResult,
   type MediaObjectInstance,
@@ -1371,7 +1371,7 @@ export function createMediaObject(state: RoomState, participantId: string, input
   if (!hasRoomPermission(permissions ?? access.permissions, permission)) {
     return rejectMediaObjectCommand(state, { commandId: input.commandId, role: access.role, permission, blockedReason: "missing-permission", surfaceId: input.surfaceId, objectType: input.objectType });
   }
-  if (!roomAllowsMediaObject(state.mediaPolicy?.modes, input.objectType)) {
+  if (!roomMediaPolicyAllowsObject(state.mediaPolicy, input.objectType)) {
     return rejectMediaObjectCommand(state, { commandId: input.commandId, role: access.role, permission, blockedReason: "feature-disabled",
       surfaceId: input.surfaceId, objectType: input.objectType });
   }
@@ -1519,7 +1519,7 @@ export function applyRoomMediaPolicy(state: RoomState, policy: RoomMediaPolicy |
   if (!policy || (state.mediaPolicy && state.mediaPolicy.revision >= policy.revision)) return state;
   let room: RoomState = { ...state, mediaPolicy: policy };
   for (const object of Object.values(state.mediaObjects.objects)) {
-    if (!roomAllowsMediaObject(policy.modes, object.type)) {
+    if (!roomMediaPolicyAllowsObject(policy, object.type)) {
       room = retireMediaObject(room, object);
     }
   }
@@ -2127,7 +2127,7 @@ export function serializeRoomState(state: RoomState): RoomState {
   const mediaObjects = ensureMediaObjectsState(state);
   if (state.mediaPolicy) {
     mediaObjects.surfaces = Object.fromEntries(Object.entries(mediaObjects.surfaces).map(([id, surface]) => [
-      id, { ...surface, allowedObjectTypes: surface.allowedObjectTypes.filter(type => roomAllowsMediaObject(state.mediaPolicy?.modes, type)) }
+      id, { ...surface, allowedObjectTypes: surface.allowedObjectTypes.filter(type => roomMediaPolicyAllowsObject(state.mediaPolicy, type)) }
     ]));
   }
   return {

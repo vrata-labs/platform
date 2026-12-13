@@ -20,7 +20,9 @@ function parseDotenv(content) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
 
     let value = normalized.slice(equalsIndex + 1).trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    if (value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1).replaceAll("'\\''", "'");
+    } else if (value.startsWith('"') && value.endsWith('"')) {
       value = value.slice(1, -1);
     }
 
@@ -106,7 +108,7 @@ function ensureStagingEnv() {
     throw new Error([
       "Missing STAGING_ADMIN_TOKEN for the full staging e2e suite.",
       "Create .env.staging.local with STAGING_ADMIN_TOKEN=... or run:",
-      "  pnpm staging:e2e:pull-env -- --ssh <user>@<current-staging-host>",
+      "  pnpm staging:e2e:pull-env (under a platform lease)",
       "The file is gitignored and must not be committed."
     ].join("\n"));
   }

@@ -179,7 +179,7 @@ function childInstrumentation(indexUrl: string, telemetryCheckpoints: boolean, a
     pg.Client.prototype.query=async function(sql,...args){
       const text=typeof sql==='string'?sql:sql?.text;
       const values=Array.isArray(args[0])?args[0]:sql?.values;
-      const pluginParent=/^select room_type,status,disabled_at,session_control from rooms/.test(text??'');
+      const pluginParent=text?.startsWith('select room_type,status,disabled_at,session_control');
       if(pluginParent){
         await pause('plugin-room',values?.[1]);
       }

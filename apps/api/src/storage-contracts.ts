@@ -323,7 +323,14 @@ export interface ManagedRoomGrantInput {
 export type ManagedRoomGrantIssueResult = ManagedRoomGrantRecord | ManagedRoomBlockReason | "guest_access_denied" | null;
 
 export type ManagedRoomGrantConsumeResult =
-  | { ok: true; grant: ManagedRoomGrantRecord; room: RoomRecord }
+  | {
+    ok: true;
+    grant: ManagedRoomGrantRecord;
+    room: RoomRecord;
+    operatorCustomEntry?: true;
+    /** Undoes only this allocation, and only before signing an identity credential. */
+    releaseAssignmentUse?: () => Promise<void>;
+  }
   | { ok: false; code: "grant_invalid" | "grant_revoked" | "capacity_full" | ManagedRoomBlockReason };
 
 /** What the access enforcer needs to know about one managed room. */
@@ -438,7 +445,7 @@ export interface IntegrationStore extends IntegrationOperationWriter {
   issueManagedRoomGrant(input: ManagedRoomGrantInput): Promise<ManagedRoomGrantIssueResult>;
   getManagedRoomGrant(grantId: string): Promise<ManagedRoomGrantRecord | null>;
   revokeManagedRoomGrant(grantId: string, reason: string | null, operationId: string): Promise<ManagedRoomGrantRecord | null>;
-  consumeManagedRoomGrant(roomId: string, codeHash: string, administratorCodeHash?: string): Promise<ManagedRoomGrantConsumeResult>;
+  consumeManagedRoomGrant(roomId: string, codeHash: string, administratorCodeHash?: string, operatorCustomCodeHash?: string): Promise<ManagedRoomGrantConsumeResult>;
   releaseManagedRoomGrantUse(grantId: string): Promise<void>;
   recordManagedRoomGrantIdentity(grantId: string, identityId: string): Promise<void>;
   listManagedRoomGrantIdentities(grantId: string): Promise<string[]>;

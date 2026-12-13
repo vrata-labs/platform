@@ -1,6 +1,8 @@
 import type { PersonalRoomOwnerOptions } from "@vrata/templates";
 import type { RoomRecord, RoomVisibility } from "./storage.js";
 
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 export function isRoomVisibility(input: unknown): input is RoomVisibility {
   return input === "public" || input === "unlisted" || input === "private";
 }
@@ -17,8 +19,12 @@ export function normalizeParticipantId(input: unknown): string | null {
   return /^[A-Za-z0-9._:-]{3,128}$/.test(value) ? value : null;
 }
 
+export function isRoomSlug(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 3 && value.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+}
+
 export function validateRoomInput(input: Partial<RoomRecord>, templateIds: Set<string>, tenantIds: Set<string>, options: PersonalRoomOwnerOptions = {}): string | null {
-  if (input.roomId !== undefined && (typeof input.roomId !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.roomId) || input.roomId.length < 3 || input.roomId.length > 64)) {
+  if (input.roomId !== undefined && !isRoomSlug(input.roomId)) {
     return "invalid_room_slug";
   }
   if (!input.name || input.name.trim().length < 3 || input.name.trim().length > 80) {

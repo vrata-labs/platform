@@ -170,7 +170,8 @@ const ACTIVE_PRESENCE_SQL = `
            and (ir.room_id is null or (ir.status='active' and ir.access_until + ir.grace_seconds * interval '1 second' > statement_timestamp()))
            and ((p.identity_id is null and policy.minimum_protocol=1 and a.room_id is null) or
                 (policy.minimum_protocol>=2 and i.participant_id=p.participant_id and i.auth_epoch=p.auth_epoch and i.revoked_at is null
-                 and (i.provenance->>'kind' not in ('grant','managed-room-administrator') or g.grant_id is not null and g.revoked_at is null)))
+                 and (i.provenance->>'kind' not in ('grant','managed-room-administrator','operator-custom-room-administrator')
+                   or g.grant_id is not null and g.revoked_at is null)))
           order by coalesce(p.identity_id, p.participant_id), p.expires_at desc, p.connection_id
       )`;
 

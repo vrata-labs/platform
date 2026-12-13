@@ -1,9 +1,7 @@
-import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
-import { managedRoomAdministratorKey } from "../managed-room-administrator-key.js";
 import { capTokenTtlSeconds, managedRoomCutoffMs } from "../room-session-control.js";
 import { identityMayUsePrivateRoom, isPrivateGuestIdentity, participantAccessProjection } from "../private-room-guest-access.js";
 import type { RoomRecord, Storage } from "../storage-contracts.js";
-import { IdentityStorageError } from "./contracts.js";
+import { IdentityStorageError, isAssignmentOnlyAdministratorIdentity } from "./contracts.js";
 import { createRoomIdentityService } from "./service.js";
 
 export interface V2AdmissionRequest {
@@ -51,18 +49,17 @@ export async function admitV2RoomSession(input: {
   if (sessionLifetimeSeconds <= 0) return { status: 410, body: { error: "room_access_denied", reason: "access_expired" } };
   const cutoffMs = managedRoomCutoffMs(input.room);
   const now = input.now ?? Date.now;
-  const alternateKey = input.room.managed?.kind === "custom" && payload.identityCredential !== undefined
-    ? managedRoomAdministratorKey(input.secret) : undefined;
-  const administratorProof = alternateKey
-    ? createRoomIdentityCodec(alternateKey).verify(payload.identityCredential, scope, Math.floor(now() / 1000)) : null;
-  const secret = administratorProof && alternateKey ? alternateKey : input.secret;
-  const service = createRoomIdentityService(input.storage.roomIdentities, secret, now,
+  const service = createRoomIdentityService(input.storage.roomIdentities, input.secret, now,
     { identityLifetimeSeconds: 86_400, sessionLifetimeSeconds: V2_ROOM_SESSION_LIFETIME_SECONDS,
+      allowLegacyCustomAccountProof: input.room.managed?.kind === "custom",
       ...(cutoffMs === null ? {} : { sessionDeadlineSeconds: Math.floor(cutoffMs / 1000) }) });
   try {
     let issued: Awaited<ReturnType<typeof service.admit>>;
+    let sourceExpiresAtSeconds: number | undefined;
     if (payload.identityCredential !== undefined) {
-      issued = await service.renewCredential(payload.identityCredential, scope);
+      const renewed = await service.renewCredential(payload.identityCredential, scope);
+      sourceExpiresAtSeconds = renewed.sourceExpiresAtSeconds;
+      issued = renewed;
     } else if (payload.waitingCredential !== undefined) {
       issued = await service.redeemWaiting(payload.waitingCredential, scope);
     } else if (payload.recoveryCredential !== undefined) {
@@ -101,18 +98,16 @@ export async function admitV2RoomSession(input: {
       authorityRevision: session.authority.revision,
       ...participantAccessProjection(session.role, session.permissions, isPrivateGuestIdentity(input.room, issued.identity.provenance))
     } };
-    if (issued.identity.provenance.kind === "managed-room-administrator") {
-      if (!administratorProof || !session.roomAdministratorAssignmentId) throw new IdentityStorageError("identity_not_active");
-      // Renewal is only usable if the original admission still holds at response release.
-      return await input.storage.withRoomIdentityEffect({ ...session.identity, permission: "room.join",
-        roomAdministratorAssignmentId: issued.identity.provenance.assignmentId,
-        expiresAtSeconds: Math.min(administratorProof.expiresAtSeconds, session.expiresAtSeconds),
-        expectedRole: session.role, expectedIsOwner: session.isOwner }, async scoped => {
-        scoped.releaseResponse(() => input.release?.(result));
-        return result;
-      });
-    }
-    return result;
+    if (!isAssignmentOnlyAdministratorIdentity(session.identity)) return result;
+    if (sourceExpiresAtSeconds === undefined) throw new IdentityStorageError("identity_not_active");
+    // Recheck the generation that admitted this identity at response release.
+    return await input.storage.withRoomIdentityEffect({ ...session.identity, permission: "room.join",
+      roomAdministratorAssignmentId: session.identity.provenance.assignmentId,
+      expiresAtSeconds: Math.min(sourceExpiresAtSeconds, session.expiresAtSeconds),
+      expectedRole: session.role, expectedIsOwner: session.isOwner }, async scoped => {
+      scoped.releaseResponse(() => input.release?.(result));
+      return result;
+    });
   } catch (error) {
     if (!(error instanceof IdentityStorageError)) throw error;
     if (error.code === "waiting_room_pending") return { status: 202, body: { error: "room_access_denied", reason: "waiting_room_pending" } };

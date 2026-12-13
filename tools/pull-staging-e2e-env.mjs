@@ -1,25 +1,33 @@
 #!/usr/bin/env node
 
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { shellQuote, stagingSshArgs } from "./staging-ssh.mjs";
 
 const managedKeys = [
   "BASE_URL",
   "STAGING_ASSET_BASE_URL",
   "STAGING_ADMIN_TOKEN",
-  "STAGING_SCENE_BUNDLE_VERSION"
+  "STAGING_SCENE_BUNDLE_VERSION",
+  "STAGING_ACCOUNT_ADMIN_EXPECTED_SHA",
+  "STAGING_APP_DIR",
+  "STAGING_SSH_TARGET",
+  "STAGING_SSH_CONFIG"
 ];
 
 export function parseArgs(argv) {
   const options = {
     output: ".env.staging.local",
     ssh: process.env.STAGING_SSH_TARGET ?? null,
+    sshConfig: process.env.STAGING_SSH_CONFIG ?? null,
     host: process.env.STAGING_SSH_HOST ?? null,
     user: process.env.STAGING_SSH_USER ?? process.env.USER ?? null,
     baseUrl: process.env.BASE_URL ?? null,
-    appDirs: process.env.STAGING_APP_DIR ? [process.env.STAGING_APP_DIR] : ["/opt/noah", "/opt/vrata"]
+    appDirs: process.env.STAGING_APP_DIR ? [process.env.STAGING_APP_DIR] : ["/opt/vrata", "/opt/noah"]
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -36,6 +44,8 @@ export function parseArgs(argv) {
     else if (arg.startsWith("--output=")) options.output = arg.slice("--output=".length);
     else if (arg === "--ssh") options.ssh = next();
     else if (arg.startsWith("--ssh=")) options.ssh = arg.slice("--ssh=".length);
+    else if (arg === "--ssh-config") options.sshConfig = next();
+    else if (arg.startsWith("--ssh-config=")) options.sshConfig = arg.slice("--ssh-config=".length);
     else if (arg === "--host") options.host = next();
     else if (arg.startsWith("--host=")) options.host = arg.slice("--host=".length);
     else if (arg === "--user") options.user = next();
@@ -47,11 +57,15 @@ export function parseArgs(argv) {
     else throw new Error(`Unknown argument: ${arg}`);
   }
 
-  if (!options.ssh) {
-    if (!options.host) throw new Error("Missing SSH host. Pass --ssh <user>@<host> or --host <host>.");
-    if (!options.user) throw new Error("Missing SSH user. Pass --ssh <user>@<host> or --user <user>.");
+  if (!options.ssh && options.host) {
+    if (!options.user) throw new Error("Missing SSH user. Pass --user <user>.");
     options.ssh = `${options.user}@${options.host}`;
   }
+  if (!options.ssh) {
+    options.sshConfig ??= resolve(process.env.VRATA_STAGE_STATE_DIR ?? resolve(homedir(), ".local/state/vrata-stage"), "platform.ssh_config");
+    options.ssh = "stage";
+  }
+  if (options.sshConfig) options.sshConfig = resolve(options.sshConfig);
 
   return options;
 }
@@ -73,10 +87,6 @@ function parseDotenv(content) {
   return values;
 }
 
-function shellQuote(value) {
-  return `'${String(value).replaceAll("'", "'\\''")}'`;
-}
-
 function readRemoteEnv(options) {
   const remoteScript = String.raw`
 set -euo pipefail
@@ -90,9 +100,23 @@ for candidate in "$@"; do
   fi
 done
 if [ -z "$env_file" ]; then
-  echo "missing_remote_staging_env" >&2
-  exit 1
+  exit 21
 fi
+sha=$(python3 -B - "$app_dir" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+
+root = Path(sys.argv[1]).resolve()
+helper = root.with_name(root.name + "-stage-state") / "bootstrap-tools" / "staging-remote-release.py"
+host = runpy.run_path(str(helper))["ReleaseHost"](root)
+with host.operation_lock(), host.state.locked(create=False, shared=True):
+    sha = host.state.preflight()["release"]["imageSha"]
+    host.running_images(sha)
+print(sha)
+PY
+) || exit 22
+printf 'STAGING_APP_DIR=%s\nSTAGING_ACCOUNT_ADMIN_EXPECTED_SHA=%s\n' "$app_dir" "$sha"
 awk -F= '
   /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
   {
@@ -104,30 +128,23 @@ awk -F= '
     }
   }
 ' "$env_file"
-sha_file="$app_dir/infra/docker/.staging-successful-image-tag"
-if [ -f "$sha_file" ]; then
-  printf 'STAGING_SCENE_BUNDLE_VERSION='
-  tr -d '\n\r' < "$sha_file"
-  printf '\n'
-fi
 `;
 
-  const result = spawnSync("ssh", [
-    "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=10",
-    "-o", "StrictHostKeyChecking=accept-new",
-    options.ssh,
-    "sudo", "bash", "-s", "--",
-    ...options.appDirs
-  ], {
+  if (options.sshConfig && !existsSync(options.sshConfig)) {
+    throw new Error("Staging SSH configuration is missing. Use the config issued by vrata-stage under a platform lease.");
+  }
+  const result = spawnSync("ssh", stagingSshArgs(options.ssh, options.sshConfig,
+    ["sudo", "-n", "bash", "-s", "--", ...options.appDirs]), {
     input: remoteScript,
     encoding: "utf8",
+    timeout: 30_000,
     maxBuffer: 1024 * 1024
   });
 
   if (result.status !== 0) {
-    const stderr = result.stderr.trim() || `ssh exited with ${result.status ?? "unknown status"}`;
-    throw new Error(`Could not read staging env over SSH: ${stderr}`);
+    if (result.status === 21) throw new Error("Could not locate the staging environment on the SSH host.");
+    if (result.status === 22) throw new Error("Could not verify the accepted staging release against the running images.");
+    throw new Error("Could not read staging env over SSH. Check the platform lease, pinned SSH configuration and sudo access.");
   }
 
   return parseDotenv(result.stdout);
@@ -145,17 +162,21 @@ export function buildLocalEnv(remoteEnv, options) {
   const assetBaseUrl = stateDomain ? `https://${stateDomain}` : baseUrl;
   if (!baseUrl || !assetBaseUrl) throw new Error("Remote staging public URL is required");
 
+  const appDir = remoteEnv.get("STAGING_APP_DIR");
+  const sha = remoteEnv.get("STAGING_ACCOUNT_ADMIN_EXPECTED_SHA");
+  if (!appDir?.startsWith("/") || !/^[0-9a-f]{40}$/.test(sha ?? "")) {
+    throw new Error("Verified staging application directory and accepted SHA are required");
+  }
   const env = new Map([
     ["BASE_URL", baseUrl],
     ["STAGING_ASSET_BASE_URL", assetBaseUrl],
-    ["STAGING_ADMIN_TOKEN", adminToken]
+    ["STAGING_ADMIN_TOKEN", adminToken],
+    ["STAGING_SCENE_BUNDLE_VERSION", sha],
+    ["STAGING_ACCOUNT_ADMIN_EXPECTED_SHA", sha],
+    ["STAGING_APP_DIR", appDir],
+    ["STAGING_SSH_TARGET", options.ssh]
   ]);
-
-  const bundleVersion = remoteEnv.get("STAGING_SCENE_BUNDLE_VERSION");
-  if (bundleVersion && /^[0-9a-f]{40}$/.test(bundleVersion)) {
-    env.set("STAGING_SCENE_BUNDLE_VERSION", bundleVersion);
-  }
-
+  if (options.sshConfig) env.set("STAGING_SSH_CONFIG", options.sshConfig);
   return env;
 }
 
@@ -176,9 +197,11 @@ function upsertEnvFile(outputPath, values) {
     const line = rawLine.trim();
     const equalsIndex = line.indexOf("=");
     const key = equalsIndex > 0 ? line.slice(0, equalsIndex).replace(/^export\s+/, "").trim() : "";
-    if (managedKeys.includes(key) && values.has(key)) {
-      resultLines.push(renderEnvLine(key, values.get(key)));
-      written.add(key);
+    if (managedKeys.includes(key)) {
+      if (values.has(key) && !written.has(key)) {
+        resultLines.push(renderEnvLine(key, values.get(key)));
+        written.add(key);
+      }
     } else if (rawLine !== "" || resultLines.length > 0) {
       resultLines.push(rawLine);
     }
@@ -194,8 +217,13 @@ function upsertEnvFile(outputPath, values) {
     }
   }
 
-  writeFileSync(absolutePath, `${resultLines.join("\n").replace(/\n+$/, "")}\n`, { mode: 0o600 });
-  chmodSync(absolutePath, 0o600);
+  const temporary = resolve(dirname(absolutePath), `.env.staging-${randomUUID()}.local`);
+  try {
+    writeFileSync(temporary, `${resultLines.join("\n").replace(/\n+$/, "")}\n`, { mode: 0o600, flag: "wx" });
+    renameSync(temporary, absolutePath);
+  } finally {
+    if (existsSync(temporary)) unlinkSync(temporary);
+  }
   return absolutePath;
 }
 
@@ -204,9 +232,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const remoteEnv = readRemoteEnv(options);
   const localEnv = buildLocalEnv(remoteEnv, options);
   const outputPath = upsertEnvFile(options.output, localEnv);
-  console.log(`Wrote ${options.output} from ${options.ssh}`);
+  console.log(`Wrote ${outputPath} (0600)`);
   console.log(`Updated keys: ${Array.from(localEnv.keys()).join(", ")}`);
-  console.log(`File permissions set to 0600: ${outputPath}`);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exit(1);

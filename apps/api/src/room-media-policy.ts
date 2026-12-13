@@ -5,6 +5,7 @@ import type { RoomRecord } from "./storage.js";
 
 export function configuredRoomMediaModes(room: RoomRecord): Readonly<RoomMediaModes> | undefined {
   if (room.managed?.kind === "custom") return room.managed.mediaModes ?? DEFAULT_PRIVATE_ROOM_MEDIA_MODES;
+  if (room.managed?.kind === "demo-instance") return DEFAULT_PRIVATE_ROOM_MEDIA_MODES;
   // Enabling the infrastructure for private scenes must not enable it in Portal demos or reference rooms.
   return isPortalManagedDeployment() ? DEFAULT_PRIVATE_ROOM_MEDIA_MODES : undefined;
 }
@@ -14,6 +15,7 @@ export function effectiveRoomMediaPolicy(room: RoomRecord): RoomMediaPolicy | un
   if (!modes) return undefined;
   return {
     revision: room.managed?.revision ?? 0,
+    ...(roomAllowsScreenShare(room) ? {} : { screenShare: false }),
     modes: {
       whiteboard: modes.whiteboard,
       remoteBrowser: modes.remoteBrowser && isRemoteBrowserFeatureEnabled(),
@@ -21,6 +23,10 @@ export function effectiveRoomMediaPolicy(room: RoomRecord): RoomMediaPolicy | un
       video: modes.video && isDocumentsFeatureEnabled()
     }
   };
+}
+
+export function roomAllowsScreenShare(room: RoomRecord | null): boolean {
+  return room?.managed?.features?.screenShare !== false;
 }
 
 export function roomAllowsDocument(room: RoomRecord, contentType: string): boolean {

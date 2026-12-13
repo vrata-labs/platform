@@ -66,7 +66,7 @@ default `main` и успешных CI/Docker Publish точного кандид
 - Playwright HTML/JSON/failure artifacts are uploaded to each relevant workflow run.
 - Authoritative staging release metadata lives outside checkout at `/opt/vrata-stage-state/accepted-release.json`; the successful SHA marker is derived compatibility metadata.
 - Private scenes are pinned by image/asset SHA in immutable host snapshots. The active pointer and accepted/previous/baseline retention are described in `docs/deployment-staging.md`.
-- Local full staging e2e and Rutube commands load `.env.staging.local`; populate it with `pnpm staging:e2e:pull-env -- --ssh <user>@<current-staging-ip>` or set the explicit current host URL and admin token.
+- Local full staging e2e and Rutube commands load `.env.staging.local`; generate it under a Platform lease as described in [staging verification](deployment-staging.md#проверки-и-запись-результатов).
 - Release notes and changelog live in GitHub Releases and `CHANGELOG.md`.
 - Compose backup manifests and local rollback env snapshots are written under `backups/` and must stay out of git.
 

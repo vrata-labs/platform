@@ -1,13 +1,14 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { getRoomPermissions, isRoomAdministratorAssignmentId } from "@vrata/shared-types";
 import type { RoomSessionControlState } from "../storage-contracts.js";
-import { activeIdentity, allowsAnonymousRoomAdmission, assertIdentityProofDeadline, assertRoomActive, bumpAuthority, checkRevision, fail, hostSlotIsPristine, identityIsActive, identityLifecycle, identityWasRemoved, isRuntimeOwner, markIdentityRevoked, portalGuest, supportsStandardRoomOwner, validAccountSubject, validCounter, validId } from "./authority.js";
+import { activeIdentity, allowsAnonymousRoomAdmission, assertIdentityProofDeadline, assertRoomActive, bumpAuthority, checkRevision, fail, hostSlotIsPristine, identityIsActive, identityLifecycle, identityWasRemoved, isRuntimeOwner, markIdentityRevoked, portalGuest, runtimeIdentityRole, supportsStandardRoomOwner, validAccountSubject, validCounter, validId } from "./authority.js";
 import { transitionIdentityAuthority } from "./transition.js";
 import { roomIdentityCapacityAvailable, waitingRequestCapacityAvailable } from "./admission-limits.js";
 import { projectScreenSourceAuthority } from "./media-source-authority.js";
 import { participantViewSelection, projectParticipantView } from "./participant-view.js";
+import { runtimeRoomAdministratorAssignment } from "./room-administrators.js";
 import {
-  IdentityStorageError, type IdentityPersistence, type IdentityProvenance, type IdentityTransaction,
+  IdentityStorageError, isAssignmentOnlyAdministratorIdentity, type IdentityPersistence, type IdentityProvenance, type IdentityTransaction,
   type RoomIdentityAuthority, type RoomIdentityMutationProof, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityScope, type RoomIdentityStorage
 } from "./contracts.js";
 
@@ -23,6 +24,22 @@ function accountParticipantId(nowMs: number): string {
   let tail = "";
   for (let index = 0; index < 16; index++) tail += CROCKFORD[random[index]! & 31];
   return `acct_${head}${tail}`;
+}
+
+/** Provision without admitting the participant or touching the authority slots. */
+export function provisionStandaloneAdministrator(state: IdentityTransaction,
+  input: { subject: string; assignmentId: string; displayName: string }, nowMs: number): RoomIdentityRecord {
+  const { subject, assignmentId, displayName } = input;
+  if (!state.standaloneStandard || state.minimumProtocol < 2) fail("identity_forbidden");
+  if (!validAccountSubject(subject) || !isRoomAdministratorAssignmentId(assignmentId)
+    || !displayName.trim() || displayName.length > 80) fail("invalid_identity_input");
+  assertRoomActive(state);
+  if (!roomIdentityCapacityAvailable(state.identityCount)) fail("identity_capacity_reached");
+  return {
+    tenantId: state.room.tenantId, roomId: state.room.roomId, identityId: randomUUID(), participantId: accountParticipantId(nowMs),
+    authEpoch: 1, displayName, baseRole: "member", provenance: { kind: "standalone-room-administrator", subject, assignmentId },
+    createdAt: new Date(nowMs).toISOString(), revokedAt: null
+  };
 }
 
 /** The identity of an account generation: a grant identity with the subject; at most one is active per room. */
@@ -229,26 +246,31 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
     },
     async admitAccount(input) {
       assertIdentityScope(input);
-      const { administratorAssignmentId } = input;
+      const { administratorAssignmentId, operatorCustomEntry } = input;
       if (typeof input.displayName !== "string" || input.displayName.length > 80 || !validId(input.grantId) || !validAccountSubject(input.subject)
-        || !["member", "presenter", "host"].includes(input.role)
+        || !["member", "presenter", "host"].includes(input.role) || operatorCustomEntry && !administratorAssignmentId
         || administratorAssignmentId !== undefined && (!isRoomAdministratorAssignmentId(administratorAssignmentId) || input.owner || input.role !== "member")) {
         fail("invalid_identity_input");
       }
+      const assignmentKind = operatorCustomEntry ? "operator-custom-room-administrator" : "managed-room-administrator";
       const provenance: IdentityProvenance = administratorAssignmentId
-        ? { kind: "managed-room-administrator", grantId: input.grantId, subject: input.subject, assignmentId: administratorAssignmentId }
+        ? { kind: assignmentKind, grantId: input.grantId, subject: input.subject, assignmentId: administratorAssignmentId }
         : { kind: "grant", grantId: input.grantId, role: input.role, subject: input.subject };
-      // One transaction under the room lock: two first entries of an account end with one identity.
+      // The room lock serializes first entries for each account or assignment.
       return persistence.transact(input, { accountSubject: input.subject, authoritySlots: true,
         managedAdministratorAssignmentId: administratorAssignmentId, admissionCount: administratorAssignmentId !== undefined }, state => {
         assertRoomActive(state);
         if (administratorAssignmentId && !state.managedAdministratorAdmission) fail("identity_forbidden");
+        if (operatorCustomEntry && state.managedAdministratorAdmission !== "custom") fail("identity_forbidden");
         if (administratorAssignmentId && state.authority.lifecycle.lockedAt) fail("room_blocked");
         const createdAt = timestamp();
-        let identity = accountGeneration(state, input.subject);
+        // Only the legacy custom entry may resume an independent account identity.
+        let identity = operatorCustomEntry || state.managedAdministratorAdmission === "demo-instance"
+          ? null : accountGeneration(state, input.subject);
         if (!identity && administratorAssignmentId) {
-          identity = [...state.identities.values()].find(record => record.provenance.kind === "managed-room-administrator"
-            && record.provenance.assignmentId === administratorAssignmentId && identityIsActive(state, record)) ?? null;
+          identity = [...state.identities.values()].find(record => record.provenance.kind === assignmentKind
+            && record.provenance.subject === input.subject && record.provenance.assignmentId === administratorAssignmentId
+            && identityIsActive(state, record)) ?? null;
         }
         const resumed = identity !== null;
         if (!identity) {
@@ -319,13 +341,13 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
       try {
         assertRoomActive(state);
         const identity = activeIdentity(state, proof);
-        const role = state.authority.hostIdentityId === identity.identityId ? "host"
-          : state.authority.presenterIdentityId === identity.identityId ? "presenter" : identity.baseRole;
+        const role = runtimeIdentityRole(state, identity);
         const roomAdministratorAssignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
+        const runtimeAssignmentId = runtimeRoomAdministratorAssignment(state, identity);
         return { identity, authority: state.authority, role, permissions: getRoomPermissions(role), isOwner: isRuntimeOwner(state, identity.identityId),
           ...(state.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: state.roomAdministratorRevision }),
-          ...(roomAdministratorAssignmentId ? state.room.roomType === "personal" ? { roomAdministratorAssignmentId }
-            : { isRoomPageAdministrator: true } : {}) };
+          ...(runtimeAssignmentId ? { roomAdministratorAssignmentId: runtimeAssignmentId }
+            : roomAdministratorAssignmentId ? { isRoomPageAdministrator: true } : {}) };
       } catch (error) {
         if (error instanceof IdentityStorageError) return null;
         throw error;
@@ -387,11 +409,11 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         assertRoomActive(state);
         assertIdentityProofDeadline(expiresAtSeconds, now());
         checkRevision(state, expectedRevision);
-        activeIdentity(state, proof);
-        if (state.authority.hostIdentityId !== proof.identityId) fail("identity_forbidden");
+        const actor = activeIdentity(state, proof);
+        if (runtimeIdentityRole(state, actor) !== "host") fail("identity_forbidden");
         const target = state.identities.get(toIdentityId);
         if (!target || target.revokedAt || identityWasRemoved(state, target.participantId)) fail("identity_not_active");
-        if (portalGuest(target)) fail("identity_forbidden");
+        if (portalGuest(target) || isAssignmentOnlyAdministratorIdentity(target)) fail("identity_forbidden");
         state.authority.hostIdentityId = toIdentityId;
         if (state.authority.presenterIdentityId === toIdentityId) state.authority.presenterIdentityId = null;
         bumpAuthority(state);
@@ -403,6 +425,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
       return persistence.transact(scope, { identityIds: [identityId] }, state => {
         const target = state.identities.get(identityId);
         if (!target) fail("identity_not_active");
+        if (target.provenance.kind === "standalone-room-administrator") fail("identity_forbidden");
         return revokeIdentityInTransaction(state, target, expectedAuthEpoch, timestamp());
       });
     },
