@@ -40,7 +40,11 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
     expect(invitation.status()).toBe(201);
     const context = await input.browser.newContext({ viewport: role === "guest" ? { width: 390, height: 844 } : { width: 800, height: 500 },
       deviceScaleFactor: .4, isMobile: role === "guest", hasTouch: role === "guest" });
-    contexts.push(context); const page = await context.newPage(); await installFunctionalFrameBudget(page);
+    contexts.push(context);
+    const page = await context.newPage();
+    // Keep CPU time for WebSocket and RTC while three clients render the scene.
+    // This scenario checks decoded pixels and transport, not scene frame rate.
+    await installFunctionalFrameBudget(page, 300);
     diagnostics.push(await observeFunctionalClient(page));
     if (role !== "guest") await installCaptureSource(page);
     else await page.addInitScript(() => Object.defineProperty(navigator.mediaDevices, "getDisplayMedia", { configurable: true, value: undefined }));
