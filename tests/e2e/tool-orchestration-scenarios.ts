@@ -116,6 +116,11 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
       return;
     }
     phase = "independent-strokes";
+    const whiteboardId = (await active(guest.page, "whiteboard-wall")).objectId;
+    await Promise.all([host.page, member.page].map(page =>
+      expect.poll(() => active(page, "whiteboard-wall"), { timeout: 30_000 })
+        .toMatchObject({ type: "whiteboard", objectId: whiteboardId })
+    ));
     for (const page of [host.page, member.page]) {
       // Coordinate injection exercises real input authorization, WS and canvas;
       // physical mouse/touch accuracy remains a separate device acceptance gate.

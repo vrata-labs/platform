@@ -222,8 +222,16 @@ export function createMeetingToolTransition<Screen extends { assertActive(): voi
     if (!plan) return Promise.resolve();
     return execute(plan);
   }
+
+  function screenHandoff(): MeetingToolPlan | null {
+    // Keep the connection while a captured stream is being prepared or published.
+    // An open confirmation or screen picker does not hold the room-state socket.
+    if (state.plan?.intent.kind !== "screen") return null;
+    return state.phase === "preparing" || state.phase === "stopping" || state.phase === "starting" ? state.plan : null;
+  }
+
   const invalidateScreen = () => { if (state.plan?.intent.kind === "screen") invalidate(); };
-  return { request, confirm, sync, invalidate, invalidateScreen, cancel: () => invalidate("cancelled"),
+  return { request, confirm, sync, invalidate, invalidateScreen, screenHandoff, cancel: () => invalidate("cancelled"),
     hasLocalCapture: () => Boolean(captured?.getTracks().some(track => track.readyState === "live")),
     busy: () => running, snapshot: () => state };
 }
