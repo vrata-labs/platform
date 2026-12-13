@@ -667,6 +667,10 @@ canvas {
     /* A seated participant can also have a full-height Stand up row above the editor. */
     max-height: min(42%, max(64px, calc(100% - 260px)));
   }
+  #meeting-shell[data-low-viewport]:has(#meeting-notes:not([hidden])) .meeting-work-panel {
+    /* Keep the editor visible by filling the space between the header and controls. */
+    flex: 1 1 0;
+  }
 }
 
 @media (480px <= width < 960px) {

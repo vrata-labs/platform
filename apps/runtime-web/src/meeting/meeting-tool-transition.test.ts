@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { getRoomPermissions, type MediaObjectInstance, type MediaSurface } from "@vrata/shared-types";
 import type { Room } from "livekit-client";
 import { publishScreenShareStream } from "../media/screen-share-capture.js";
+import { createRoomStateRenewalCutover } from "../room-state-renewal.js";
 import { createMeetingToolTransition, MeetingToolTransitionError, planMeetingTool, type MeetingToolContext, type MeetingToolIntent, type MeetingToolTransitionState } from "./meeting-tool-transition.js";
 
 const documentIntent: MeetingToolIntent = { kind: "document", documentId: "slides", checksum: "own-checksum", objectType: "pdf-presentation" };
@@ -139,6 +140,7 @@ test("a different object after stop is never stopped or overwritten", async () =
 test("single flight does not create a second picker while the first is open", async () => {
   const f = fixture(); let release!: (stream: MediaStream) => void; f.hooks.capture = () => new Promise(resolve => { release = resolve; });
   const pending = f.runtime.request({ kind: "screen" }); await f.runtime.request({ kind: "screen" });
+  assert.equal(f.runtime.screenHandoff(), null);
   assert.deepEqual(f.events, ["capture"]); release(f.stream); await pending;
 });
 
@@ -165,6 +167,45 @@ test("media admission failure before Stop preserves the PDF and disposes capture
     stop: async () => { throw new Error("must-not-stop"); }, start: async () => { throw new Error("must-not-start"); }, changed() {} });
   await runtime.request({ kind: "screen" }); await runtime.confirm();
   assert.deepEqual(f.events, ["capture", "prepare", "stop-capture"]); assert.equal(f.state.surfaces!.main.activeObjectId, "pdf-presentation-own");
+});
+
+test("routine session renewal during media preparation waits for the captured screen to publish", async () => {
+  const f = fixture();
+  occupy(f.state, "main", "pdf-presentation");
+  const connection = {};
+  const renewal = createRoomStateRenewalCutover({
+    current: () => ({ connection, authority: "host:1", transition: runtime.screenHandoff() }),
+    now: () => 400,
+    schedule: () => () => {},
+    replace: () => {
+      f.events.push("replace-socket");
+      f.state.leaseKey = "renewed-session";
+      runtime.sync();
+    }
+  });
+  const runtime = createMeetingToolTransition({
+    current: () => f.state,
+    capture: async () => f.stream,
+    prepareScreen: async () => {
+      f.events.push("prepare-media");
+      renewal.request(connection, true, 900);
+    },
+    stop: async () => {
+      f.events.push("stop-document");
+      f.state.surfaces!.main.activeObjectId = null;
+      return { accepted: true };
+    },
+    start: async () => {
+      f.events.push("publish-screen");
+      return true;
+    },
+    changed: () => renewal.sync()
+  });
+  await runtime.request({ kind: "screen" });
+  assert.equal(runtime.screenHandoff(), null);
+  await runtime.confirm();
+  assert.deepEqual(f.events, ["prepare-media", "stop-document", "publish-screen", "replace-socket"]);
+  assert.equal(f.video.readyState, "live");
 });
 
 for (const race of ["revoke", "edit", "ended"] as const) test(`${race} during media preparation cannot stop the old PDF`, async () => {
