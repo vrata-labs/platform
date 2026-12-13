@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import { getRoomPermissions, roomAdministratorResourcePermissions, roomAllowsMediaObject, type MediaObjectInstance } from "@vrata/shared-types";
+import { getRoomPermissions, roomAdministratorResourcePermissions, roomMediaPolicyAllowsObject, type MediaObjectInstance } from "@vrata/shared-types";
 import { createDocumentSurfaceTransaction, DocumentSurfaceFailure, isDocumentSurfaceType } from "../document-surface-transaction.js";
 import type { DocumentSurfaceWrite } from "../document-surface-guard.js";
 import { sameSurfaceObject, surfaceObjectAddress } from "../meeting/meeting-surface-object.js";
@@ -446,7 +446,7 @@ for (const [mode, change] of [
       roomAdministratorAuthorityKey: () => administratorRevision, roomDocumentsEnabled: () => true,
       roomMediaPolicy: { revision: 1, modes: { whiteboard: true, remoteBrowser: true, pdf: true, video: true } },
       runtimeFlags: { screenShare: true }, browserMediaCapabilities: { screenShare: { supported: true } },
-      roomAllowsMediaObject, whiteboardResumeSupported: false, renderer: { xr: { isPresenting: false } },
+      roomMediaPolicyAllowsObject, whiteboardResumeSupported: false, renderer: { xr: { isPresenting: false } },
       selectedMediaSurfaceId: "screen", selectedDocument: () => null, roomDocuments: [], meetingToolsCurrent: null,
       mediaSurfaceViews: new Map([["screen", { object: { visible: true } }]]),
       roomMediaObjects: { surfaces: { screen: { ...surface, activeObjectId: previous.objectId } }, objects: { [previous.objectId]: previous } },

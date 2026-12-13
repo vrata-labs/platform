@@ -10,6 +10,7 @@ import type {
 import { isoString } from "./storage-row-mappers.js";
 
 const ASSERTION_CLEANUP_INTERVAL_MS = 60_000;
+export const ACCOUNT_ROOM_ADMINISTRATOR_ENTRY_OPERATION = "account-room-administrator.entry";
 
 function operationKey(principal: string, value: string): string {
   return `${principal}\u0000${value}`;

@@ -1,6 +1,7 @@
 import { getRoomPermissions } from "@vrata/shared-types";
-import { activeIdentity, assertRoomActive, identityIsActive } from "./authority.js";
-import { IdentityStorageError, type IdentityTransaction, type RoomMediaParticipantState, type RoomScreenSourceAuthority } from "./contracts.js";
+import { activeIdentity, assertRoomActive, identityIsActive, runtimeIdentityRole } from "./authority.js";
+import { IdentityStorageError, isAssignmentOnlyAdministratorIdentity, type IdentityTransaction, type RoomMediaParticipantState, type RoomScreenSourceAuthority } from "./contracts.js";
+import { runtimeRoomAdministratorAssignment } from "./room-administrators.js";
 
 export function projectScreenSourceAuthority(state: IdentityTransaction, participantIds?: readonly string[]): RoomScreenSourceAuthority | null {
   if (state.minimumProtocol < 2) return null;
@@ -13,22 +14,23 @@ export function projectScreenSourceAuthority(state: IdentityTransaction, partici
   const publishers = new Set<string>();
   const administrators: Array<[string, string]> = [];
   if (roomActive) {
-    for (const [role, identityId] of [["host", state.authority.hostIdentityId], ["presenter", state.authority.presenterIdentityId]] as const) {
+    for (const identityId of new Set([state.authority.hostIdentityId, state.authority.presenterIdentityId])) {
       if (!identityId) continue;
       const identity = state.identities.get(identityId);
       if (!identity) throw new Error("media_screen_authority_incomplete");
       try {
         activeIdentity(state, { tenantId: state.room.tenantId, roomId: state.room.roomId,
           identityId: identity.identityId, participantId: identity.participantId, authEpoch: identity.authEpoch });
-        if (getRoomPermissions(role).includes("screen-share.start")) publishers.add(identity.participantId);
+        if (getRoomPermissions(runtimeIdentityRole(state, identity)).includes("screen-share.start")) publishers.add(identity.participantId);
       } catch (error) {
         if (!(error instanceof IdentityStorageError)) throw error;
       }
     }
-    for (const [identityId, assignmentId] of state.roomAdministratorAssignments ?? []) {
+    for (const identityId of state.roomAdministratorAssignments?.keys() ?? []) {
       const identity = state.identities.get(identityId);
       if (identity && identityIsActive(state, identity)) {
-        administrators.push([identity.participantId, assignmentId]);
+        const assignmentId = runtimeRoomAdministratorAssignment(state, identity);
+        if (assignmentId) administrators.push([identity.participantId, assignmentId]);
       }
     }
   }
@@ -40,7 +42,7 @@ export function projectScreenSourceAuthority(state: IdentityTransaction, partici
       const identity = byParticipant.get(participantId);
       return identity ? [[participantId, Object.freeze({ epoch: identity.authEpoch,
         active: identityIsActive(state, identity),
-        ...(identity.provenance.kind === "managed-room-administrator" ? { roomAdministratorAdmission: true as const } : {}) })]] : [];
+        ...(isAssignmentOnlyAdministratorIdentity(identity) ? { roomAdministratorAdmission: true as const } : {}) })]] : [];
     }));
   }
   return Object.freeze({ revision: state.authority.revision, roomActive, roomEnded: state.authority.lifecycle.endedAt != null,

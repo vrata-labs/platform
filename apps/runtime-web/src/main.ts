@@ -18,7 +18,7 @@ import {
   getMediaExtensionDebugSnapshot,
   hasRoomPermission,
   isMediaObjectTypeAvailable,
-  roomAllowsMediaObject,
+  roomMediaPolicyAllowsObject,
   type MediaObjectInstance,
   type MarkdownBoardPatch,
   type MarkdownBoardState,
@@ -5018,7 +5018,7 @@ function initializeMeetingTools(): void {
     connected: roomStateConnected && roomStateOccupancySeen,
     participantId, permissions: debugState.access.permissions, screenSupported: shareMockEnabled || browserMediaCapabilities.screenShare.supported,
     screenEnabled: shareMockEnabled || runtimeFlags.screenShare, documentsEnabled: roomDocumentsEnabled(),
-    objectAllowed: type => roomAllowsMediaObject(roomMediaPolicy?.modes, type),
+    objectAllowed: type => roomMediaPolicyAllowsObject(roomMediaPolicy, type),
     stopRevisionSupported: surfaceStopRevisionSupported, whiteboardResumeSupported, xrActive: renderer.xr.isPresenting,
     selectedSurfaceId: selectedMediaSurfaceId, selectedDocumentId: selectedDocument()?.documentId ?? null,
     selectedDocumentChecksum: selectedDocument()?.checksum ?? null, documents: roomDocuments,
@@ -8709,10 +8709,18 @@ async function main(): Promise<void> {
       if (previousIdentity && await pendingRoomGrant.wasSpent(grantCode)) pendingRoomGrant.clear();
       else {
         const exchanged = await exchangeRoomGrant(apiBaseUrl, roomId, grantCode, displayName);
-        roomIdentityTab.rememberIdentity(exchanged.identityCredential);
-        roomReturnTab.remember(exchanged.returnUrls);
+        const canonical = exchanged.roomId;
+        const sameAddress = canonical === roomId;
+        const persisted = (sameAddress ? roomIdentityTab : createRoomIdentityTab(sessionStorage, canonical)).rememberIdentity(exchanged.identityCredential);
+        (sameAddress ? roomReturnTab : createRoomReturnTab(sessionStorage, canonical)).remember(exchanged.returnUrls);
         await pendingRoomGrant.markSpent(grantCode);
         pendingRoomGrant.clear();
+        if (!sameAddress) {
+          // All room clients and tab credentials must start with the same canonical scope.
+          if (!persisted) throw new RuntimeAccessError(409, "identity_recovery_required");
+          window.location.replace(`/rooms/${encodeURIComponent(canonical)}${window.location.search}${window.location.hash}`);
+          return;
+        }
       }
     } catch (error) {
       if (!(error instanceof RuntimeAccessError) || !pendingRoomGrant.retryable(error.reason)) pendingRoomGrant.clear();

@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from "pg";
 import { isRoomAdministratorAssignmentId } from "@vrata/shared-types";
 import { assertActorSession, fail } from "./authority.js";
 import { roomFenceTransaction } from "./fence-transaction.js";
-import { loadPostgresRoomOwner } from "./postgres.js";
+import { loadPostgresRoomOwner, readPostgresRoomAdministratorRevision } from "./postgres.js";
 import {
   assertRoomAdministratorOwner, assignRoomAdministrator, checkRosterRevision, revokeRoomAdministrator,
   roomAdministratorItem, roomAdministratorTarget,
@@ -37,19 +37,19 @@ export function createPostgresRoomAdministrators(pool: Pool, now: () => number, 
         }
         const state = await loadPostgresRoomOwner(client, owner.proof, command.type === "assign" ? command.participantId : undefined);
         assertRoomAdministratorOwner(state, owner, now());
-        const { rows: [{ revision }] } = await client.query<{ revision: number }>(`select coalesce(max(revision),0) as revision
-          from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2`, scope);
+        const revision = await readPostgresRoomAdministratorRevision(client, owner.proof);
         if (command.type === "list") {
           const { rows } = await client.query<AssignmentRow & { participant_id: string; display_name: string }>(`
             select a.assignment_id,a.identity_id,a.assigned_at,a.revoked_at,i.participant_id,i.display_name
             from room_administrator_assignments_v2 a join room_identities_v2 i using (tenant_id,room_id,identity_id)
-            where a.tenant_id=$1 and a.room_id=$2 and a.revoked_at is null order by a.assigned_at,a.assignment_id`, scope);
+            where a.tenant_id=$1 and a.room_id=$2 and a.subject is null and a.revoked_at is null order by a.assigned_at,a.assignment_id`, scope);
           const items = rows.map(row => roomAdministratorItem(readAssignment(row), { participantId: row.participant_id, displayName: row.display_name }));
           return { type: "list", revision, items };
         }
         checkRosterRevision(revision, command.expectedRevision);
         if (command.type === "assign") {
           const target = roomAdministratorTarget(state, command.participantId);
+          if (target.provenance.kind === "standalone-room-administrator") fail("identity_forbidden");
           const { rows: [existing] } = await client.query<AssignmentRow>(`select assignment_id,identity_id,assigned_at,revoked_at
             from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2 and identity_id=$3 and revoked_at is null`,
           [...scope, target.identityId]);
@@ -63,7 +63,7 @@ export function createPostgresRoomAdministrators(pool: Pool, now: () => number, 
         }
         if (!isRoomAdministratorAssignmentId(command.assignmentId)) fail("invalid_identity_input");
         const { rows: [existing] } = await client.query<AssignmentRow>(`select assignment_id,identity_id,assigned_at,revoked_at
-          from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2 and assignment_id=$3`,
+          from room_administrator_assignments_v2 where tenant_id=$1 and room_id=$2 and assignment_id=$3 and subject is null`,
         [...scope, command.assignmentId]);
         const { record, result } = revokeRoomAdministrator(existing && readAssignment(existing), revision, now());
         if (result.changed) {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_PRIVATE_ROOM_MEDIA_MODES, DISABLED_EXTENSION_CARD_TYPE, EXTENSION_TEST_CARD_TYPE, IMAGE_VIEWER_OBJECT_TYPE, MARKDOWN_BOARD_OBJECT_TYPE, MISSING_CAPABILITY_EXTENSION_CARD_TYPE, PDF_PRESENTATION_OBJECT_TYPE, VIDEO_PLAYER_OBJECT_TYPE, WHITEBOARD_OBJECT_TYPE, type VideoPlayerState } from "@vrata/shared-types";
+import { DEFAULT_PRIVATE_ROOM_MEDIA_MODES, DISABLED_EXTENSION_CARD_TYPE, EXTENSION_TEST_CARD_TYPE, IMAGE_VIEWER_OBJECT_TYPE, MARKDOWN_BOARD_OBJECT_TYPE, MISSING_CAPABILITY_EXTENSION_CARD_TYPE, PDF_PRESENTATION_OBJECT_TYPE, SCREEN_SHARE_OBJECT_TYPE, VIDEO_PLAYER_OBJECT_TYPE, WHITEBOARD_OBJECT_TYPE, type VideoPlayerState } from "@vrata/shared-types";
 
 import {
   applyRoomMediaPolicy,
@@ -49,6 +49,12 @@ test("media policy retires disabled modes without letting an older authority res
   const stale = applyRoomMediaPolicy(disabled, videoPolicy);
   assert.equal(createMediaObject(stale, "host", videoInput).result.blockedReason, "feature-disabled");
   assert.equal(createMediaObject(room, "host", videoInput).result.accepted, true, "an independent room keeps its previous settings");
+  const screenInput = { ...videoInput, commandId: "start-screen", objectType: SCREEN_SHARE_OBJECT_TYPE, objectId: "screen" };
+  const screen = createMediaObject(room, "host", screenInput);
+  assert.equal(screen.result.accepted, true);
+  const restricted = applyRoomMediaPolicy(screen.room, { ...defaultPolicy, screenShare: false });
+  assert.equal(restricted.mediaObjects.objects.screen, undefined);
+  assert.equal(createMediaObject(restricted, "host", screenInput).result.blockedReason, "feature-disabled");
 });
 
 test("joinRoom assigns access role and permissions", () => {

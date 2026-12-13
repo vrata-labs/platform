@@ -350,6 +350,7 @@ jobs:
           FORCE_FAIL: ${{ inputs.force_fail_gate || false }}
           PLAYWRIGHT_REPORT_NAME: staging-gate
           VRATA_REFERENCE_CATALOG_ACTIVE: ${{ steps.catalog.outputs.reference_active }}
+          STAGING_ACCOUNT_ADMIN_EXPECTED_SHA: ${{ steps.deploy.outputs.deploy_sha }}
         run: |
           curl --fail --silent "$BASE_URL/rooms/demo-room" >/dev/null
           curl --fail --silent "$BASE_URL/control-plane" >/dev/null

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomInt } from "node:crypto";
 import test from "node:test";
 
+import { ACCOUNT_ROOM_ADMINISTRATOR_SCOPES } from "./integration-auth.js";
 import { startApiProcess } from "./testing/api-process.js";
 import { createIntegrationTestKey, integrationKeysEnv, signIntegrationAssertion } from "./testing/integration-assertions.js";
 
@@ -9,6 +10,8 @@ const ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const tenantId = () => `pt_${Array.from({ length: 26 }, () => ULID_ALPHABET[randomInt(ULID_ALPHABET.length)]).join("")}`;
 const adminToken = "integration-http-admin";
 const key = createIntegrationTestKey("portal-stage-1", "portal:stage");
+const worker = createIntegrationTestKey("room-administrator-worker", "portal:stage");
+const workerKeys = integrationKeysEnv([worker], ACCOUNT_ROOM_ADMINISTRATOR_SCOPES);
 
 const productionEnv = {
   NODE_ENV: "production",
@@ -33,9 +36,13 @@ test("API startup refuses a portal-managed deployment without valid integration 
     const module = await import("./index.js");
     assert.doesNotThrow(() => module.validateProductionApiEnv(productionEnv));
     assert.throws(() => module.validateProductionApiEnv({ ...productionEnv, VRATA_PORTAL_MANAGED: "true" }), /invalid_portal_managed_config:integration_keys_required/);
+    assert.throws(() => module.validateProductionApiEnv({
+      ...productionEnv, VRATA_PORTAL_MANAGED: "true", VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: workerKeys
+    }), /invalid_portal_managed_config:integration_keys_required/);
     assert.throws(() => module.validateProductionApiEnv({ ...productionEnv, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: "[{}]" }), /invalid_integration_keys/);
     const managed = { ...productionEnv, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]) };
     assert.doesNotThrow(() => module.validateProductionApiEnv(managed));
+    assert.doesNotThrow(() => module.validateProductionApiEnv({ ...managed, VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: workerKeys }));
     assert.doesNotThrow(() => module.validateProductionApiEnv({ ...managed, VRATA_ADHOC_ROOMS: "true" }));
     assert.throws(() => module.validateProductionApiEnv({ ...managed, VRATA_RETURN_TARGETS: JSON.stringify({ fallback: { ru: "http://ru.example.test/", en: "https://en.example.test/" } }) }),
       /invalid_return_targets:url:fallback:ru/);
@@ -45,7 +52,8 @@ test("API startup refuses a portal-managed deployment without valid integration 
 });
 
 test("a portal-managed API serves no ad-hoc rooms and keeps direct paths off managed tenants", { timeout: 120_000 }, async () => {
-  const api = await startApiProcess({ CONTROL_PLANE_ADMIN_TOKEN: adminToken, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]) });
+  const api = await startApiProcess({ CONTROL_PLANE_ADMIN_TOKEN: adminToken, VRATA_PORTAL_MANAGED: "true",
+    VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]), VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: workerKeys });
   try {
     const health = await (await fetch(`${api.baseUrl}/health`)).json() as { features: Record<string, unknown> };
     assert.deepEqual([health.features.portalManaged, health.features.adhocRoomsEnabled], [true, false]);
@@ -61,6 +69,11 @@ test("a portal-managed API serves no ad-hoc rooms and keeps direct paths off man
     assert.equal((await post(api.baseUrl, "/api/tokens/state", { roomId: "demo-room", participantId: "guest-1" })).status, 200, api.logs());
 
     const managedTenant = tenantId();
+    const managedRoomPath = `/integration/v1/tenants/${managedTenant}/rooms/62d3da08-5d04-44f0-8426-3fad596ef72a`;
+    for (const path of [`${managedRoomPath}/administrators`, `${managedRoomPath}/page-codes`]) {
+      const { status, body } = await post(api.baseUrl, path, {}, { authorization: `Bearer ${signIntegrationAssertion(worker)}` });
+      assert.deepEqual([status, body.error.code], [403, "forbidden_scope"], path);
+    }
     const upsert = await fetch(`${api.baseUrl}/integration/v1/tenants/${managedTenant}`, {
       method: "PUT",
       headers: { "content-type": "application/json", authorization: `Bearer ${signIntegrationAssertion(key)}`, "idempotency-key": "tenant-upsert-0001" },

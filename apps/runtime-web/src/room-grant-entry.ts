@@ -1,6 +1,8 @@
 import { RuntimeAccessError } from "./index.js";
 
 const GRANT_CODE_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
+const ROOM_ADDRESS_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const ROOM_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 // Failures after which the same code can still work; any other refusal spends it for this tab.
 const RETRYABLE = new Set(["rate_limited", "dependency_unavailable", "grant_exchange_failed"]);
 
@@ -59,9 +61,10 @@ export function takeRoomGrant(location: Pick<Location, "hash" | "pathname" | "se
 
 export interface RoomGrantExchange {
   roomId: string;
+  requestedRoomId?: string;
   participantId: string;
   identityCredential: string;
-  cutoff: string;
+  cutoff?: string;
   /** The way back the platform made of the grant's returnContext; checked by the room-return module before use. */
   returnUrls?: unknown;
 }
@@ -77,12 +80,19 @@ export async function exchangeRoomGrant(apiBaseUrl: string, roomId: string, code
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ roomId, code, ...(name ? { displayName: name } : {}) })
   });
-  const payload = await response.json().catch(() => ({})) as { error?: { code?: unknown; requestId?: unknown } } & Partial<RoomGrantExchange>;
+  const raw = await response.json().catch(() => null);
+  const payload = (raw && typeof raw === "object" ? raw : {}) as { error?: { code?: unknown; requestId?: unknown } } & Partial<RoomGrantExchange>;
   if (!response.ok) {
     const reason = typeof payload.error?.code === "string" ? payload.error.code : "grant_exchange_failed";
     throw new RuntimeAccessError(response.status, reason, undefined, typeof payload.error?.requestId === "string" ? payload.error.requestId : undefined);
   }
-  if (typeof payload.identityCredential !== "string" || typeof payload.participantId !== "string" || payload.roomId !== roomId) {
+  const hasCutoff = typeof payload.cutoff === "string" && Number.isFinite(Date.parse(payload.cutoff));
+  const matchesRequest = hasCutoff
+    ? ROOM_UUID_PATTERN.test(roomId) && payload.roomId === roomId && (payload.requestedRoomId === undefined || payload.requestedRoomId === roomId)
+    : payload.requestedRoomId === roomId;
+  if (!matchesRequest || (payload.cutoff !== undefined && !hasCutoff)
+    || typeof payload.identityCredential !== "string" || typeof payload.participantId !== "string"
+    || typeof payload.roomId !== "string" || payload.roomId.length < 3 || payload.roomId.length > 64 || !ROOM_ADDRESS_PATTERN.test(payload.roomId)) {
     throw new RuntimeAccessError(502, "grant_exchange_failed");
   }
   return payload as RoomGrantExchange;

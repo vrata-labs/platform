@@ -99,6 +99,7 @@ jobs:
         if: inputs.operation == 'activate'
         env:
           VRATA_REFERENCE_CATALOG_ACTIVE: "1"
+          STAGING_ACCOUNT_ADMIN_EXPECTED_SHA: ${{ inputs.expected_image_sha }}
         run: pnpm test:e2e:staging -- --workers=1
 
       - name: Restore Wave 2 on request or failed acceptance

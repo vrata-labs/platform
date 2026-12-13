@@ -188,13 +188,26 @@ jobs:
           # HTTP room entry also needs the pinned runtime's index.html and SDK build.
           pnpm --dir .plugin-rollback --filter @vrata/shared-types --filter @vrata/templates --filter @vrata/asset-pipeline --filter @vrata/room-plugin-sdk --filter @vrata/runtime-web --filter @vrata/api build
 
-      - name: Checkout room administrator rollback base
+      - name: Checkout API before room administrators
         uses: actions/checkout@v4
         with:
           ref: ed69fc4c86287c41139bee7b04b4e718c3188c57
+          path: .room-admin-legacy-rollback
+
+      - name: Build API before room administrators
+        run: |
+          pnpm --dir .room-admin-legacy-rollback install --frozen-lockfile
+          chmod 644 .room-admin-legacy-rollback/packages/asset-pipeline/bin/vrata.mjs
+          git -C .room-admin-legacy-rollback diff --exit-code HEAD
+          pnpm --dir .room-admin-legacy-rollback --filter '@vrata/api...' build
+
+      - name: Checkout production API before account-bound room administrator extension
+        uses: actions/checkout@v4
+        with:
+          ref: 9d47c3a96f332cc3b634b459d07b669861b9fba2
           path: .room-admin-rollback
 
-      - name: Build room administrator rollback base
+      - name: Build production API before account-bound room administrator extension
         run: |
           pnpm --dir .room-admin-rollback install --frozen-lockfile
           chmod 644 .room-admin-rollback/packages/asset-pipeline/bin/vrata.mjs
@@ -223,6 +236,7 @@ jobs:
           VRATA_BOUNDARY_ROLLBACK_STORAGE_MODULE: ${{ github.workspace }}/.identity-boundary-rollback/apps/api/dist/storage.js
           VRATA_READER_ROLLBACK_STORAGE_MODULE: ${{ github.workspace }}/.room-record-reader-rollback/apps/api/dist/storage.js
           VRATA_PLUGIN_ROLLBACK_STORAGE_MODULE: ${{ github.workspace }}/.plugin-rollback/apps/api/dist/storage.js
+          VRATA_ROOM_ADMIN_LEGACY_ROLLBACK_API_ENTRY: ${{ github.workspace }}/.room-admin-legacy-rollback/apps/api/dist/index.js
           VRATA_ROOM_ADMIN_ROLLBACK_API_ENTRY: ${{ github.workspace }}/.room-admin-rollback/apps/api/dist/index.js
           VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY: ${{ github.workspace }}/.room-pages-rollback/apps/api/dist/index.js
         run: pnpm test

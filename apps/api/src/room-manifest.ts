@@ -7,6 +7,7 @@ import { getDefaultRoomStateUrl } from "./public-endpoints.js";
 import { sanitizeRoomVisibility } from "./room-input.js";
 import { privateRoomGuestAccessApproved } from "./private-room-guest-access.js";
 import { isRoomDisabled } from "./room-session-control.js";
+import { roomAllowsScreenShare } from "./room-media-policy.js";
 import { referenceTemplateContract } from "@vrata/templates";
 import { activeRoomSceneHash } from "./room-scene-files.js";
 
@@ -56,7 +57,9 @@ export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, 
         processedUrl: asset.processedUrl,
         validationStatus: asset.validationStatus
       })),
-      features: room.features,
+      features: room.features.screenShare && !roomAllowsScreenShare(room)
+        ? { ...room.features, screenShare: false }
+        : room.features,
       avatars: {
         avatarsEnabled: room.avatarConfig?.avatarsEnabled ?? true,
         avatarCatalogUrl: room.avatarConfig?.avatarCatalogUrl,

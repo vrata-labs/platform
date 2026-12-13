@@ -18,6 +18,8 @@ import type {
 } from "./storage-contracts.js";
 import { isoString } from "./storage-row-mappers.js";
 import { allowsPrivateRoomGuest, type PrivateRoomGuestAccess } from "./private-room-guest-access.js";
+import { ACCOUNT_ROOM_ADMINISTRATOR_ENTRY_OPERATION } from "./storage-integration-operations.js";
+import { roomFenceTransaction } from "./identity/fence-transaction.js";
 
 const ENFORCER_LOCK_KEY = "vrata:managed-room-enforcer:v1";
 
@@ -315,7 +317,7 @@ function mapGrant(row: GrantRow): ManagedRoomGrantRecord {
 }
 
 // The block a room has now, computed by the database clock like every other access check here.
-const BLOCK_SQL = `case when ir.status = 'closed' then 'room_closed'
+export const managedRoomAccessBlockSql = `case when ir.status = 'closed' then 'room_closed'
   when ir.access_until + ir.grace_seconds * interval '1 second' <= clock_timestamp() then 'access_expired'
   when ir.status = 'paused' then 'room_paused' else null end`;
 
@@ -324,7 +326,7 @@ export async function insertManagedRoomGrant(client: PoolClient, input: ManagedR
   administratorAssignmentId?: string): Promise<ManagedRoomGrantIssueResult> {
   const { rows: [room] } = await client.query<{ tenant_id: string; block: ManagedRoomBlockReason | null; cutoff: Date;
     kind: ManagedRoomKind; guest_access: PrivateRoomGuestAccess; revision: number }>(
-    `select ir.tenant_id, ir.kind, ir.guest_access, ir.revision, ${BLOCK_SQL} as block,
+    `select ir.tenant_id, ir.kind, ir.guest_access, ir.revision, ${managedRoomAccessBlockSql} as block,
             ir.access_until + ir.grace_seconds * interval '1 second' as cutoff
        from integration_rooms ir where ir.room_id = $1 for no key update`, [input.roomId]);
   if (!room) return null;
@@ -346,20 +348,24 @@ export async function insertManagedRoomGrant(client: PoolClient, input: ManagedR
 }
 
 export class PostgresManagedRooms {
-  constructor(private readonly pool: Pool, private readonly getRoom: (roomId: string) => Promise<RoomRecord | null>) {}
+  constructor(private readonly pool: Pool, private readonly getRoom: (roomId: string, client?: PoolClient) => Promise<RoomRecord | null>) {}
 
   private async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
+    let connectionError: Error | undefined;
+    const onError = (error: Error) => { connectionError ??= error; };
+    client.on("error", onError);
     try {
       await client.query("begin");
       const result = await fn(client);
       await client.query("commit");
       return result;
     } catch (error) {
-      await client.query("rollback").catch(() => undefined);
+      await client.query("rollback").catch(onError);
       throw error;
     } finally {
-      client.release();
+      client.release(connectionError);
+      client.off("error", onError);
     }
   }
 
@@ -418,17 +424,26 @@ export class PostgresManagedRooms {
     });
   }
 
-  async consumeManagedRoomGrant(roomId: string, codeHash: string, administratorCodeHash?: string): Promise<ManagedRoomGrantConsumeResult> {
+  async consumeManagedRoomGrant(roomId: string, codeHash: string, administratorCodeHash?: string, operatorCustomCodeHash?: string): Promise<ManagedRoomGrantConsumeResult> {
+    let releaseAssignmentUse: (() => Promise<void>) | undefined;
     const outcome = await this.transaction(async (client): Promise<ManagedRoomGrantConsumeResult | { ok: true; grant: ManagedRoomGrantRecord }> => {
       // The room row lock serializes every entry into this room, so the participant limit holds under concurrency.
       const room = await client.query<{ block: ManagedRoomBlockReason | null; max_participants: number | null;
         kind: ManagedRoomKind; guest_access: PrivateRoomGuestAccess; tenant_id: string }>(
-        `select ${BLOCK_SQL} as block, ir.max_participants, ir.kind, ir.guest_access, ir.tenant_id
+        `select ${managedRoomAccessBlockSql} as block, ir.max_participants, ir.kind, ir.guest_access, ir.tenant_id
            from integration_rooms ir where ir.room_id = $1 for update`, [roomId]);
-      const grant = await client.query<GrantRow & { expired: boolean }>(
-        `select ${GRANT_COLUMNS}, expires_at <= clock_timestamp() as expired from integration_grants
+      // Earlier operator custom codes shared the legacy hash. The committed issuing
+      // operation distinguishes them from codes issued by the legacy route.
+      const grant = await client.query<GrantRow & { expired: boolean; operator_entry: boolean }>(
+        `select ${GRANT_COLUMNS}, expires_at <= clock_timestamp() as expired,
+            (administrator_assignment_id is not null and (code_hash is not distinct from $4 or exists (
+              select 1 from integration_operations op
+              where op.operation_id = g.last_operation_id and op.kind = $5 and op.state = 'succeeded'
+                and op.resource_type = 'grant' and op.resource_id = g.grant_id::text))) as operator_entry
+          from integration_grants g
           where room_id = $1 and ((code_hash = $2 and administrator_assignment_id is null)
-            or (code_hash = $3 and administrator_assignment_id is not null)) for update`, [roomId, codeHash, administratorCodeHash ?? null]);
+            or (code_hash in ($3, $4) and administrator_assignment_id is not null)) for update`,
+        [roomId, codeHash, administratorCodeHash ?? null, operatorCustomCodeHash ?? null, ACCOUNT_ROOM_ADMINISTRATOR_ENTRY_OPERATION]);
       const roomRow = room.rows[0], grantRow = grant.rows[0];
       if (!roomRow || !grantRow || grantRow.tenant_id !== roomRow.tenant_id) return { ok: false, code: "grant_invalid" };
       if (roomRow.block) return { ok: false, code: roomRow.block };
@@ -436,32 +451,63 @@ export class PostgresManagedRooms {
       if (grantRow.administrator_assignment_id) {
         if (grantRow.expired) return { ok: false, code: "grant_invalid" };
         const active = await client.query(`select 1 from integration_room_administrators a
-          join integration_private_room_versions v on v.room_id = a.room_id and v.published
-          where a.room_id = $1 and a.assignment_id = $2 and a.subject = $3 and a.revoked_at is null`,
-        [roomId, grantRow.administrator_assignment_id, grantRow.subject]);
-        if (roomRow.kind !== "custom" || !active.rowCount) return { ok: false, code: "grant_revoked" };
+          where a.room_id = $1 and a.assignment_id = $2 and a.subject = $3 and a.revoked_at is null
+            and ($4 = 'demo-instance' or ($4 = 'custom' and exists (
+              select 1 from integration_private_room_versions v where v.room_id = a.room_id and v.published)))`,
+        [roomId, grantRow.administrator_assignment_id, grantRow.subject, roomRow.kind]);
+        if (!active.rowCount) return { ok: false, code: "grant_revoked" };
       }
       if (roomRow.kind === "custom" && grantRow.role === "guest" && !allowsPrivateRoomGuest(roomRow.guest_access, grantRow.purpose)) {
         return { ok: false, code: "grant_revoked" };
       }
       if (grantRow.expired || grantRow.used_count >= grantRow.max_uses) return { ok: false, code: "grant_invalid" };
       if (roomRow.max_participants) {
-        const used = await client.query<{ used: number }>(`select coalesce(sum(used_count), 0)::int as used from integration_grants where room_id = $1`, [roomId]);
-        if (used.rows[0]!.used >= roomRow.max_participants) return { ok: false, code: "capacity_full" };
+        // A fresh entry for the same assignment resumes its participant. Keep a single slot for that
+        // generation even after a lost response, without changing how ordinary grants count.
+        const { rows: [capacity] } = await client.query<{ used: number; already_counted: boolean }>(`
+          select (coalesce(sum(used_count) filter (where administrator_assignment_id is null), 0)
+                  + count(distinct administrator_assignment_id) filter (where used_count > 0))::int as used,
+                 coalesce(bool_or(administrator_assignment_id = $2 and used_count > 0), false) as already_counted
+          from integration_grants where room_id=$1`, [roomId, grantRow.administrator_assignment_id ?? null]);
+        if (!capacity.already_counted && capacity.used >= roomRow.max_participants) return { ok: false, code: "capacity_full" };
       }
+      // Fetch the room before committing an assignment entry reservation. A failed room read must not leave the code spent.
+      const assignmentRoom = grantRow.administrator_assignment_id ? await this.getRoom(roomId, client) : null;
+      if (grantRow.administrator_assignment_id && !assignmentRoom) return { ok: false, code: "grant_invalid" };
+      const attemptId = assignmentRoom ? randomUUID() : null;
       const updated = await client.query<GrantRow>(
-        `update integration_grants set used_count = used_count + 1, revision = revision + 1, updated_at = now()
-          where grant_id = $1 returning ${GRANT_COLUMNS}`, [grantRow.grant_id]);
-      return { ok: true, grant: mapGrant(updated.rows[0]!) };
+        `update integration_grants set used_count = used_count + 1, revision = revision + 1, updated_at = now(), consume_attempt_id = $2
+          where grant_id = $1 returning ${GRANT_COLUMNS}`, [grantRow.grant_id, attemptId]);
+      if (attemptId) releaseAssignmentUse = () => this.releaseAssignmentUse(roomId, grantRow.grant_id, attemptId);
+      return assignmentRoom
+        ? { ok: true, grant: mapGrant(updated.rows[0]!), room: assignmentRoom, releaseAssignmentUse,
+          ...(roomRow.kind === "custom" && grantRow.operator_entry ? { operatorCustomEntry: true } : {}) }
+        : { ok: true, grant: mapGrant(updated.rows[0]!) };
+    }).catch(async error => {
+      // COMMIT may have succeeded. No credential has been signed; only this attempt may undo its write.
+      await releaseAssignmentUse?.().catch(() => undefined);
+      throw error;
     });
     if (!outcome.ok) return outcome;
-    const room = await this.getRoom(roomId);
+    const room = "room" in outcome ? outcome.room : await this.getRoom(roomId);
     return room ? { ...outcome, room } : { ok: false, code: "grant_invalid" };
   }
 
   async releaseManagedRoomGrantUse(grantId: string): Promise<void> {
     await this.pool.query(
-      `update integration_grants set used_count = used_count - 1, revision = revision + 1, updated_at = now() where grant_id = $1 and used_count > 0`, [grantId]);
+      `update integration_grants set used_count = used_count - 1, revision = revision + 1, updated_at = now()
+        where grant_id = $1 and used_count > 0 and administrator_assignment_id is null`, [grantId]);
+  }
+
+  private async releaseAssignmentUse(roomId: string, grantId: string, attemptId: string): Promise<void> {
+    await roomFenceTransaction(this.pool, {}, async client => {
+      // Same order as consume: integration room, then grant. The condition also holds after a lost release ACK.
+      await client.query("select 1 from integration_rooms where room_id = $1 for update", [roomId]);
+      await client.query(`update integration_grants
+        set used_count = 0, consume_attempt_id = null, revision = revision + 1, updated_at = now()
+        where room_id = $1 and grant_id = $2 and consume_attempt_id = $3 and used_count = 1 and revoked_at is null`,
+      [roomId, grantId, attemptId]);
+    });
   }
 
   async recordManagedRoomGrantIdentity(grantId: string, identityId: string): Promise<void> {
@@ -514,7 +560,7 @@ export class PostgresManagedRooms {
       `select * from (
          select ir.room_id, ir.tenant_id, ir.kind, ir.status, ir.access_until + ir.grace_seconds * interval '1 second' as cutoff,
                 ir.access_epoch::text as access_epoch, ir.enforced_block, ir.retired_epochs::text[] as retired_epochs, ir.rotate_requested_at,
-                ir.idle_timeout_seconds, ir.last_activity_at, ir.created_at, ir.revision, ${BLOCK_SQL} as block
+                ir.idle_timeout_seconds, ir.last_activity_at, ir.created_at, ir.revision, ${managedRoomAccessBlockSql} as block
            from integration_rooms ir
           where ir.enforced_block is distinct from 'room_closed' or ir.retired_epochs <> '{}' or ir.rotate_requested_at is not null
        ) candidate

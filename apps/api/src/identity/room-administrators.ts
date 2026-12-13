@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { activeIdentity, assertActorSession, assertRoomActive, fail, supportsStandardRoomOwner, validCounter, validId } from "./authority.js";
-import type { IdentityTransaction, RoomIdentityActor, RoomIdentityRecord } from "./contracts.js";
+import { isAssignmentOnlyAdministratorIdentity, type IdentityTransaction, type RoomIdentityActor, type RoomIdentityRecord } from "./contracts.js";
 
 export type RoomAdministratorOwner = Extract<RoomIdentityActor, { actorType: "room-session" }>;
 
@@ -43,6 +43,13 @@ export function assertRoomAdministratorPin(assignmentId: string | undefined, cur
   if (assignmentId === undefined) return false;
   if (assignmentId !== currentAssignmentId) fail("identity_forbidden");
   return true;
+}
+
+/** A legacy standard-room assignment belongs to the room page only. */
+export function runtimeRoomAdministratorAssignment(state: IdentityTransaction, identity: RoomIdentityRecord): string | undefined {
+  if (state.room.roomType === "personal" || isAssignmentOnlyAdministratorIdentity(identity)) {
+    return state.roomAdministratorAssignments?.get(identity.identityId);
+  }
 }
 
 export function assertRoomAdministratorOwner(state: IdentityTransaction | null, owner: RoomAdministratorOwner, now: number): asserts state is IdentityTransaction {

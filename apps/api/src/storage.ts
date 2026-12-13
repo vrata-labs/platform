@@ -1454,7 +1454,8 @@ export class PostgresStorage implements Storage {
     this.presenceStartedAt = identityNow();
     this.reserveIdentityAdmission = createPostgresAdmissionBudget(pool, identityNow);
     this.integrationOperations = new PostgresIntegrationOperations(pool);
-    this.managedRooms = new PostgresManagedRooms(pool, roomId => this.getRoom(roomId));
+    this.managedRooms = new PostgresManagedRooms(pool, (roomId, client) =>
+      client ? this.getRoomFrom(client, roomId) : this.getRoom(roomId));
     this.roomIdentities = createPostgresRoomIdentities(pool, identityNow, effectClient);
     const source = (client: PoolClient, roomId: string) => this.readRoomPageSourceFrom(client, roomId);
     const observePage = (client: PoolClient, roomId: string, room: RoomPageSource, observation: PageObservation) =>
@@ -3159,8 +3160,8 @@ export class PostgresStorage implements Storage {
   issueManagedRoomGrant(input: ManagedRoomGrantInput): Promise<ManagedRoomGrantIssueResult> { return this.managedRooms.issueManagedRoomGrant(input); }
   getManagedRoomGrant(grantId: string): Promise<ManagedRoomGrantRecord | null> { return this.managedRooms.getManagedRoomGrant(grantId); }
   revokeManagedRoomGrant(grantId: string, reason: string | null, operationId: string): Promise<ManagedRoomGrantRecord | null> { return this.managedRooms.revokeManagedRoomGrant(grantId, reason, operationId); }
-  consumeManagedRoomGrant(roomId: string, codeHash: string, administratorCodeHash?: string): Promise<ManagedRoomGrantConsumeResult> {
-    return this.managedRooms.consumeManagedRoomGrant(roomId, codeHash, administratorCodeHash);
+  consumeManagedRoomGrant(roomId: string, codeHash: string, administratorCodeHash?: string, operatorCustomCodeHash?: string): Promise<ManagedRoomGrantConsumeResult> {
+    return this.managedRooms.consumeManagedRoomGrant(roomId, codeHash, administratorCodeHash, operatorCustomCodeHash);
   }
   releaseManagedRoomGrantUse(grantId: string): Promise<void> { return this.managedRooms.releaseManagedRoomGrantUse(grantId); }
   recordManagedRoomGrantIdentity(grantId: string, identityId: string): Promise<void> { return this.managedRooms.recordManagedRoomGrantIdentity(grantId, identityId); }

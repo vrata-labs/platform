@@ -1,6 +1,7 @@
 import { getRoomPermissions, type RoomRole } from "@vrata/shared-types";
-import { activeIdentity, assertRoomActive, identityIsActive, identityWasRemoved, isRuntimeOwner, supportsStandardRoomOwner } from "./authority.js";
+import { activeIdentity, assertRoomActive, identityIsActive, identityWasRemoved, isRuntimeOwner, runtimeIdentityRole } from "./authority.js";
 import { IdentityAuthorityViewUnavailable, IdentityStorageError, type IdentitySelection, type IdentityTransaction, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityView } from "./contracts.js";
+import { runtimeRoomAdministratorAssignment } from "./room-administrators.js";
 
 export function participantViewSelection(identityId: string): IdentitySelection {
   return { identityIds: [identityId], authoritySlots: true, administratorTargets: true, pageAdministrators: true, roomAdministratorRevision: true };
@@ -17,10 +18,9 @@ export function projectParticipantView(state: IdentityTransaction, proof: RoomId
       || participant.tenantId !== proof.tenantId || participant.roomId !== proof.roomId) throw new IdentityAuthorityViewUnavailable();
     return { participantId: participant.participantId, displayName: participant.displayName };
   };
-  const role = state.authority.hostIdentityId === identity.identityId ? "host"
-    : state.authority.presenterIdentityId === identity.identityId ? "presenter" : identity.baseRole;
+  const role = runtimeIdentityRole(state, identity);
   const assignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
-  const roomAdministratorAssignmentId = state.room.roomType === "personal" ? assignmentId : undefined;
+  const roomAdministratorAssignmentId = runtimeRoomAdministratorAssignment(state, identity);
   const isOwner = isRuntimeOwner(state, identity.identityId);
   const removeProtectedParticipantIds = protectedRemovalTargets(state, identity, role, isOwner, roomAdministratorAssignmentId);
   return { identity, authority: state.authority, role, permissions: getRoomPermissions(role),
@@ -36,11 +36,9 @@ export function projectParticipantView(state: IdentityTransaction, proof: RoomId
 /** Mirrors the room-session rules of `transitionIdentityAuthority` so meeting controls never offer a command the server rejects. */
 function protectedRemovalTargets(state: IdentityTransaction, viewer: RoomIdentityRecord, role: RoomRole, isOwner: boolean,
   roomAdministratorAssignmentId: string | undefined): string[] {
-  const personalModerator = state.room.roomType === "personal" && !isOwner && (role === "host" || roomAdministratorAssignmentId);
-  const standardHost = role === "host" && supportsStandardRoomOwner(state.room, state.roomManaged);
-  if (!personalModerator && !standardHost) return [];
+  if (isOwner || (role !== "host" && !roomAdministratorAssignmentId)) return [];
   return [...state.identities.values()].filter(record => record !== viewer && record.tenantId === state.room.tenantId
     && record.roomId === state.room.roomId && identityIsActive(state, record)
     && (state.roomAdministratorAssignments?.has(record.identityId)
-      || standardHost && record.identityId === state.authority.ownerIdentityId)).map(record => record.participantId);
+      || state.room.roomType === "standard" && record.identityId === state.authority.ownerIdentityId)).map(record => record.participantId);
 }

@@ -155,6 +155,12 @@ const constraints = [
   ["room_administrator_assignments_v2", "room_administrator_identity", "FOREIGN KEY (tenant_id, room_id, identity_id) REFERENCES room_identities_v2(tenant_id, room_id, identity_id) ON DELETE CASCADE"],
   ["room_administrator_assignments_v2", "room_administrator_revision_positive", "CHECK ((revision > 0))"],
   ["room_administrator_assignments_v2", "room_administrator_revision_unique", "UNIQUE (tenant_id, room_id, revision)"],
+  ["room_administrator_entry_grants_v2", "administrator_entry_pk", "PRIMARY KEY (grant_id)"],
+  ["room_administrator_entry_grants_v2", "administrator_entry_hash_unique", "UNIQUE (code_hash)"],
+  ["room_administrator_entry_grants_v2", "administrator_entry_assignment", "FOREIGN KEY (tenant_id, room_id, assignment_id) REFERENCES room_administrator_assignments_v2(tenant_id, room_id, assignment_id) ON DELETE CASCADE"],
+  ["room_administrator_entry_grants_v2", "administrator_entry_hash", "CHECK ((code_hash ~ '^[a-f0-9]{64}$'::text))"],
+  ["room_administrator_entry_grants_v2", "administrator_entry_lifetime", "CHECK ((expires_at > created_at))"],
+  ["room_administrator_entry_grants_v2", "administrator_entry_one_use", "CHECK ((used_count = ANY (ARRAY[0, 1])))"],
   ["room_identity_recoveries_v2", "recovery_v2_pk", "PRIMARY KEY (tenant_id, room_id, recovery_id)"],
   ["room_identity_recoveries_v2", "recovery_v2_room", roomForeignKey],
   ["room_identity_recoveries_v2", "recovery_v2_target", identityForeignKey("target_identity_id")],
@@ -204,6 +210,13 @@ const columns = [
   ["room_administrator_assignments_v2", "assigned_at", "timestamp with time zone", true],
   ["room_administrator_assignments_v2", "revoked_at", "timestamp with time zone", false],
   ["room_administrator_assignments_v2", "revision", "integer", true],
+  ["room_administrator_assignments_v2", "subject", "text", false],
+  ...["tenant_id", "room_id", "code_hash"].map(name => ["room_administrator_entry_grants_v2", name, "text", true]),
+  ...["grant_id", "assignment_id"].map(name => ["room_administrator_entry_grants_v2", name, "uuid", true]),
+  ...["created_at", "expires_at"].map(name => ["room_administrator_entry_grants_v2", name, "timestamp with time zone", true]),
+  ["room_administrator_entry_grants_v2", "used_count", "integer", true],
+  ["room_administrator_entry_grants_v2", "consume_attempt_id", "uuid", false],
+  ["room_administrator_entry_grants_v2", "return_context", "jsonb", false],
   ...["tenant_id", "room_id", "recovery_id", "target_participant_id", "target_role", "secret_hash", "issued_by"].map(name => ["room_identity_recoveries_v2", name, "text", true]),
   ["room_identity_recoveries_v2", "target_identity_id", "text", false],
   ["room_identity_recoveries_v2", "expected_auth_epoch", "integer", false],
@@ -306,6 +319,24 @@ export async function installRoomIdentitySchema(client: PoolClient): Promise<voi
     );
     create unique index if not exists room_administrator_active_identity_idx
       on room_administrator_assignments_v2 (tenant_id, room_id, identity_id) where revoked_at is null;
+    alter table room_administrator_assignments_v2 add column if not exists subject text;
+    create unique index if not exists room_administrator_active_subject_idx
+      on room_administrator_assignments_v2 (tenant_id, room_id, subject) where subject is not null and revoked_at is null;
+    create table if not exists room_administrator_entry_grants_v2 (
+      grant_id uuid constraint administrator_entry_pk primary key,
+      tenant_id text not null, room_id text not null, assignment_id uuid not null,
+      code_hash text not null constraint administrator_entry_hash_unique unique
+        constraint administrator_entry_hash check (code_hash ~ '^[a-f0-9]{64}$'),
+      created_at timestamptz not null, expires_at timestamptz not null,
+      used_count integer not null default 0 constraint administrator_entry_one_use check (used_count in (0, 1)),
+      return_context jsonb,
+      constraint administrator_entry_lifetime check (expires_at > created_at),
+      constraint administrator_entry_assignment foreign key (tenant_id, room_id, assignment_id)
+        references room_administrator_assignments_v2(tenant_id, room_id, assignment_id) on delete cascade
+    );
+    alter table room_administrator_entry_grants_v2 add column if not exists consume_attempt_id uuid;
+    create index if not exists administrator_entry_assignment_idx
+      on room_administrator_entry_grants_v2 (tenant_id, room_id, assignment_id);
     create table if not exists room_identity_recoveries_v2 (
       tenant_id text not null, room_id text not null, recovery_id text not null,
       target_participant_id text not null, target_identity_id text,
@@ -352,6 +383,15 @@ export async function installRoomIdentitySchema(client: PoolClient): Promise<voi
         and i.indisunique and i.indisvalid and i.indisready and i.indpred is null and i.indexprs is null and i.indnkeyatts=2
         and i.indkey[0]=(select attnum from pg_attribute where attrelid='rooms'::regclass and attname='tenant_id')
         and i.indkey[1]=(select attnum from pg_attribute where attrelid='rooms'::regclass and attname='room_id')) then
+        raise exception 'room_identity_schema_mismatch';
+      end if;
+      if not exists (select 1 from pg_index i where i.indexrelid=to_regclass('room_administrator_active_subject_idx')
+        and i.indrelid='room_administrator_assignments_v2'::regclass and i.indisunique and i.indisvalid and i.indisready
+        and i.indexprs is null and i.indnkeyatts=3
+        and pg_get_indexdef(i.indexrelid,1,true)='tenant_id'
+        and pg_get_indexdef(i.indexrelid,2,true)='room_id'
+        and pg_get_indexdef(i.indexrelid,3,true)='subject'
+        and pg_get_expr(i.indpred,i.indrelid)='((subject IS NOT NULL) AND (revoked_at IS NULL))') then
         raise exception 'room_identity_schema_mismatch';
       end if;
       for guard in select * from (values ${constraints.map(row => `(${row.map(literal).join(",")})`).join(",")}) as c(table_name,constraint_name,definition) loop

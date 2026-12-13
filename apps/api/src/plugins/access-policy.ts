@@ -13,8 +13,8 @@ export function pluginSessionGuard(actor: RoomPluginSessionActor, author = false
     roomAdministratorAssignmentId: author ? actor.roomAdministratorAssignmentId : undefined };
 }
 
-export function assertPluginAuthor(current: RoomEffectActor, roomType: RoomRecord["roomType"]): void {
-  if (current.role !== "host" && !(roomType === "personal" && (current.isOwner || current.roomAdministratorAssignmentId))) {
+export function assertPluginAuthor(current: RoomEffectActor, roomType: RoomRecord["roomType"], demo = false): void {
+  if (demo || (current.role !== "host" && !(roomType === "personal" && current.isOwner) && !current.roomAdministratorAssignmentId)) {
     throw new RoomPluginAccessError("plugin_author_forbidden");
   }
 }

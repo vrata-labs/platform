@@ -6,7 +6,7 @@ import { privateRoomGuestGrantActive } from "./private-room-guest-access.js";
 import type { RoomIdentityRecord } from "./identity/contracts.js";
 import { getManagedAccessBlockReason, managedRoomCutoffMs } from "./room-session-control.js";
 import { privateSceneApproval, privateSceneStore, readPrivateSceneFile, type PrivateSceneVersion } from "./private-scene-release.js";
-import { managedRoomAdministratorKey } from "./managed-room-administrator-key.js";
+import { assignmentOnlyAdministratorKey } from "./assignment-only-administrator-key.js";
 
 interface View {
   tenant: string;
@@ -124,7 +124,7 @@ export function privateDescriptor(
       exp,
       purpose: "view"
     },
-    access.administrator ? managedRoomAdministratorKey(secret) : secret
+    access.administrator ? assignmentOnlyAdministratorKey(secret) : secret
   );
   const baseUrl = `${origin.origin}/c/${cap}/`;
   return {
@@ -166,7 +166,7 @@ export async function servePrivateAsset(req: IncomingMessage, res: ServerRespons
     const match = /^\/c\/([A-Za-z0-9_-]{43,2048})\/(.{1,74})$/.exec(req.url ?? "");
     const path = match?.[2];
     if (path !== "scene.json" && path !== "scene.glb" && !isSceneAudioPath(path)) return deny(403);
-    const scope = match && (decode(match[1]!, secret) ?? decode(match[1]!, managedRoomAdministratorKey(secret)));
+    const scope = match && (decode(match[1]!, secret) ?? decode(match[1]!, assignmentOnlyAdministratorKey(secret)));
     if (!scope) return deny(403);
     const v = await storage.getPrivateSceneVersion(scope.tenant, scope.version);
     if (!v || v.contentHash !== scope.hash) return deny(403);

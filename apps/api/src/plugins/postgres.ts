@@ -52,9 +52,9 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
     },
     transaction: (scope, operation, options) => roomFenceTransaction(pool, {}, async (client, checkAlive) => {
       // Admission, quotas, CAS, room deletion and authority transitions share the authoritative parent lock.
-      const parent = await client.query(options?.readOnly
-        ? "select room_type,status,disabled_at,session_control from rooms where tenant_id=$1 and room_id=$2 for share"
-        : "select room_type,status,disabled_at,session_control from rooms where tenant_id=$1 and room_id=$2 for update", [scope.tenantId, scope.roomId]);
+      const parent = await client.query(`select room_type,status,disabled_at,session_control,
+        exists(select 1 from integration_rooms m where m.room_id=r.room_id and m.kind='demo-instance') as demo
+        from rooms r where tenant_id=$1 and room_id=$2 ${options?.readOnly ? "for share" : "for update"}`, [scope.tenantId, scope.roomId]);
       if (!parent.rowCount) throw new RoomPluginStorageError("room_not_found");
       if (options?.access) {
         // Schema init and identity transactions lock rooms before protocol policy. Keep that same order.
@@ -65,9 +65,13 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
       let managedAccess: IdentityManagedAccessWindow | undefined;
       let pageAccess: RoomPagePluginAccess | undefined;
       if (actor?.actorType === "room-session") {
-        const current = await assertPostgresEffect(client, pluginSessionGuard(actor, options?.access?.author), now);
+        const guard = pluginSessionGuard(actor, options?.access?.author);
+        const current = await assertPostgresEffect(client, guard, now);
         managedAccess = current.managedAccess;
-        if (options?.access?.author) assertPluginAuthor(current, parent.rows[0].room_type);
+        if (options?.access?.author) {
+          assertPluginAuthor({ ...current, roomAdministratorAssignmentId: guard.roomAdministratorAssignmentId },
+            parent.rows[0].room_type, parent.rows[0].demo);
+        }
       } else if (actor?.actorType === "page-session") {
         if (!options?.access?.author || actor.scope.tenantId !== scope.tenantId || actor.scope.roomId !== scope.roomId) {
           throw new IdentityStorageError("identity_forbidden");
