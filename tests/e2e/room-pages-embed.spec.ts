@@ -108,7 +108,10 @@ async function uploadScreenshot(page: Page, color: string): Promise<void> {
     context.fillRect(0, 0, 20, 20);
     return canvas.toDataURL("image/png").split(",")[1];
   }, color);
-  await page.getByLabel("Screenshot file").setInputFiles({ name: `${color}.png`, mimeType: "image/png", buffer: Buffer.from(base64, "base64") });
+  const file = page.getByLabel("Screenshot file");
+  // The initial settings read clears the file input before showing the form.
+  await expect(file).toBeVisible();
+  await file.setInputFiles({ name: `${color}.png`, mimeType: "image/png", buffer: Buffer.from(base64, "base64") });
   await page.getByRole("button", { name: "Upload screenshot" }).click();
 }
 
