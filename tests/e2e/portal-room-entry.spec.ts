@@ -1,5 +1,4 @@
 import { expect, test, type APIRequestContext, type BrowserContext, type Page } from "@playwright/test";
-import { openMeetingPanel } from "./meeting-tools-acceptance";
 import { randomInt, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -105,7 +104,8 @@ test("a Russian guest gets the room in Russian, switches language in place, and 
     const roomUrl = page.url();
     const { participantId } = await debug(page);
 
-    await openMeetingPanel(page, "room");
+    // The desktop viewport is restored; wait for its navigation instead of opening compact tools.
+    await page.locator("#meeting-nav-room").click();
     await page.locator("#language-select").selectOption("en");
     await expect(page.locator("#leave-space")).toHaveText("Leave");
     await expect(page.locator("#meeting-nav-audio")).toHaveAccessibleName("Audio settings");
