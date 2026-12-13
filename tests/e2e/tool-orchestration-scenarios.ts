@@ -1,4 +1,4 @@
-import { expect, type APIRequestContext, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { errors, expect, type APIRequestContext, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { PDFDocument, rgb } from "pdf-lib";
 import { installFunctionalFrameBudget } from "./functional-frame-budget";
 import { chooseMeetingPanel, confirmPersonAction, meetingRequest } from "./meeting-tools-acceptance";
@@ -171,7 +171,21 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
     expect(await host.page.evaluate(() => (window as any).__toolCapture.streams.every((stream: MediaStream) => stream.getTracks().every(track => track.readyState === "ended")))).toBe(true);
     expect((await active(guest.page, "whiteboard-wall")).state.strokes.length).toBe(2);
     phase = "browser-stop";
-    await host.page.locator("#start-share").click(); await host.page.locator("#meeting-replace-confirm").click();
+    const coveringPdf = await active(host.page);
+    expect(coveringPdf).toMatchObject({ type: "pdf-presentation" });
+    const startShare = host.page.locator("#start-share");
+    const confirmReplacement = host.page.locator("#meeting-replace-dialog[open] #meeting-replace-confirm");
+    await startShare.click();
+    try {
+      await confirmReplacement.click({ timeout: 15_000 });
+    } catch (error) {
+      if (!(error instanceof errors.TimeoutError)) throw error;
+      // A room-state cutover cancels unconfirmed consent. Ask again for the same PDF revision.
+      await expect(host.page.locator("#meeting-transition-status")).toHaveText("Room access or connection changed. The pending action was cancelled.");
+      expect(await active(host.page)).toMatchObject({ objectId: coveringPdf.objectId, revision: coveringPdf.revision });
+      await startShare.click({ timeout: 30_000 });
+      await confirmReplacement.click({ timeout: 15_000 });
+    }
     await expect.poll(() => host.page.evaluate(() => (window as any).__VRATA_DEBUG__?.screenShare?.localPublishing), { timeout: 60_000 }).toBe(true);
     await host.page.evaluate(() => { const track = (window as any).__toolCapture.streams.at(-1).getVideoTracks()[0]; track.stop(); track.dispatchEvent(new Event("ended")); });
     await expect.poll(async () => (await active(guest.page))?.type ?? null, { timeout: 30_000 }).toBeNull();
