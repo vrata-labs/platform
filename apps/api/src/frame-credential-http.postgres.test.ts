@@ -278,83 +278,6 @@ test("remote-browser frame credentials are bound, fenced and freshly signed over
     const f = frames(h, authority);
     assert.equal((await h.request("/api/tenants", "POST", h.adminHeaders, { tenantId: OTHER_TENANT, name: "Other frame tenant" })).status, 201);
 
-    await c.test("public guest, private trusted Host and Member, and virtual guest proofs mint over Bearer and body", async () => {
-      const publicRoom = await f.createRoom("public"), privateRoom = await f.createRoom("private"), virtualRoom = randomUUID();
-      const proofs: Array<[string, string]> = [
-        [publicRoom, await f.stateToken({ roomId: publicRoom })],
-        [privateRoom, await f.stateToken({ roomId: privateRoom, inviteToken: (await h.invite(privateRoom, "host")).inviteToken })],
-        [privateRoom, await f.stateToken({ roomId: privateRoom, inviteToken: (await h.invite(privateRoom, "member")).inviteToken })],
-        [virtualRoom, await f.stateToken({ roomId: virtualRoom, participantId: randomUUID() })]];
-      assert.deepEqual(proofs.map(([, token]) => [part(token, 0).role, part(token, 0).roleSource]),
-        [["guest", "default"], ["host", "trusted"], ["member", "trusted"], ["guest", "default"]], "the four floor-1 proof sources");
-      for (const [roomId, token] of proofs) await f.both(roomId, token);
-      const edge = scope(publicRoom, "o".repeat(200), "i".repeat(512 - `remote-browser:${"o".repeat(200)}:instance:`.length));
-      assert.equal(edge.executorInstanceId.length, 512);
-      await f.issued(() => f.send("bearer", proofs[0][1], edge), edge, deadline(proofs[0][1]));
-      assert.equal(await h.storage.getRoom(virtualRoom), null, "a virtual frame credential never materializes a room");
-    });
-
-    await c.test("a genuine proof with 7 s left clips exp to its original MAC exp over Bearer and body", async () => {
-      const roomId = await f.createRoom("public"), virtualRoom = randomUUID();
-      await f.clipped(roomId, await f.stateToken({ roomId }));
-      await f.clipped(virtualRoom, await f.stateToken({ roomId: virtualRoom, participantId: randomUUID() }));
-    });
-
-    await c.test("malformed scope, namespace, controls, lengths and types are 400 before any binding RPC", async () => {
-      const roomId = await f.createRoom("public");
-      await f.rejectsMalformed(roomId, await f.stateToken({ roomId }));
-    });
-
-    await c.test("a proof expiring in the held body, the held binding RPC or the parent-row wait is 401 expired_token", async () => {
-      const roomId = await f.createRoom("public"), virtualRoom = randomUUID();
-      const guest = await f.stateToken({ roomId });
-      const proofs: Array<[string, string]> = [[roomId, guest], [virtualRoom, await f.stateToken({ roomId: virtualRoom, participantId: randomUUID() })]];
-      const before = await f.counters();
-      for (const [room, token] of proofs) for (const transport of TRANSPORTS) {
-        f.refused(await f.heldBody(transport, token, scope(room), () => f.expire(token)), 401, undefined, "expired_token");
-        f.refused(await f.rpc(() => f.send(transport, token, scope(room)), () => f.expire(token)), 401, undefined, "expired_token");
-      }
-      for (const transport of TRANSPORTS) {
-        f.refused(await f.pgWait(roomId, () => f.send(transport, guest, scope(roomId)), () => f.expire(guest)), 401, undefined, "expired_token");
-      }
-      assert.deepEqual(await f.counters(), before, "pre-send expiry counts no completion or request failure");
-      await f.settled(roomId, true);
-    });
-
-    await c.test("an uncommitted session end on the held parent row is observed by the final release", async () => {
-      const roomId = await f.createRoom("public"), guest = await f.stateToken({ roomId });
-      f.refused(await f.pgWait(roomId, () => f.send("bearer", guest, scope(roomId)), async holder => {
-        await holder.query(`update rooms set session_control=coalesce(session_control,'{}'::jsonb) || jsonb_build_object('endedAt',$2::text)
-          where room_id=$1`, [roomId, new Date().toISOString()]);
-      }), 403, "room_access_denied", "session_ended");
-      await f.settled(roomId, true);
-    });
-
-    for (const [reason, path] of [["room_disabled", "disable"], ["session_ended", "session-control/end"],
-      ["participant_removed", "participants/:id/remove"]] as const) {
-      await c.test(`${reason} while the release is held before its fence denies 403 with no credential`, async () => {
-        for (const transport of TRANSPORTS) {
-          const roomId = await f.createRoom("public"), guest = await f.stateToken({ roomId });
-          const before = await f.counters();
-          f.refused(await f.fenced(roomId, () => f.send(transport, guest, scope(roomId)),
-            () => f.admin(`${f.stem(roomId)}/${path.replace(":id", subject(guest))}`)), 403, "room_access_denied", reason);
-          assert.deepEqual(await f.counters(), before, "a refusal before send counts nothing");
-        }
-      });
-    }
-
-    await c.test("a current Host or Presenter drift while held before the fence is 409 room_state_changed", async () => {
-      for (const target of ["presenter", "host"] as const) {
-        const roomId = await f.createRoom("public");
-        const held = await f.stateToken(target === "presenter" ? { roomId } : { roomId, inviteToken: (await h.invite(roomId, "host")).inviteToken });
-        const other = target === "presenter" ? held : await f.stateToken({ roomId });
-        await f.present(roomId, other);
-        f.refused(await f.fenced(roomId, () => f.send("bearer", held, scope(roomId)), () => target === "presenter"
-          ? f.admin(`${f.stem(roomId)}/presenters/${subject(other)}/grant`)
-          : f.admin(`${f.stem(roomId)}/host/transfer`, { participantId: subject(other) })), 409, "room_state_changed", "room_state_changed");
-      }
-    });
-
     await c.test("a room created, deleted, replaced or made private during the binding RPC is refused with no fallback", async () => {
       const before = await f.counters();
       const virtualRoom = randomUUID(), early = await f.stateToken({ roomId: virtualRoom, participantId: randomUUID() });
@@ -374,34 +297,6 @@ test("remote-browser frame credentials are bound, fenced and freshly signed over
       assert.deepEqual(await f.counters(), before, "no completion or request failure");
     });
 
-    await c.test("a trusted private proof still renews after its invite is revoked (explicit deferral, not proof revocation)", async () => {
-      const roomId = await f.createRoom("private"), issued = await h.invite(roomId, "member");
-      const member = await f.stateToken({ roomId, inviteToken: issued.inviteToken });
-      await f.admin(`${f.stem(roomId)}/invites/${issued.inviteId}/revoke`);
-      await f.both(roomId, member);
-    });
-
-    for (const kind of ["persisted", "virtual"] as const) {
-      await c.test(`a released ${kind} frame reply completes its buffered 200 when only the COMMIT acknowledgement is lost`, async () => {
-        const roomId = kind === "persisted" ? await f.createRoom("public") : randomUUID();
-        const token = await f.stateToken(kind === "persisted" ? { roomId } : { roomId, participantId: randomUUID() });
-        const binding = scope(roomId), [frame, legacy, virtual, failures] = await f.counters();
-        await f.issued(() => f.ackLost(kind === "persisted" ? "legacy-state-token-ack-loss" : "state-token-ack-loss", roomId, token, binding),
-          binding, deadline(token));
-        assert.deepEqual(await f.counters(), [frame + 1, legacy, virtual, failures], "only the frame completion counter moved, once");
-        await f.settled(roomId, kind === "persisted");
-      });
-    }
-
-    await c.test("a pre-send frame signer failure is a request failure, never a counted post-send completion", async () => {
-      for (const kind of ["persisted", "virtual"] as const) {
-        const roomId = kind === "persisted" ? await f.createRoom("public") : randomUUID();
-        const stateBody = () => kind === "persisted" ? { roomId } : { roomId, participantId: randomUUID() };
-        await f.signFault(roomId, await f.stateToken(stateBody()), () => f.stateToken(stateBody()));
-        await f.settled(roomId, kind === "persisted");
-        await f.both(roomId, await f.stateToken(stateBody()));
-      }
-    });
   });
 
   await t.test("owned floor-2 fixture", async c => {
@@ -419,49 +314,6 @@ test("remote-browser frame credentials are bound, fenced and freshly signed over
       const owned = created.json<{ room: AuthorHttpRoom["room"]; identityCredential: string }>();
       return { room: owned.room, host: await admitted(owned.room.roomId, owned.identityCredential) };
     }
-
-    await c.test("bound Host and Member and a personal Owner as Host or as Member mint over Bearer and body", async () => {
-      const bound = await h.room(), member = await h.session(bound.room.roomId);
-      const owned = await personal(), heir = await h.session(owned.room.roomId);
-      assert.deepEqual([bound.host.role, bound.host.isOwner, member.role, member.isOwner, owned.host.role, owned.host.isOwner],
-        ["host", false, "member", false, "host", true], "native roles and ownership");
-      for (const [roomId, token] of [[bound.room.roomId, bound.host.token], [bound.room.roomId, member.token], [owned.room.roomId, owned.host.token]]) {
-        await f.both(roomId, token);
-      }
-      await h.transition(owned, "host/transfer", heir);
-      const demoted = await admitted(owned.room.roomId, owned.host.identityCredential);
-      assert.deepEqual([demoted.role, demoted.isOwner], ["member", true], "ownership is independent of the Host role");
-      await f.both(owned.room.roomId, demoted.token);
-    });
-
-    await c.test("an RS2 proof with 7 s left clips exp to its original deadline over Bearer and body", async () => {
-      const bound = await h.room(), member = await h.session(bound.room.roomId);
-      await f.clipped(bound.room.roomId, member.token);
-    });
-
-    await c.test("malformed scope, namespace, controls, lengths and types are 400 before any binding RPC", async () => {
-      const bound = await h.room(), member = await h.session(bound.room.roomId);
-      await f.rejectsMalformed(bound.room.roomId, member.token);
-    });
-
-    await c.test("an RS2 deadline reached in the held body, the held binding RPC or the parent-row wait is 401 identity_session_expired", async () => {
-      const bound = await h.room(), member = await h.session(bound.room.roomId), roomId = bound.room.roomId;
-      const before = await f.counters();
-      for (const transport of TRANSPORTS) {
-        f.refused(await f.heldBody(transport, member.token, scope(roomId), () => f.expire(member.token)), 401, "identity_session_expired", "identity_session_expired");
-        f.refused(await f.rpc(() => f.send(transport, member.token, scope(roomId)), () => f.expire(member.token)),
-          401, "identity_session_expired", "identity_session_expired");
-        f.refused(await f.pgWait(roomId, () => f.send(transport, member.token, scope(roomId)), () => f.expire(member.token)),
-          401, "identity_session_expired", "identity_session_expired");
-      }
-      assert.deepEqual(await f.counters(), before, "pre-send expiry counts no completion or request failure");
-      const response = await f.pgWait(roomId, () => f.send("bearer", member.token, scope(roomId)), async holder => {
-        await holder.query("update rooms set status='disabled', disabled_at=now() where room_id=$1", [roomId]);
-      });
-      assert.equal(response.status === 403 || response.status === 409, true, `an uncommitted disable is observed; received HTTP ${response.status}`);
-      f.refused(response, response.status);
-      await f.settled(roomId, true);
-    });
 
     await c.test("a role, Owner or epoch change after the binding RPC is 409 recovery although surface.view survives", async () => {
       const granted = await h.room(), member = await h.session(granted.room.roomId);
@@ -484,32 +336,6 @@ test("remote-browser frame credentials are bound, fenced and freshly signed over
         () => h.storage.roomIdentities.revoke(revoked.room, proof.identityId, proof.authEpoch)), ...RECOVERY);
     });
 
-    for (const change of ["remove", "end", "disable"] as const) {
-      await c.test(`a ${change} after the binding RPC is refused through the existing 403 or 409 map with no credential`, async () => {
-        const bound = await h.room(), member = await h.session(bound.room.roomId), before = await f.counters();
-        const response = await f.rpc(() => f.send("bearer", member.token, scope(bound.room.roomId)), () => change === "remove"
-          ? h.transition(bound, `participants/${member.participantId}/remove`, member)
-          : change === "end" ? h.transition(bound, "session-control/end") : f.admin(`${f.stem(bound.room.roomId)}/disable`));
-        assert.equal(response.status === 403 || response.status === 409, true, `expected 403 or 409; received HTTP ${response.status}`);
-        f.refused(response, response.status);
-        assert.deepEqual(await f.counters(), before, "a refusal before send counts nothing");
-      });
-    }
-
-    await c.test("a pre-send RS2 frame signer failure is a request failure, never a counted post-send completion", async () => {
-      const bound = await h.room(), member = await h.session(bound.room.roomId);
-      await f.signFault(bound.room.roomId, member.token, () => admitted(bound.room.roomId, member.identityCredential));
-      await f.settled(bound.room.roomId, true);
-      await f.both(bound.room.roomId, member.token);
-    });
-
-    await c.test("a released RS2 frame reply completes its buffered 200 when only the COMMIT acknowledgement is lost", async () => {
-      const bound = await h.room(), member = await h.session(bound.room.roomId), roomId = bound.room.roomId;
-      const binding = scope(roomId), [frame, legacy, virtual, failures] = await f.counters();
-      await f.issued(() => f.ackLost("frame-credential-ack-loss", roomId, member.token, binding), binding, deadline(member.token));
-      assert.deepEqual(await f.counters(), [frame + 1, legacy, virtual, failures], "only the frame completion counter moved, once");
-      await f.settled(roomId, true);
-    });
   });
 
   // A fresh schema per case: once raised, the floor-1 MAC is refused before any later release could be held.

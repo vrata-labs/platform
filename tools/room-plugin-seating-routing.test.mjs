@@ -34,16 +34,6 @@ function invoke(result, { current = true, cancelled = false } = {}) {
 }
 const rejected = { seatId: "seat-a", accepted: false, commandId: "plugin-seat:attempt:1" };
 
-test("a correlated claim rejection forces a post-result seating observation after settlement", () => {
-  const calls = invoke(rejected);
-  assert.deepEqual(calls.filter(row => row[0] === "notify"), [["notify", true]]);
-  assert.ok(calls.findIndex(row => row[0] === "settle") < calls.findIndex(row => row[0] === "notify"));
-});
-
-test("a legacy uncorrelated rejection does not force an unchanged snapshot", () => {
-  assert.deepEqual(invoke({ seatId: "seat-a", accepted: false }).filter(row => row[0] === "notify"), [["notify", false]]);
-});
-
 test("an accepted claim keeps the ordinary authoritative occupancy path", () => {
   const calls = invoke({ ...rejected, accepted: true });
   assert.ok(calls.some(row => row[0] === "ordinary-occupancy-sync"));

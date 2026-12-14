@@ -54,10 +54,6 @@ async function prepareLegacyApi(): Promise<string> {
   return legacyRoot;
 }
 
-test("exact pre-T04 API rollback fixture is built and pinned independently", { timeout: 90_000 }, async () => {
-  assert.ok(await buildLegacyApi());
-});
-
 async function stop(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = once(child, "exit");

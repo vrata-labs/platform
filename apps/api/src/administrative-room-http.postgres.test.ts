@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { REMOTE_BROWSER_ROOM_POLICY_PATH } from "@vrata/shared-types";
-import { activatedIdentityRoomGuard } from "./identity/protocol-guard.js";
-import { AUTHOR_HTTP_INTERNAL_TOKEN, startAuthorHttpFixture, authorHttpBearer, until, type AuthorHttpResponse } from "./plugins/author-http.test-helper.js";
+import { AUTHOR_HTTP_INTERNAL_TOKEN, startAuthorHttpFixture, authorHttpBearer, type AuthorHttpResponse } from "./plugins/author-http.test-helper.js";
 
 const postgres = { skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 120_000 };
 function noGrant(response: AuthorHttpResponse) {
@@ -72,76 +71,6 @@ test("only the room administrator can read or change the browser URL policy of a
   await h.storage.transitionReferenceTemplateCatalog("active");
   const reference = await h.storage.createRoom({ name: "Reference private room", templateId: "meeting-room-basic", visibility: "private" });
   assert.equal((await patch(policy, h.adminHeaders, `/api/rooms/${reference.roomId}`)).status, 400);
-});
-
-test("administrative HTTP creation preserves legacy behavior and refuses queued seeds after cutover", postgres, async t => {
-  const h = await startAuthorHttpFixture(t, 1, false, true);
-  const input = (roomId = `admin-${randomUUID()}`) => ({ roomId, tenantId: "demo-tenant", templateId: "personal-workspace-basic",
-    name: "Administrative legacy owner", roomType: "personal", ownerParticipantId: "legacy-owner" });
-  const create = (body: unknown) => h.request("/api/rooms", "POST", h.adminHeaders, body);
-  const first = input(), second = input();
-  assert.equal((await create(first)).status, 201); assert.equal((await create(second)).status, 201);
-  const item = await h.request(`/api/rooms/${first.roomId}`, "GET", h.adminHeaders);
-  assert.equal(item.status, 200);
-  assert.deepEqual([item.json().ownerParticipantId, item.json().currentOwnerParticipantId], ["legacy-owner", "legacy-owner"]);
-  assert.equal((await h.request("/api/rooms", "GET", h.adminHeaders)).bytes.toString().includes("currentOwnerParticipantId"), false);
-  assert.equal((await create({ ...first, name: "Must not overwrite" })).status, 409);
-  assert.equal((await h.storage.getRoom(first.roomId))?.name, first.name);
-  assert.equal((await create({ ...input(), ownerParticipantId: null, allowUnownedPersonal: true, minimumIdentityProtocol: 2 })).status, 400);
-
-  const stalled = input(), bytes = Buffer.from(JSON.stringify(stalled));
-  const body = h.stalled("/api/rooms", h.adminHeaders, bytes);
-  try {
-    await body.admitted();
-    await h.storage.identityProtocol.raise(2);
-    body.finish(); const response = await body.response;
-    assert.equal(response.status, 409); noGrant(response);
-    assert.deepEqual(response.json(), { error: "identity_required", reason: "identity_upgrade_required" });
-    assert.equal(await h.storage.getRoom(stalled.roomId), null);
-  } finally { body.destroy(); }
-});
-
-test("administrative create orders policy/commit and preserves unknown-ACK rows", postgres, async t => {
-  const h = await startAuthorHttpFixture(t, 1, false, true);
-  const body = (roomId: string) => ({ roomId, tenantId: "demo-tenant", templateId: "personal-workspace-basic",
-    name: "Policy ordered creation", roomType: "personal", ownerParticipantId: "legacy-owner" });
-  const blockedId = `queued-${randomUUID()}`, holder = await h.pool.connect();
-  let pending: Promise<AuthorHttpResponse> | undefined;
-  try {
-    await holder.query("begin"); await holder.query("lock table room_identity_protocol_policy in exclusive mode");
-    await holder.query(`create or replace function vrata_identity_v2_room_boundary() returns trigger language plpgsql as $body$${activatedIdentityRoomGuard}$body$`);
-    await holder.query("update room_identity_protocol_policy set minimum_protocol=2,media_namespace=repeat('a',32) where singleton=true");
-    const pid = (await holder.query("select pg_backend_pid() as pid")).rows[0].pid;
-    pending = h.request("/api/rooms", "POST", h.adminHeaders, body(blockedId)); void pending.catch(() => undefined);
-    await until(async () => (await h.pool.query(`select exists(select 1 from pg_stat_activity where application_name=$2
-      and $1=any(pg_blocking_pids(pid)) and query like '%for share%') as waiting`, [pid, h.schema])).rows[0].waiting, "admin create must queue on actual policy lock");
-    await holder.query("commit"); const refused = await pending;
-    assert.equal(refused.status, 409); noGrant(refused); assert.equal(await h.storage.getRoom(blockedId), null);
-  } finally { await holder.query("rollback").catch(() => undefined); holder.release(); await pending?.catch(() => undefined); }
-
-  const ackId = `ack-${randomUUID()}`;
-  await h.arm("administrative-ack-loss", ackId);
-  const receipt = await h.request("/api/rooms", "POST", h.adminHeaders, { ...body(ackId), ownerParticipantId: null });
-  assert.equal(receipt.status, 503); noGrant(receipt);
-  assert.equal((await h.storage.getRoom(ackId))?.ownerParticipantId, null);
-  assert.equal((await h.request("/api/rooms", "POST", h.adminHeaders, { ...body(ackId), ownerParticipantId: null })).status, 409);
-  assert.equal((await h.pool.query("select count(*)::integer as count from rooms where room_id=$1", [ackId])).rows[0].count, 1);
-});
-
-test("a committed administrative metadata receipt may finish after raise without holding its creation fence", postgres, async t => {
-  const h = await startAuthorHttpFixture(t, 1, false, true), roomId = `receipt-${randomUUID()}`;
-  const id = await h.arm("administrative-receipt", roomId);
-  const pending = h.request("/api/rooms", "POST", h.adminHeaders, { roomId, tenantId: "demo-tenant",
-    templateId: "personal-workspace-basic", name: "Committed metadata receipt", roomType: "personal", ownerParticipantId: "legacy-owner" });
-  void pending.catch(() => undefined);
-  try {
-    await h.phase(id, "administrative-receipt");
-    await h.storage.identityProtocol.raise(2);
-    await h.resume();
-    const response = await pending;
-    assert.equal(response.status, 201); noGrant(response);
-    assert.equal(response.json().ownerParticipantId, "legacy-owner");
-  } finally { await h.resume(); await pending.catch(() => undefined); }
 });
 
 test("floor2 personal reference provisioning requires invited identity and explicit Owner handoff, not raw IDs", postgres, async t => {

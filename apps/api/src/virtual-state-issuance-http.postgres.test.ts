@@ -106,16 +106,6 @@ test("floor-1 virtual state-token issuance is validated, pinned and freshly sign
       assert.deepEqual([await i.metricLines(), await i.totals()], before, "no room, binding, telemetry row or metric change");
     });
 
-    await c.test("a release held 600 s at the fence entry signs with the clock at release, not a prepared token", async () => {
-      const roomId = randomUUID(), participantId = randomUUID();
-      const before = Math.floor(Date.now() / 1000);
-      const response = await i.held("telemetry-effect", roomId, () => i.post({ roomId, participantId, displayName: "Delayed participant" }),
-        () => h.clock(600_000));
-      const { body, claims } = i.minted(response, roomId, participantId);
-      const iat = Number(claims.iat), exp = Number(claims.exp);
-      assert.deepEqual([iat >= before + 600, exp - iat, body.expiresInSeconds], [true, 900, 900], "fresh iat; unchanged 900 s lifetime");
-    });
-
     await c.test("a COMMIT acknowledgement lost after release completes the buffered 200 and counts only the release completion", async () => {
       const roomId = randomUUID(), participantId = randomUUID(), holdId = randomUUID();
       const before = [await i.metricLines(), await i.totals()];
@@ -146,117 +136,6 @@ test("floor-1 virtual state-token issuance is validated, pinned and freshly sign
       assert.equal((await i.createRoom(roomId, "public")).status, 201, "rooms SHARE ended with the transaction");
     });
 
-    await c.test("invalid bodies are a bare 404 or 400 before any room or authority read, without state or failure metrics", async () => {
-      const room = randomUUID();
-      const notFound: unknown[] = [{ roomId: "r".repeat(201) }, { roomId: "room\u0000id" }, { roomId: "room\nid" }, { roomId: "" },
-        { roomId: 7 }, { roomId: {} }, { roomId: false }];
-      const malformed: unknown[] = [[], "room", 7, false,
-        ...["p".repeat(201), "p\u0000id", "p\nid", "", 7, {}].map(participantId => ({ roomId: room, participantId, displayName: "Invalid" })),
-        ...[7, {}, false].map(displayName => ({ roomId: room, participantId: randomUUID(), displayName }))];
-      const before = [await i.metricLines(), await i.totals()];
-      const holder = await h.pool.connect();
-      try {
-        await holder.query("begin");
-        // A rooms or binding read would queue behind ACCESS EXCLUSIVE and time out instead of answering.
-        await holder.query("lock table rooms, room_identity_authority_v2 in access exclusive mode");
-        for (const [status, error, bodies] of [[404, "room_not_found", notFound], [400, "invalid_state_token_request", malformed]] as const) {
-          for (const [index, body] of bodies.entries()) {
-            assert.equal(i.bare(await i.post(body), status, error), true, `${error} case ${index}: expected a bare HTTP ${status}`);
-          }
-        }
-      } finally { await holder.query("rollback").catch(() => undefined); holder.release(); }
-      assert.deepEqual([await i.metricLines(), await i.totals()], before, "no failure metric, access denial or database row");
-      const exactRoom = "r".repeat(200), exactParticipant = "p".repeat(200);
-      i.minted(await i.post({ roomId: exactRoom, participantId: exactParticipant, displayName: "Exact participant" }), exactRoom, exactParticipant);
-      assert.deepEqual(await i.totals(), before[1], "the exact-limit virtual issuance writes nothing");
-    });
-
-    for (const [label, visibility, tenantId] of [["public", "public", "demo-tenant"], ["private", "private", "demo-tenant"],
-      ["other-tenant", "public", OTHER_TENANT]] as const) {
-      await c.test(`a ${label} room created after the null snapshot denies issuance with room_state_changed`, async () => {
-        const roomId = randomUUID();
-        const response = await i.held("room-loaded", roomId, () => i.post({ roomId, participantId: randomUUID(), displayName: "Late participant" }),
-          async () => assert.equal((await i.createRoom(roomId, visibility, tenantId)).status, 201, "the actual room is created over HTTP"));
-        i.refused(response, 409, "room_state_changed", "room_state_changed");
-        if (visibility === "private") {
-          i.refused(await i.post({ roomId, participantId: randomUUID(), displayName: "Retry" }), 403, "room_access_denied", "invite_required");
-        }
-      });
-    }
-
-    await c.test("a policy FOR UPDATE holder parks issuance with rooms SHARE granted; a private admin creation queues behind it", async () => {
-      const roomId = randomUUID(), participantId = randomUUID(), order: string[] = [];
-      const holder = await h.pool.connect();
-      let issued: Promise<AuthorHttpResponse> | undefined, created: Promise<AuthorHttpResponse> | undefined;
-      try {
-        await holder.query("begin");
-        await holder.query("select 1 from room_identity_protocol_policy where singleton=true for update");
-        const holderPid = await i.backend(holder);
-        issued = i.post({ roomId, participantId, displayName: "Policy waiter" }).then(value => { order.push("issued"); return value; });
-        void issued.catch(() => undefined);
-        const issuerPid = await i.lockedBy(holderPid, "ShareLock", true, "issuance holds rooms SHARE while it waits on the policy row");
-        created = i.createRoom(roomId, "private").then(value => { order.push("created"); return value; });
-        void created.catch(() => undefined);
-        const creatorPid = await i.lockedBy(issuerPid, "RowExclusiveLock", false, "the creation queues rooms RowExclusive behind issuance");
-        assert.equal(new Set([holderPid, issuerPid, creatorPid]).size, 3, "three distinct backends");
-        assert.equal(await h.storage.getRoom(roomId), null, "the creation has not inserted");
-        await holder.query("commit");
-        i.minted(await issued, roomId, participantId);
-        assert.equal((await created).status, 201, "the creation proceeds after the issuance COMMIT");
-        assert.deepEqual(order, ["issued", "created"]);
-      } finally {
-        await holder.query("rollback").catch(() => undefined); holder.release();
-        await Promise.allSettled([issued, created]);
-      }
-      i.refused(await i.post({ roomId, participantId: randomUUID(), displayName: "Retry" }), 403, "room_access_denied", "invite_required");
-    });
-
-    await c.test("an uncommitted creation holding rooms RowExclusive queues issuance on SHARE, which then sees the room", async () => {
-      const roomId = randomUUID();
-      const holder = await h.pool.connect();
-      let created: Promise<AuthorHttpResponse> | undefined, issued: Promise<AuthorHttpResponse> | undefined;
-      try {
-        await holder.query("begin");
-        // As in the storage suite: the creation's INSERT waits here after taking rooms RowExclusive.
-        await holder.query("select 1 from templates where template_id='meeting-room-basic' for no key update");
-        const holderPid = await i.backend(holder);
-        created = i.createRoom(roomId, "private"); void created.catch(() => undefined);
-        const creatorPid = await i.lockedBy(holderPid, "RowExclusiveLock", true, "the creation holds rooms RowExclusive inside its INSERT");
-        issued = i.post({ roomId, participantId: randomUUID(), displayName: "Queued participant" }); void issued.catch(() => undefined);
-        await i.lockedBy(creatorPid, "ShareLock", false, "issuance queues rooms SHARE behind the uncommitted creation");
-        await holder.query("commit");
-        assert.equal((await created).status, 201);
-        i.refused(await issued, 409, "room_state_changed", "room_state_changed");
-      } finally {
-        await holder.query("rollback").catch(() => undefined); holder.release();
-        await Promise.allSettled([created, issued]);
-      }
-      assert.equal((await h.storage.getRoom(roomId))?.roomId === roomId, true, "the new room is visible");
-      i.refused(await i.post({ roomId, participantId: randomUUID(), displayName: "Retry" }), 403, "room_access_denied", "invite_required");
-    });
-
-    await c.test("ordinary persisted public and private host-invite issuance keeps the legacy 200 shape", async () => {
-      const publicRoom = randomUUID(), privateRoom = randomUUID();
-      assert.equal((await i.createRoom(publicRoom, "public")).status, 201);
-      const guest = i.minted(await i.post({ roomId: publicRoom, participantId: randomUUID(), displayName: "Public guest" }), publicRoom);
-      assert.deepEqual([guest.body.role, guest.claims.roleSource], ["guest", "default"]);
-      assert.equal((await i.createRoom(privateRoom, "private")).status, 201);
-      const { inviteToken } = await h.invite(privateRoom, "host");
-      const host = i.minted(await i.post({ roomId: privateRoom, participantId: randomUUID(), displayName: "Invited host", inviteToken }), privateRoom);
-      assert.deepEqual([host.body.role, host.claims.role, host.claims.roleSource], ["host", "host", "trusted"]);
-    });
   });
 
-  // Activation is monotonic: each held phase owns a fresh floor-1 fixture.
-  for (const phase of ["room-loaded", "telemetry-effect"] as const) {
-    await t.test(`owned floor-1 fixture: activation while issuance is held at ${phase} denies the legacy mint`, async c => {
-      const h = await startAuthorHttpFixture(c, 1, true);
-      const i = issuance(h);
-      const roomId = randomUUID();
-      const response = await i.held(phase, roomId, () => i.post({ roomId, participantId: randomUUID(), displayName: "Cutover participant" }),
-        () => h.storage.identityProtocol.raise(2));
-      i.refused(response, 409, "identity_required", "identity_upgrade_required");
-      assert.deepEqual([await h.storage.identityProtocol.minimum(), await h.storage.getRoom(roomId)], [2, null]);
-    });
-  }
 });

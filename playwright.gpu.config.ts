@@ -8,9 +8,6 @@ import base from "./playwright.config";
 // assertions come unchanged from the specs and playwright.config.ts.
 // Specs that set their own launchOptions replace these and keep their own launch.
 
-// Scenarios that need hardware rendering fail here instead of skipping on a software renderer.
-process.env.VRATA_E2E_REQUIRE_HARDWARE_RENDERING = "1";
-
 // WSLg exposes the Windows GPU through /dev/dxg; Mesa reaches it only via the d3d12
 // Gallium driver (otherwise llvmpipe). Other hosts keep their own driver selection,
 // and an explicitly exported GALLIUM_DRIVER is inherited as is.

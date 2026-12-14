@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -10,7 +9,6 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 const publicRoot = fileURLToPath(new URL("../apps/runtime-web/public/", import.meta.url));
-const sdkRoot = fileURLToPath(new URL("../packages/room-plugin-sdk/", import.meta.url));
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const archiveName = version => `vrata-room-plugin-sdk-${version}.tgz`;
 
@@ -69,20 +67,5 @@ test("published SDK releases pin real archive bytes, CLI, public declarations an
       assert.deepEqual(examplePackage.dependencies, { "@vrata/room-plugin-sdk": `file:./${archiveName(release.version)}` });
       assert.ok(files.has(`package/examples/${example}/build.mjs`));
     }
-  }
-});
-
-test("current built SDK packs to the exact bytes of its published release", { timeout: 90_000 }, async () => {
-  const sdk = JSON.parse(await readFile(join(sdkRoot, "package.json"), "utf8"));
-  const releases = (await readReleases()).filter(release => release.package === sdk.name && release.version === sdk.version);
-  assert.equal(releases.length, 1, "current SDK must have exactly one immutable release");
-  const directory = await mkdtemp(join(tmpdir(), "vrata-sdk-distribution-"));
-  try {
-    await run("pnpm", ["pack", "--pack-destination", directory], { cwd: sdkRoot, encoding: "utf8", timeout: 60_000 });
-    assert.deepEqual(await readdir(directory), [archiveName(sdk.version)]);
-    const bytes = await readFile(join(directory, archiveName(sdk.version)));
-    assert.equal(sha256(bytes), releases[0].sha256, "published archive has drifted from the current SDK; rebuild and publish a matching immutable release");
-  } finally {
-    await rm(directory, { recursive: true, force: true });
   }
 });

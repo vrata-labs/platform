@@ -1,9 +1,8 @@
 name: Staging Extended
 
-# Heavy multi-participant staging scenarios kept out of the deploy gate (@staging-extended): two sequential
-# Presenters, native screen capture, the four-party public demo and two-party audio in the reference meeting,
-# whose second participant cannot always reach media from a CI runner. Run it under a vrata-stage lease before a
-# release or around an irreversible activation; the schedule only runs while the on-demand stand exists.
+# The extended suite covers real remote-browser media, four-party LiveKit audio and simultaneous
+# seat claims. Run it under a vrata-stage lease before a release or around an irreversible activation;
+# the schedule only runs while the on-demand stand exists.
 run-name: ${{ inputs.request && format('Staging Extended {0}', inputs.request) || '' }}
 
 on:

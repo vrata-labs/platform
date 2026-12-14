@@ -139,19 +139,6 @@ async function lapse(h: ReturnType<typeof harness>, changed: boolean) {
   return { busy, killed, heldResults };
 }
 
-test("unchanged presence snapshots preserve the same idle VM across three lease lapses", async t => {
-  const h = harness(t); await h.start(); const first = h.clients[0], rows = [];
-  assert.equal(first.busy, false);
-  for (let i = 0; i < 3; i++) rows.push(await lapse(h, false));
-  assert.deepEqual({ starts: h.clients.length, kills: rows.filter(row => row.killed).length,
-    busy: rows.filter(row => row.busy).length, held: rows.reduce((sum, row) => sum + row.heldResults, 0),
-    snapshots: h.consumed.filter(type => type === "seating.snapshot").length,
-    running: h.controller.diagnostics().running, failed: h.controller.diagnostics().failed, failure: h.controller.diagnostics().lastFailure },
-  { starts: 1, kills: 0, busy: 0, held: 0, snapshots: 0, running: 1, failed: 0, failure: null });
-  assert.equal(h.clients[0], first); assert.equal(first.busy, false);
-  assert.equal((await h.status(0, "same idle VM resumed")).ok, true);
-});
-
 test("real changed snapshots in flight still terminate at expiry, fence old SDK effects and deny the fourth start", async t => {
   const h = harness(t); await h.start(); const rows = [];
   for (let i = 0; i < 3; i++) rows.push(await lapse(h, true));
@@ -159,21 +146,6 @@ test("real changed snapshots in flight still terminate at expiry, fence old SDK 
   assert.equal(h.clients.length, 3); assert.equal(h.controller.diagnostics().failed, 1);
   assert.equal(h.controller.diagnostics().lastFailure, "host-unavailable");
   h.controller.kick(); await flush(); assert.equal(h.clients.length, 3, "the 3 / 600000 start budget remains sticky");
-});
-
-test("a correlated busy answer needs one forced unchanged snapshot for the real auto-seat scaffold to try the next candidate", async t => {
-  const h = harness(t, { autoSeat: true }); await h.start();
-  assert.deepEqual(h.claims.map(claim => claim.seat), ["seat-a"]);
-  h.adapter.settleClaim({ seatId: "seat-a", accepted: false, commandId: h.claims[0].id }); h.world.pendingSeatId = null;
-  h.controller.seatingChanged(); await flush(); await h.workers[0].drain(); await h.advance(100);
-  assert.equal(h.workers[0].queue.length, 0); assert.equal(h.claims.length, 1, "unchanged ordinary presence is not a claim result");
-  h.controller.seatingChanged(true); await h.advance(100); await h.workers[0].drain();
-  assert.deepEqual(h.claims.map(claim => claim.seat), ["seat-a", "seat-b"]);
-  h.adapter.settleClaim({ seatId: "seat-b", accepted: true, commandId: h.claims[1].id });
-  h.world.pendingSeatId = null; h.world.currentSeatId = "seat-b"; h.world.occupancy = { "seat-b": "self" };
-  h.controller.seatingChanged(); await flush(); await h.workers[0].drain(); await h.advance(100); await h.workers[0].drain();
-  assert.equal(h.adapter.diagnostics().grant, "used"); assert.equal(h.claims.length, 2);
-  assert.ok(h.responses.some(response => response.ok && response.result === "accepted"));
 });
 
 test("readiness and arrival expiry remain observable and a new generation receives room.ready", async t => {

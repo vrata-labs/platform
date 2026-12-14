@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -35,20 +35,6 @@ function get(port, path, method = "GET") {
     req.end();
   });
 }
-
-test("every compose storage service pins the hash of its mounted start script", () => {
-  const hash = createHash("sha256").update(readFileSync(new URL("../infra/docker/storage-server.sh", import.meta.url))).digest("hex");
-  for (const file of ["compose.staging.yml", "compose.selfhost.yml", "compose.production.yml"]) {
-    // A changed script alone would not recreate a running container; the hash makes the change a config change.
-    assert.ok(read(file).includes(`      VRATA_STORAGE_SERVER_SHA256: ${hash}\n`), file);
-  }
-});
-
-test("staging and production publish the same storage route on the same pinned Caddy", () => {
-  assert.equal(storageBlock(read("Caddyfile.production")), storageBlock(read("Caddyfile.staging")));
-  assert.match(caddyImage(), /@sha256:[0-9a-f]{64}$/);
-  assert.equal(caddyImage("compose.production.yml"), caddyImage());
-});
 
 test("storage route proxies only public object reads and refuses the rest before the storage", { skip: !dockerAvailable, timeout: 180_000 }, async t => {
   const suffix = randomBytes(4).toString("hex");

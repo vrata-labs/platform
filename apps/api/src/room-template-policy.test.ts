@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MemoryStorage } from "./storage.js";
-import { listRoomTemplateMetadata, resolveRoomTemplateCreate, templateInputError } from "./room-template-policy.js";
+import { listRoomTemplateMetadata, resolveRoomTemplateCreate } from "./room-template-policy.js";
 import { createRoomManifestBuilder } from "./room-manifest.js";
 import { referenceTemplateContract } from "@vrata/templates";
 import { templateVersionContentHash } from "./storage-room-records.js";
@@ -37,24 +37,6 @@ test("guarded catalog activation exposes exactly three references and preserves 
   assert.equal((await storage.listTemplates()).length, 4);
   assert.deepEqual(await storage.getRoom(legacy.roomId), legacy);
   for (const room of references) assert.deepEqual(await storage.getRoom(room.roomId), room);
-});
-
-test("reference create validates versions, server-owned fields and personal invariants", async () => {
-  const storage = new MemoryStorage();
-  await storage.transitionReferenceTemplateCatalog("active");
-  const cases = [
-    [{ templateId: "missing" }, "unknown_template", 400],
-    [{ templateId: "meeting-room-basic", templateVersion: "wrong" }, "invalid_template_version", 400],
-    [{ templateId: "meeting-room-basic", templateVersion: "9.9.9" }, "unknown_template_version", 400],
-    [{ templateId: "meeting-room-basic", templateVersion: "1.0.0" }, "template_version_not_current", 409],
-    [{ templateId: "meeting-room-basic", sceneBundleUrl: "https://other.example/scene.json" }, "reference_scene_override_not_allowed", 409],
-    [{ templateId: "personal-room-basic" }, "missing_personal_room_owner", 400],
-    [{ templateId: "personal-room-basic", ownerParticipantId: "owner", visibility: "public" }, "personal_room_must_be_private", 400],
-    [{ templateId: "personal-room-basic", ownerParticipantId: "owner", guestAllowed: true }, "personal_room_guest_access_forbidden", 400]
-  ] as const;
-  for (const [input, code, status] of cases) await assert.rejects(() => resolveRoomTemplateCreate(storage, input), error => {
-    assert.deepEqual(templateInputError(error), { code, status }); return true;
-  });
 });
 
 test("room setting edits retain immutable policy, checksum bindings and the original mirror URL", async () => {

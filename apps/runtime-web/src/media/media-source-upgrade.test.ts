@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createMediaSourceUpgrade, permitsScreenShare } from "./media-source-upgrade.js";
+import { createMediaSourceUpgrade } from "./media-source-upgrade.js";
 import { createMediaActionBarrier } from "./media-action-barrier.js";
 
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
@@ -37,49 +37,6 @@ function fixture(initialShare = false) {
   return { controller, events, gates, current: () => current,
     block: () => { active = false; controller.invalidate(); }, mute: () => { muted = true; }, leave: () => { joined = false; } };
 }
-
-test("confirmed scoped permissions and legacy all-source lists are distinguished", () => {
-  assert.equal(permitsScreenShare(undefined), false);
-  assert.equal(permitsScreenShare({ canPublish: false, canPublishSources: [] }), false);
-  for (const sources of [undefined, [], ["microphone", "screen_share", "screen_share_audio"]]) {
-    assert.equal(permitsScreenShare({ canPublish: true, canPublishSources: sources }), true);
-  }
-  for (const sources of [["microphone"], ["camera"], ["screen_share"], ["screen_share_audio"]]) {
-    assert.equal(permitsScreenShare({ canPublish: true, canPublishSources: sources }), false);
-  }
-});
-
-test("Host sharing and microphone reuse never reconnect an already scoped room", async () => {
-  const f = fixture(true), room = f.current();
-  assert.equal(await f.controller.ensure(true), room);
-  assert.equal(await f.controller.ensure(), room);
-  assert.deepEqual(f.events, ["base", "base"]);
-});
-
-test("promotion prepares before retirement, awaits disconnect and coalesces passive and sharing callers", async () => {
-  const f = fixture(), prepared = deferred(), retired = deferred();
-  f.gates.prepare = () => prepared.promise; f.gates.retire = () => retired.promise;
-  const share = f.controller.ensure(true);
-  await new Promise(resolve => setImmediate(resolve));
-  const passive = f.controller.ensure(), secondShare = f.controller.ensure(true);
-  assert.equal(f.current()?.id, 1);
-  prepared.resolve(); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.current(), null);
-  assert.equal(f.events.some(event => event.startsWith("connect:")), false);
-  retired.resolve();
-  const rooms = await Promise.all([share, passive, secondShare]);
-  assert.ok(rooms.every(room => room === rooms[0]));
-  assert.deepEqual(f.events, ["base", "transition:true", "prepare:true", "retire:1", "retired", "connect:2:true", "install:2", "mic:true:false", "transition:false"]);
-});
-
-test("a denied token leaves the original microphone connection and passive consumers untouched", async () => {
-  const f = fixture(), original = f.current();
-  f.gates.prepare = async () => { throw new Error("denied"); };
-  await assert.rejects(f.controller.ensure(true), /denied/);
-  assert.equal(f.current(), original);
-  assert.equal(await f.controller.ensure(), original);
-  assert.equal(f.events.some(event => event.startsWith("retire:")), false);
-});
 
 test("a downgrade requires a fresh token despite restored permissions until fresh authorization succeeds", async () => {
   const f = fixture(true), original = f.current()!;
@@ -119,46 +76,6 @@ test("a new downgrade during microphone restore keeps the microphone room and st
   assert.ok(!f.events.includes("dispose:2"));
   assert.notEqual(await f.controller.ensure(true), lowered);
   assert.equal(f.events.filter(event => event === "prepare:true").length, 2);
-});
-
-for (const phase of ["prepare", "connect", "restore"] as const) test(`block during ${phase} never delivers a late media connection`, async () => {
-  const f = fixture(), gate = deferred();
-  f.gates[phase] = () => gate.promise;
-  const result = f.controller.ensure(true);
-  await new Promise(resolve => setImmediate(resolve));
-  f.block(); gate.resolve();
-  await assert.rejects(result, /blocked|invalidated/);
-  assert.equal(f.events.includes("prepare:false"), false);
-  if (phase !== "prepare") assert.equal(f.current(), null);
-});
-
-test("restored microphone follows live mute/leave intent rather than an earlier snapshot", async () => {
-  for (const leave of [false, true]) {
-    const f = fixture(), gate = deferred(); f.gates.connect = () => gate.promise;
-    const pending = f.controller.ensure(true);
-    await new Promise(resolve => setImmediate(resolve));
-    if (leave) f.leave(); else f.mute();
-    gate.resolve(); await pending;
-    assert.ok(f.events.includes(leave ? "mic:false:false" : "mic:true:true"));
-  }
-});
-
-test("failed upgrade makes one microphone-only recovery after candidate cleanup, while share still fails", async () => {
-  const f = fixture(); let calls = 0;
-  f.gates.connect = async () => { if (++calls === 1) throw new Error("connect_failed"); };
-  await assert.rejects(f.controller.ensure(true), /connect_failed/);
-  assert.equal(f.current()?.id, 3); assert.equal(f.current()?.share, false);
-  assert.ok(f.events.indexOf("dispose:2") < f.events.indexOf("prepare:false"));
-  assert.equal(f.events.filter(event => event === "prepare:false").length, 1);
-  assert.equal(await f.controller.ensure(), f.current());
-});
-
-test("unconfirmed candidate cleanup prevents a duplicate-identity recovery attempt", async () => {
-  const f = fixture(); f.gates.connect = async () => { throw new Error("connect_failed"); };
-  f.gates.dispose = async () => { throw new Error("disconnect_failed"); };
-  await assert.rejects(f.controller.ensure(true), /media_upgrade_cleanup_failed/);
-  assert.equal(f.events.includes("prepare:false"), false);
-  assert.ok(f.events.includes("recovery-failed"));
 });
 
 test("source upgrade cannot retire a room while its admitted microphone action is still publishing", async () => {

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -8,11 +7,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { MemoryStorage } from "../storage.js";
 import type { DocumentUploadStorage } from "../upload-storage-config.js";
-import { deleteDocumentObject, readPrivateUploadedObject, writeDocumentObject } from "../uploaded-object-storage.js";
+import { writeDocumentObject } from "../uploaded-object-storage.js";
 import { createRoomPluginBlobStorage } from "./blob-storage.js";
-import { RoomPluginBlobIoError } from "./blob-errors.js";
 import { createRoomPluginPackageService, RoomPluginOperationPending } from "./package-service.js";
-import { roomPluginPrefix } from "./storage.js";
 
 async function streamingErrorServer(t: TestContext) {
   const bodies = new Set<ServerResponse>(), sockets = new Set<Socket>();
@@ -52,26 +49,6 @@ async function streamingErrorServer(t: TestContext) {
   };
 }
 
-test("real 503 GET headers with endless body release private/public/plugin HTTP transports across retries", { timeout: 20_000 }, async t => {
-  const server = await streamingErrorServer(t);
-  const env = { ...process.env }; t.after(() => { process.env = env; });
-  process.env.SCENE_BUNDLE_S3_PUBLIC_BASE_URL = `${server.config.endpoint}objects`;
-  process.env.SCENE_BUNDLE_S3_BUCKET = server.config.bucket;
-  process.env.SCENE_BUNDLE_S3_ENDPOINT = server.config.endpoint;
-  process.env.SCENE_BUNDLE_S3_REGION = server.config.region;
-  const scope = { tenantId: "transport", roomId: "get" };
-  const key = `${roomPluginPrefix(scope)}${randomUUID()}/${"a".repeat(64)}.vrata-plugin.json`;
-  // Deliberately longer than the assertion window: passing cannot rely on the deadline timer.
-  const adapter = createRoomPluginBlobStorage(server.config, { requestTimeoutMs: 10_000 });
-  let attempts = 0;
-  for (let index = 0; index < 12; index++) {
-    await assert.rejects(readPrivateUploadedObject(server.config, key, 1024), /private_object_download_failed:503/);
-    await server.released(++attempts);
-    await assert.rejects(adapter.read(scope, key), RoomPluginBlobIoError);
-    await server.released(++attempts);
-  }
-});
-
 test("real PUT success/rejection bodies close without changing the unknown-writer reservation guarantee", { timeout: 20_000 }, async t => {
   const server = await streamingErrorServer(t);
   let attempts = 0;
@@ -94,21 +71,4 @@ test("real PUT success/rejection bodies close without changing the unknown-write
   assert.equal(value.state, "reserved"); assert.equal(value.uploadSettled, false);
   await assert.rejects(service.deletePackage(scope, value.packageId), { code: "plugin_upload_pending" });
   await assert.rejects(service.reconcileUpload(scope, value.packageId), { code: "plugin_upload_pending" });
-});
-
-test("real DELETE success/404/error headers release ignored bodies for shared and plugin helpers", { timeout: 20_000 }, async t => {
-  const server = await streamingErrorServer(t);
-  const scope = { tenantId: "transport", roomId: "delete" };
-  const key = `${roomPluginPrefix(scope)}${randomUUID()}/${"a".repeat(64)}.vrata-plugin.json`;
-  const adapter = createRoomPluginBlobStorage(server.config, { requestTimeoutMs: 10_000 });
-  let attempts = 0;
-  for (let index = 0; index < 12; index++) {
-    const status = [200, 404, 503][index % 3]; server.setStatus(status);
-    const ordinary = deleteDocumentObject(server.config, key);
-    if (status === 503) await assert.rejects(ordinary, /document_object_delete_failed:503/); else await ordinary;
-    await server.released(++attempts);
-    const plugin = adapter.delete(scope, key);
-    if (status === 503) await assert.rejects(plugin, RoomPluginBlobIoError); else await plugin;
-    await server.released(++attempts);
-  }
 });

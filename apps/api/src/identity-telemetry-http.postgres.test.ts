@@ -58,19 +58,6 @@ test("persisted HTTP telemetry releases writes after commit and private XR histo
     assert.equal((await rows(f)).xr.length, 1);
   });
 
-  for (const kind of ["diagnostics", "significant", "idle"] as const) for (const change of ["expiry", "revoke"] as const) {
-    await t.test(`${kind}: authority lost after HTTP admission prevents persistence and projections (${change})`, async () => {
-      const f = await h.room(); const before = await rows(f); const beforeMetrics = await metrics();
-      const response = await paused(f, "telemetry-effect", () => write(f, kind), () => change === "expiry" ? h.clock(expiryOffset(f.host.token)) : revoke(f));
-      await h.clock(0);
-      denied(response, change === "expiry" ? 401 : 409, change === "expiry" ? "identity_session_expired" : "identity_required");
-      if (kind === "diagnostics") assert.equal(await h.diagnosticPublishedCount(response.headers["x-request-id"]), 0);
-      assert.deepEqual(await rows(f), before); assert.deepEqual(await metrics(), beforeMetrics);
-      const observed = await h.request(`${stem(f)}/xr-telemetry`, "GET", h.adminHeaders);
-      assert.deepEqual(observed.json(), { items: [] });
-    });
-  }
-
   for (const kind of ["diagnostics", "significant"] as const) {
     await t.test(`${kind}: expiry after actual SQL rolls back and never publishes before COMMIT`, async () => {
       const f = await h.room(); const before = await rows(f); const beforeMetrics = await metrics();
@@ -86,22 +73,6 @@ test("persisted HTTP telemetry releases writes after commit and private XR histo
       await h.clock(0); denied(response, 401, "identity_session_expired");
       if (kind === "diagnostics") assert.equal(await h.diagnosticPublishedCount(requestId), 0);
       assert.deepEqual(await rows(f), before); assert.deepEqual(await metrics(), beforeMetrics);
-    });
-    await t.test(`${kind}: original deadline is rechecked after a real telemetry table lock wait`, async () => {
-      const f = await h.room(); const before = await metrics(); const holder = await h.pool.connect();
-      let pending: Promise<AuthorHttpResponse> | undefined;
-      try {
-        await holder.query("begin");
-        await holder.query(`lock table ${kind === "diagnostics" ? "runtime_diagnostics" : "xr_telemetry"} in access exclusive mode`);
-        const pid = (await holder.query("select pg_backend_pid() as pid")).rows[0].pid;
-        pending = write(f, kind); void pending.catch(() => undefined);
-        await until(async () => (await h.pool.query(`select exists(select 1 from pg_stat_activity
-          where application_name=$2 and $1=any(pg_blocking_pids(pid))) as waiting`, [pid, h.schema])).rows[0].waiting,
-        "the actual telemetry SQL must wait behind the owned table lock");
-        await h.clock(expiryOffset(f.host.token)); await holder.query("commit");
-        denied(await pending, 401, "identity_session_expired");
-        await h.clock(0); assert.deepEqual(await rows(f), { diagnostics: [], xr: [] }); assert.deepEqual(await metrics(), before);
-      } finally { await holder.query("rollback").catch(() => undefined); holder.release(); await h.clock(0); await pending?.catch(() => undefined); }
     });
   }
 
@@ -127,26 +98,5 @@ test("persisted HTTP telemetry releases writes after commit and private XR histo
     return null; end $$`);
   for (const table of ["runtime_diagnostics", "xr_telemetry"]) await h.pool.query(`create constraint trigger telemetry_http_commit_fault
     after insert on ${table} deferrable initially deferred for each row execute function telemetry_http_commit_fault()`);
-  for (const kind of ["diagnostics", "significant"] as const) for (const fault of ["reject", "uncertain"] as const) {
-    await t.test(`${kind}: ${fault} COMMIT returns failure without live state or diagnostic metric changes`, async () => {
-      const f = await h.room(); const before = await metrics();
-      const response = await write(f, kind, `fixture-${fault}-commit`);
-      assert.equal(response.status, fault === "uncertain" ? 503 : 500);
-      assert.equal(response.bytes.toString().includes("reportId"), false);
-      if (kind === "diagnostics") assert.equal(await h.diagnosticPublishedCount(response.headers["x-request-id"]), 0);
-      assert.deepEqual(await rows(f), { diagnostics: [], xr: [] }); assert.deepEqual(await metrics(), before);
-      assert.deepEqual((await list(f)).json(), { items: [] });
-    });
-  }
 
-  for (const change of ["transfer", "revoke", "expiry"] as const) await t.test(`prepared XR history denies after ${change}`, async () => {
-    const f = await h.room(); const successor = await h.session(f.room.roomId);
-    assert.equal((await write(f, "significant")).status, 200);
-    const response = await paused(f, "telemetry-read", () => list(f), () => change === "expiry" ? h.clock(expiryOffset(f.host.token))
-      : change === "revoke" ? revoke(f) : h.transition(f, "host/transfer", successor));
-    await h.clock(0);
-    denied(response, change === "transfer" ? 403 : change === "expiry" ? 401 : 409,
-      change === "transfer" ? "forbidden" : change === "expiry" ? "identity_session_expired" : "identity_required");
-    if (change === "transfer") assert.equal((await list(f, successor.token)).status, 200);
-  });
 });

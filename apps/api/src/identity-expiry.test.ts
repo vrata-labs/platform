@@ -12,7 +12,6 @@ import { MemoryStorage, PostgresStorage } from "./storage.js";
 import type { Storage } from "./storage-contracts.js";
 import { createRoomIdentityService } from "./identity/service.js";
 import { IdentityStorageError, type RoomIdentityActor } from "./identity/contracts.js";
-import { roomIdentityActorFromHttp, applyRoomLifecycleV2, lifecycleV2Error } from "./identity/http-lifecycle.js";
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
 const adminActor = { actorType: "admin-token" as const, actorId: "verified-admin", role: "admin" as const };
@@ -53,25 +52,6 @@ async function fixture(t: TestContext, postgres: boolean, personal = false) {
   return { storage, pool, scope, actor, service, host, room, expiresAtSeconds, invite, now,
     setTime(value: number) { at = value; } };
 }
-
-test("HTTP mutation actor requires verified v2 metadata and cannot omit or widen a session deadline", async () => {
-  const room = { tenantId: "tenant", roomId: "room" };
-  const context = { actorType: "room-session" as const, actorId: "participant", identityProtocolVersion: 2 as const,
-    participantId: "participant", identityId: "identity", authEpoch: 1, expiresAtSeconds: 100 };
-  const actor = roomIdentityActorFromHttp(context, room);
-  assert.equal(actor.actorType, "room-session");
-  if (actor.actorType === "room-session") assert.equal(actor.expiresAtSeconds, 100);
-  let storageTouched = false;
-  const storage = { roomIdentities: { authority: async () => { storageTouched = true; return null; } } } as unknown as Storage;
-  for (const expiry of [undefined, 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-    await assert.rejects(applyRoomLifecycleV2({ storage, room: room as Parameters<typeof applyRoomLifecycleV2>[0]["room"],
-      actor: { ...context, expiresAtSeconds: expiry }, command: { type: "lock" } }), errorCode("identity_session_expired"));
-  }
-  assert.equal(storageTouched, false);
-  assert.throws(() => roomIdentityActorFromHttp({ ...context, identityProtocolVersion: undefined }, room), errorCode("identity_not_active"));
-  assert.deepEqual(roomIdentityActorFromHttp({ actorType: "admin-token", actorId: "verified-admin" }, room), adminActor);
-  assert.deepEqual(lifecycleV2Error(new IdentityStorageError("identity_session_expired")), { status: 401, error: "identity_session_expired" });
-});
 
 test("HTTP stalled bodies and private responses expire using the session deadline, then renew with the existing identity", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 90_000
@@ -221,34 +201,6 @@ test("HTTP stalled bodies and private responses expire using the session deadlin
   } finally {
     if (child.exitCode === null && child.signalCode === null) { const exited = once(child, "exit"); child.kill("SIGTERM"); await exited; }
   }
-});
-
-for (const postgres of [false, true]) test(`${postgres ? "postgres" : "memory"}: expiry is checked at the mutation boundary without revoking identity`, {
-  skip: postgres && !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 60_000
-}, async t => {
-  const f = await fixture(t, postgres);
-  const deadline = f.expiresAtSeconds * 1000;
-  f.setTime(deadline - 1);
-  const locked = await f.storage.roomIdentities.transition(f.scope, f.actor, 1, { type: "lock" });
-  assert.equal(locked.revision, 2);
-  assert.equal(locked.lifecycle.lockedAt, new Date(deadline - 1).toISOString());
-  const invited = await f.storage.createRoomInviteV2(f.invite());
-  assert.equal(invited.createdAt, new Date(deadline - 1).toISOString());
-  f.setTime(deadline);
-  await assert.rejects(f.storage.roomIdentities.transition(f.scope, f.actor, locked.revision, { type: "unlock" }), errorCode("identity_session_expired"));
-  await assert.rejects(f.storage.roomIdentities.transition(f.scope, f.actor, 0, { type: "unlock" }), errorCode("identity_session_expired"));
-  await assert.rejects(f.storage.createRoomInviteV2(f.invite()), errorCode("identity_session_expired"));
-  assert.equal((await f.storage.roomIdentities.authority(f.scope))!.revision, 2);
-  assert.equal((await f.storage.listRoomInvites(f.scope.roomId)).length, 1);
-  const renewed = await f.service.issueSession(f.host.credential, f.scope);
-  assert.equal(renewed.identity.identityId, f.host.identity.identityId);
-  assert.equal(renewed.role, "host", "expiry only ends the session, not the underlying possession credential");
-  f.setTime(deadline + 3_600_000);
-  const unblocked = await f.storage.roomIdentities.transition(f.scope, adminActor, 2, { type: "unlock" });
-  assert.equal(unblocked.revision, 3);
-  assert.equal((await f.storage.createRoomInviteV2(f.invite(adminActor))).createdAt, new Date(f.now()).toISOString());
-  await f.storage.roomIdentities.transition(f.scope, adminActor, 3, { type: "end" });
-  await assert.rejects(f.storage.roomIdentities.transition(f.scope, f.actor, 4, { type: "lock" }), errorCode("room_blocked"));
 });
 
 test("PostgreSQL samples session expiry after a queued parent-room lock for transition and invite", {

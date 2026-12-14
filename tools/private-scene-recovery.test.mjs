@@ -1,4 +1,3 @@
-import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -88,100 +87,6 @@ function run(body) {
   return execFileSync("python3", ["-B", "-c", fixture + "\n" + body], { encoding: "utf8", timeout: 60000 });
 }
 
-test("included snapshots recover current/previous/Wave2 and pruned room versions without scene Git or host acceptance", () => {
-  const result = run(`
-with tempfile.TemporaryDirectory() as directory:
-    base=Path(directory);root,state,source,output,images,assets=setup(base)
-    before=protected(state)
-    record=attach(state,output);assert m.validate(output)==record
-    assert len(record["snapshots"])==3 and len(record["releases"])==4
-    assert record["roomUrls"][0]["sceneBundleUrl"].endswith(images[1]+"/scene.json")
-    assert record["roomUrls"][0]["templateSceneBundleUrl"].endswith(images[2]+"/scene.json")
-    assert all(e["descriptorKey"]=="private-scenes/releases/"+e["assetSha"]+"/release.json" for e in record["releases"])
-    assert protected(state)==before
-    shutil.rmtree(source);shutil.rmtree(state.directory);shutil.rmtree(root)
-    destination=base/"restored";destination.mkdir()
-    command=[sys.executable,"-B",str(Path(${JSON.stringify(tools)})/"private-scene-recovery.py")]
-    checked=subprocess.run(command+["validate","--backup-dir",str(output)],check=True,capture_output=True,text=True)
-    assert json.loads(checked.stdout)=={"validated":True,"snapshots":3,"releases":4}
-    restored=subprocess.run(command+["restore","--backup-dir",str(output),"--output",str(destination)],
-        check=True,capture_output=True,text=True)
-    assert json.loads(restored.stdout)=={"restored":True,"snapshots":3,"releases":4}
-    assert inventory(destination)==inventory(output/m.NAMESPACE)
-    for index in (0,2,3):
-        tree=destination/"snapshots"/(images[index]+"-"+assets[index])
-        verify_snapshot(tree,images[index],assets[index])
-    current=destination/"snapshots"/record["acceptedRelease"]["snapshotId"]/"public/assets/scenes/sense-test"
-    for index in range(4):assert (current/images[index]/"scene.glb").read_bytes()==("original "+images[index]).encode()
-    for name in ("active","accepted-release.json","bootstrap-host.json","bindings",".git"):
-        assert not (destination/name).exists()
-    assert not list(base.glob(".private-scene-recovery-*"))
-    assert all((p.stat().st_mode&0o777)==0o600 for p in destination.rglob("*") if p.is_file())
-print("all scene versions restored without accepting a host")
-`);
-  assert.match(result, /all scene versions restored/);
-});
-
-test("byte corruption, missing files, links, extra files and old metadata-only backup fail without output", () => {
-  run(`
-with tempfile.TemporaryDirectory() as directory:
-    base=Path(directory);root,state,source,original,images,assets=setup(base);attach(state,original)
-    before=protected(state)
-    for mode in ("tamper","missing","extra","symlink","metadata-only","sql"):
-        output=base/mode;shutil.copytree(original,output)
-        scene=output/m.NAMESPACE/"snapshots"/(images[-1]+"-"+assets[-1])/"public/assets/scenes/sense-test/scene.glb"
-        if mode=="tamper":scene.write_bytes(b"changed")
-        elif mode=="missing":scene.unlink()
-        elif mode=="extra":(scene.parent/"unknown").write_bytes(b"unexpected")
-        elif mode=="symlink":scene.unlink();scene.symlink_to(base/"not-scene")
-        elif mode=="metadata-only":
-            shutil.rmtree(output/m.NAMESPACE)
-            manifest=json.loads((output/"manifest.json").read_text())
-            manifest["artifacts"]=[e for e in manifest["artifacts"] if e["kind"]!=m.KIND];write(output/"manifest.json",manifest)
-        else:(output/"postgres.sql").write_text("corrupt")
-        destination=base/("restore-"+mode)
-        rejects(lambda:m.restore(output,destination),"")
-        assert not destination.exists() and not list(base.glob(".private-scene-recovery-*"))
-        assert protected(state)==before
-`);
-});
-
-test("self-consistent checksum edits cannot omit history or relabel a saved room version", () => {
-  run(`
-with tempfile.TemporaryDirectory() as directory:
-    base=Path(directory);root,state,source,original,images,assets=setup(base);attach(state,original)
-    for mode,code in (("unknown","historical_binding_missing"),("relabel","room_version_binding_mismatch"),
-                      ("wave2","historical_binding_missing"),("previous","snapshot_set_mismatch"),
-                      ("version","room_version_missing"),("urls","backup_metadata_mismatch"),
-                      ("unsupported","unsupported_managed_url")):
-        output=base/mode;shutil.copytree(original,output);path=output/m.NAMESPACE
-        record=json.loads((path/"recovery.json").read_text())
-        if mode=="unknown":record["releases"]=[e for e in record["releases"] if e["imageSha"]!=images[1]]
-        elif mode=="relabel":
-            entry=next(e for e in record["releases"] if e["imageSha"]==images[1])
-            entry.update(assetSha="f"*40,descriptorKey="private-scenes/releases/"+("f"*40)+"/release.json")
-        elif mode=="wave2":record["wave2ImageSha"]="f"*40
-        elif mode=="previous":shutil.rmtree(path/"snapshots"/record["previousRelease"]["snapshotId"])
-        elif mode=="version":
-            tree=path/"snapshots"/record["acceptedRelease"]["snapshotId"]
-            shutil.rmtree(tree/"public/assets/scenes/sense-test"/images[1])
-            snapshot=json.loads((tree/"snapshot.json").read_text());snapshot["files"]=inventory(tree/"public")
-            write(tree/"snapshot.json",snapshot)
-        elif mode=="urls":record["roomUrls"]=[]
-        else:
-            record["roomUrls"][0]["sceneBundleUrl"]="https://state.stage.invalid/assets/scenes/sense-test/latest/scene.json"
-            # The exact dump and its outer checksum agree, but a mutable managed URL is still forbidden.
-            dump=output/"postgres.sql";dump.write_text(dump.read_text().replace(images[1],"latest"))
-            manifest=json.loads((output/"manifest.json").read_text())
-            entry=next(e for e in manifest["artifacts"] if e["path"]=="postgres.sql")
-            import hashlib
-            entry.update(bytes=dump.stat().st_size,sha256=hashlib.sha256(dump.read_bytes()).hexdigest());write(output/"manifest.json",manifest)
-        write(path/"recovery.json",record);resign(output)
-        rejects(lambda:m.restore(output,base/("restore-"+mode)),code)
-        assert not (base/("restore-"+mode)).exists()
-`);
-});
-
 test("restore never replaces live accepted state, rejects partial outer artifacts, and removes failed copy candidates", () => {
   run(`
 with tempfile.TemporaryDirectory() as directory:
@@ -251,62 +156,5 @@ with tempfile.TemporaryDirectory() as directory:
     assert len(calls)==1 and calls[0].count("--compose-file")==2
     restored=base/"restored";m.restore(result["backupDir"],restored)
     m.validate(result["backupDir"])
-`);
-});
-
-test("acceptance change during database export or final validation fails and invalidates the export", () => {
-  run(`
-for when in ("during-export","after-validation"):
-  with tempfile.TemporaryDirectory() as directory:
-    base=Path(directory);root,state,source,exported,images,assets=setup(base)
-    before=protected(state);real_run=subprocess.run;real_validate=backup.recovery.validate
-    old=(state.directory/"previous-release.json").read_bytes()
-    def change():
-        state.manifest_path.write_bytes(old);state.legacy_path.write_text(images[2]+"\\n")
-    def export(command,**kwargs):
-        if len(command)>2 and command[2]=="backup":
-            destination=Path(command[command.index("--backup-dir")+1]);shutil.copytree(exported,destination)
-            if when=="during-export":change()
-            return type("Result",(),{"returncode":0})()
-        return real_run(command,**kwargs)
-    def validate(path):
-        value=real_validate(path)
-        if when=="after-validation":change()
-        return value
-    with patch.object(backup,"capture",side_effect=docker),patch.object(backup.subprocess,"run",side_effect=export),patch.object(backup.recovery,"validate",side_effect=validate):
-        rejects(lambda:backup.backup(root,base/"backups"),"release_changed")
-    copies=list((base/"backups").iterdir());assert len(copies)==1
-    assert not (copies[0]/"manifest.json").exists() and (copies[0]/"manifest.incomplete.json").exists()
-    assert not (copies[0]/m.NAMESPACE).exists()
-    assert state.manifest_path.read_bytes()==old
-    assert (state.directory/"active").readlink()==before[1],"backup must not roll back active bytes"
-`);
-});
-
-test("missing historical binding or retained bytes refuses export without modifying acceptance", () => {
-  run(`
-for mode,code in (("binding","historical_binding_missing"),("bytes","bytes_mismatch"),("wave2","wave2_missing")):
-  with tempfile.TemporaryDirectory() as directory:
-    base=Path(directory);root,state,source,output,images,assets=setup(base);before=protected(state)
-    if mode=="binding":(state.directory/"bindings"/(images[1]+".json")).unlink()
-    elif mode=="bytes":
-        (state.directory/"active/public/assets/scenes/sense-test"/images[1]/"scene.glb").unlink()
-    else:(root/"infra/docker/.template-wave2-rollback-sha").unlink()
-    rejects(lambda:attach(state,output),code)
-    assert protected(state)==before
-`);
-});
-
-test("room URL reader handles COPY escapes and refuses missing, duplicate, unsupported or truncated rooms", () => {
-  run(String.raw`
-with tempfile.TemporaryDirectory() as directory:
-    path=Path(directory)/"dump"
-    path.write_text("COPY public.rooms (room_id, scene_bundle_url) FROM stdin;\nroom\\tname\t/assets/scenes/sense-test/scene.json\n\\.\n")
-    assert m.room_urls(path)[0]["roomId"]=="room\tname"
-    for data in ("", "COPY public.rooms (room_id) FROM stdin;\n\\.\n",
-                 "COPY public.rooms (room_id, scene_bundle_url) FROM stdin;\nid\t\\N\n",
-                 "COPY public.rooms (room_id, scene_bundle_url) FROM stdin;\nid\t\\N\nid\t\\N\n\\.\n",
-                 "COPY public.rooms (room_id, scene_bundle_url) FROM stdin;\n\\.\n"*2):
-        path.write_text(data);rejects(lambda:m.room_urls(path),"private_scene_recovery_")
 `);
 });

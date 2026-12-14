@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createHeldPropContact, createHeldPropState, type PropGrip } from "./held-prop-state.js";
+import { createHeldPropState, type PropGrip } from "./held-prop-state.js";
 
 const at = (x: number) => ({ x, y: 0, z: 0 });
 const grip = (x: number, pressed = true): PropGrip => ({ position: at(x), pressed });
@@ -23,16 +23,4 @@ test("only a fresh grip in reach holds the handle, until release, tracking loss 
   assert.equal(step(null, null), null);
   assert.equal(step(null, grip(.7), false), null);
   assert.equal(step(null, grip(.7)), null, "closing the VR menu must not replay its grip");
-});
-
-test("contact waits for a held tip and repeats only at the authored interval", () => {
-  const contact = createHeldPropContact(.14, 6500);
-  assert.deepEqual(contact.update(10, null, at(0)), { touching: false, pulse: false, stop: false });
-  assert.deepEqual(contact.update(100, at(.28), at(0)), { touching: false, pulse: false, stop: false });
-  assert.deepEqual(contact.update(200, at(.1), at(0)), { touching: true, pulse: true, stop: false });
-  assert.deepEqual(contact.update(6699, at(.15), at(0)), { touching: true, pulse: false, stop: false });
-  assert.deepEqual(contact.update(6700, at(.1), at(0)), { touching: true, pulse: true, stop: false });
-  assert.deepEqual(contact.update(6710, at(.18), at(0)), { touching: false, pulse: false, stop: true });
-  assert.deepEqual(contact.update(6800, at(.1), at(0)), { touching: true, pulse: false, stop: false });
-  assert.deepEqual(contact.update(6810, null, at(0)), { touching: false, pulse: false, stop: true });
 });

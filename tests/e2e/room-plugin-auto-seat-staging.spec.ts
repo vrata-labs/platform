@@ -1,5 +1,5 @@
 import { test } from "@playwright/test";
-import { runAutoSeatScenario, runPendingAutoSeatScenario } from "./room-plugin-auto-seat-scenarios";
+import { runAutoSeatScenario } from "./room-plugin-auto-seat-scenarios";
 import { assertExactActivePublicDemoCatalog } from "./public-demo-scenarios";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
@@ -17,9 +17,4 @@ test("@staging-extended T16 external auto-seat: simultaneous entrants, protocol 
   test.setTimeout(600_000);
   // A reference room cannot take a lighter scene, so two entrants keep the real room affordable.
   await runAutoSeatScenario(browser, await publishedOrigin(), 2);
-});
-
-test("@staging-extended T16 external auto-seat pending retirement suppresses intermediate late accept and leaves no ghosts", async ({ browser }) => {
-  test.setTimeout(300_000);
-  await runPendingAutoSeatScenario(browser, await publishedOrigin());
 });

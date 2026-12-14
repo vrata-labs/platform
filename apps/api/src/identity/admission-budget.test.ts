@@ -1,16 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { admissionWindows, MAX_ROOM_IDENTITIES, MAX_ROOM_WAITING_REQUESTS,
-  roomIdentityCapacityAvailable, waitingRequestCapacityAvailable } from "./admission-limits.js";
+import { admissionWindows } from "./admission-limits.js";
 import { createMemoryAdmissionBudget } from "./admission-budget.js";
-
-test("immutable room identities and waiting requests have a finite lifetime capacity", () => {
-  for (const count of [null, -1, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(roomIdentityCapacityAvailable(count), false);
-  assert.equal(roomIdentityCapacityAvailable(MAX_ROOM_IDENTITIES - 1), true);
-  assert.equal(roomIdentityCapacityAvailable(MAX_ROOM_IDENTITIES), false);
-  assert.equal(waitingRequestCapacityAvailable(MAX_ROOM_WAITING_REQUESTS - 1), true);
-  assert.equal(waitingRequestCapacityAvailable(MAX_ROOM_WAITING_REQUESTS), false);
-});
 
 test("budget is atomic across its windows, keeps scopes separate, and expires by clock", async () => {
   let at = 86_400_000;

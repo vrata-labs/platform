@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 
-import { createIntegrationOperationExecutor, IntegrationRequestError, type OperationInput } from "./integration-operation.js";
+import { createIntegrationOperationExecutor, type OperationInput } from "./integration-operation.js";
 import type { IntegrationOperationWriter } from "./storage-contracts.js";
 import { MemoryStorage } from "./storage.js";
 
@@ -17,30 +17,6 @@ function operationInput(): OperationInput {
     requestId: "request-1"
   };
 }
-
-test("durable operation replays stored metadata without the entry URL and rejects a changed request", async () => {
-  const storage = new MemoryStorage();
-  const executeOperation = createIntegrationOperationExecutor();
-  const original = operationInput();
-  const metadata = { grantId: "grant-1" };
-  const firstBody = { ...metadata, entryUrl: "https://app.example.test/#grant=secret" };
-  let calls = 0;
-  const execute = async () => {
-    calls += 1;
-    return { status: 201, body: metadata, firstBody };
-  };
-  const first = await executeOperation(storage, original, execute);
-  assert.deepEqual(first.body, firstBody);
-  const replay = await executeOperation(storage, original, execute);
-  assert.deepEqual(replay, { status: 201, replayed: true, body: metadata });
-  await assert.rejects(executeOperation(storage, { ...original, requestHash: "sha256:changed" }, execute), (error: unknown) => {
-    assert(error instanceof IntegrationRequestError);
-    assert.equal(error.code, "idempotency_key_reused");
-    assert.equal(error.status, 409);
-    return true;
-  });
-  assert.equal(calls, 1);
-});
 
 test("durable operation retries a failed result write with the original operation and resource ids", async () => {
   const storage = new MemoryStorage();

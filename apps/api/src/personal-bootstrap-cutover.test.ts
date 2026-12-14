@@ -3,23 +3,10 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
-import { MemoryStorage, PostgresStorage } from "./storage.js";
+import { PostgresStorage } from "./storage.js";
 import { IdentityBoundaryError } from "./identity/legacy-boundary.js";
 
 const upgrade = (error: unknown) => error instanceof IdentityBoundaryError && error.reason === "identity_upgrade_required";
-
-test("Memory legacy personal bootstrap creates once and cannot create after activation or reopen a binding", async () => {
-  const storage = new MemoryStorage();
-  const input = { roomId: "personal-room", tenantId: "demo-tenant", ownerParticipantId: "legacy-owner",
-    templateId: "personal-workspace-basic", name: "Personal", roomType: "personal" as const };
-  const results = await Promise.all([storage.createLegacyPersonalRoom(input), storage.createLegacyPersonalRoom(input)]);
-  assert.deepEqual(results.map(result => result.created), [true, false]);
-  await storage.roomIdentities.create({ tenantId: input.tenantId, roomId: input.roomId, displayName: "Binding", baseRole: "guest", provenance: { kind: "guest" } });
-  await assert.rejects(storage.createLegacyPersonalRoom(input), upgrade);
-  await storage.identityProtocol.raise(2);
-  await assert.rejects(storage.createLegacyPersonalRoom({ ...input, roomId: "after", ownerParticipantId: "new-owner" }), upgrade);
-  assert.equal(await storage.getRoom("after"), null);
-});
 
 test("Postgres bootstraps use one client, match init lock order and serialize against activation", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 90_000

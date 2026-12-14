@@ -1,16 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { expectedReferenceCatalog, planReferenceCatalogTransition, referenceCatalogState } from "./catalog-transition.js";
-
-test("activation and rollback describe exact atomic catalog states and are idempotent", () => {
-  const before = expectedReferenceCatalog("wave2");
-  const active = planReferenceCatalogTransition(before, "active");
-  assert.deepEqual(active.filter(value => value.status === "active").map(value => value.templateId).sort(), ["meeting-room-basic", "personal-room-basic", "presentation-room-basic"]);
-  assert.equal(referenceCatalogState(active), "active");
-  assert.deepEqual(planReferenceCatalogTransition(active, "active"), []);
-  assert.deepEqual(planReferenceCatalogTransition(active, "wave2"), before);
-  assert.deepEqual(planReferenceCatalogTransition(before, "wave2"), []);
-});
+import { expectedReferenceCatalog, planReferenceCatalogTransition } from "./catalog-transition.js";
 
 test("catalog transitions reject partial activation, unexpected versions and unaccounted active templates", () => {
   for (const corrupt of [

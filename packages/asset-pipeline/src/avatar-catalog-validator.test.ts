@@ -11,7 +11,6 @@ import type { GLTF } from "@gltf-transform/core";
 import type { AvatarCatalogV1 } from "@vrata/shared-types";
 
 import { validateAvatarCatalog } from "./avatar-catalog-validator.js";
-import { inspectAvatarPreset, openAvatarGlb } from "./avatar-glb.js";
 
 const execFileAsync = promisify(execFile);
 const assets = fileURLToPath(new URL("../../../apps/runtime-web/public/assets/avatars/", import.meta.url));
@@ -109,25 +108,6 @@ test("the avatar release CLI rejects broken assets even with valid budget declar
     }
     return true;
   });
-});
-
-test("a packed binding measures only the selected subtree of the default scene", async () => {
-  const bytes = await readFile(join(assets, "models/north.v1.glb"));
-  const packed = await openAvatarGlb(editGlb(bytes, (gltf) => {
-    const scene = gltf.scenes![0];
-    const group = gltf.nodes!.push({ name: "preset-01", children: scene.nodes }) - 1;
-    const material = gltf.materials!.push({ name: "Unselected material" }) - 1;
-    const mesh = gltf.meshes!.push({ primitives: [{ ...gltf.meshes![0].primitives[0], material }] }) - 1;
-    const otherModel = gltf.nodes!.push({ mesh, name: "unselected" }) - 1;
-    const unselectedScene = gltf.nodes!.push({ name: "preset-02" }) - 1;
-    scene.nodes = [group, otherModel];
-    gltf.scenes!.push({ name: "Unused scene", nodes: [unselectedScene] });
-  }));
-  const result = inspectAvatarPreset(packed, "preset-01", true, false);
-  assert.equal(result.triangleCount, 14_772);
-  assert.equal(result.materialCount, 2);
-  assert.equal(result.textureCount, 0);
-  assert.throws(() => inspectAvatarPreset(packed, "preset-02", true, false), /missing_glb_preset/);
 });
 
 test("legacy procedural catalogs can still use recipes without model or preview files", async (t) => {

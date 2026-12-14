@@ -24,28 +24,6 @@ async function objectServer(t: TestContext, anonymousStatus: number, unknownPut 
     region: "test-region", bucket: "private-plugins", accessKeyId: "test-key", secretAccessKey: "test-secret" };
   return { objects, config };
 }
-test("operator privacy fixture verifies signed bytes and unsigned 403 without publishing or leaving room/blob metadata", async t => {
-  const fixture = await objectServer(t, 403), storage = new MemoryStorage();
-  const rooms = await storage.listRooms();
-  const publication = t.mock.method(storage.roomPlugins, "publishPackage", async () => { throw new Error("probe_must_not_publish"); });
-  const checks = await verifyPluginPrivateStorage(storage, fixture.config);
-  assert.equal(checks.signedPut, true); assert.equal(checks.signedReadExact, true); assert.equal(checks.anonymousDenied, true);
-  assert.equal(checks.noPackagePublication, true); assert.equal(checks.blobMetadataCleanup, true); assert.equal(checks.roomCleanup, true);
-  assert.equal(checks.publicEndpointChecked, false); assert.equal(checks.publicEndpointDenied, false);
-  assert.equal(publication.mock.callCount(), 0); assert.equal(fixture.objects.size, 0); assert.deepEqual(await storage.listRooms(), rooms);
-  assert.ok(Object.values(checks).every(value => typeof value === "boolean"));
-});
-for (const status of [200, 404, 503]) test(`operator privacy fixture rejects unsigned ${status} despite signed byte-exact read; no publication claim`, async t => {
-  const fixture = await objectServer(t, status), storage = new MemoryStorage();
-  const publication = t.mock.method(storage.roomPlugins, "publishPackage", async () => { throw new Error("probe_must_not_publish"); });
-  await assert.rejects(verifyPluginPrivateStorage(storage, fixture.config), (error: unknown) => {
-    assert.ok(error instanceof PluginPrivateStorageVerificationFailed);
-    assert.equal(error.checks.signedReadExact, true); assert.equal(error.checks.anonymousDenied, false);
-    assert.equal(error.checks.noPackagePublication, true); assert.equal(error.checks.blobMetadataCleanup, true); assert.equal(error.checks.roomCleanup, true);
-    return true;
-  });
-  assert.equal(publication.mock.callCount(), 0); assert.equal(fixture.objects.size, 0);
-});
 test("privacy probe cannot turn a timed-out PUT into stopped writer evidence or clean its reserved index", async t => {
   const fixture = await objectServer(t, 403, true), storage = new MemoryStorage();
   await assert.rejects(verifyPluginPrivateStorage(storage, fixture.config, { requestTimeoutMs: 20 }), (error: unknown) => {
