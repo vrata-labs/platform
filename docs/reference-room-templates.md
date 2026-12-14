@@ -32,6 +32,9 @@ unless they already chose otherwise in that room.
 snapshot and absolute scene URL. Omit `templateVersion` to use the current version,
 or send that exact version. Do not send `templateSnapshot` or a reference
 `sceneBundleUrl`. Direct API and control-plane creates share materialization.
+On PostgreSQL, a create concurrent with a catalog update waits and rechecks the
+selected version before inserting. If that version is no longer current or the
+template was deprecated while the request waited, no room is created.
 
 Errors:
 

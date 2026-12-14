@@ -93,6 +93,8 @@ The LiveKit check publishes a generated diagnostics audio track instead of using
 
 Structured API logs and runtime diagnostic payloads redact common sensitive fields and token-bearing URL query parameters.
 
+The API's structured sanitizer matches sensitive keys regardless of case, including keys nested in arrays or objects. It replaces the entire value without mutating the source payload. The browser's public connectivity report also masks bearer values and identity-v2 session and identity proofs in text, including URL-encoded proofs, before the report can be copied or downloaded.
+
 Redacted examples:
 
 - `authorization`

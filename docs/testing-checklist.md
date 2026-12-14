@@ -12,6 +12,10 @@ This document is the source of truth for where Vrata tests live, where they run,
 - Product milestone acceptance tests live under `tests/e2e/m0.5/` and `tests/e2e/m1-media/`.
 - Asset pipeline validation lives in `packages/asset-pipeline`.
 
+## Removing Or Consolidating Coverage
+
+Before removing a check, identify the behavior it protects, including denial, retry, and recovery cases. Point to a surviving check that covers the same condition and outcome, or record the guarantee with its limits in the owning API, runtime, or operations document. Use a code comment only for a local invariant that is needed to change that code safely. A documentation entry preserves the contract; it does not count as automated coverage. If an old expectation differs from current behavior, record the discrepancy for resolution before treating it as a new requirement.
+
 ## Where Tests Run
 
 - Pull requests and pushes to integration branches run `.github/workflows/ci.yml`.
@@ -38,7 +42,7 @@ This document is the source of truth for where Vrata tests live, where they run,
 `.github/workflows/ci.yml` runs:
 
 - `core`: build (the per-package `tsc` that `lint` and `typecheck` also run), compose config validation, production preflight, rollback bases and unit/integration tests;
-- `e2e`: local Playwright e2e excluding `@staging` and `@private-assets`, including the M0.5 acceptance specs, split into six parallel shards by measured duration (`tools/e2e-shard.mjs`, weights in `tools/e2e-shard-weights.json`); each shard starts its own services and runs one worker;
+- `e2e`: local Playwright e2e excluding `@staging` and `@private-assets`, including the M0.5 acceptance specs, split into three parallel shards by measured duration (`tools/e2e-shard.mjs`, weights in `tools/e2e-shard-weights.json`); each shard starts its own services and runs one worker;
 - `changes`: a diff made only of `docs/` and Markdown skips the e2e shards, unit tests still run;
 - `checks`: the required check; it passes only when `core` and every e2e shard succeeded (or e2e was skipped for a documentation-only change);
 - asset pipeline validation.
@@ -49,13 +53,13 @@ The M0.5 release gate includes `tests/e2e/m0.5/reliable-room-scenario.spec.ts`, 
 
 The M0.5 cross-device gate includes `tests/e2e/m0.5/cross-device-join-flow.spec.ts`, which creates a clean room and verifies desktop, mobile-touch, and VR-mock clients in one shared session. It asserts resolved join modes, non-blocking degraded compatibility diagnostics, touch-control readiness, VR mock diagnostics, and cross-client visibility.
 
-The M0.5 WebXR renderer gate includes `tests/e2e/m0.5/webxr-renderer-wiring.spec.ts`, which verifies the XR renderer/session diagnostics contract, hides the VR entry point when `XR_ENABLED=false`, and confirms failed Enter VR attempts report `xr_enter_failed` without crashing the room.
+The M0.5 cross-device case exercises synthetic XR. For actual renderer and session behavior, including the disabled entry point and a failed Enter VR gesture, use the [manual WebXR checklist](#manual-webxr-checklist).
 
-The public connectivity diagnostics gate is covered by `tests/e2e/runtime.spec.ts` and staging tests. It verifies stable report codes for API reachability (`api_ok` / `api_unreachable`), room-state WSS (`room_state_ws_ok` / `room_state_ws_failed`), microphone denial (`microphone_permission_denied`), LiveKit media (`media_ok`), object storage (`storage_ok` / `storage_unreachable` / `storage_skipped`), admin-detail protection (`admin_details_protected`), timeout handling (`connectivity_check_timeout`), and redacted JSON reports that can be copied into GitHub issues.
+The public connectivity report checks API, room-state WebSocket, microphone, LiveKit, and object storage separately. Its stable result codes and redaction rules live in [Observability](observability.md#public-connectivity-diagnostics).
 
-The private room access gate is covered by `apps/api/src/index.test.ts` and `tests/e2e/runtime.spec.ts`. It verifies private room denial without invite, valid invite entry, expired/revoked invite denial, waiting-room approve/reject, no private manifest metadata leakage, invite audit entries, and the runtime access-denied UX.
+`apps/api/src/index.test.ts` exercises a personal room with a signed owner session and guest invite. `tests/e2e/identity-boundary.spec.ts` covers a real identity upgrade and live checks on a v2 room-state socket. See [Permissions](security/permissions.md#permission-matrix) for the invite lifecycle contract.
 
-The host controls gate is covered by `apps/api/src/index.test.ts` and `tests/e2e/runtime.spec.ts`. It verifies trusted host/admin lock and unlock, new-guest denial while locked, participant removal, host transfer with refreshed runtime access, session end, audit entries, and the runtime blocked-session UX.
+Host control coverage in `apps/api/src/index.test.ts` exercises lock, removal, transfer, end and audit. `tests/e2e/runtime.spec.ts` covers saving a private note before switching rooms and has a separate private-scene interaction case.
 
 ## Cross-Device Compatibility Matrix
 
@@ -80,6 +84,7 @@ Run this checklist on a real WebXR-compatible headset before public demos and re
 | Observe desktop participant from VR | non-XR participant remains visible in `remoteParticipants` and in scene |
 | Exit VR | `xrSession.sessionState=idle`, room-state/audio session remains connected |
 | Deny or fail Enter VR | room stays usable, diagnostics show `xr_enter_failed`, no white screen |
+| Disable XR with `XR_ENABLED=false` | the Enter VR control is hidden and the room stays usable on screen |
 
 ## Manual 3-4 Participant Checklist
 

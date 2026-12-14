@@ -102,13 +102,15 @@ Response:
 }
 ```
 
-Signed payload claims are `tenantId`, `roomId`, `participantId`, `displayName`, `role`, optional `roleSource`, `permissions`, `sessionId`, `iat`, `exp`, and `jti`. The server normalizes permissions from the signed role when validating the token.
+For legacy (protocol 1) sessions, signed payload claims include `tenantId`, `roomId`, `participantId`, `displayName`, `role`, optional `roleSource`, `permissions`, `sessionId`, `iat`, `exp`, and `jti`. The server normalizes permissions from the signed role when validating the token.
+
+An identity-v2 room session is proof of a server-issued identity, session and epoch in a particular tenant and room. It does not carry the current role or permissions as authority. The server resolves those from current room state in storage. A matching public `participantId` alone cannot reopen or renew an identity. An expired session can be identified as `401 identity_session_expired` only after verifying its signature, scope, participant where specified, and current identity/epoch. That result grants no access. An operation that reads guarded data or changes room state must also check current authority at response release or at the protected write. Expiry or revocation before that point must not release data or commit the effect. See [Identity v2](arch/2026-09-28-room-identity-activation.md).
 
 ### `POST /api/tokens/media`
 
 Returns a media-plane join token payload for `LiveKit`.
 
-Requires `Authorization: Bearer <room-session-token>`. The session token must match the requested room and participant. The API derives publish grants from signed room permissions instead of trusting caller-provided role claims.
+Requires `Authorization: Bearer <room-session-token>`. The session token must match the requested room and participant. Requested media sources can narrow the grant; the server decides what may be published. A derived credential cannot outlive the original proof or a tighter room cutoff, even if checking current authority takes time. See [Media Plane](media-plane.md#publication-authority).
 
 Request:
 
@@ -181,6 +183,13 @@ Use the roster's `revision` as `expectedRevision`. A stale roster produces `409 
 
 With a v2 room session, `GET /session-control` may return `503 identity_authority_unavailable` if the shared database pool has too little capacity or a required read must wait for a database lock. Retry on the next poll; a `503` does not invalidate the session.
 
+### Room notes
+
+- `GET`, `PUT`, and `DELETE /api/rooms/:roomId/notes/{shared|private}` read, save, and delete notes. Reading uses `notes.view`. Shared writes, deletes and restores use `notes.edit`; for private notes the permission is `notes.view` plus the owner check. Every room session is limited to its own room and its own private notes, including Hosts and room administrators. An operator acting with the control-plane token can address private notes with `participantId`; a room session cannot supply another participant's ID.
+- A missing or deleted note reads as an empty note. `/versions` exposes the accessible history; `POST .../restore` accepts a `versionId` for that note and creates a new revision. Restoring a version does not rewrite existing history.
+- `GET /api/rooms/:roomId/notes/export` applies the same private-note filter before looking up versions. A room session's archive includes shared and its own private notes, including accessible deleted entries and history; the operator export can include all participants' notes. JSON, Markdown and ZIP use the same filter. ZIP contains `room-notes.json`, `room-notes.md`, per-note Markdown files and a `board.json` marker identifying the live board as excluded; it does not export board strokes.
+- Identity-v2 reads and exports recheck access before sending bytes. Writes and restores report success after the guarded write. If the commit outcome cannot be established, the audit records uncertainty rather than success or denial.
+
 ### Room documents and presentation media
 
 - `GET /api/rooms/:roomId/documents` requires `document.view`.
@@ -190,7 +199,8 @@ With a v2 room session, `GET /session-control` may return `503 identity_authorit
 - An action authorized by a room administrator assignment uses `surface-guard` instead of `surface`. The binding changes when room-state confirms the selection for the current assignment; the legacy endpoint returns `409 surface_guard_required`.
 - `GET /api/rooms/:roomId/documents/:documentId/presentation` requires `surface.view`, returns an inline PDF only while the document is bound, and is used by in-room viewers including guests.
 - `GET /api/rooms/:roomId/documents/:documentId/content` requires `surface.view` and returns bounded image/video bytes only while the document is bound.
-- `DELETE /api/rooms/:roomId/documents/:documentId` requires `document.delete`, removes matching active PDF/image/video objects through the internal room-state API, deletes the blob, and soft-deletes metadata.
+- `DELETE /api/rooms/:roomId/documents/:documentId` requires `document.delete`. It commits the deletion marker first, then removes matching active PDF/image/video objects through the internal room-state API and deletes the bytes. A cleanup failure returns `503 document_cleanup_unavailable`; the document remains unavailable and an authorized caller can retry DELETE to finish cleanup.
+- Document bytes in object storage are read through a signed server-side request. A configured legacy store is used on a confirmed missing object (`404`, or `ENOENT` for a local file). Access denial or storage failure must surface as an error; it does not justify reading a different store or a public object URL.
 
 The `presenter`, `host`, and operator `admin` roles have `document.present`. Members and guests remain view-only for presentation state. Images are limited to 16,384 pixels per dimension and 67 million pixels; videos are limited to four hours. Configure the shared PDF/image/video upload size with `DOCUMENT_UPLOAD_MAX_BYTES` and page count with `PDF_PRESENTATION_MAX_PAGES`. Video delivery intentionally uses the bounded upload blob; adaptive streaming and transcoding are not provided.
 

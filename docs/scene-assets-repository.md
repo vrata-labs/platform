@@ -171,5 +171,7 @@ pnpm test:e2e:private-assets --workers=1 --retries=0
 отдельный `scene-repositories.lock.json` публичных сцен не меняется.
 `sense-*`, Unity/SenseTower `research/exports*`, private bundles и recovery backups
 не добавляются в публичный Git, Docker layers или CI artifacts.
-`tools/check-public-assets.mjs` сохраняет роль публичного release guard.
+`tools/check-public-assets.mjs` проверяет точные имена каталогов публичной
+поставки по списку допущенных. Новая версия или каталог с похожим именем
+не наследует допуск.
 Удаление файлов из HEAD не очищает прежнюю Git-историю от proprietary blobs.

@@ -64,6 +64,8 @@ Storage modes:
 - Dev/test without object-storage credentials uses a local filesystem fallback under `SCENE_BUNDLE_LOCAL_UPLOAD_ROOT` or `apps/runtime-web/public/assets/uploaded-scene-bundles`.
 - `FEATURE_SCENE_BUNDLE_UPLOAD=false` disables the upload endpoint while leaving existing metadata/list/bind APIs available.
 
+In production, an unknown provider or missing settings for the selected provider make uploads return `503`. The presence of another provider's credentials does not enable fallback. When registering an existing bundle instead of uploading a ZIP, pass a relative `storageKey` ending in `scene.json`, without a URL scheme, absolute root, backslashes, or empty, `.` or `..` path segments.
+
 ## `scene.json`
 
 Required fields:
@@ -112,7 +114,11 @@ plane. A multilevel scene opts into explicit standing footprints in world metres
 
 `renderProfile: "baked-pbr-v1"` combines baked diffuse lighting with standard glTF
 PBR materials and environment reflections. The GLB transports an sRGB lightmap as
-`emissiveTexture` using `texCoord: 1`; every affected mesh must have `TEXCOORD_1`.
+`emissiveTexture` using effective `texCoord: 1`; every affected mesh must have
+`TEXCOORD_1`. If `KHR_texture_transform.texCoord` is present, it overrides the
+texture's base UV selection. The profile is supported for GLB/glTF. The active
+glTF scene must reach at least one primitive with a valid `vrataLightMap: true`
+material; an unused material does not satisfy this requirement.
 Material extras identify the conversion:
 
 - `vrataLightMap: true` moves that texture to the runtime lightMap slot.

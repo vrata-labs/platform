@@ -42,6 +42,12 @@ before applying effects. Errors never dump guest values or run guest formatting
 outside the budget. Memory/stack exception hints are explicitly untrusted, not
 proof of the cause. Fatal failures terminate only that instance without restart.
 
+Processing a guest payload cannot register a nested SDK request or settle a
+pending promise. Detecting reentry rejects the call without releasing the queued
+requests. A response batch is checked before settling any promise: every ID
+must identify a different, still-pending request of that VM instance. An
+unknown, repeated or already settled ID invalidates the batch.
+
 ## Verification gate
 
 Node tests cover VM and supervisor failure transitions, cumulative limits,
