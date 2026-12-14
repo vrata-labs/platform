@@ -131,6 +131,10 @@ The complete flat capability allowlist is:
 
 Requests have exactly `{ sdkApiVersion, requestId, operation, payload }`.
 Request/seat identifiers are nonempty, control-free and <=128 UTF-8 bytes.
+Plain-text fields, including statuses, display names, binding and seat IDs and
+aliases, reject Unicode control and formatting characters and line or paragraph
+separators. Valid multilingual text is preserved without normalization. Public
+plugin IDs use the separate ASCII manifest grammar.
 The VM facade exposes `context.sdk.seating.claimSelfOnEntry(seatId)`,
 `cancelPendingOwnClaim()`, `context.sdk.status.set(text)` and
 `context.sdk.scene.effects.setEnabled(effectId, enabled)` as promises.
@@ -299,8 +303,10 @@ budget before allocation. Artifact/config/message limits remain
 the SDK contract's existing limits. Output directories must already exist.
 Only explicit --out files are written, by same-directory temporary file + atomic
 rename after validation. Existing regular outputs can be replaced; symlinks and
-directories are rejected. Identical source/dependency trees with the pinned
-compiler produce identical bundle/artifact bytes across project locations.
+directories are rejected. A collision with an existing temporary filename fails
+with `io_error` and leaves both that file and the selected output unchanged.
+Identical source/dependency trees with the pinned compiler produce identical
+bundle/artifact bytes across project locations.
 
 Each invocation writes one JSON record to stdout. Success contains command,
 hashes and byte counts; failures contain only a stable error.code, without source,

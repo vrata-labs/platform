@@ -19,6 +19,12 @@ The media plane owns realtime voice and later screen share transport. It does no
 - `Leave Audio` unpublishes the local microphone track and leaves the media room available for passive receive/screen-share use.
 - Presence schema includes `muted` and `activeMedia` fields for future sync and UI hooks.
 
+## Publication authority
+
+- A LiveKit grant is tied to the exact room and media identity, with a server-chosen source class. Camera, microphone and screen are separate sources. A client cannot widen the source permissions by requesting another role, overriding SDK checks or relabeling its peer. See [the media identity and activation contract](arch/2026-09-28-room-identity-activation.md).
+- Revoking Presenter access reconciles screen publication at the media server even if the client never polls again. For an eligible publisher that had microphone and screen, this removes screen sources and their tracks while keeping microphone permission. A removed participant or a retired media generation is not covered by this exception.
+- A frame credential for the experimental browser is scoped to the current executor instance, room, media object and frame stream. It cannot be reused when the object or executor instance is replaced or after the underlying authority expires. See [frame credentials and negotiated peer lease](arch/2026-09-28-room-identity-activation.md#frame-credentials-and-negotiated-peer-lease-published).
+
 ## Implemented runtime diagnostics
 
 - Local media debug state: `not_joined`, `joining`, `joined`, `muted`, `degraded`, `failed`.

@@ -27,7 +27,9 @@ Room-session host permissions require a trusted role source in the signed token.
 
 Signed room-session roles are not operator identities. A signed room-session token with role `admin` is still denied for control-plane admin permissions unless the request uses the `CONTROL_PLANE_ADMIN_TOKEN` header.
 
-Invite-link lifecycle endpoints are not part of the current API surface. `VRATA-FEAT-014` owns private room access and invite create/revoke/use behavior; when those endpoints are added, they must declare explicit permissions and write control-plane audit entries.
+The invite list, create and revoke endpoints (`GET/POST /api/rooms/:roomId/invites` and `POST /api/rooms/:roomId/invites/:inviteId/revoke`) declare `room.invite` and audit their authorization decisions. Room-scoped access uses a trusted identity in the target room; an invite link is returned on create, never in the invite list or revoke result. Expired and revoked invites cannot admit guests. Portal-managed rooms use [platform grants](../integration-api.md), not newly created standalone invites.
+
+Waiting-room lists and decisions also require `room.invite` in the addressed room. A pending request does not authenticate a browser. Identity-v2 admission after approval still needs the original waiting proof and a valid invite for the same room and request. Rejection, a revoked or expired invite, and a lock applied before admission prevent entry. In v2, a conflicting second final decision returns `409 waiting_decision_finalized`.
 
 ## Portal-Managed Resources
 

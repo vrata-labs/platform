@@ -4,13 +4,13 @@ A room behavior is an external `.vrata-plugin.json` package built with `@vrata/r
 
 ## Who can manage behaviors
 
-- The current room-page owner or an active room administrator can manage behaviors with their room-page session. A Host can use the in-meeting authoring path with an eligible identity-v2 session. A platform administrator can also manage behaviors through the API.
+- The current room-page owner or an active room administrator can manage behaviors with their room-page session. A Host, personal-room owner or eligible runtime administrator can use the in-meeting authoring path with an identity-v2 session. A platform administrator can also manage behaviors through the API.
 - The base Member, Guest and Presenter roles do not confer these privileges. The API checks current authority on every request.
 - On a server whose shared identity floor is still 1 the behavior routes are closed: the room UI shows no author panel and loads no sandbox.
 
 ## Room UI
 
-Open **Manage space → Room behaviors**. A Host without room-page management access can use **More tools and details → Room behaviors** in the meeting.
+Open **Manage space → Room behaviors**. Eligible authors without room-page management access can use **More tools and details → Room behaviors** in the meeting.
 
 1. **Upload package** — choose a `.vrata-plugin.json` file (up to 1 MiB). Uploading stores an immutable version; it does not run anything.
 2. Review the plugin name, ID, exact version, size and SHA-256 prefix, and the **permissions requested by this exact version**. Each permission starts unchecked for a first install and for every permission a newer version adds.
@@ -22,7 +22,7 @@ Later:
 - **Switch to version X** updates or rolls back to another stored version. Permissions that version adds need a new explicit confirmation.
 - **Apply settings** changes settings of the enabled version.
 - **Disable** stops the behavior for everyone. People who are already seated keep their seats.
-- **Remove from room** unbinds a behavior and stops its future execution; **Delete version X** removes a stored version that is not bound. A bound version cannot be deleted.
+- In the panel, choose **Disable** before **Remove from room**. Removing unbinds the behavior and stops future execution. **Delete version X** removes a stored version that is not bound. A bound version cannot be deleted.
 
 Writes are paused while the browser is offline and the list is re-read when the connection returns. A conflicting change made elsewhere shows a short message and refreshes the list instead of overwriting it.
 
@@ -61,4 +61,10 @@ The [room-page routes](../room-pages-api.md#плагины-комнаты) use a
 - `DELETE /api/rooms/:roomId/plugins/bindings/:pluginId` — unbind with `expectedRevision`.
 - `DELETE /api/rooms/:roomId/plugins/packages/:packageId` — delete an unbound version.
 
-Identity-v2 `GET /session-control` responses carry `pluginBindingsRevision`, a change hint that lets running clients revalidate sooner. It is never authority: clients always re-read `GET /plugins/runtime` and keep the five-second binding lease.
+Room-scoped author endpoints accept exactly one credential: an identity-v2 bearer or the platform administrator header. Runtime binding and package-content endpoints require an admitted identity-v2 session. Room-scoped routes do not authenticate with cookies or query parameters and reject duplicate or mixed authorization headers. Browser origin checks do not trust the request's `Host`.
+
+The server checks access before reading a write body. Uploads are limited to 1 MiB both by the declared length and by the actual bytes read. Incomplete, ambiguous or timed-out uploads do not reserve a package or write its blob. The binding update body has a separate limit; its `config` is limited to 16 KiB.
+
+Locking entry does not remove a participant who is already admitted. Replacing the Host removes that person's Host-only authoring authority, but does not end their runtime subscription. Removing the participant or ending the meeting prevents issuing package content to their old session.
+
+Identity-v2 `GET /session-control` can carry `pluginBindingsRevision` to prompt early revalidation. It grants no authority. The client always re-reads `GET /plugins/runtime`; a binding lease is at most five seconds from request start and cannot outlive the session token used for the request.

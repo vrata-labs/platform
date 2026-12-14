@@ -17,6 +17,7 @@ Vrata keeps test and deployment automation in the repository and executes it in 
 ## GitHub Actions Roles
 
 - `CI`: required PR/push verification.
+- The required `asset-validation` check passes only if its asset matrix succeeded. A skipped, cancelled or missing matrix result is not a pass.
 - `Docker Publish`: internal YCR image publishing for staging.
 - YCR staging builds explicitly disable embedded provenance/SBOM attestations because YCR rejects the resulting OCI manifest list. Source and revision remain bound through OCI labels; public GHCR release attestations are a separate release concern.
 - `Staging Deploy`: internal staging deploy and verification gate with rollback.
