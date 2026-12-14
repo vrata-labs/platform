@@ -1,9 +1,10 @@
-import { errors, expect, type APIRequestContext, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { errors, expect, type APIRequestContext, type Browser, type BrowserContext, type LaunchOptions, type Locator, type Page } from "@playwright/test";
 import { PDFDocument, rgb } from "pdf-lib";
 import { installFunctionalFrameBudget } from "./functional-frame-budget";
 import { chooseMeetingPanel, confirmPersonAction, meetingRequest } from "./meeting-tools-acceptance";
 import { createDocumentMeeting } from "./document-meeting-scenarios";
 import { finalizeFunctionalDiagnostics, observeFunctionalClient, writeFunctionalDiagnostics, type FunctionalObservation } from "./functional-diagnostics";
+import { cleanupAll } from "./test-cleanup";
 
 type Input = { browser: Browser; request: APIRequestContext; origin: string; adminToken: string; expectedProtocol?: 1 | 2 };
 
@@ -27,7 +28,8 @@ async function installCaptureSource(page: Page) {
   });
 }
 
-export async function toolOrchestrationScenario(input: Input, options: { consentOnly?: boolean } = {}) {
+export async function toolOrchestrationScenario(input: Input, options: { launchOptions: LaunchOptions; consentOnly?: boolean }) {
+  const participantBrowsers: Browser[] = [];
   const contexts: BrowserContext[] = [], headers = { "x-vrata-admin-token": input.adminToken };
   const diagnostics: FunctionalObservation[] = [];
   const created = await meetingRequest(() => input.request.post(`${input.origin}/api/rooms`, { headers, data: {
@@ -38,13 +40,16 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
     phase = `onboarding-${role}`;
     const invitation = await meetingRequest(() => input.request.post(`${input.origin}${path}/invites`, { headers, data: { role, expiresInSeconds: 1200 } }));
     expect(invitation.status()).toBe(201);
-    const context = await input.browser.newContext({ viewport: role === "guest" ? { width: 390, height: 844 } : { width: 800, height: 500 },
+    // Give each participant an independent software WebGL queue.
+    const browser = role === "host" ? input.browser : await input.browser.browserType().launch(options.launchOptions);
+    if (browser !== input.browser) participantBrowsers.push(browser);
+    const context = await browser.newContext({ viewport: role === "guest" ? { width: 390, height: 844 } : { width: 800, height: 500 },
       deviceScaleFactor: .4, isMobile: role === "guest", hasTouch: role === "guest" });
     contexts.push(context);
     const page = await context.newPage();
-    // Keep CPU time for WebSocket and RTC while three clients render the scene.
-    // This scenario checks decoded pixels and transport, not scene frame rate.
-    await installFunctionalFrameBudget(page, 300);
+    // Leave time for input and transport between software-rendered frames.
+    // The scenario samples decoded pixels but does not measure frame rate.
+    await installFunctionalFrameBudget(page, 1500);
     diagnostics.push(await observeFunctionalClient(page));
     if (role !== "guest") await installCaptureSource(page);
     else await page.addInitScript(() => Object.defineProperty(navigator.mediaDevices, "getDisplayMedia", { configurable: true, value: undefined }));
@@ -66,7 +71,27 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
   const pdfPage = (page: Page, number: number) => expect.poll(() => page.evaluate(() => {
     const pdf = (window as any).__VRATA_DEBUG__?.pdfPresentation; return pdf?.renderState === "ready" ? pdf.page : null;
   }), { timeout: 45_000 }).toBe(number);
+  async function replaceOnMain(page: Page, action: Locator, existingType: "screen-share" | "pdf-presentation") {
+    const existing = await active(page);
+    expect(existing).toMatchObject({ type: existingType });
+    const confirm = page.locator("#meeting-replace-dialog[open] #meeting-replace-confirm");
+    await action.click();
+    try {
+      await confirm.click({ timeout: 15_000 });
+    } catch (error) {
+      if (!(error instanceof errors.TimeoutError)) throw error;
+      // Reconnecting invalidates consent. Request it again only for the same
+      // object revision; a concurrent replacement or edit must fail the test.
+      await expect(page.locator("#meeting-transition-status"))
+        .toHaveText("Room access or connection changed. The pending action was cancelled.");
+      await expect.poll(() => active(page), { timeout: 15_000 })
+        .toMatchObject({ objectId: existing.objectId, revision: existing.revision });
+      await action.click();
+      await confirm.click({ timeout: 15_000 });
+    }
+  }
   let phase = "onboarding";
+  let primaryFailure: { error: unknown } | undefined;
   try {
     const host = await enter("host"), member = await enter("member"), guest = await enter("guest");
     let originalPdf: string | undefined, documentId: string | undefined;
@@ -139,13 +164,13 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
     await host.page.locator("#start-share").click(); await host.page.locator("#meeting-replace-cancel").click();
     expect(await host.page.evaluate(() => (window as any).__toolCapture.calls.length)).toBe(0);
     await host.page.evaluate(() => { (window as any).__toolCapture.mode = "cancel"; });
-    await host.page.locator("#start-share").click(); await host.page.locator("#meeting-replace-confirm").click();
+    await replaceOnMain(host.page, host.page.locator("#start-share"), "pdf-presentation");
     await expect(host.page.locator("#meeting-transition-status")).toContainText("Existing content was kept");
     expect((await active(guest.page)).objectId).toBe(originalPdf);
     await host.page.evaluate(() => { (window as any).__toolCapture.mode = "hold"; });
     phase = "pdf-to-screen";
     await host.page.locator("#media-surface-select").selectOption("debug-main");
-    await host.page.locator("#start-share").click(); await host.page.locator("#meeting-replace-confirm").click();
+    await replaceOnMain(host.page, host.page.locator("#start-share"), "pdf-presentation");
     await expect(host.page.locator("#meeting-transition-status")).toContainText("Choose a screen");
     await host.page.locator("#media-surface-select").selectOption("whiteboard-wall");
     await host.page.evaluate(() => { const capture = (window as any).__toolCapture; capture.mode = "allow"; capture.release(); });
@@ -153,7 +178,7 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
     expect((await active(guest.page)).objectId).toBe(originalPdf);
     expect(await host.page.evaluate(() => (window as any).__toolCapture.streams.at(-1).getTracks().every((track: MediaStreamTrack) => track.readyState === "ended"))).toBe(true);
     await host.page.locator("#media-surface-select").selectOption("debug-main");
-    await host.page.locator("#start-share").click(); await host.page.locator("#meeting-replace-confirm").click();
+    await replaceOnMain(host.page, host.page.locator("#start-share"), "pdf-presentation");
     await expect.poll(() => guest.page.evaluate(() => (window as any).__VRATA_DEBUG__?.screenShare?.remoteSubscribedTrackCount), { timeout: 90_000 }).toBe(1);
     await expect(host.page.locator("#media-surface-select")).toHaveValue("debug-main");
     expect((await meetingRequest(() => input.request.get(`${input.origin}${path}/documents/${documentId}/presentation`, {
@@ -166,26 +191,12 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
     await expect.poll(receivedColor, { timeout: 30_000 }).toBe("red");
     await host.page.evaluate(() => { (window as any).__toolCapture.color = "#2040e8"; }); await expect.poll(receivedColor, { timeout: 30_000 }).toBe("blue");
     phase = "screen-to-pdf";
-    await host.page.locator("#document-surface-button").click(); await host.page.locator("#meeting-replace-confirm").click();
+    await replaceOnMain(host.page, host.page.locator("#document-surface-button"), "screen-share");
     await pdfPage(guest.page, 1); await host.page.locator("#presentation-next").click(); await pdfPage(guest.page, 2);
     expect(await host.page.evaluate(() => (window as any).__toolCapture.streams.every((stream: MediaStream) => stream.getTracks().every(track => track.readyState === "ended")))).toBe(true);
     expect((await active(guest.page, "whiteboard-wall")).state.strokes.length).toBe(2);
     phase = "browser-stop";
-    const coveringPdf = await active(host.page);
-    expect(coveringPdf).toMatchObject({ type: "pdf-presentation" });
-    const startShare = host.page.locator("#start-share");
-    const confirmReplacement = host.page.locator("#meeting-replace-dialog[open] #meeting-replace-confirm");
-    await startShare.click();
-    try {
-      await confirmReplacement.click({ timeout: 15_000 });
-    } catch (error) {
-      if (!(error instanceof errors.TimeoutError)) throw error;
-      // A room-state cutover cancels unconfirmed consent. Ask again for the same PDF revision.
-      await expect(host.page.locator("#meeting-transition-status")).toHaveText("Room access or connection changed. The pending action was cancelled.");
-      expect(await active(host.page)).toMatchObject({ objectId: coveringPdf.objectId, revision: coveringPdf.revision });
-      await startShare.click({ timeout: 30_000 });
-      await confirmReplacement.click({ timeout: 15_000 });
-    }
+    await replaceOnMain(host.page, host.page.locator("#start-share"), "pdf-presentation");
     await expect.poll(() => host.page.evaluate(() => (window as any).__VRATA_DEBUG__?.screenShare?.localPublishing), { timeout: 60_000 }).toBe(true);
     await host.page.evaluate(() => { const track = (window as any).__toolCapture.streams.at(-1).getVideoTracks()[0]; track.stop(); track.dispatchEvent(new Event("ended")); });
     await expect.poll(async () => (await active(guest.page))?.type ?? null, { timeout: 30_000 }).toBeNull();
@@ -206,31 +217,49 @@ export async function toolOrchestrationScenario(input: Input, options: { consent
     await expect.poll(() => member.page.evaluate(() => (window as any).__VRATA_DEBUG__?.access?.role), { timeout: 20_000 }).toBe("member");
     await expect.poll(async () => (await active(guest.page))?.type ?? null, { timeout: 30_000 }).toBeNull();
     await expect.poll(() => member.page.evaluate(() => (window as any).__toolCapture.streams.every((stream: MediaStream) => stream.getTracks().every(track => track.readyState === "ended"))), { timeout: 20_000 }).toBe(true);
-    phase = "late-picker-after-regrant";
+    phase = "grant-before-held-picker";
     await confirmPersonAction(host.page, member.participantId, "grant-presenter");
     await expect.poll(() => member.page.evaluate(() => (window as any).__VRATA_DEBUG__?.access?.role), { timeout: 20_000 }).toBe("presenter");
     await member.page.evaluate(() => { (window as any).__toolCapture.mode = "hold"; });
     const beforeCapture = await member.page.evaluate(() => (window as any).__toolCapture.calls.length);
+    phase = "open-held-picker";
     await member.page.locator("#start-share").click();
     await expect.poll(() => member.page.evaluate(() => (window as any).__toolCapture.calls.length)).toBe(beforeCapture + 1);
+    phase = "revoke-with-held-picker";
     await confirmPersonAction(host.page, member.participantId, "revoke-presenter");
     await expect.poll(() => member.page.evaluate(() => (window as any).__VRATA_DEBUG__?.access?.role), { timeout: 20_000 }).toBe("member");
+    phase = "regrant-with-held-picker";
     await confirmPersonAction(host.page, member.participantId, "grant-presenter");
     await expect.poll(() => member.page.evaluate(() => (window as any).__VRATA_DEBUG__?.access?.role), { timeout: 20_000 }).toBe("presenter");
+    phase = "resolve-held-picker-after-regrant";
     await member.page.evaluate(() => (window as any).__toolCapture.release());
     await expect(member.page.locator("#meeting-transition-status")).toContainText("pending action was cancelled");
     expect(await active(guest.page)).toBeNull();
     await expect.poll(() => member.page.evaluate(() => (window as any).__toolCapture.streams.every((stream: MediaStream) => stream.getTracks().every(track => track.readyState === "ended"))), { timeout: 20_000 }).toBe(true);
     for (const page of [host.page, member.page]) expect(await page.evaluate(() => (window as any).__toolCapture.calls.every(Boolean))).toBe(true);
+    phase = "guest-presentation-permissions";
     await chooseMeetingPanel(guest.page, "present", true); await expect(guest.page.locator("#start-share")).toBeDisabled();
     await expect(guest.page.locator("#meeting-present-status")).toContainText("Host or Presenter");
   } catch (error) {
-    await writeFunctionalDiagnostics(`F6-${phase}`, await Promise.all(diagnostics.map(value => value.snapshot())));
-    console.warn("tool_orchestration_failed", JSON.stringify({ phase })); throw error;
+    primaryFailure = { error };
+    console.warn("tool_orchestration_failed", JSON.stringify({ phase }));
+    try {
+      await writeFunctionalDiagnostics(`F6-${phase}`, await Promise.all(diagnostics.map(value => value.snapshot())));
+    } catch {
+      console.warn("tool_orchestration_diagnostics_failed");
+    }
+    throw error;
   } finally {
-    await Promise.allSettled(diagnostics.map(value => value.close()));
-    await Promise.all(contexts.map(context => context.close()));
-    expect((await meetingRequest(() => input.request.delete(`${input.origin}${path}`, { headers }))).ok()).toBe(true);
+    await cleanupAll([
+      ...diagnostics.map(value => () => value.close()),
+      ...contexts.map(context => () => context.close()),
+      ...participantBrowsers.map(browser => () => browser.close()),
+      async () => {
+        expect((await meetingRequest(() => input.request.delete(`${input.origin}${path}`, {
+          headers, timeout: 15_000
+        }))).ok()).toBe(true);
+      }
+    ], primaryFailure);
   }
 }
 
