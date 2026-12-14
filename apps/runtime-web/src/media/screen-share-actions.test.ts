@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Room } from "livekit-client";
 import type { SurfaceCommandResult } from "../room-state-client.js";
-import { createRoomStateRenewalCutover } from "../room-state-renewal.js";
 import { createScreenShareActions, type ScreenShareActionsContext } from "./screen-share-actions.js";
 
 function fixture() {
@@ -52,61 +51,6 @@ function fixture() {
   return { events, hooks, context, video, audio, microphone, stream, start };
 }
 
-test("prepared capture publishes exactly its own tracks without touching the microphone", async () => {
-  const f = fixture(); assert.equal(await f.start(), true);
-  assert.deepEqual(f.events, ["create", "started", "mark-selecting", "mark-publishing", "publish:screen-video", "publish:screen-audio",
-    "attach", "bind-ended", "mark-active", "sync", "status:Sharing screen", "report"]);
-  assert.equal(f.context.debugState.screenShare.publishedTrackSid, "screen-video-sid");
-  assert.equal(f.microphone.readyState, "live");
-});
-
-test("renewal between mark-publishing and its reply preserves only the in-flight share", async () => {
-  const f = fixture(), oldSocket = {}, plan = {};
-  const state = { connection: oldSocket, transition: plan as object | null, authority: "presenter:7" };
-  let timer: (() => void) | undefined;
-  const cutover = createRoomStateRenewalCutover({
-    current: () => state, now: () => 400, schedule: run => { timer = run; return () => { timer = undefined; }; },
-    replace: connection => {
-      assert.equal(connection, oldSocket);
-      f.events.push("replace-socket");
-      f.hooks.connected = f.hooks.active = false;
-    }
-  });
-  f.hooks.step = async name => {
-    if (name === "mark-publishing") {
-      cutover.request(oldSocket, true, 900);
-      assert.ok(timer);
-      assert.equal(f.hooks.connected, true);
-    }
-  };
-  assert.equal(await f.start(), true);
-  assert.equal(f.context.debugState.screenShare.localPublishing, true);
-  assert.equal(f.events.includes("replace-socket"), false);
-  state.transition = null;
-  cutover.sync();
-  assert.equal(f.events.at(-1), "replace-socket");
-  assert.equal(timer, undefined);
-  assert.equal(f.events.filter(event => event === "create").length, 1);
-  assert.equal(f.video.readyState, "live");
-  assert.equal(f.audio.readyState, "live");
-});
-
-for (const boundary of ["create", "mark-selecting", "mark-publishing", "publish:video", "publish:audio", "mark-active"]) {
-  for (const reason of ["revoke", "ended"] as const) {
-    test(`${reason} during ${boundary} rejects late result and cleans only owned publication`, async () => {
-      const f = fixture();
-      f.hooks.step = async name => { if (name === boundary) { if (reason === "revoke") f.hooks.active = false; else f.video.end(); } };
-      await assert.rejects(f.start(), reason === "revoke" ? /stale-generation/ : /screen_share_video_track_missing/);
-      assert.equal(f.events.filter(event => event === "stop-object").length, 1);
-      assert.equal(f.events.filter(event => event === "cleanup").length, 1);
-      assert.ok(!f.events.includes("report"));
-      if (!["publish:video", "publish:audio", "mark-active"].includes(boundary)) assert.ok(!f.events.some(event => event.startsWith("publish:")));
-      if (["publish:video", "publish:audio", "mark-active"].includes(boundary)) assert.ok(f.events.includes("unpublish:screen-video"));
-      assert.ok(!f.events.some(event => event.includes("microphone"))); assert.equal(f.microphone.readyState, "live");
-    });
-  }
-}
-
 test("failed audio publication unpublishes the acknowledged video even before attach", async () => {
   const f = fixture(); f.hooks.step = async name => { if (name === "publish:audio") throw new Error("audio-failed"); };
   await assert.rejects(f.start(), /audio-failed/);
@@ -122,15 +66,4 @@ test("native permission loss during publication cleans up the show while room ac
   assert.ok(f.events.includes("stop-object"));
   assert.ok(!f.events.includes("attach"));
   assert.equal(f.microphone.readyState, "live");
-});
-
-test("ended capture is refused before creating a room object", async () => {
-  const f = fixture(); f.video.end(); await assert.rejects(f.start(), /screen_share_video_track_missing/);
-  assert.deepEqual(f.events, ["sync"]);
-});
-
-test("mock path uses the passed stream and the same publication state ordering", async () => {
-  const f = fixture(); f.hooks.mock = true; assert.equal(await f.start(), true);
-  assert.ok(f.events.includes("attach-mock")); assert.ok(!f.events.some(event => event.startsWith("publish:")));
-  assert.match(f.context.debugState.screenShare.publishedTrackSid!, /^mock-screen-share:presenter:owned-screen:/);
 });

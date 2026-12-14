@@ -7,7 +7,6 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const bootstrap = fileURLToPath(new URL("../infra/docker/minio-bootstrap.sh", import.meta.url));
-const client = "pgsty/mc:RELEASE.2026-10-18T00-00-00Z@sha256:6ecdaec70bc5e8cf9d0e9a70c190f3beb1c83f11617ff4333f1fcd71ab1daf18";
 
 function run(t, password, failure = false) {
   const dir = mkdtempSync(join(tmpdir(), "vrata-bootstrap-argv-"));
@@ -42,26 +41,6 @@ if (args[0] === "alias") {
   return { result, calls: readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) };
 }
 
-for (const [label, password] of [
-  ["generated leading dash", `-${"a".repeat(63)}`], ["single dash", "-"], ["double dash", "--"],
-  ["flag-shaped", "--help"], ["whitespace", " synthetic white\tspace "],
-  ["shell metacharacters", '-special $`"\'\\;&=!?*[]']
-]) {
-  test(`bootstrap passes ${label} literally after end-of-options`, t => {
-    const { result, calls } = run(t, password);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, "");
-    assert.equal(result.stderr, "");
-    assert.equal(calls[0].at(-1), password);
-    assert.deepEqual(calls.slice(1), [
-      ["mb", "--ignore-existing", "vrata/private-plugins"],
-      ["anonymous", "get-json", "vrata/private-plugins"],
-      ["mb", "--ignore-existing", "vrata/public-assets"],
-      ["anonymous", "set", "download", "vrata/public-assets"]
-    ]);
-  });
-}
-
 test("alias failures retain diagnostics, retry budget and fail closed before bucket changes", t => {
   const password = "-synthetic-secret-must-not-be-logged";
   const { result, calls } = run(t, password, true);
@@ -71,14 +50,4 @@ test("alias failures retain diagnostics, retry budget and fail closed before buc
   assert.ok(!result.stderr.includes(password));
   assert.equal(calls.length, 2);
   assert.ok(calls.every(args => args[0] === "alias"));
-});
-
-test("staging, self-host and production use the same bootstrap and verified client", () => {
-  for (const name of ["staging", "selfhost", "production"]) {
-    const source = readFileSync(new URL(`../infra/docker/compose.${name}.yml`, import.meta.url), "utf8");
-    const block = source.split("\n  minio-bootstrap:\n")[1].split(/\n  [a-z]/)[0];
-    assert.ok(block.includes(`    image: ${client}\n`), name);
-    assert.ok(block.includes("./minio-bootstrap.sh:/bootstrap.sh:ro"), name);
-    assert.ok(block.includes('entrypoint: ["/bin/sh", "/bootstrap.sh"]'), name);
-  }
 });

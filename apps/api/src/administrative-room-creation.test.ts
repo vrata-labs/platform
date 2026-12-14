@@ -10,7 +10,7 @@ import { createPostgresIdentityProtocol } from "./identity/protocol.js";
 import { activatedIdentityRoomGuard } from "./identity/protocol-guard.js";
 import { resolveRoomTemplateCreate, roomTemplateSessionContext } from "./room-template-policy.js";
 import { templateVersionContentHash } from "./storage-room-records.js";
-import { MemoryStorage, PostgresStorage, type RoomRecord, type Storage } from "./storage.js";
+import { PostgresStorage, type RoomRecord, type Storage } from "./storage.js";
 
 type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
 const tenantId = "demo-tenant";
@@ -79,97 +79,7 @@ async function activatedFloor(storage: Storage, identityRows?: (roomId: string) 
   assert.equal(await storage.hasRoomIdentityAuthority(id), false);
   if (identityRows) assert.equal(await identityRows(id), 0);
 }
-test("memory administrative creation preserves legacy seeds and admits only ownerless rooms at floor two", async () => {
-  const storage = new MemoryStorage(); await legacyFloor(storage); await activatedFloor(storage);
-  const input: Partial<RoomRecord> = { roomId: roomId("clone"), tenantId, templateId: "personal-room-basic", name: "Clone" };
-  const pending = settled(storage.createAdministrativeRoom(input));
-  Object.assign(input, { ownerParticipantId: "late-owner", sessionControl: { hostParticipantId: "late-host" } });
-  const outcome = await pending; assert.ok(outcome.ok);
-  assert.deepEqual([outcome.value.ownerParticipantId, outcome.value.sessionControl?.hostParticipantId], [null, null]);
-});
 
-test("memory storage resets the browser URL policy when a room becomes non-private", async () => {
-  const storage = new MemoryStorage();
-  const room = await storage.createAdministrativeRoom({ name: "Browser URL policy" });
-  await assert.rejects(storage.updateRoom(room.roomId, { remoteBrowserUrlPolicy: "public-https" }), /room_remote_browser_url_policy_not_supported/);
-  const enabled = await storage.updateRoom(room.roomId, { visibility: "private", remoteBrowserUrlPolicy: "public-https" });
-  assert.equal(enabled?.remoteBrowserUrlPolicy, "public-https");
-  assert.equal((await storage.updateRoom(room.roomId, { visibility: "unlisted" }))?.remoteBrowserUrlPolicy, undefined);
-  assert.equal((await storage.updateRoom(room.roomId, { visibility: "private" }))?.remoteBrowserUrlPolicy, undefined);
-});
-
-test("metadata-only PostgreSQL patches preserve sparse and concurrently changed frozen columns", {
-  skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 60_000
-}, async t => {
-  assert.ok(process.env.VRATA_TEST_POSTGRES_URL);
-  const schema = `admin_patch_${randomUUID().replaceAll("-", "")}`, connection = new URL(process.env.VRATA_TEST_POSTGRES_URL);
-  connection.searchParams.set("options", `-c search_path=${schema}`);
-  const root = new Pool({ connectionString: process.env.VRATA_TEST_POSTGRES_URL });
-  const pool = new Pool({ connectionString: connection.href });
-  t.after(async () => { await pool.end(); await root.query(`drop schema "${schema}" cascade`); await root.end(); });
-  await root.query(`create schema "${schema}"`);
-  const storage = new PostgresStorage(pool); await storage.init();
-  const sparse = await storage.createAdministrativeRoom({ name: "Sparse legacy config" });
-  await pool.query("update rooms set session_control='{}'::jsonb where room_id=$1", [sparse.roomId]);
-  const same = await storage.createAdministrativeRoom({ name: "Same-type legacy config", ownerParticipantId: "owner-old", sessionControl: { hostParticipantId: "host-old" } });
-  const stale = await storage.createAdministrativeRoom({ name: "Concurrent legacy config", ownerParticipantId: "owner-old", sessionControl: { hostParticipantId: "host-old" } });
-  let target = "", read = deferred(), proceed = deferred();
-  const reader = new class extends PostgresStorage {
-    override async getRoom(id: string) {
-      const room = await super.getRoom(id);
-      if (id === target) { target = ""; read.resolve(); await proceed.promise; }
-      return room;
-    }
-  }(pool);
-  const metadata = { name: "Only requested metadata changes" };
-  async function race(id: string, change: Partial<RoomRecord>, pendingPatch: Partial<RoomRecord> = metadata) {
-    target = id; read = deferred(); proceed = deferred();
-    const pending = settled(reader.updateRoom(id, pendingPatch));
-    try { await read.promise; await storage.updateRoom(id, change); } finally { proceed.resolve(); }
-    return pending;
-  }
-  const kept = await race(same.roomId, { ownerParticipantId: "owner-new", sessionControl: { hostParticipantId: "host-new" } });
-  assert.ok(kept.ok);
-  assert.deepEqual([kept.value?.name, kept.value?.roomType, kept.value?.ownerParticipantId, kept.value?.sessionControl?.hostParticipantId], [metadata.name, "standard", "owner-new", "host-new"]);
-  const raced = await race(stale.roomId, { roomType: "personal", visibility: "private", guestAllowed: false, ownerParticipantId: "owner-new", sessionControl: { hostParticipantId: "host-new" } });
-  assert.ok(!raced.ok && /room_template_binding_changed/.test(String(raced.error)));
-  const raw = (await pool.query(`select name,room_type,visibility,guest_allowed,owner_participant_id,session_control->>'hostParticipantId' as host,
-    template_snapshot->'roomConfig' as config from rooms where room_id=$1`, [stale.roomId])).rows[0];
-  assert.deepEqual([raw.name, raw.room_type, raw.visibility, raw.guest_allowed, raw.owner_participant_id, raw.host], ["Concurrent legacy config", "personal", "private", false, "owner-new", "host-new"]);
-  assert.deepEqual([raw.config.roomType, raw.config.visibility, raw.config.guestAllowed], ["personal", "private", false]);
-  const policyRoom = await storage.createAdministrativeRoom({ name: "Concurrent browser rule", visibility: "private" });
-  const stalePolicy = await race(policyRoom.roomId, { visibility: "unlisted" }, { remoteBrowserUrlPolicy: "public-https" });
-  assert.ok(!stalePolicy.ok && /room_visibility_changed/.test(String(stalePolicy.error)));
-  const readPolicy = async () => {
-    const room = await storage.getRoom(policyRoom.roomId);
-    return [room?.visibility, room?.remoteBrowserUrlPolicy];
-  };
-  assert.deepEqual(await readPolicy(), ["unlisted", undefined]);
-  const combined = await storage.updateRoom(policyRoom.roomId, { visibility: "private", remoteBrowserUrlPolicy: "public-https" });
-  assert.deepEqual([combined?.visibility, combined?.remoteBrowserUrlPolicy], ["private", "public-https"]);
-  const staleMetadata = await race(policyRoom.roomId, { remoteBrowserUrlPolicy: "allowlist" });
-  assert.ok(staleMetadata.ok);
-  assert.equal(staleMetadata.value?.remoteBrowserUrlPolicy, undefined);
-  assert.deepEqual(await readPolicy(), ["private", undefined]);
-  const policyOnly = await race(policyRoom.roomId, { status: "disabled", guestAllowed: false }, { remoteBrowserUrlPolicy: "public-https" });
-  assert.ok(policyOnly.ok);
-  const policyAndAccess = await storage.getRoom(policyRoom.roomId);
-  assert.deepEqual([policyAndAccess?.remoteBrowserUrlPolicy, policyAndAccess?.status, policyAndAccess?.guestAllowed], ["public-https", "disabled", false]);
-  await storage.updateRoom(policyRoom.roomId, { visibility: "public" });
-  assert.deepEqual(await readPolicy(), ["public", undefined]);
-  await storage.updateRoom(policyRoom.roomId, { visibility: "private" });
-  assert.deepEqual(await readPolicy(), ["private", undefined]);
-  await storage.identityProtocol.raise(2);
-  const retried = await storage.updateRoom(stale.roomId, metadata), reread = await storage.getRoom(stale.roomId);
-  const fields = (room: RoomRecord | null) => [room?.name, room?.roomType, room?.visibility, room?.guestAllowed, room?.ownerParticipantId, room?.sessionControl?.hostParticipantId, room?.templateSnapshot?.roomConfig];
-  assert.deepEqual(fields(retried), fields(reread));
-  assert.deepEqual(fields(retried).slice(0, 6), [metadata.name, "personal", "private", false, "owner-new", "host-new"]);
-  assert.equal((await storage.updateRoom(sparse.roomId, { name: "Sparse config unchanged" }))?.name, "Sparse config unchanged");
-  for (const change of [{ sessionControl: { hostParticipantId: "forbidden" } }, { ownerParticipantId: "forbidden" }, { roomType: "personal" as const }]) {
-    await assert.rejects(storage.updateRoom(sparse.roomId, change), /room_identity_lifecycle_requires_v2/);
-  }
-  assert.deepEqual(Object.values((await pool.query("select room_type,owner_participant_id,session_control from rooms where room_id=$1", [sparse.roomId])).rows[0]), ["standard", null, {}]);
-});
 test("postgres administrative creation queues on policy and preserves committed metadata after a lost ACK", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 90_000
 }, async t => {

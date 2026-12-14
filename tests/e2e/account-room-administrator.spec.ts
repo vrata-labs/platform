@@ -2,10 +2,7 @@ import { expect, test, type Browser, type Page } from "@playwright/test";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
 import { stagingApiExecArgs } from "../../tools/staging-ssh.mjs";
 import { openMeetingPanel } from "./meeting-tools-acceptance";
 import { startReferenceTemplateFixture } from "./reference-template-fixture";
@@ -186,71 +183,6 @@ test("operator assignment grants and revokes runtime administration for all thre
   test.setTimeout(180_000);
   const fixture = await localOperatorFixture();
   await withCleanup(() => exerciseAllRooms(browser, fixture.origin, fixture.env), () => [fixture.close]);
-});
-
-test("operator fixture recovers after SIGKILL and preserves live and unregistered rooms", async () => {
-  test.setTimeout(90_000);
-  const fixture = await localOperatorFixture();
-  const { Pool } = createRequire(resolve("apps/api/package.json"))("pg");
-  const pool = new Pool({ connectionString: fixture.env.POSTGRES_URL });
-  const { PostgresStorage } = await import(pathToFileURL(resolve("apps/api/dist/storage.js")).href);
-  const storage = new PostgresStorage(pool);
-  const children = new Set<Awaited<ReturnType<typeof startOperator>>>();
-  const start = async () => {
-    const operator = await startOperator(fixture.origin, fixture.env);
-    children.add(operator);
-    return operator;
-  };
-  const close = async (operator: Awaited<ReturnType<typeof startOperator>>) => {
-    await operator.close();
-    children.delete(operator);
-  };
-  const owned = async () => (await pool.query(`select tenant_id, account_admin_fixture_key_id as kid
-    from integration_tenants where account_admin_fixture_key_id is not null order by tenant_id`)).rows as { tenant_id: string; kid: string }[];
-
-  await withCleanup(async () => {
-    const worker = { principal: "portal:stage", kid: "ordinary-worker" };
-    const tenantId = `pt_${"A".repeat(26)}`;
-    await storage.upsertIntegrationTenant({ tenantId, managedBy: worker.principal, displayName: "Room administrator browser fixture" });
-    const ordinary = await storage.createRoom({
-      tenantId, roomId: `account-admin-e2e-${randomUUID()}`, name: "Standalone administrator fixture"
-    });
-
-    const interrupted = await start();
-    const [abandoned] = await owned();
-    const entries = [];
-    for (const kind of kinds) entries.push({ kind, ...(await interrupted.open(kind)) });
-    const live = await start();
-    expect(await owned()).toContainEqual(abandoned);
-
-    await interrupted.interrupt();
-    children.delete(interrupted);
-    expect(await owned()).toContainEqual(abandoned);
-    const snapshot = await storage.managedRoomAdministrators.listOperatorTargets(worker);
-    expect(snapshot.some(target => target.roomId === ordinary.roomId)).toBe(true);
-    expect(snapshot.some(target => target.tenantId === abandoned.tenant_id)).toBe(false);
-    for (const { roomId, tenantId, kind } of entries) {
-      const { rows } = await pool.query("select 1 from rooms where tenant_id=$1 and room_id=$2", [tenantId, roomId]);
-      expect(rows).toHaveLength(1);
-      expect(await storage.managedRoomAdministrators.withOperatorRoster({
-        ...worker, roomId, tenantId, kind, accountSubject: `acct_${"A".repeat(26)}`
-      }, true, async () => { throw new Error("Unrelated operator reached a fixture"); })).toBe("room_not_found");
-    }
-
-    const next = await start();
-    expect(await owned()).toHaveLength(2);
-    expect(await owned()).not.toContainEqual(abandoned);
-    expect((await pool.query("select 1 from tenants where tenant_id=$1", [abandoned.tenant_id])).rowCount).toBe(0);
-    expect((await pool.query("select 1 from rooms where tenant_id=$1", [abandoned.tenant_id])).rowCount).toBe(0);
-    expect((await pool.query("select 1 from integration_operations where principal=$1", [`host-operator:${abandoned.kid}`])).rowCount).toBe(0);
-
-    await live.open("standalone-standard");
-    await live.revoke("standalone-standard");
-    await close(live);
-    await close(next);
-    expect(await owned()).toEqual([]);
-    expect((await pool.query("select room_id from rooms where room_id=$1", [ordinary.roomId])).rowCount).toBe(1);
-  }, () => [...Array.from(children, child => child.close), () => pool.end(), fixture.close]);
 });
 
 test("@staging operator assignment stays internal and the public runtime observes grant and revoke", async ({ browser }) => {

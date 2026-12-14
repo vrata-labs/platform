@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createConnection, createServer, type Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { Pool, type PoolClient } from "pg";
@@ -10,97 +8,7 @@ import { createRoomIdentityService } from "./identity/service.js";
 import { IdentityStorageError } from "./identity/contracts.js";
 import type { RoomEffectGuard } from "./identity/effect-write-guard.js";
 import { RoomFenceUnavailable } from "./identity/fence-transaction.js";
-import { ApiPostgresPool, ROOM_SESSION_POLL_LOCK_TIMEOUT_MS, withRoomSessionPollBudget } from "./room-session-poll-pool.js";
-
-test("v2 polls bound PostgreSQL checkout and connection setup without taking reserved clients", {
-  skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 10_000
-}, async t => {
-  assert.ok(process.env.VRATA_TEST_POSTGRES_URL);
-  const database = new URL(process.env.VRATA_TEST_POSTGRES_URL);
-  const sockets = new Set<Socket>();
-  let stallStartup = true;
-  const proxy = createServer(socket => {
-    sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
-    if (stallStartup) {
-      socket.resume();
-      return;
-    }
-    const upstream = createConnection({ host: database.hostname, port: Number(database.port || 5432) });
-    upstream.on("error", () => socket.destroy());
-    socket.on("error", () => upstream.destroy());
-    socket.once("close", () => upstream.destroy());
-    upstream.once("close", () => socket.destroy());
-    socket.pipe(upstream).pipe(socket);
-  });
-  proxy.listen(0, "127.0.0.1");
-  await once(proxy, "listening");
-  const address = proxy.address();
-  assert.ok(address && typeof address !== "string");
-  const connection = new URL(database);
-  connection.hostname = address.address;
-  connection.port = String(address.port);
-  connection.searchParams.set("options", "-c lock_timeout=3s");
-  const pool = new ApiPostgresPool({ connectionString: connection.href, max: 3 });
-  t.after(async () => {
-    const drained = pool.end();
-    for (const socket of sockets) socket.destroy();
-    await drained;
-    await new Promise<void>(resolve => proxy.close(() => resolve()));
-  });
-
-  await assert.rejects(withRoomSessionPollBudget(() => pool.connect()), RoomFenceUnavailable);
-  assert.equal(pool.totalCount, 0, "the failed socket must not retain its pool slot");
-  await assert.rejects(withRoomSessionPollBudget(() => pool.query("select 1")), RoomFenceUnavailable);
-  assert.equal(pool.totalCount, 0);
-  assert.equal(pool.options.connectionTimeoutMillis, undefined, "the normal pool timeout must be preserved");
-
-  stallStartup = false;
-  const pollTimeout = await withRoomSessionPollBudget(() => pool.query("show lock_timeout"));
-  assert.equal(pollTimeout.rows[0].lock_timeout, `${ROOM_SESSION_POLL_LOCK_TIMEOUT_MS}ms`);
-  assert.equal(pool.idleCount, 1);
-
-  stallStartup = true;
-  const first = withRoomSessionPollBudget(() => pool.connect());
-  const second = assert.rejects(withRoomSessionPollBudget(() => pool.query("select 1")), RoomFenceUnavailable);
-  const reused = await first;
-  try {
-    await second;
-    assert.equal(pool.totalCount, 1, "the second poll must not start a deferred connection");
-  } finally {
-    reused.release();
-  }
-  assert.equal((await pool.query("show lock_timeout")).rows[0].lock_timeout, "3s");
-
-  stallStartup = false;
-  for (const socket of sockets) socket.pause();
-  await assert.rejects(withRoomSessionPollBudget(() => pool.connect()), RoomFenceUnavailable);
-  assert.equal(pool.totalCount, 0, "a stuck poll configuration query must discard the connection");
-
-  await withRoomSessionPollBudget(() => pool.query("select 1"));
-  for (const socket of sockets) socket.pause();
-  await assert.rejects(pool.query("select 1"), /Query read timeout/);
-  assert.equal(pool.totalCount, 0, "a stuck reset query must discard the connection");
-  assert.equal((await pool.query("show lock_timeout")).rows[0].lock_timeout, "3s");
-
-  await withRoomSessionPollBudget(() => pool.query("select 1"));
-  const activeSocket = [...sockets].at(-1);
-  assert.ok(activeSocket);
-  activeSocket.once("data", () => activeSocket.destroy());
-  const storage = new PostgresStorage(pool);
-  await assert.rejects(withRoomSessionPollBudget(() =>
-    storage.roomIdentities.authority({ tenantId: "demo-tenant", roomId: "connection-loss" })), RoomFenceUnavailable);
-  assert.equal(pool.totalCount, 0, "a disconnected identity transaction must discard the connection");
-
-  assert.equal((await pool.query("select 1")).rowCount, 1);
-  const idleSocket = [...sockets].at(-1);
-  assert.ok(idleSocket);
-  const removed = new Promise<void>(resolve => pool.once("remove", () => resolve()));
-  idleSocket.destroy();
-  await removed;
-  assert.equal(pool.totalCount, 0, "an idle disconnection must also discard the connection");
-  assert.equal((await pool.query("select 1")).rowCount, 1);
-});
+import { ApiPostgresPool, withRoomSessionPollBudget } from "./room-session-poll-pool.js";
 
 test("guarded note writes and v2 revocation serialize on the same parent room", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 90_000

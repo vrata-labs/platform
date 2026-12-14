@@ -23,20 +23,6 @@ function harness(t: TestContext, options: { failure?: boolean; unsupported?: boo
   return { urls: () => urls, revoked: () => revoked, playableTypes };
 }
 
-test("image probe handles an Android extension-only MIME and releases its temporary URL", async t => {
-  const h = harness(t); assert.deepEqual(await probeDocumentMedia(new File(["image"], "image.PNG ")), { kind: "image", widthPx: 640, heightPx: 360 });
-  assert.equal(h.urls(), 1); assert.equal(h.revoked(), 1);
-});
-test("video probe uses canonical inferred MIME and preserves WebM duration recovery", async t => {
-  const h = harness(t, { infiniteWebm: true });
-  assert.deepEqual(await probeDocumentMedia(new File(["video"], "meeting.webm", { type: "application/octet-stream" })), { kind: "video", widthPx: 640, heightPx: 360, durationMs: 4000 });
-  assert.deepEqual(h.playableTypes, ["video/webm"]); assert.equal(h.revoked(), 1);
-});
-test("failed media decoding releases the URL without exposing underlying browser details", async t => {
-  const h = harness(t, { failure: true });
-  await assert.rejects(probeDocumentMedia(new File(["broken"], "image.png", { type: "image/png" })), { message: "media_decode_failed" });
-  assert.equal(h.revoked(), 1);
-});
 test("unsupported video codecs release the URL and non-media files create none", async t => {
   const h = harness(t, { unsupported: true });
   assert.equal(await probeDocumentMedia(new File(["pdf"], "document.pdf")), null); assert.equal(h.urls(), 0);

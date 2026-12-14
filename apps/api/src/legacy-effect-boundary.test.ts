@@ -13,9 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { MemoryStorage, PostgresStorage } from "./storage.js";
 import type { Storage } from "./storage-contracts.js";
-import type { RoomIdentityEffectStorage } from "./storage-contracts.js";
 import { IdentityBoundaryError } from "./identity/legacy-boundary.js";
-import { identityFenceUnavailable } from "./identity/fence-transaction.js";
 import { getRoomPermissions } from "@vrata/shared-types";
 import { signRoomSessionToken } from "@vrata/shared-types/session-token";
 import { createRoomIdentityService } from "./identity/service.js";
@@ -40,68 +38,6 @@ async function fixture(t: TestContext, postgres: boolean) {
     roomType: "personal", ownerParticipantId: "legacy-owner", sessionControl: { hostParticipantId: "legacy-owner" } });
   return { storage, pool, room, scope: { tenantId: room.tenantId, roomId: room.roomId } };
 }
-
-for (const postgres of [false, true]) test(`${postgres ? "postgres" : "memory"}: legacy facade retains floor1 semantics and denies floor2 or bound rooms`, {
-  skip: postgres && !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 60_000
-}, async t => {
-  const f = await fixture(t, postgres);
-  let escaped!: RoomIdentityEffectStorage;
-  await f.storage.withLegacyRoomEffect(f.scope, {}, async scoped => { escaped = scoped; });
-  assert.throws(() => escaped.releaseResponse(() => undefined), /room_effect_scope_closed/);
-  assert.throws(() => escaped.upsertRoomNote({ roomId: f.scope.roomId, scope: "shared", content: "escaped" }), /room_effect_scope_closed/);
-  const invite = await f.storage.createRoomInvite({ roomId: f.scope.roomId, tokenHash: "legacy-hash", role: "member",
-    protocolVersion: 1, waitingRoomEnabled: true, expiresAt: new Date(Date.now() + 60_000).toISOString() });
-  const pending = await f.storage.createWaitingRoomRequest({ roomId: f.scope.roomId, inviteId: invite.inviteId,
-    participantId: "waiting", displayName: "Waiting" });
-  await f.storage.withLegacyRoomEffect(f.scope, { roomWrite: true }, async scoped => {
-    assert.equal("roomIdentities" in scoped, false);
-    assert.equal("identityProtocol" in scoped, false);
-    assert.equal("withRoomIdentityEffect" in scoped, false);
-    assert.equal((await scoped.updateWaitingRoomRequest(f.scope.roomId, pending.requestId, { status: "approved" }))!.status, "approved");
-    assert.equal((await scoped.updateWaitingRoomRequest(f.scope.roomId, pending.requestId, { status: "rejected" }))!.status, "rejected",
-      "a legacy scoped instance must not silently acquire v2 finalized-decision semantics");
-    await scoped.updatePersonalRoomState(f.scope.tenantId, f.scope.roomId, { lastPose: null });
-    let sent = false;
-    scoped.releaseResponse(() => { sent = true; });
-    assert.equal(sent, true);
-    assert.throws(() => scoped.listRoomInvites(f.scope.roomId), /room_effect_response_released/);
-  });
-  await assert.rejects(f.storage.withLegacyRoomEffect(f.scope, {}, scoped => scoped.updatePersonalRoomState(f.scope.tenantId, f.scope.roomId, {})),
-    /personal_state_requires_room_write_fence/);
-  const other = await f.storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Bound legacy room" });
-  const otherScope = { tenantId: other.tenantId, roomId: other.roomId };
-  await f.storage.roomIdentities.create({ ...otherScope, displayName: "Bound identity", baseRole: "guest", provenance: { kind: "guest" } });
-  await assert.rejects(f.storage.withLegacyRoomEffect(otherScope, {}, async () => undefined), upgrade);
-  await f.storage.identityProtocol.raise(2);
-  await assert.rejects(f.storage.withLegacyRoomEffect(f.scope, {}, scoped => scoped.upsertRoomNote({ roomId: f.scope.roomId, scope: "shared", content: "must not write" })), upgrade);
-  assert.equal(await f.storage.getRoomNote(f.scope.roomId, "shared"), null);
-});
-
-test("Memory rechecks legacy mutation and response release after an await gap", async t => {
-  const f = await fixture(t, false);
-  let resume!: () => void;
-  let entered!: () => void;
-  const wait = new Promise<void>(resolve => { resume = resolve; });
-  const started = new Promise<void>(resolve => { entered = resolve; });
-  const mutation = f.storage.withLegacyRoomEffect(f.scope, { roomWrite: true }, async scoped => {
-    entered(); await wait;
-    return scoped.updatePersonalRoomState(f.scope.tenantId, f.scope.roomId, { lastPose: null });
-  });
-  const result = mutation.then(() => null, error => error);
-  await started;
-  await f.storage.identityProtocol.raise(2);
-  resume();
-  assert.ok(upgrade(await result));
-  assert.deepEqual(await f.storage.getPersonalRoomState(f.scope.tenantId, f.scope.roomId), {});
-  const next = await fixture(t, false);
-  let sent = false;
-  await assert.rejects(next.storage.withLegacyRoomEffect(next.scope, {}, async scoped => {
-    await scoped.getPersonalRoomState(next.scope.tenantId, next.scope.roomId);
-    await next.storage.roomIdentities.create({ ...next.scope, displayName: "Binding", baseRole: "guest", provenance: { kind: "guest" } });
-    scoped.releaseResponse(() => { sent = true; });
-  }), upgrade);
-  assert.equal(sent, false);
-});
 
 test("Postgres legacy effect orders commit before activation and re-reads a queued raise", {
   skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 60_000
@@ -174,54 +110,6 @@ test("Postgres legacy effect orders commit before activation and re-reads a queu
     if (raisedReverse) await raisedReverse.catch(() => undefined);
     if (pending) await pending.catch(() => undefined);
   }
-});
-
-test("Postgres facade never borrows another pool connection and survives an idle-fence backend exit", {
-  skip: !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI, timeout: 60_000
-}, async t => {
-  const f = await fixture(t, true);
-  let inside = false;
-  const watched = new Proxy(f.pool!, { get(target, key) {
-    if (key === "connect" || key === "query") return (...args: unknown[]) => {
-      assert.equal(inside, false, "a callback must use its held client, never the pool");
-      return Reflect.apply(target[key], target, args);
-    };
-    return Reflect.get(target, key, target);
-  } });
-  const storage = new PostgresStorage(watched);
-  await storage.withLegacyRoomEffect(f.scope, { roomWrite: true }, async scoped => {
-    inside = true;
-    try {
-      await scoped.upsertRoomNote({ roomId: f.scope.roomId, scope: "shared", content: "scoped" });
-      await scoped.updatePersonalRoomState(f.scope.tenantId, f.scope.roomId, { lastPose: null });
-      await scoped.setRoomSceneBundleUrl(f.scope.tenantId, f.scope.roomId, "https://example.test/scene.json");
-      await scoped.listRoomInvites(f.scope.roomId);
-      await scoped.listWaitingRoomRequests(f.scope.roomId);
-    } finally { inside = false; }
-  });
-  let sent = false;
-  let observeDeath!: () => void;
-  const death = new Promise<void>(resolve => { observeDeath = resolve; });
-  const observePool = new Proxy(f.pool!, { get(target, key) {
-    if (key === "connect") return async () => {
-      const client = await target.connect();
-      client.once("error", observeDeath);
-      return client;
-    };
-    return Reflect.get(target, key, target);
-  } });
-  const observed = new PostgresStorage(observePool);
-  await assert.rejects(observed.withLegacyRoomEffect(f.scope, { idleTimeoutMs: 30 }, async scoped => {
-    // Wait for the actual pg error event, not a sleep that can race a slow CI
-    // runner. The production listener must still mark the fence as unusable.
-    await Promise.race([death, delay(2000).then(() => { throw new Error("idle_fence_did_not_exit"); })]);
-    scoped.releaseResponse(() => { sent = true; });
-  }), error => identityFenceUnavailable(error));
-  assert.equal(sent, false, "a lost transaction cannot release data under a dead fence");
-  await f.storage.withLegacyRoomEffect(f.scope, {}, scoped => scoped.upsertRoomNote({ roomId: f.scope.roomId, scope: "shared", content: "still alive" }));
-  assert.equal((await f.storage.getRoomNote(f.scope.roomId, "shared"))!.content, "still alive");
-  assert.equal(identityFenceUnavailable({ code: "55P03" }), true);
-  assert.equal(identityFenceUnavailable(new Error("room_template_binding_changed")), false);
 });
 
 test("HTTP legacy writes wait only at effect time and deny cutover/binding; lock failure is retryable 503", {

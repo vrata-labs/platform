@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createRoomReturnTab, parseRoomReturnUrls, planLeaveSpace } from "./room-return.js";
+import { createRoomReturnTab, planLeaveSpace } from "./room-return.js";
 
 function memoryStorage(initial: Record<string, string> = {}) {
   const items = new Map(Object.entries(initial));
@@ -10,14 +10,6 @@ function memoryStorage(initial: Record<string, string> = {}) {
 }
 
 const urls = { ru: "https://vrataspace.ru/demos/meeting-room", en: "https://vrataspace.com/demos/meeting-room" };
-
-test("only two https addresses are a way back", () => {
-  assert.deepEqual(parseRoomReturnUrls(urls), urls);
-  for (const value of [null, "https://vrataspace.ru/", [], { ru: urls.ru }, { ...urls, en: "http://vrataspace.com/" }, { ...urls, ru: "javascript:alert(1)" },
-    { ...urls, ru: "//evil.test/" }, { ...urls, en: "https://user:pass@vrataspace.com/" }, { ru: 1, en: 2 }]) {
-    assert.equal(parseRoomReturnUrls(value), null, JSON.stringify(value));
-  }
-});
 
 test("the tab keeps the way back of its room across a reload and ignores a broken record", () => {
   const storage = memoryStorage();

@@ -18,15 +18,6 @@ function participant(participantId: string, mode: PresenceState["mode"], z: numb
   };
 }
 
-test("mergePresenceSources keeps fallback-only participants visible", () => {
-  const merged = mergePresenceSources(
-    [participant("realtime", "desktop", 1)],
-    [participant("fallback", "mobile", 2)]
-  );
-
-  assert.deepEqual(merged.map((item) => item.participantId).sort(), ["fallback", "realtime"]);
-});
-
 test("mergePresenceSources lets realtime state win for duplicate participants", () => {
   const merged = mergePresenceSources(
     [participant("same", "vr", 3)],

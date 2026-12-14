@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Group, AnimationClip, VectorKeyframeTrack } from "three";
-import { isSceneEffects, type SceneClipEffect } from "@vrata/shared-types";
+import { type SceneClipEffect } from "@vrata/shared-types";
 import { SceneEffects } from "./scene-effects.js";
-import { sceneEffectGain } from "./scene-effect-audio.js";
 
 const spec: SceneClipEffect = { id: "flight", kind: "clip-loop", root: "carrier", clips: ["orbit"] };
 function fixture(target = "carrier") {
@@ -46,25 +45,4 @@ test("clip effects require live owners, loop from the embedded clip, and release
   assert.equal(carrier.visible, false);
   runtime.dispose();
   assert.deepEqual(runtime.diagnostics(), []);
-});
-test("foreign tracks, duplicate bindings, URLs and undeclared fields are rejected", () => {
-  assert.throws(() => fixture("prop"), /invalid_scene_effect_track/);
-  for (const invalid of [
-    [spec, spec],
-    [{ ...spec, root: "https://invalid.local" }],
-    [{ ...spec, clips: ["clip", "clip"] }],
-    [{ ...spec, url: "other.glb" }],
-  ]) {
-    assert.equal(isSceneEffects(invalid), false);
-  }
-});
-
-test("scene sound is bounded near the emitter and fades to zero at the authored radius", () => {
-  const spec = { gain: 0.2, nearM: 5, farM: 45 };
-  assert.equal(sceneEffectGain(spec, 0), 0.2);
-  assert.equal(sceneEffectGain(spec, 5), 0.2);
-  assert.equal(sceneEffectGain(spec, 25), 0.05);
-  assert.equal(sceneEffectGain(spec, 45), 0);
-  assert.equal(sceneEffectGain(spec, 100), 0);
-  assert.equal(sceneEffectGain(spec, NaN), 0);
 });

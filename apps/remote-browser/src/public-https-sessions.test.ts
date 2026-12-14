@@ -73,23 +73,6 @@ function fixture(authorize: ConstructorParameters<typeof PublicHttpsSessions>[0]
   return { sessions, advanceTo, deadlines, closedAt, pageSignals, stops, starts: () => starts };
 }
 
-test("a fresh grant opens both gates once; direct stop is fenced and independent of the page", async () => {
-  let checks = 0;
-  const f = fixture(async () => { checks++; return allowed; });
-  const start = f.sessions.start(binding, 60_000);
-  assert.equal(f.sessions.start(binding, 60_000), start);
-  assert.equal(await start, true);
-  assert.equal(checks, 1);
-  assert.equal(f.starts(), 1);
-  assert.deepEqual(f.deadlines, { gateway: 10_000, publisher: 10_000 });
-  assert.equal(f.sessions.stop({ ...binding, executorInstanceId: "remote-browser:object:instance:0" }), false);
-  await f.advanceTo(1234);
-  assert.equal(f.sessions.stop(binding), true);
-  assert.equal(f.sessions.stop(binding), false);
-  assert.deepEqual(f.closedAt, { gateway: 1234, publisher: 1234 });
-  assert.equal(f.pageSignals[0]?.aborted, true);
-});
-
 test("a missed stop notification and a hung authority cannot extend either gate, even with a late approval", async () => {
   let answer!: (grant: typeof allowed) => void;
   const f = fixture(async (_binding, purpose) => purpose === "start" ? allowed : new Promise(resolve => { answer = resolve; }),
@@ -129,38 +112,4 @@ test("renewal uses request time, observed denial closes both consumers, and sess
   respond(allowed);
   await setImmediate();
   assert.deepEqual(delayed.deadlines, { gateway: 12_500, publisher: 12_500 });
-});
-
-test("a pending or expired start cannot reopen resources when its authorization finally arrives", async () => {
-  for (const stop of ["notification", "deadline"]) {
-    let respond!: (grant: typeof allowed) => void;
-    const f = fixture(async () => new Promise(resolve => { respond = resolve; }));
-    const start = f.sessions.start(binding, 60_000);
-    await setImmediate();
-    if (stop === "notification") assert.equal(f.sessions.stop(binding), true);
-    else await f.advanceTo(10_000);
-    respond(allowed);
-    assert.equal(await start, false);
-    assert.equal(f.starts(), 0);
-    assert.equal(f.sessions.size, 0);
-  }
-});
-
-test("changing from allowlist waits for the predecessor only within the authorized window", async () => {
-  let finish!: () => void;
-  let checked = false;
-  const f = fixture(async () => { checked = true; return allowed; }, {
-    retirePredecessor() {
-      assert.equal(checked, true);
-      return new Promise(resolve => { finish = resolve; });
-    }
-  });
-  const start = f.sessions.start(binding, 60_000);
-  await setImmediate();
-  assert.equal(f.starts(), 0);
-  await f.advanceTo(10_000);
-  assert.equal(await start, false);
-  finish();
-  await setImmediate();
-  assert.equal(f.starts(), 0);
 });

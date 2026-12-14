@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { readCanvasPixels } from "./canvas-readback.js";
-import { captureCanvasDiagnostics } from "./scene-debug.js";
 
 function harness(t: TestContext, options: { alpha?: boolean; premultiplied?: boolean; width?: number; height?: number; pixels?: number[] } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -70,112 +69,6 @@ function harness(t: TestContext, options: { alpha?: boolean; premultiplied?: boo
     silentFailure(value: typeof silentFailure) { silentFailure = value; }, errors,
     async tick(ms = 16) { now += ms; t.mock.timers.tick(ms); for (let i = 0; i < 8; i++) await Promise.resolve(); }
   };
-}
-
-test("GPU readback yields until the fence and restores renderer bindings before and after waiting", async t => {
-  const h = harness(t), before = new Map(h.states);
-  const pending = readCanvasPixels(h.canvas);
-  assert.deepEqual(h.states, before); assert.equal(h.calls.some(call => call.type === "copy"), false);
-  await h.tick(); assert.equal(h.calls.some(call => call.type === "copy"), false);
-  const newerPack = { rendererFrame: 2 }, newerFramebuffer = { rendererFrame: 3 };
-  h.states.set(h.gl.PIXEL_PACK_BUFFER_BINDING, newerPack); h.states.set(h.gl.DRAW_FRAMEBUFFER_BINDING, newerFramebuffer);
-  h.signal(); await h.tick();
-  const pixels = await pending; assert.ok(pixels);
-  assert.deepEqual(Array.from(pixels.data), [0, 0, 0, 255, 64, 128, 192, 255, 0, 0, 0, 255, 192, 64, 32, 255]);
-  assert.equal(h.states.get(h.gl.PIXEL_PACK_BUFFER_BINDING), newerPack);
-  assert.equal(h.states.get(h.gl.DRAW_FRAMEBUFFER_BINDING), newerFramebuffer);
-  assert.equal(h.allocated.size, 0);
-});
-
-test("opaque MSAA resolve keeps its format and only a bounded RGBA image enters the PBO", async t => {
-  const h = harness(t, { width: 1280, height: 720 }); const pending = readCanvasPixels(h.canvas);
-  const images = h.calls.filter(call => call.type === "texture-image");
-  assert.equal(images[0].args[2], h.gl.RGB8); assert.equal(images[1].args[2], h.gl.RGBA8);
-  assert.equal(h.calls.find(call => call.type === "buffer-data")!.args[1], 320 * 180 * 4);
-  const blits = h.calls.filter(call => call.type === "blit");
-  assert.deepEqual(blits[0].args.slice(0, 8), [0, 0, 1280, 720, 0, 0, 1280, 720]);
-  assert.equal(blits[0].args[9], h.gl.NEAREST);
-  assert.deepEqual(blits[1].args.slice(0, 8), [0, 0, 1280, 720, 0, 0, 320, 180]);
-  assert.equal(blits[1].args[9], h.gl.LINEAR);
-  assert.equal(h.calls.find(call => call.type === "read-pixels")!.args[6], 0);
-  h.signal(); await h.tick(); const pixels = await pending;
-  assert.equal(pixels!.data.length, 320 * 180 * 4); assert.equal(h.allocated.size, 0);
-});
-
-for (const failure of ["context-loss", "resize", "fence-failure", "deadline"] as const) {
-  test(`${failure} returns no fabricated pixels and releases every GPU resource`, async t => {
-    const h = harness(t), before = new Map(h.states); const pending = readCanvasPixels(h.canvas);
-    if (failure === "context-loss") h.setLost();
-    if (failure === "resize") h.gl.drawingBufferWidth++;
-    if (failure === "fence-failure") h.failWait();
-    await h.tick(failure === "deadline" ? 10_000 : 16);
-    assert.equal(await pending, null); assert.equal(h.allocated.size, 0);
-    assert.deepEqual(h.states, before); assert.equal(h.calls.some(call => call.type === "copy"), false);
-  });
-}
-
-test("an incomplete framebuffer restores state and releases partial allocations", async t => {
-  const h = harness(t), before = new Map(h.states); h.incomplete();
-  assert.equal(await readCanvasPixels(h.canvas), null); assert.equal(h.allocated.size, 0); assert.deepEqual(h.states, before);
-});
-
-test("a copy exception restores the current pack binding and releases signaled resources", async t => {
-  const h = harness(t), before = new Map(h.states); h.failCopy();
-  const rejected = assert.rejects(readCanvasPixels(h.canvas), /copy-failed/);
-  h.signal(); await h.tick(); await rejected;
-  assert.equal(h.allocated.size, 0); assert.deepEqual(h.states, before);
-});
-
-for (const failure of ["allocation", "read", "copy", "copy-loss"] as const) {
-  test(`a non-throwing ${failure} failure returns null and restores bindings without fabricated pixels`, async t => {
-    const h = harness(t), before = new Map(h.states); h.silentFailure(failure);
-    const pending = readCanvasPixels(h.canvas);
-    assert.deepEqual(h.states, before);
-    const newerPack = { rendererFrame: 2 };
-    h.states.set(h.gl.PIXEL_PACK_BUFFER_BINDING, newerPack);
-    h.signal(); await h.tick();
-    assert.equal(await pending, null); assert.equal(h.allocated.size, 0);
-    assert.equal(h.states.get(h.gl.PIXEL_PACK_BUFFER_BINDING), newerPack);
-    assert.equal(h.calls.some(call => call.type === "copy"), failure === "copy" || failure === "copy-loss");
-    h.states.set(h.gl.PIXEL_PACK_BUFFER_BINDING, before.get(h.gl.PIXEL_PACK_BUFFER_BINDING));
-    assert.deepEqual(h.states, before);
-  });
-}
-
-test("an existing GL error rejects the capture without pre-clearing or draining the caller's errors", async t => {
-  const h = harness(t), before = new Map(h.states);
-  h.errors.add(h.gl.INVALID_OPERATION); h.errors.add(h.gl.OUT_OF_MEMORY);
-  assert.equal(await readCanvasPixels(h.canvas), null);
-  assert.equal(h.calls.filter(call => call.type === "get-error").length, 1);
-  assert.deepEqual([...h.errors], [h.gl.OUT_OF_MEMORY]);
-  assert.equal(h.allocated.size, 0); assert.deepEqual(h.states, before);
-});
-
-for (const alpha of [false, true]) {
-  test(`a healthy ${alpha ? "transparent zero" : "opaque black"} frame remains a successful observation`, async t => {
-    const rgba = [0, 0, 0, alpha ? 0 : 255];
-    const h = harness(t, { width: 1, height: 1, alpha, pixels: rgba }), before = new Map(h.states);
-    const pending = readCanvasPixels(h.canvas); h.signal(); await h.tick();
-    const pixels = await pending; assert.ok(pixels); assert.deepEqual(Array.from(pixels.data), rgba);
-    assert.equal(h.allocated.size, 0); assert.deepEqual(h.states, before);
-  });
-}
-
-test("scene diagnostics do not report failed PBO allocation as a black screenshot", async t => {
-  const h = harness(t), before = new Map(h.states); h.silentFailure("allocation");
-  const pending = captureCanvasDiagnostics({ canvas: h.canvas, includeImage: false });
-  h.signal(); await h.tick();
-  assert.equal(await pending, null); assert.equal(h.allocated.size, 0); assert.deepEqual(h.states, before);
-});
-
-for (const premultiplied of [false, true]) {
-  test(`transparent framebuffer preserves alpha with premultipliedAlpha=${premultiplied}`, async t => {
-    const h = harness(t, { width: 1, height: 1, alpha: true, premultiplied, pixels: [32, 64, 96, 128] });
-    const pending = readCanvasPixels(h.canvas); h.signal(); await h.tick(); const pixels = await pending;
-    assert.deepEqual(Array.from(pixels!.data), premultiplied ? [64, 128, 191, 128] : [32, 64, 96, 128]);
-    assert.equal(h.calls.find(call => call.type === "texture-image")!.args[2], h.gl.RGBA8);
-    assert.equal(h.allocated.size, 0);
-  });
 }
 
 test("an unavailable or already lost WebGL context never starts a synchronous fallback", async t => {

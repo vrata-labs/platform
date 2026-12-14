@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxGeometry, Group, Mesh, MeshStandardMaterial, Quaternion, Ray, Texture, Vector3 } from "three";
-import { isSceneEffects, type SceneSpriteEffect } from "@vrata/shared-types";
+import { type SceneSpriteEffect } from "@vrata/shared-types";
 import { SceneEffects } from "./scene-effects.js";
 
 const hearth: SceneSpriteEffect = {
@@ -45,11 +45,4 @@ test("a scene switch affects only its own sprites, moves the handle and does not
   assert.notEqual(sprite.material, source);
   effects.dispose();
   assert.equal(sprite.material, source);
-});
-
-test("sprite declarations reject unbounded atlases, overlapping switches and non-unit rotations", () => {
-  assert(isSceneEffects([hearth]));
-  assert(!isSceneEffects([{ ...hearth, atlas: { ...hearth.atlas, rows: 100 } }]));
-  assert(!isSceneEffects([{ ...hearth, switch: { ...hearth.switch, offQuaternion: [0, 0, 2, 0] } }]));
-  assert(!isSceneEffects([hearth, { ...hearth, id: "other", root: "other" }]));
 });

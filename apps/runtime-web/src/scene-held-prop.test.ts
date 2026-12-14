@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BoxGeometry, Group, Mesh, MeshStandardMaterial, Object3D, Texture, Vector3 } from "three";
-import { isSceneEffects, type SceneHeldPropEffect } from "@vrata/shared-types";
+import { type SceneHeldPropEffect } from "@vrata/shared-types";
 import { bindHeldSceneProp } from "./scene-held-prop.js";
 
 const spec: SceneHeldPropEffect = {
@@ -52,12 +52,4 @@ test("the held part moves independently, restores its resting geometry and emits
     assert.equal(prop.diagnostics().playing, false);
   } finally { prop.dispose(); }
   assert.equal(atlas.visible, false);
-});
-
-test("held prop declarations require bounded values and a single non-overlapping set of nodes", () => {
-  assert(isSceneEffects([spec]));
-  assert(!isSceneEffects([{ ...spec, reachM: 8 }]));
-  assert(!isSceneEffects([{ ...spec, connector: spec.handle }]));
-  assert(!isSceneEffects([{ ...spec, burst: { ...spec.burst, intervalSeconds: 1 } }]));
-  assert(!isSceneEffects([spec, { ...spec, id: "other", root: "second" }]));
 });

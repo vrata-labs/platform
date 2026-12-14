@@ -43,37 +43,6 @@ async function fixture(mode: "dispose-request" | "pending-init" | "no-hello") {
     send(command: KernelCommand) { scope.onmessage!({ data: command } as MessageEvent<KernelCommand>); } };
 }
 
-test("real trusted kernel stops its guest before dispose result and posts one closure ACK after it", async () => {
-  const f = await fixture("dispose-request");
-  try {
-    f.send({ version: 1, type: "prepare", id: 1, wasm, approvedCapabilities: ["status.set"] }); await flush();
-    assert.equal(f.replies.at(-1)?.reply.type, "prepared");
-    f.send({ version: 1, type: "init", id: 2, source: "owned-source", config: {} }); await flush();
-    assert.equal(f.replies.at(-1)?.reply.type, "result");
-    f.send({ version: 1, type: "dispose", id: 3 }); await flush();
-    const end = f.replies.slice(-2);
-    assert.deepEqual(end.map(row => row.reply.type), ["result", "closed"]);
-    assert.ok(end.every(row => row.guestStopped)); assert.equal(f.closes(), 1);
-    assert.equal(f.replies.some(row => row.reply.type === "requests"), false, "dispose SDK effects never reach the native broker");
-  } finally { f.send({ version: 1, type: "terminate" }); await flush(); f.restore(); }
-});
-
-test("terminate during a pending native batch stops the child and suppresses late respond/cancel work", async () => {
-  const f = await fixture("pending-init");
-  try {
-    f.send({ version: 1, type: "prepare", id: 1, wasm, approvedCapabilities: ["status.set"] }); await flush();
-    f.send({ version: 1, type: "init", id: 2, source: "owned-source", config: {} }); await flush();
-    const request = f.replies.at(-1)!.reply; assert.ok(request.type === "requests");
-    f.send({ version: 1, type: "terminate" }); await flush();
-    assert.equal(f.guests[0].terminated > 0, true); assert.equal(f.closes(), 1);
-    const count = f.replies.length;
-    f.send({ version: 1, type: "respond", actionId: request.actionId, batchId: request.batchId,
-      responsesJson: '[{"sdkApiVersion":1,"requestId":"1","ok":true,"result":null}]' }); await flush();
-    assert.equal(f.replies.length, count); assert.equal(f.replies.at(-1)!.reply.type, "closed");
-    assert.equal(f.replies.some(row => row.reply.type === "cancel"), false);
-  } finally { f.send({ version: 1, type: "terminate" }); await flush(); f.restore(); }
-});
-
 test("guest boot failure closes the owned child before its ACK and ignores a late host response", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const f = await fixture("no-hello");

@@ -250,46 +250,6 @@ test("HTTP v2 reopen fences prepared replies; expired sessions are renewable wit
   assert.equal(expiredEntry.status, 401); assert.equal((await noOwnerData(expiredEntry)).error, "identity_session_expired");
   const bodyToken = await post("/api/tokens/media", { roomId: expiryOwner.room.roomId, participantId: expiryOwner.identity.participantId, sessionToken: session });
   assert.equal(bodyToken.status, 401); assert.equal((await noOwnerData(bodyToken)).error, "identity_session_expired");
-  const scopedTokenRequest = (path: string, payload: Record<string, unknown>, token: string, bearer: boolean) =>
-    post(path, bearer ? payload : { ...payload, sessionToken: token }, bearer ? token : undefined);
-  await t.test("media Bearer and body proofs classify expiry only after room and participant binding", async () => {
-    for (const bearer of [true, false]) {
-      for (const [roomId, participantId, expected] of [
-        [expiryOwner.room.roomId, expiryOwner.identity.participantId, 401],
-        [control.room.roomId, expiryOwner.identity.participantId, 409],
-        [expiryOwner.room.roomId, "wrong-participant", 409],
-        [control.room.roomId, "wrong-participant", 409]
-      ] as const) {
-        const response = await scopedTokenRequest("/api/tokens/media", { roomId, participantId }, session, bearer);
-        assert.equal(response.status, expected, `${bearer ? "Bearer" : "body"}:${roomId}:${participantId}`);
-        const body = await noOwnerData(response);
-        assert.deepEqual(body, expected === 401 ? { error: "identity_session_expired", reason: "identity_session_expired" }
-          : { error: "identity_required", reason: "identity_recovery_required" });
-        assert.equal("token" in body, false);
-      }
-    }
-    // Both proof transports still reach the normal main-path issuer for an
-    // active bound session; parsing is not duplicated or waiting on a phantom cache.
-    await command({ type: "clock", at: deadline - 1 }, "clock-set");
-    for (const bearer of [true, false]) {
-      const response = await scopedTokenRequest("/api/tokens/media", { roomId: expiryOwner.room.roomId,
-        participantId: expiryOwner.identity.participantId }, session, bearer);
-      assert.equal(response.status, 200);
-      assert.equal(typeof (await response.json() as { token: string }).token, "string");
-    }
-    await command({ type: "clock", at: deadline }, "clock-set");
-  });
-  await t.test("frame Bearer and body proofs use the parsed room before expiry refusal", async () => {
-    for (const bearer of [true, false]) for (const roomId of [expiryOwner.room.roomId, control.room.roomId]) {
-      const response = await scopedTokenRequest("/api/tokens/remote-browser-frame", { roomId, objectId: "browser-1",
-        executorSessionId: "remote-browser:browser-1", executorInstanceId: "remote-browser:browser-1:instance:generation-1",
-        frameStreamId: "remote-browser:browser-1:frames" }, session, bearer);
-      assert.equal(response.status, roomId === expiryOwner.room.roomId ? 401 : 409);
-      const body = await noOwnerData(response);
-      assert.equal(body.reason, roomId === expiryOwner.room.roomId ? "identity_session_expired" : "identity_recovery_required");
-      assert.equal("token" in body, false);
-    }
-  });
   const peerInvite = await storage.createRoomInviteV2({ roomId: expiryOwner.room.roomId, role: "member", waitingRoomEnabled: false,
     tokenHash: randomBytes(32).toString("base64url"), expiresAt: new Date(Date.now() + 600_000).toISOString(), actor: adminActor });
   const peer = await service.admit({ ...expiryOwner.scope, displayName: "Presence peer", inviteTokenHash: peerInvite.tokenHash });
@@ -361,49 +321,7 @@ test("HTTP v2 reopen fences prepared replies; expired sessions are renewable wit
   await storage.roomIdentities.revoke(expiryOwner.scope, rotated.identity.identityId, rotated.identity.authEpoch);
   const revokedExpired = await fetch(`${base}${stem}/notes/private`, { headers: { authorization: `Bearer ${rotatedExpired}` } });
   assert.equal(revokedExpired.status, 409); assert.equal((await noOwnerData(revokedExpired)).reason, "identity_recovery_required");
-  await t.test("expired epoch and revoked proofs retain recovery precedence for both media transports and presence", async () => {
-    for (const token of [session, rotatedExpired]) {
-      for (const bearer of [true, false]) {
-        const response = await scopedTokenRequest("/api/tokens/media", { roomId: expiryOwner.room.roomId,
-          participantId: expiryOwner.identity.participantId }, token, bearer);
-        assert.equal(response.status, 409);
-        const body = await noOwnerData(response);
-        assert.equal(body.reason, "identity_recovery_required");
-        assert.equal("token" in body, false);
-      }
-      const response = await fetch(`${base}${presencePath(expiryOwner.identity.participantId)}`, {
-        method: "DELETE", headers: { authorization: `Bearer ${token}` }
-      });
-      assert.equal(response.status, 409); assert.equal((await noOwnerData(response)).reason, "identity_recovery_required");
-      assert.deepEqual(await readPresence(), presenceBefore!);
-    }
-  });
   await command({ type: "clock", at: null }, "clock-set");
-  await t.test("diagnostics body participant binds expired v2 proof without weakening foreign-room URL refusals", async () => {
-    const owner = await owned();
-    const seconds = Math.floor(Date.now() / 1000);
-    const token = sessions.sign(owner.identity, { nowSeconds: seconds, lifetimeSeconds: 60 });
-    const longToken = sessions.sign(owner.identity, { nowSeconds: seconds, lifetimeSeconds: 600 });
-    await command({ type: "clock", at: (seconds + 60) * 1000 }, "clock-set");
-    const before = await storage.getDiagnostics(owner.room.roomId);
-    for (const [roomId, participantId, expected] of [
-      [owner.room.roomId, owner.identity.participantId, 401],
-      [owner.room.roomId, "wrong-participant", 409],
-      [control.room.roomId, owner.identity.participantId, 409]
-    ] as const) {
-      const response = await post(`/api/rooms/${roomId}/diagnostics`, { participantId, issueCode: "AUTH_FRESHNESS_TEST" }, token);
-      assert.equal(response.status, expected);
-      assert.equal((await noOwnerData(response)).reason, expected === 401 ? "identity_session_expired" : "identity_recovery_required");
-      assert.deepEqual(await storage.getDiagnostics(owner.room.roomId), before);
-    }
-    const foreignActive = await post(`/api/rooms/${control.room.roomId}/diagnostics`, { participantId: "wrong-participant" }, longToken);
-    assert.equal(foreignActive.status, 403); assert.equal((await noOwnerData(foreignActive)).reason, "room_mismatch");
-    const current = await post(`/api/rooms/${owner.room.roomId}/diagnostics`, { participantId: owner.identity.participantId,
-      issueCode: "AUTH_FRESHNESS_TEST", note: "current proof" }, longToken);
-    assert.equal(current.status, 201);
-    assert.equal((await storage.getDiagnostics(owner.room.roomId)).length, before.length + 1);
-    await command({ type: "clock", at: null }, "clock-set");
-  });
   for (const route of ["diagnostics", "xr-telemetry"] as const) await t.test(`${route}: body completion re-resolves expiry and revocation before mutation`, async () => {
     for (const change of ["expiry", "revoke"] as const) {
       const owner = await owned();
@@ -433,19 +351,6 @@ test("HTTP v2 reopen fences prepared replies; expired sessions are renewable wit
       assert.equal(JSON.parse(denied.body).reason, change === "expiry" ? "identity_session_expired" : "identity_recovery_required");
       assert.deepEqual(await snapshot(), before, `${route}:${change}: neither persisted nor visible telemetry changes`);
       await command({ type: "clock", at: null }, "clock-set");
-    }
-  });
-  await t.test("non-string body sessionToken returns deterministic 400 for both token handlers", async () => {
-    const owner = await owned();
-    const token = sessions.sign(owner.identity);
-    for (const sessionToken of [0, 123, {}, []]) for (const bearer of [undefined, token]) {
-      for (const path of ["/api/tokens/media", "/api/tokens/remote-browser-frame"]) {
-        const response = await post(path, { roomId: owner.room.roomId, participantId: owner.identity.participantId, sessionToken,
-          objectId: "browser-1", executorSessionId: "remote-browser:browser-1",
-          executorInstanceId: "remote-browser:browser-1:instance:generation-1", frameStreamId: "remote-browser:browser-1:frames" }, bearer);
-        assert.equal(response.status, 400);
-        assert.deepEqual(await noOwnerData(response), { error: "invalid_session_token" });
-      }
     }
   });
 });

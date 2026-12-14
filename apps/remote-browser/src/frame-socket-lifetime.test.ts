@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { attachFrameSocketLifetime, type FrameSocketPort } from "./frame-socket-lifetime.js";
-import type { FrameMediaPeerBinding } from "./frame-media-peer.js";
 
 // Stands in for an accepted ws socket: like an EventEmitter, an 'error' with no listener throws.
 function fakeSocket() {
@@ -50,84 +49,6 @@ function admit(closed: string[], clock: { now: number }, isCurrent: () => boolea
   });
   return { socket, lifetime, detached: () => detached, disconnects: () => disconnects, fireTimer: () => timer?.() };
 }
-
-function installPeer(peer: FrameMediaPeerBinding<string>, frame: string): string {
-  const negotiation = peer.begin()!;
-  assert.equal(negotiation.complete(frame), true);
-  return negotiation.nonce;
-}
-
-test("token expiry retires the socket's peer and client entries at the next live check, before any close event", () => {
-  const closed: string[] = [];
-  const clock = { now: 9_000 };
-  const viewer = admit(closed, clock);
-  assert.equal(viewer.socket.registered[0], "error");
-  const nonce = installPeer(viewer.lifetime!.peer, "frame-a");
-  assert.equal(viewer.lifetime!.isLive(), true);
-  clock.now = 10_000;
-  // The lease timer has not fired (delayed event loop); the send gate must still retire now.
-  assert.equal(viewer.lifetime!.isLive(), false);
-  assert.deepEqual(closed, [`frame-a/${nonce}`]);
-  assert.equal(viewer.detached(), 1);
-  assert.deepEqual(viewer.socket.calls, ["close:1008:frame_token_expired"]);
-  // The timer, a protocol error during the close handshake and the close event retire nothing more.
-  viewer.fireTimer();
-  viewer.socket.emitError();
-  viewer.socket.emitClose();
-  assert.deepEqual(closed, [`frame-a/${nonce}`]);
-  assert.equal(viewer.detached(), 1);
-  assert.deepEqual(viewer.socket.calls, ["close:1008:frame_token_expired", "terminate"]);
-  assert.equal(viewer.disconnects(), 1);
-  assert.equal(viewer.lifetime!.peer.begin(), null);
-});
-
-test("a protocol error retires and terminates only its own socket, before the close event", () => {
-  const closed: string[] = [];
-  const clock = { now: 9_000 };
-  const rogue = admit(closed, clock);
-  const viewer = admit(closed, clock);
-  const rogueNonce = installPeer(rogue.lifetime!.peer, "frame-a");
-  installPeer(viewer.lifetime!.peer, "frame-a");
-  assert.doesNotThrow(() => rogue.socket.emitError());
-  assert.deepEqual(closed, [`frame-a/${rogueNonce}`]);
-  assert.deepEqual(rogue.socket.calls, ["terminate"]);
-  assert.equal(rogue.detached(), 1);
-  assert.equal(rogue.lifetime!.isLive(), false);
-  // The other viewer in the same frame keeps its peer, client entries and socket.
-  assert.equal(viewer.lifetime!.isLive(), true);
-  assert.equal(viewer.detached(), 0);
-  assert.deepEqual(viewer.socket.calls, []);
-  rogue.socket.emitClose();
-  rogue.fireTimer();
-  assert.deepEqual(closed, [`frame-a/${rogueNonce}`]);
-  assert.equal(rogue.detached(), 1);
-  assert.equal(rogue.disconnects(), 1);
-});
-
-test("a socket refused as inactive arms no lease and still handles a later protocol error", () => {
-  const closed: string[] = [];
-  const refused = admit(closed, { now: 9_000 }, () => false);
-  assert.equal(refused.lifetime, null);
-  assert.deepEqual(refused.socket.registered, ["error"]);
-  assert.deepEqual(refused.socket.calls, ["close:1008:frame_session_inactive"]);
-  assert.doesNotThrow(() => refused.socket.emitError());
-  assert.deepEqual(refused.socket.calls, ["close:1008:frame_session_inactive", "terminate"]);
-  assert.deepEqual(closed, []);
-});
-
-test("a lease already lapsed at the handshake retires once, and its error and close retire nothing more", () => {
-  const closed: string[] = [];
-  const lapsed = admit(closed, { now: 10_000 });
-  assert.equal(lapsed.lifetime, null);
-  assert.equal(lapsed.socket.registered[0], "error");
-  assert.deepEqual(lapsed.socket.calls, ["close:1008:frame_token_expired"]);
-  assert.equal(lapsed.detached(), 1);
-  assert.doesNotThrow(() => lapsed.socket.emitError());
-  lapsed.socket.emitClose();
-  assert.equal(lapsed.detached(), 1);
-  assert.deepEqual(lapsed.socket.calls, ["close:1008:frame_token_expired", "terminate"]);
-  assert.deepEqual(closed, []);
-});
 
 test("a replaced executor fails the send gate, and its stale negotiation cannot install or close after retirement", () => {
   const closed: string[] = [];

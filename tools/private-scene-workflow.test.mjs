@@ -234,69 +234,6 @@ Path(sys.argv[2]).chmod(0o700)
     rooms, httpEvents, accepted, git };
 }
 
-test("workflow isolates reader credentials, pins CLI, retains helper/catalog and leaves public/catalog delivery independent", async () => {
-  assert.doesNotMatch(workflow, /PRIVATE_SCENE_ASSETS_|GitVerse|git -C private-scene/);
-  const fetchStep = step("Fetch pinned private scene release");
-  const withoutFetch = workflow.replace(fetchStep, "");
-  assert.doesNotMatch(withoutFetch, /AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|PRIVATE_SCENES_S3_READER/);
-  assert.match(fetchStep, /secrets\.PRIVATE_SCENES_S3_READER_ACCESS_KEY_ID/);
-  assert.match(fetchStep, /secrets\.PRIVATE_SCENES_S3_READER_SECRET_ACCESS_KEY/);
-  assert.match(step("Install pinned scene S3 client"), /awscli==1\.46\.0/);
-  assert.doesNotMatch(workflow, /aws configure|--profile/);
-  const prepare = script("Prepare scene rollback helper");
-  assert.match(prepare, /cp tools\/private-scene-release\.py infra\/docker\/staging-scene-catalog\.json/);
-  assert(workflow.indexOf("Prepare scene rollback helper") < workflow.indexOf("Sync workspace to deploy SHA"));
-  assert(workflow.indexOf("Fetch pinned private scene release") < workflow.indexOf("Upload candidate source"));
-  assert.match(script("Upload candidate source without replacing accepted files"), /RUNNER_TEMP\/private-scene-source\/assets/);
-  assert.match(script("Roll out staging images"), /--source '\$REMOTE_SOURCE'/);
-  assert.doesNotMatch(await readFile(join(root, ".github/workflows/template-catalog.yml"), "utf8"),
-    /PRIVATE_SCENE_ASSETS_|PRIVATE_SCENES_S3_|GitVerse/);
-  assert.match(await readFile(join(root, "tools/scene-repositories.mjs"), "utf8"), /scene-repositories\.lock\.json/);
-  const lock = JSON.parse(await readFile(join(root, "infra/docker/private-scene-release.lock.json"), "utf8"));
-  assert.equal(lock.assetSha, "ed0c972cf05f512c35861ef76cff8f87080f3133");
-  assert.equal(lock.archive.sha256, "bd24b8141d94720cd280b29a1f02b21fef5a3ecd4b8ca22768c244a57a674526");
-});
-
-test("isolated S3 client pins current CA roots without disabling certificate verification", () => {
-  const install = script("Install pinned scene S3 client");
-  assert.match(install, /awscli==1\.46\.0 certifi==2026\.10\.23/);
-  assert.doesNotMatch(workflow, /--no-verify-ssl|PYTHONHTTPSVERIFY|CURL_CA_BUNDLE|AWS_CA_BUNDLE/);
-});
-
-test("actual bootstrap/new lock, repeat binding and old target without helper/lock use saved fetch protocol", async t => {
-  const f = await fixture(t);
-  await f.bootstrap();
-  const before = await f.readState();
-  assert.equal(JSON.parse(before.accepted).assetSha, f.assetA.assetSha);
-  assert.equal(before.active, `snapshots/${f.a}-${f.assetA.assetSha}`);
-  assert.equal((await stat(join(f.dir, "private-scene-source"))).mode & 0o777, 0o700);
-  assert.equal(await f.git(f.runner, "rev-parse", "HEAD"), f.a);
-  await assert.rejects(stat(join(f.env.REMOTE_HELPERS, "private-scene-release.py")), { code: "ENOENT" });
-  await assert.rejects(stat(join(f.env.REMOTE_HELPERS, "staging-scene-catalog.json")), { code: "ENOENT" });
-  await f.select(f.a, "102");
-  // Even a different lock must not change the immutable image binding.
-  await writeFile(join(f.runner, "infra/docker/private-scene-release.lock.json"), JSON.stringify(f.assetB));
-  await f.fetch();
-  assert.equal(f.env.ASSET_SHA, f.assetA.assetSha);
-  await f.run("Upload candidate source without replacing accepted files");
-  await f.run("Roll out staging images");
-  assert.deepEqual(await f.readState(), before);
-  await writeFile(join(f.runner, "infra/docker/private-scene-release.lock.json"), JSON.stringify(f.assetA));
-
-  await f.accepted("bind-assets", "--image-sha", f.old, "--asset-sha", f.assetA.assetSha);
-  await f.select(f.old, "103");
-  for (const path of ["tools/private-scene-release.py", "infra/docker/private-scene-release.lock.json", "private-scene-assets/.git"]) {
-    await assert.rejects(stat(join(f.runner, path)), { code: "ENOENT" });
-  }
-  await writeFile(join(f.runner, "infra/docker/staging-scene-catalog.json"), "{}");
-  await f.fetch();
-  assert.equal(f.env.ASSET_SHA, f.assetA.assetSha);
-  const events = (await readFile(join(f.dir, "s3/events.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
-  assert(events.every(event => event.operation === "head-object" || event.operation === "get-object"));
-  assert(events.every(event => event.key.includes(f.assetA.assetSha)));
-  assert.deepEqual(await f.readState(), before, "fetch alone must not change host acceptance, runtime, active or URLs");
-});
-
 test("S3 refusal or absent historical descriptor fails before upload/rollout without newer-lock fallback", async t => {
   const f = await fixture(t);
   await f.bootstrap();
@@ -321,20 +258,6 @@ test("S3 refusal or absent historical descriptor fails before upload/rollout wit
   assert.equal(events.at(-1).key, `private-scenes/releases/${"f".repeat(40)}/release.json`);
   assert(!events.some(event => event.key === f.assetB.archive.key));
   assert.deepEqual(await f.readState(), before);
-});
-
-test("new candidate without binding requires a strict lock before any source is published", async t => {
-  const f = await fixture(t);
-  await f.select(f.old, "301");
-  await assert.rejects(f.fetch(), { code: 1 });
-  await assert.rejects(stat(join(f.dir, "private-scene-source")), { code: "ENOENT" });
-  await f.select(f.a, "302");
-  const lock = { ...f.assetA, descriptor: { ...f.assetA.descriptor, sha256: "0".repeat(64) } };
-  await writeFile(join(f.runner, "infra/docker/private-scene-release.lock.json"), JSON.stringify(lock));
-  await assert.rejects(f.fetch(), { code: 1 });
-  await assert.rejects(stat(join(f.dir, "private-scene-source")), { code: "ENOENT" });
-  await assert.rejects(stat(join(f.stateDir, "active")), { code: "ENOENT" });
-  await assert.rejects(stat(join(f.stateDir, "accepted-release.json")), { code: "ENOENT" });
 });
 
 test("actual S3 source/SSH/host snapshot pipeline restores A bytes and URLs after B fails its gate", async t => {

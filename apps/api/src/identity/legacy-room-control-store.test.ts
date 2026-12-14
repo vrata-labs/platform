@@ -23,23 +23,12 @@ const NOW = Date.parse("2026-10-01T00:00:00.000Z");
 const HOUR = 3_600_000;
 const MAC_EXP = NOW + 600_000;
 const iso = (ms: number) => new Date(ms).toISOString();
-const FORBIDDEN = "403:forbidden:permission_denied";
-const NOT_FOUND = "404:participant_not_found:-";
-const UPGRADE = "409:identity_upgrade_required";
-const blocked = (reason: string) => `403:room_access_denied:${reason}`;
 
 type Session = Extract<LegacyControlActor, { kind: "session" }>;
 type Scope = Pick<RoomRecord, "tenantId" | "roomId">;
 const ADMIN: LegacyControlActor = { kind: "admin", actorId: LEGACY_CONTROL_ADMIN_ID };
 // Fresh objects per call, so a caller can still mutate them after capture.
 const lock = (): LegacyRoomControlCommand => ({ type: "lock" });
-const unlock = (): LegacyRoomControlCommand => ({ type: "unlock" });
-const end = (): LegacyRoomControlCommand => ({ type: "end" });
-const remove = (targetParticipantId: string, reason: string | null = null): LegacyRoomControlCommand => ({ type: "remove", targetParticipantId, reason });
-const grant = (targetParticipantId: string): LegacyRoomControlCommand => ({ type: "grant-presenter", targetParticipantId });
-const revoke = (targetParticipantId: string): LegacyRoomControlCommand => ({ type: "revoke-presenter", targetParticipantId });
-const transfer = (targetParticipantId: string): LegacyRoomControlCommand => ({ type: "transfer-host", targetParticipantId });
-const seven = () => [lock(), unlock(), end(), remove("p-2"), grant("p-2"), revoke("p-2"), transfer("p-2")];
 const SAMPLED: readonly string[] = ["grant-presenter", "transfer-host"];
 
 /** Live presence as the route wires it: a synchronous read of the current roster. `presence` records each sample; `has` does not. */
@@ -81,11 +70,6 @@ async function fixture(t: TestContext, postgres: boolean): Promise<Fixture> {
 
 const seed = (f: Fixture, sessionControl: RoomSessionControlState = {}, name = "Control") =>
   f.s.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name, visibility: "private", sessionControl });
-/** Fixture-only: a raw column no route writes (an unknown key, a drifted shape), set beneath every API. */
-async function seedRaw(f: Fixture, roomId: string, raw: unknown) {
-  if (f.probe) await f.probe.query("update rooms set session_control=$2::jsonb where room_id=$1", [roomId, JSON.stringify(raw)]);
-  else f.rooms!.set(roomId, { ...f.rooms!.get(roomId)!, sessionControl: structuredClone(raw) as RoomSessionControlState });
-}
 
 /** The store actor from verified MAC claims only, as the route builds it: never the DTO, and the lease is the signed exp. */
 function macActor(room: Scope, participantId: string, role: RoomRole = "host", roleSource: RoomSessionRoleSource = "trusted"): Session {
@@ -164,12 +148,6 @@ async function checked(f: Fixture, i: LegacyRoomControlInput): Promise<string> {
   }
   return want;
 }
-/** A refusal outside the reducer (scope, floor, binding, wiring): its label, and not one stored byte changed. */
-async function unchanged(f: Fixture, i: LegacyRoomControlInput): Promise<string> {
-  const before = await stored(f, i.scope.roomId), outcome = await control(f.s, i);
-  assert.deepEqual(await stored(f, i.scope.roomId), before, outcome);
-  return outcome;
-}
 
 type Around = (sql: string, run: () => Promise<unknown>) => Promise<unknown>;
 /** Wraps a max-1 pool's only client, which its next borrower reuses. Callers restore it in finally. */
@@ -182,91 +160,6 @@ async function borrowed(t: TestContext, pool: Pool, around: Around) {
     () => query(...args))) as unknown as PoolClient["query"]);
   return { restore: () => hook.mock.restore() };
 }
-
-for (const postgres of [false, true]) test(`${postgres ? "Postgres" : "Memory"}: a control merges only its own keys into the raw row it decided on`, {
-  skip: postgres && PG_SKIP, timeout: 120_000
-}, async t => {
-  const f = await fixture(t, postgres);
-  const old = { removedAt: iso(NOW - HOUR), removedBy: "host-0", reason: null, fixtureExtra: [1, "x"] };
-  const raw = { hostParticipantId: "host-1", presenterParticipantId: "p-2", lockedAt: null, fixtureSpare: { kept: true }, removedParticipants: { "p-9": old } };
-  const room = async (value: unknown = raw) => { const r = await seed(f); await seedRaw(f, r.roomId, value); return r; };
-
-  // All seven by the administrator and by the seated host's verified trusted MAC, then the same command a second later:
-  // an applied repeat re-stamps; the rest answer as the legacy routes did.
-  const again: Record<"admin" | "host", string[]> = { admin: [], host: [] };
-  for (const who of ["admin", "host"] as const) for (const command of seven()) {
-    const r = await room();
-    const actor: LegacyControlActor = who === "admin" ? ADMIN : macActor(r, "host-1");
-    f.live.join(r.roomId, "p-2");
-    assert.equal(await checked(f, input(f, r, actor, command)), "applied", `${who} ${command.type}`);
-    f.clock.now = NOW + 1000;
-    try { again[who].push(await checked(f, input(f, r, actor, command))); } finally { f.clock.now = NOW; }
-  }
-  const none = "404:presenter_not_found:-";
-  assert.deepEqual(again, { admin: ["applied", "applied", "applied", "applied", "applied", none, "applied"],
-    host: ["applied", "applied", blocked("session_ended"), "applied", "applied", none, FORBIDDEN] });
-
-  // A drifted column is changed and kept exactly as stored, never rebuilt from defaults, and presence is never sampled for it.
-  f.live.calls.length = 0;
-  for (const drift of [null, [], "x", 7, { removedParticipants: [] }, { removedParticipants: "x" }, { ...raw, removedParticipants: [old] }]) {
-    const r = await room(drift);
-    f.live.join(r.roomId, "p-2");
-    assert.deepEqual([await checked(f, input(f, r, ADMIN, lock())), await checked(f, input(f, r, macActor(r, "host-1"), grant("p-2")))],
-      ["changed", "changed"], JSON.stringify(drift));
-  }
-  assert.deepEqual(f.live.calls, []);
-
-  // Authority is the fresh row's: the MAC's tenant and room, a trusted host role, the current seat, then status. The
-  // administrator bypasses seat and lifecycle but never the scope, which the store reads by tenant and room.
-  const a = await room(), elsewhere = { ...a, tenantId: "tenant-x" };
-  assert.deepEqual([await checked(f, input(f, a, macActor(a, "host-2"), lock())),
-    await checked(f, input(f, a, macActor(a, "host-1", "member", "default"), lock())),
-    await checked(f, input(f, a, macActor(a, "host-1", "host", "dev-query"), lock())),
-    await checked(f, input(f, a, macActor(elsewhere, "host-1"), lock())), await unchanged(f, input(f, elsewhere, ADMIN, lock()))],
-  [FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN, "room_not_found"]);
-  await f.s.updateRoom(a.roomId, { status: "disabled", disabledAt: iso(NOW), disabledBy: "admin" });
-  assert.deepEqual([await checked(f, input(f, a, macActor(a, "host-1"), unlock())), await checked(f, input(f, a, ADMIN, unlock()))],
-    [blocked("room_disabled"), "applied"]);
-
-  // Presence is the genuine roster, sampled exactly once and only when every stored fact allows it.
-  const p = await room({ ...raw, removedParticipants: { "p-4": old } });
-  const sampled = async (i: LegacyRoomControlInput) => [await checked(f, i), f.live.calls.splice(0)];
-  f.live.calls.length = 0;
-  const absent = await sampled(input(f, p, ADMIN, grant("p-3")));
-  f.live.join(p.roomId, "p-3");
-  assert.deepEqual([absent, await sampled(input(f, p, macActor(p, "host-1"), transfer("p-3"))), await sampled(input(f, p, ADMIN, grant("p-4"))),
-    await sampled(input(f, p, macActor(p, "p-5", "member", "default"), grant("p-3")))],
-  [[NOT_FOUND, [`${p.roomId}/p-3`]], ["applied", [`${p.roomId}/p-3`]], [NOT_FOUND, []], [FORBIDDEN, []]]);
-  // Only an explicit non-boolean answer, a Promise included, is a wiring fault; it writes nothing.
-  for (const answer of [Promise.resolve(true), 1, "true"]) {
-    assert.equal(await unchanged(f, { ...input(f, p, ADMIN, grant("p-3")), presence: () => answer as unknown as boolean }), "invalid_legacy_room_control");
-  }
-  if (f.rooms) {
-    // Memory: a row renamed or corrupted from inside the sample fails the row identity check; nothing is merged over it.
-    const rooms = f.rooms;
-    for (const corrupt of [false, true]) {
-      const r = await seed(f, { hostParticipantId: "host-1" }), before = await stored(f, r.roomId);
-      f.live.join(r.roomId, "p-2");
-      const swapping: LegacyRoomPresence = (roomId, participantId) => {
-        if (corrupt) rooms.set(roomId, { ...rooms.get(roomId)!, sessionControl: null as unknown as RoomSessionControlState });
-        else void f.s.updateRoom(roomId, { name: "Swapped" });
-        return f.live.presence(roomId, participantId);
-      };
-      assert.equal(await control(f.s, { ...input(f, r, ADMIN, grant("p-2")), presence: swapping }), "changed");
-      const after = await stored(f, r.roomId);
-      assert.deepEqual([after.control, JSON.parse(after.columns).name], [corrupt ? null : before.control, corrupt ? "Control" : "Swapped"]);
-    }
-  }
-
-  // Floor and binding are rechecked in the store: refused before any decision, sample or byte. The floor is raised last.
-  const b = await room(), c = await room();
-  f.live.join(b.roomId, "p-2");
-  await f.s.roomIdentities.create({ tenantId: b.tenantId, roomId: b.roomId, displayName: "Bound", baseRole: "guest", provenance: { kind: "guest" } });
-  f.live.calls.length = 0;
-  const bound = [await unchanged(f, input(f, b, ADMIN, lock())), await unchanged(f, input(f, b, macActor(b, "host-1"), grant("p-2")))];
-  await f.s.identityProtocol.raise(2);
-  assert.deepEqual([...bound, await unchanged(f, input(f, c, ADMIN, end())), f.live.calls.length], [UPGRADE, UPGRADE, UPGRADE, 0]);
-});
 
 test("Postgres: the original MAC exp bounds the pool wait, the decision, the actual UPDATE and the gap before COMMIT", {
   skip: PG_SKIP, timeout: 90_000

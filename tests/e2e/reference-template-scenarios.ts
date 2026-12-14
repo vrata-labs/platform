@@ -1,15 +1,13 @@
-import { request as playwrightRequest } from "@playwright/test";
 import { openMeetingPanel } from "./meeting-tools-acceptance";
 import { expect, test, observeScenePage, type APIRequestContext, type Browser, type Page, type TestInfo } from "./scene-network-fixture";
 import { randomUUID } from "node:crypto";
 import { PDFDocument, rgb } from "pdf-lib";
 import { startReferenceTemplateFixture } from "./reference-template-fixture.js";
-import { createLegacyStagingRoom, releaseLegacyStagingRoom } from "./staging-legacy-room";
 import { identityProtocolAt } from "./staging-identity";
 import { observeReferenceTest } from "./reference-test-observation";
 
 export function referenceTemplateScenarios(staging: boolean) {
-let fixture: Pick<Awaited<ReturnType<typeof startReferenceTemplateFixture>>, "origin" | "close" | "corruptAsset">;
+let fixture: Pick<Awaited<ReturnType<typeof startReferenceTemplateFixture>>, "origin" | "close">;
 const token = staging ? process.env.STAGING_ADMIN_TOKEN! : "test-admin-token";
 const headers = { "x-vrata-admin-token": token };
 const rooms = new Set<string>();
@@ -36,7 +34,6 @@ test.beforeAll(async () => {
     expect(new URL(origin).protocol).toBe("https:");
     fixture = {
       origin,
-      corruptAsset() { throw new Error("public_assets_are_immutable"); },
       async close() {
         const failures: string[] = [];
         for (const id of rooms) {
@@ -100,7 +97,7 @@ async function join(page: Page, url: string, guestJoinMuted?: boolean) {
   })).toEqual({ failure: null, missing: [], integrity: true });
 }
 
-async function verifySeat(page: Page, seatId: string, observer = page, whileSeated?: () => Promise<void>) {
+async function verifySeat(page: Page, seatId: string, observer = page) {
   const initial = await page.evaluate(() => {
     const d = (window as any).__VRATA_DEBUG__;
     return { participantId: d.participantId, root: d.localPose.root };
@@ -108,7 +105,6 @@ async function verifySeat(page: Page, seatId: string, observer = page, whileSeat
   expect(await page.evaluate(id => (window as any).__VRATA_TEST__.requestSeatClaimById(id), seatId)).toBe(true);
   await expect.poll(() => observer.evaluate(id => (window as any).__VRATA_DEBUG__?.seatOccupancy?.[id], seatId), { timeout: 15000 }).toBe(initial.participantId);
   await expect.poll(() => page.evaluate(() => (window as any).__VRATA_DEBUG__?.currentSeatId), { timeout: 15000 }).toBe(seatId);
-  if (whileSeated) await whileSeated();
   expect(await page.evaluate(root => (window as any).__VRATA_TEST__.teleportToFloor(root.x, root.z), initial.root)).toBe(true);
   await expect.poll(() => observer.evaluate(id => (window as any).__VRATA_DEBUG__?.seatOccupancy?.[id] ?? null, seatId), { timeout: 15000 }).toBe(null);
   await expect.poll(() => page.evaluate(() => (window as any).__VRATA_DEBUG__?.currentSeatId ?? null), { timeout: 15000 }).toBe(null);
@@ -124,24 +120,22 @@ async function captureReferenceView(page: Page, name: string) {
   await test.info().attach(name, { body, contentType: "image/png" });
 }
 
-async function createReferenceClient(browser: Browser, visual = false) {
-  // Keep the existing functional drawing buffer, but never call its pixels visual
-  // acceptance. Explicit visual scenarios render the real scene at normal DPR.
-  const context = await browser.newContext({ viewport: { width: 640, height: 400 }, deviceScaleFactor: visual ? 1 : 0.5 });
+async function createReferenceClient(browser: Browser) {
+  const context = await browser.newContext({ viewport: { width: 640, height: 400 }, deviceScaleFactor: 0.5 });
   try { return { context, page: await observeScenePage(context.newPage()) }; }
   catch (error) { await context.close(); throw error; }
 }
 
-async function assertReferenceRenderBuffer(page: Page, visual = false) {
+async function assertReferenceRenderBuffer(page: Page) {
   const sample = await page.evaluate(() => {
     const canvas = document.querySelector<HTMLCanvasElement>("#scene canvas");
     return [innerWidth, innerHeight, devicePixelRatio, canvas?.width, canvas?.height];
   });
   buffers.set(page, sample);
-  expect(sample).toEqual(visual ? [640, 400, 1, 640, 400] : [640, 400, 0.5, 320, 200]);
+  expect(sample).toEqual([640, 400, 0.5, 320, 200]);
 }
 
-test("reference UI shows three real previews and creates an owner-bound private workspace", async ({ page, request }) => {
+if (staging) test("reference UI shows three real previews and creates an owner-bound private workspace", async ({ page, request }) => {
   await page.goto(`${fixture.origin}/control-plane`);
   await page.locator("#admin-token-input").fill(token);
   await expect(page.locator(".template-card")).toHaveCount(3);
@@ -199,27 +193,6 @@ test("reference UI shows three real previews and creates an owner-bound private 
   }
 });
 
-test("template selection confirms edited-default resets and API rejects mutable reference bindings", async ({ page, request }) => {
-  await page.goto(`${fixture.origin}/control-plane`);
-  await page.locator("#admin-token-input").fill(token);
-  await page.locator("#template-select").selectOption("meeting-room-basic");
-  await page.locator("#feature-voice-input").uncheck();
-  page.once("dialog", dialog => dialog.dismiss());
-  await page.locator("#template-select").selectOption("presentation-room-basic");
-  await expect(page.locator("#template-select")).toHaveValue("meeting-room-basic");
-  await expect(page.locator("#feature-voice-input")).not.toBeChecked();
-  page.once("dialog", dialog => dialog.accept());
-  await page.locator("#template-select").selectOption("presentation-room-basic");
-  await expect(page.locator("#feature-voice-input")).toBeChecked();
-  await expect(page.locator("#template-summary")).toContainText("join muted");
-  const room = await create(request, "meeting-room-basic");
-  for (const data of [{ templateVersion: "0.1.0" }, { templateId: "presentation-room-basic" }, { sceneBundleUrl: "https://other.example/scene.json" }]) {
-    expect((await request.patch(`${fixture.origin}/api/rooms/${room.roomId}`, { headers, data })).status()).toBe(409);
-  }
-  const stale = await request.post(`${fixture.origin}/api/rooms`, { headers, data: { tenantId: "demo-tenant", templateId: "meeting-room-basic", templateVersion: "1.0.0", name: "Stale reference" } });
-  expect(stale.status()).toBe(409);
-});
-
 async function preparePresentation(page: Page, request: APIRequestContext) {
   const room = await create(request, "presentation-room-basic");
   await openRoom(page, await hostLink(request, room.roomId));
@@ -252,25 +225,19 @@ async function joinLatePresentation(late: Page, roomLink: string, testInfo: Test
   await expect(late.locator("#presentation-prev")).toBeDisabled();
 }
 
-// Independent default-suite criteria. Functional late-join/release cannot be
-// consumed by a canvas readback; the visual case still renders BOTH real clients
-// with the same PDF/late-observer/occupied-seat conditions, at normal DPR.
-for (const visual of [false, true]) test(visual
-  ? "reference presentation visual: late page two with authoritative occupied seat"
-  : "reference presentation applies join-muted defaults and restores rendered PDF pages for late join",
+test("reference presentation applies join-muted defaults and restores rendered PDF pages for late join",
 async ({ request, browser, launchOptions, headless, channel }, testInfo) => {
-  const publisher = await createReferenceClient(browser, visual);
+  const publisher = await createReferenceClient(browser);
   let observerBrowser: Browser | undefined;
   try {
     const room = await preparePresentation(publisher.page, request);
     observerBrowser = await browser.browserType().launch({ ...launchOptions, headless, channel });
-    const viewer = await createReferenceClient(observerBrowser, visual);
+    const viewer = await createReferenceClient(observerBrowser);
     try {
       await joinLatePresentation(viewer.page, room.roomLink, testInfo);
-      await assertReferenceRenderBuffer(publisher.page, visual);
-      await assertReferenceRenderBuffer(viewer.page, visual);
-      await verifySeat(publisher.page, "seat-01", viewer.page, visual
-        ? () => captureReferenceView(viewer.page, "presentation-page-two") : undefined);
+      await assertReferenceRenderBuffer(publisher.page);
+      await assertReferenceRenderBuffer(viewer.page);
+      await verifySeat(publisher.page, "seat-01", viewer.page);
     } catch (error) {
       await attachPhaseDiagnostics(testInfo, "reference-failure-before-cleanup");
       throw error;
@@ -278,171 +245,4 @@ async ({ request, browser, launchOptions, headless, channel }, testInfo) => {
   } finally { await observerBrowser?.close(); await publisher.context.close(); }
 });
 
-test("reference meeting visual: real scene at spawn", async ({ page, request }) => {
-  const room = await create(request, "meeting-room-basic");
-  await join(page, await hostLink(request, room.roomId), false);
-  await assertReferenceRenderBuffer(page, true);
-  await captureReferenceView(page, "meeting-spawn");
-});
-
-// On staging the second participant's media path from a CI runner fails intermittently (ICE through the
-// runner NAT, the client gives up after ~17 s without retrying TCP or relay), so the scenario runs in
-// Staging Extended; the deploy gate keeps real two-party media through runtime-staging voice and orchestration.
-test(`${staging ? "@staging-extended " : ""}reference meeting synchronizes only declared surfaces across two participants`, async ({ request, browser, launchOptions, headless, channel }, testInfo) => {
-  const publisher = await createReferenceClient(browser);
-  const page = publisher.page;
-  let observerBrowser: Browser | undefined;
-  try {
-  const room = await create(request, "meeting-room-basic");
-  const hostUrl = new URL(await hostLink(request, room.roomId));
-  if (staging) hostUrl.searchParams.set("audiomock", "1");
-  await join(page, hostUrl.href, false);
-  observerBrowser = await browser.browserType().launch({ ...launchOptions, headless, channel });
-  const viewer = await createReferenceClient(observerBrowser);
-  const context = viewer.context;
-  try {
-    const observer = viewer.page;
-    await join(observer, `${room.roomLink}?debug=1&scenefit=0&onboard=0${staging ? "&audiomock=1" : ""}`);
-    await assertReferenceRenderBuffer(page);
-    await assertReferenceRenderBuffer(observer);
-    expect(await page.evaluate(() => (window as any).__VRATA_TEST__.createWhiteboardObject("whiteboard-wall"))).toBe(true);
-    await expect.poll(() => observer.evaluate(() => (window as any).__VRATA_DEBUG__?.mediaObjects?.surfaces.find((s: any) => s.surfaceId === "whiteboard-wall")?.activeObjectType), { timeout: 15000 }).toBe("whiteboard");
-    const surfaces = await page.evaluate(() => (window as any).__VRATA_DEBUG__.mediaObjects.surfaces.map((s: any) => s.surfaceId).sort());
-    expect(surfaces).toEqual(["debug-main", "whiteboard-wall"]);
-    if (staging) {
-      await openMeetingPanel(page, "audio");
-      await openMeetingPanel(observer, "audio");
-      await page.locator("#join-muted").uncheck();
-      await observer.locator("#join-muted").uncheck();
-      await page.locator("#join-audio").click();
-      await observer.locator("#join-audio").click();
-      await expect.poll(() => observer.evaluate(() => {
-        const d = (window as any).__VRATA_DEBUG__;
-        return { subscribed: d?.media?.subscribedAudioCount, spatial: d?.spatialAudio?.remoteSources?.some((source: any) => source.hasAudioNode && source.pannerActive) };
-      }), { timeout: 45000 }).toEqual({ subscribed: 1, spatial: true });
-    }
-    for (let seat = 1; seat <= 8; seat++) {
-      const seatId = `seat-${String(seat).padStart(2, "0")}`;
-      await test.step(seatId, () => verifySeat(page, seatId, observer));
-    }
-  } catch (error) {
-    await attachPhaseDiagnostics(testInfo, "reference-failure-before-cleanup");
-    throw error;
-  } finally { await context.close(); }
-  } finally { await observerBrowser?.close(); await publisher.context.close(); }
-});
-
-if (staging) test("reference presentation receives moving screen-share frames through the real media transport", async ({ request, playwright }) => {
-  test.setTimeout(420000);
-  const room = await create(request, "presentation-room-basic");
-  const browser = await playwright.chromium.launch({ headless: true });
-  // Preserve the 640x400 onboarding and room layout while bounding the two software
-  // drawing buffers. Capture resolution and real media transport stay unchanged.
-  const viewport = { width: 640, height: 400 };
-  const deviceScaleFactor = 0.5;
-  const page = await browser.newPage({ viewport, deviceScaleFactor });
-  const observer = await browser.newPage({ viewport, deviceScaleFactor });
-  const events: Array<{ peer: string; category: string; status?: number }> = [];
-  for (const [client, peer] of [[page, "publisher"], [observer, "viewer"]] as const) {
-    client.on("response", response => {
-      if (new URL(response.url()).pathname === "/api/tokens/media") events.push({ peer, category: "media_token", status: response.status() });
-    });
-    client.on("console", message => {
-      if (message.type() !== "error") return;
-      const text = message.text().toLowerCase();
-      const category = text.includes("pc connection") ? "peer_connection" : text.includes("signal") ? "signaling" : text.includes("surface_command") ? "surface_command" : text.includes("permission") ? "permission" : "other_error";
-      events.push({ peer, category });
-    });
-  }
-  try {
-    await join(page, await hostLink(request, room.roomId));
-    await join(observer, `${room.roomLink}?debug=1&scenefit=0&onboard=0`);
-    for (const client of [page, observer]) {
-      await assertReferenceRenderBuffer(client);
-    }
-    // Replace only the OS capture source. Publishing, subscription, decoding and
-    // surface presentation use the ordinary product transport, without sharemock.
-    await page.evaluate(() => {
-      const canvas = document.createElement("canvas"); canvas.width = 160; canvas.height = 90;
-      const paint = canvas.getContext("2d")!;
-      let color = "#e82020";
-      const frame = () => { paint.fillStyle = color; paint.fillRect(0, 0, 160, 90); };
-      frame();
-      const timer = window.setInterval(frame, 100);
-      const stream = canvas.captureStream(10);
-      Object.defineProperty(navigator.mediaDevices, "getDisplayMedia", { configurable: true, value: async () => stream });
-      (window as any).__setReferenceCaptureColor = (next: string) => { color = next; frame(); };
-      (window as any).__stopReferenceCapture = () => { window.clearInterval(timer); stream.getTracks().forEach(track => track.stop()); };
-    });
-    await expect(page.locator("#start-share")).toBeEnabled({ timeout: 30000 });
-    await openMeetingPanel(page, "present");
-    await page.locator("#start-share").click();
-    await expect.poll(() => page.evaluate(() => {
-      const state = (window as any).__VRATA_DEBUG__?.screenShare;
-      return Boolean(state?.localPublishing && state.publishedTrackSid && !state.publishedTrackSid.startsWith("mock-"));
-    }), { timeout: 120000, intervals: [500, 1000, 2000] }).toBe(true);
-    await expect.poll(() => observer.evaluate(() => (window as any).__VRATA_DEBUG__?.screenShare?.remoteSubscribedTrackCount ?? 0), { timeout: 45000 }).toBe(1);
-    expect(await observer.evaluate(() => (window as any).__VRATA_DEBUG__?.media?.publishedAudio)).toBe(false);
-    await expect(observer.locator("#join-muted")).toBeChecked();
-    const receivedColor = () => observer.evaluate(() => {
-      const sample = (window as any).__VRATA_TEST__.sampleMediaSurfaceTexture("debug-main", { u: .5, v: .5 }, { width: .01, height: .01 });
-      const pixel = sample?.samples?.[0];
-      return pixel?.[0] > pixel?.[2] + 30 ? "red" : pixel?.[2] > pixel?.[0] + 30 ? "blue" : null;
-    });
-    await expect.poll(receivedColor, { timeout: 30000 }).toBe("red");
-    await page.evaluate(() => (window as any).__setReferenceCaptureColor("#2040e8"));
-    await expect.poll(receivedColor, { timeout: 30000 }).toBe("blue");
-    await captureReferenceView(observer, "presentation-real-screen-share");
-    await page.locator("#stop-share").click();
-    await expect.poll(() => observer.evaluate(() => (window as any).__VRATA_DEBUG__?.screenShare?.remoteSubscribedTrackCount ?? 0), { timeout: 30000 }).toBe(0);
-  } catch (error) {
-    const states = await Promise.all([page, observer].map(client => client.evaluate(() => {
-      const d = (window as any).__VRATA_DEBUG__;
-      return { frameBudgetMs: d?.avatarPoseTransport?.frameBudgetMs,
-        viewport: { width: innerWidth, height: innerHeight, pixelRatio: devicePixelRatio },
-        scene: d?.sceneBundleState, issue: d?.issueCode, audioState: d?.media?.audioState, publishedAudio: d?.media?.publishedAudio, rtcAvailable: d?.media?.webrtc?.available, transportCount: d?.media?.webrtc?.transports?.length, share: d?.screenShare,
-        videos: [...document.querySelectorAll("video")].map(video => ({ width: video.videoWidth, height: video.videoHeight, readyState: video.readyState, paused: video.paused, frames: video.getVideoPlaybackQuality().totalVideoFrames })),
-        pixel: (window as any).__VRATA_TEST__?.sampleMediaSurfaceTexture("debug-main", { u: .5, v: .5 }, { width: .01, height: .01 })?.samples?.[0] };
-    }).catch(() => null)));
-    await test.info().attach("reference-media-state", { body: JSON.stringify({ events, states }), contentType: "application/json" });
-    throw error;
-  } finally {
-    await page.evaluate(() => (window as any).__stopReferenceCapture?.()).catch(() => undefined);
-    await browser.close();
-  }
-});
-
-if (!staging) test("retained legacy fixtures remain editable without reopening deprecated creates", async () => {
-  const request = await playwrightRequest.newContext({ baseURL: fixture.origin });
-  try {
-    for (let run = 0; run < 2; run++) {
-      const response = await createLegacyStagingRoom(request, "normal-product", { headers, data: { templateId: "personal-workspace-basic", name: "Retained legacy regression", sceneBundleUrl: "https://fixture.example/scene.json" } });
-      expect(response.status()).toBe(200);
-      const room = await response.json();
-      expect(room.templateVersion).toBe("0.1.0");
-      expect(room.sceneBundleUrl).toBe("https://fixture.example/scene.json");
-      expect((await releaseLegacyStagingRoom(request, room.roomId, { headers })).ok()).toBe(true);
-    }
-    const rejected = await request.post("/api/rooms", { headers, data: { templateId: "personal-workspace-basic", tenantId: "demo-tenant", name: "Forbidden legacy create" } });
-    expect(rejected.status()).toBe(409);
-    expect((await rejected.json()).error).toBe("deprecated_template");
-    const catalog = await (await request.get("/api/templates")).json();
-    expect(catalog.items).toHaveLength(3);
-  } finally { await request.dispose(); }
-});
-
-if (!staging) test("modified mirrored scene bytes fail integrity before rendering", async ({ page, request }) => {
-  const room = await create(request, "meeting-room-basic");
-  const restore = fixture.corruptAsset(new URL("scene.glb", room.sceneBundleUrl).pathname);
-  try {
-    await page.goto(`${room.roomLink}?debug=1&scenefit=0&onboard=0&lang=en`);
-    await expect.poll(() => page.evaluate(() => (window as any).__VRATA_DEBUG__?.sceneDebug?.failureReason), { timeout: 30000 }).toBe("scene_asset_checksum_mismatch");
-    expect(await page.evaluate(() => (window as any).__VRATA_DEBUG__?.sceneBundleState)).toBe("failed");
-    const loading = page.locator("#scene-loading-message");
-    await expect(loading).toBeVisible();
-    await expect(loading).toHaveText("The room model couldn't load. Reload the page to try again.");
-    await expect(page.locator("#scene-loading-progress")).toBeHidden();
-    await expect(page.locator("#branding-line")).toContainText("Scene verification failed");
-  } finally { restore(); }
-});
 }

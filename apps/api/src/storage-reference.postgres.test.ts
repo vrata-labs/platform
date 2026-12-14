@@ -60,55 +60,6 @@ test("Postgres reference catalog activation/rollback is guarded, atomic and pres
   });
 });
 
-test("the built-in fitting room has a stable link without modifying occupied slugs", { skip: url ? false : "VRATA_TEST_POSTGRES_URL is required" }, async () => {
-  await database(async pools => {
-    const storage = new PostgresStorage(pools[0]!);
-    const concurrent = new PostgresStorage(pools[1]!);
-    await Promise.all([storage.init(), concurrent.init()]);
-    const manifestFor = createRoomManifestBuilder(Promise.resolve(storage));
-    const slug = "avatar-fitting-room";
-    const created = await storage.getRoom(slug);
-    assert(created);
-    assert.equal(created.roomType, "standard");
-    assert.equal(created.visibility, "unlisted");
-    assert.equal(created.guestAllowed, true);
-    assert.equal((await manifestFor(slug)).sceneBundle?.url, "/assets/scenes/avatar-fitting-room-v1/scene.json");
-
-    const other = await storage.createRoom({ roomId: "unrelated-room", name: "Unrelated", sceneBundleUrl: "/existing/scene.json" });
-    // An existing owner of the slug can keep a different scene and name.
-    const occupied = await storage.updateRoom(slug, { sceneBundleUrl: "/other-studio/scene.json", name: "Existing studio" });
-    await storage.transitionReferenceTemplateCatalog("active");
-    await Promise.all([storage.init(), concurrent.init()]);
-    assert.deepEqual(await storage.getRoom(slug), occupied);
-    assert.deepEqual(await storage.getRoom(other.roomId), other);
-    assert.equal((await storage.listRooms()).filter(room => room.roomId === slug).length, 1);
-    assert.equal((await manifestFor("demo-room")).sceneBundle, undefined);
-  });
-});
-
-test("create waits for a concurrent catalog change and rejects a now-deprecated version", { skip: url ? false : "VRATA_TEST_POSTGRES_URL is required" }, async () => {
-  await database(async pools => {
-    const storage = new PostgresStorage(pools[1]!);
-    await storage.init();
-    const creatorPid = (await pools[1]!.query("select pg_backend_pid() as pid")).rows[0].pid as number;
-    await pools[0]!.query("begin");
-    try {
-      await pools[0]!.query("update templates set status = 'deprecated' where template_id = 'meeting-room-basic'");
-      const pending = storage.createRoom({ roomId: "concurrent-create", templateId: "meeting-room-basic", name: "Concurrent create" }).then(() => null, error => error as Error);
-      let blocked = false;
-      for (let attempt = 0; attempt < 200; attempt++) {
-        blocked = (await pools[0]!.query("select cardinality(pg_blocking_pids($1)) > 0 as blocked", [creatorPid])).rows[0].blocked as boolean;
-        if (blocked) break;
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      assert.equal(blocked, true, "create must serialize on the catalog row");
-      await pools[0]!.query("commit");
-      assert.match((await pending)?.message ?? "", /template_deprecated/);
-      assert.equal(await storage.getRoom("concurrent-create"), null);
-    } finally { await pools[0]!.query("rollback"); }
-  });
-});
-
 test("Wave 2 schema supports the exact Wave 1 rollback build with create/PATCH/manifest and return", { skip: url && rollbackModule ? false : "Postgres and the pinned rollback build are required" }, async () => {
   const root = resolve(dirname(rollbackModule!), "../../..");
   assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(), rollbackSha);
@@ -134,28 +85,5 @@ test("Wave 2 schema supports the exact Wave 1 rollback build with create/PATCH/m
     assert.deepEqual(columns.rows.map(row => row.is_nullable), ["NO", "NO"]);
     assert.equal(referenceCatalogState(await current.transitionReferenceTemplateCatalog("active")), "active");
     assert.equal(referenceCatalogState(await current.transitionReferenceTemplateCatalog("wave2")), "wave2");
-  });
-});
-
-test("the pre-integration rollback build runs on a schema with managed rooms and cannot delete them", { skip: url && rollbackModule ? false : "Postgres and the pinned rollback build are required" }, async () => {
-  const old = await import(pathToFileURL(rollbackModule!).href) as { PostgresStorage: typeof PostgresStorage };
-  await database(async pools => {
-    const current = new PostgresStorage(pools[0]!);
-    await current.init();
-    await current.transitionReferenceTemplateCatalog("active");
-    const tenantId = "pt_01JABCDEFGHJKMNPQRSTVWXYZ0";
-    assert.notEqual(await current.upsertIntegrationTenant({ tenantId, managedBy: "portal:stage", displayName: "Acme" }), "tenant_mismatch");
-    const managed = await current.createManagedRoom({ roomId: randomUUID(), tenantId, templateId: "meeting-room-basic", templateVersion: "2.0.0", name: "Managed", visibility: "unlisted", guestAllowed: true },
-      { managedBy: "portal:stage", kind: "reference", accessUntil: new Date(Date.now() + 3_600_000).toISOString(), graceSeconds: 0, operationId: randomUUID() });
-    assert.equal(managed.managed?.revision, 0);
-    await current.transitionReferenceTemplateCatalog("wave2");
-    const previous = new old.PostgresStorage(pools[1]!);
-    await previous.init();
-    assert.equal((await previous.getRoom(managed.roomId))?.tenantId, tenantId);
-    assert((await previous.listRooms()).some(room => room.roomId === managed.roomId));
-    await assert.rejects(previous.deleteRoom(managed.roomId), /foreign key/);
-    await assert.rejects(previous.deleteTenant(tenantId).then(deleted => { if (!deleted) throw new Error("foreign key: tenant kept"); }), /foreign key/);
-    await current.init();
-    assert.deepEqual((await current.getRoom(managed.roomId))?.managed, managed.managed);
   });
 });

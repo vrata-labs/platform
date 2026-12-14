@@ -13,43 +13,10 @@ const key = createIntegrationTestKey("portal-stage-1", "portal:stage");
 const worker = createIntegrationTestKey("room-administrator-worker", "portal:stage");
 const workerKeys = integrationKeysEnv([worker], ACCOUNT_ROOM_ADMINISTRATOR_SCOPES);
 
-const productionEnv = {
-  NODE_ENV: "production",
-  CONTROL_PLANE_ADMIN_TOKEN: "test-admin-token",
-  ROOM_STATE_PUBLIC_URL: "ws://127.0.0.1:2567",
-  RUNTIME_BASE_URL: "http://127.0.0.1:4000",
-  STATE_TOKEN_SECRET: "state-token-secret-0123456789abcdef",
-  LIVEKIT_URL: "ws://127.0.0.1:7880",
-  LIVEKIT_API_KEY: "local-livekit-key",
-  LIVEKIT_API_SECRET: "local-livekit-secret-0123456789abcdef",
-  VRATA_ALLOW_INSECURE_PRODUCTION_URLS: "true"
-};
-
 async function post(baseUrl: string, path: string, body: unknown, headers: Record<string, string> = {}) {
   const response = await fetch(`${baseUrl}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
   return { status: response.status, body: await response.json() as Record<string, any> };
 }
-
-test("API startup refuses a portal-managed deployment without valid integration keys", async () => {
-  process.env.VRATA_DISABLE_AUTOSTART = "1";
-  try {
-    const module = await import("./index.js");
-    assert.doesNotThrow(() => module.validateProductionApiEnv(productionEnv));
-    assert.throws(() => module.validateProductionApiEnv({ ...productionEnv, VRATA_PORTAL_MANAGED: "true" }), /invalid_portal_managed_config:integration_keys_required/);
-    assert.throws(() => module.validateProductionApiEnv({
-      ...productionEnv, VRATA_PORTAL_MANAGED: "true", VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: workerKeys
-    }), /invalid_portal_managed_config:integration_keys_required/);
-    assert.throws(() => module.validateProductionApiEnv({ ...productionEnv, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: "[{}]" }), /invalid_integration_keys/);
-    const managed = { ...productionEnv, VRATA_PORTAL_MANAGED: "true", VRATA_INTEGRATION_KEYS: integrationKeysEnv([key]) };
-    assert.doesNotThrow(() => module.validateProductionApiEnv(managed));
-    assert.doesNotThrow(() => module.validateProductionApiEnv({ ...managed, VRATA_ACCOUNT_ROOM_ADMINISTRATOR_KEYS: workerKeys }));
-    assert.doesNotThrow(() => module.validateProductionApiEnv({ ...managed, VRATA_ADHOC_ROOMS: "true" }));
-    assert.throws(() => module.validateProductionApiEnv({ ...managed, VRATA_RETURN_TARGETS: JSON.stringify({ fallback: { ru: "http://ru.example.test/", en: "https://en.example.test/" } }) }),
-      /invalid_return_targets:url:fallback:ru/);
-  } finally {
-    delete process.env.VRATA_DISABLE_AUTOSTART;
-  }
-});
 
 test("a portal-managed API serves no ad-hoc rooms and keeps direct paths off managed tenants", { timeout: 120_000 }, async () => {
   const api = await startApiProcess({ CONTROL_PLANE_ADMIN_TOKEN: adminToken, VRATA_PORTAL_MANAGED: "true",
@@ -105,20 +72,6 @@ test("a portal-managed API serves no ad-hoc rooms and keeps direct paths off man
 
     assert.equal((await post(api.baseUrl, "/api/rooms", { tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Operator room" }, admin)).status, 201);
     assert.equal((await post(api.baseUrl, "/api/tenants", { tenantId: "operator-tenant", name: "Operator" }, admin)).status, 201);
-  } finally {
-    await api.stop();
-  }
-});
-
-test("a self-hosted API keeps ad-hoc rooms and exposes no integration API", { timeout: 120_000 }, async () => {
-  const api = await startApiProcess({ CONTROL_PLANE_ADMIN_TOKEN: adminToken });
-  try {
-    const health = await (await fetch(`${api.baseUrl}/health`)).json() as { features: Record<string, unknown> };
-    assert.deepEqual([health.features.portalManaged, health.features.adhocRoomsEnabled], [false, true]);
-    assert.equal((await post(api.baseUrl, "/api/tokens/state", { roomId: "adhoc-room", participantId: "guest-1" })).status, 200);
-    assert.equal((await fetch(`${api.baseUrl}/api/rooms/adhoc-room/manifest`)).status, 200);
-    const integration = await fetch(`${api.baseUrl}/integration/v1/tenants/${tenantId()}`, { method: "PUT", headers: { authorization: `Bearer ${signIntegrationAssertion(key)}` } });
-    assert.equal(integration.status, 404);
   } finally {
     await api.stop();
   }

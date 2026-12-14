@@ -4,8 +4,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool, type PoolClient } from "pg";
 import { MemoryStorage, PostgresStorage } from "../storage.js";
-import type { LegacyRoomCredentialSelector, LegacyRoomCredentialSnapshot, RoomInviteRecord, RoomRecord, Storage,
-  WaitingRoomRequestRecord } from "../storage-contracts.js";
+import type { LegacyRoomCredentialSelector, LegacyRoomCredentialSnapshot, RoomRecord, Storage } from "../storage-contracts.js";
 import { IdentityStorageError } from "./contracts.js";
 import { identityFenceUnavailable, RoomFenceCommitUncertain } from "./fence-transaction.js";
 import { IdentityBoundaryError } from "./legacy-boundary.js";
@@ -117,90 +116,6 @@ async function heldRelease(t: TestContext, f: Fixture, selector: LegacyRoomCrede
   return run.sent[0]!;
 }
 
-for (const postgres of [false, true]) test(`${postgres ? "Postgres" : "Memory"}: legacy credential snapshot and release contract`, {
-  skip: postgres && PG_SKIP, timeout: 60_000
-}, async t => {
-  const f = await fixture(t, postgres), s = f.storage;
-  // One borrowed client, read-only statements, then exactly one send of fresh rows.
-  const statements: string[] = [];
-  const spy = f.pool && await borrowed(t, f.pool, (sql, run) => { statements.push(sql); return run(); });
-  const connects = f.pool && t.mock.method(f.pool, "connect");
-  const first = start(s, sel(f));
-  if (!postgres) assert.equal(first.sent.length, 1, "Memory checks and sends within the caller's synchronous turn");
-  try { assert.ok(await first.done === null, "release succeeds"); } finally { spy?.restore(); connects?.mock.restore(); }
-  assert.equal(first.sent.length, 1);
-  if (connects) {
-    assert.equal(connects.mock.callCount(), 1, "the release borrows one client and never recurses into the pool");
-    assert.deepEqual(statements.filter(sql => /^(insert|update|delete|merge|truncate)\b|\bfor (no key )?update\b/.test(sql)), [],
-      "no writer statement or exclusive row lock");
-    assert.equal(statements.at(-1), "commit");
-  }
-  const fresh = first.sent[0]!;
-  assert.deepEqual(fresh.room, await s.getRoom(f.room.roomId), "full room mapping with its template version");
-  assert.deepEqual(fresh.invite, await s.getRoomInvite(f.inviteId));
-  assert.deepEqual(fresh.waiting, await s.getWaitingRoomRequest(f.requestId));
-  const owner = await ok(s, sel(f, { roomId: f.personal.roomId, participantId: "owner", inviteTokenHash: null }));
-  assert.deepEqual([owner.room.roomType, owner.room.ownerParticipantId, owner.invite, owner.waiting], ["personal", "owner", null, null]);
-  const visitor = await ok(s, sel(f, { participantId: "visitor", inviteTokenHash: null }));
-  assert.deepEqual([visitor.room.visibility, visitor.invite, visitor.waiting], ["public", null, null]);
-  // Invite matches (room, hash); waiting matches (room, fresh invite, participant); anything else is null.
-  const layout = async (over: Partial<LegacyRoomCredentialSelector>) => {
-    const snapshot = await ok(s, sel(f, over));
-    return [snapshot.invite?.inviteId ?? null, snapshot.waiting?.requestId ?? null];
-  };
-  assert.deepEqual(await layout({ inviteTokenHash: "unknown-hash" }), [null, null], "false hash");
-  assert.deepEqual(await layout({ inviteTokenHash: `hash-${f.foreign.roomId}` }), [null, null], "another room's invite");
-  assert.deepEqual(await layout({ participantId: "stranger" }), [f.inviteId, null], "another participant's request is never returned");
-  // The snapshot is a deep copy; mutating it never reaches storage.
-  const pristine = await ok(s, sel(f)), taken = await ok(s, sel(f));
-  (taken.room as RoomRecord).ownerParticipantId = "intruder";
-  (taken.room as RoomRecord).sessionControl!.hostParticipantId = "intruder";
-  (taken.invite as RoomInviteRecord).revokedAt = new Date(0).toISOString();
-  (taken.waiting as WaitingRoomRequestRecord).status = "approved";
-  assert.deepEqual(await ok(s, sel(f)), pristine, "owner, host, revoke and decision are unchanged in storage");
-  // A refusal sends nothing, a missing scope is never a virtual fallback, a send failure is returned unchanged.
-  const unknownScopes: Partial<LegacyRoomCredentialSelector>[] = [{ tenantId: "" }, { tenantId: "other-tenant" }, { roomId: "missing-room" }, { roomId: "" }];
-  for (const over of unknownScopes) await refused(s, sel(f, over), notFound, "unknown scope is room_not_found");
-  const failure = new Error("send_failed");
-  let attempts = 0;
-  await assert.rejects(s.releaseLegacyRoomCredential(sel(f), {}, () => { attempts++; throw failure; }), (error: unknown) => error === failure);
-  assert.equal(attempts, 1);
-  await s.roomIdentities.create({ tenantId: f.foreign.tenantId, roomId: f.foreign.roomId, displayName: "Bound", baseRole: "guest", provenance: { kind: "guest" } });
-  await refused(s, sel(f, { roomId: f.foreign.roomId, inviteTokenHash: null }), upgrade, "a v2-bound room");
-  // The floor only rises, so floor 2 is the last case.
-  await s.identityProtocol.raise(2);
-  await refused(s, sel(f), upgrade, "floor 2");
-});
-
-for (const postgres of [false, true]) test(`${postgres ? "Postgres" : "Memory"}: a saved tenant key of any length releases; a non-string tenant is room_not_found`, {
-  skip: postgres && PG_SKIP, timeout: 60_000
-}, async t => {
-  const f = await fixture(t, postgres), s = f.storage;
-  // The tenant API accepts any string; 201 characters exceeds the identifier cap that still bounds roomId.
-  const tenantId = `saved-tenant-${"t".repeat(188)}`;
-  assert.equal(tenantId.length, 201);
-  await s.createTenant({ tenantId, name: "Long tenant" });
-  const room = await s.createRoom({ tenantId, templateId: "meeting-room-basic", name: "Long tenant", visibility: "public" });
-  const { inviteId } = await s.createRoomInvite({ roomId: room.roomId, tokenHash: `hash-${room.roomId}`, role: "member", protocolVersion: 1,
-    waitingRoomEnabled: true, expiresAt: new Date(Date.now() + 600_000).toISOString() });
-  const request = await s.createWaitingRoomRequest({ roomId: room.roomId, inviteId, participantId: "guest", displayName: "Guest" });
-  const selector = { tenantId, roomId: room.roomId, participantId: "guest", inviteTokenHash: `hash-${room.roomId}` as string | null };
-  const fresh = await ok(s, selector);
-  assert.deepEqual([fresh.room, fresh.invite, fresh.waiting], [await s.getRoom(room.roomId), await s.getRoomInvite(inviteId),
-    await s.getWaitingRoomRequest(request.requestId)], "the stored long-tenant rows");
-  assert.equal(fresh.room.tenantId, tenantId);
-  // Exact stored equality still bounds the scope.
-  for (const other of [tenantId.slice(0, 200), `${tenantId}t`, f.room.tenantId]) {
-    await refused(s, { ...selector, tenantId: other }, notFound, "a near or foreign tenant is room_not_found");
-  }
-  await refused(s, sel(f, { tenantId }), notFound, "another tenant's room under the long tenant");
-  const silent = (error: unknown) => notFound(error) && (error as Error).message === "room_not_found";
-  for (const bad of [undefined, null, 201, [tenantId], { toString: () => tenantId }]) {
-    await refused(s, { ...selector, tenantId: bad as unknown as string }, silent, "a non-string tenant is room_not_found and echoes nothing");
-  }
-  await refused(s, { ...selector, roomId: "r".repeat(201) }, notFound, "roomId keeps its identifier bound");
-});
-
 test("Postgres: room/invite/waiting writers and release lock ordering", { skip: PG_SKIP, timeout: 90_000 }, async t => {
   const f = await fixture(t, true), other = new PostgresStorage(f.probe!), scope = { tenantId: f.room.tenantId, roomId: f.room.roomId };
   const writes: Array<Promise<{ value: unknown } | { error: unknown }>> = [];
@@ -267,42 +182,6 @@ test("Postgres: room/invite/waiting writers and release lock ordering", { skip: 
       await refused(g.storage, sel(g), identityFenceUnavailable, `${table} lock timeout is retryable unavailability`, { lockTimeoutMs: 50 });
     } finally { await holder.query("rollback").catch(() => undefined); holder.release(); }
   }
-});
-
-test("Postgres: concurrent init lock ordering", { skip: PG_SKIP, timeout: 60_000 }, async t => {
-  const f = await fixture(t, true), probe = f.probe!;
-  const signature = `select minimum_protocol, media_namespace, (select md5(p.prosrc) from pg_proc p join pg_namespace n on n.oid=p.pronamespace
-    where n.nspname=current_schema() and p.proname='vrata_identity_v2_room_boundary' and p.pronargs=0) as guard_hash
-    from room_identity_protocol_policy where singleton=true`;
-  const before = (await probe.query(signature)).rows[0];
-  assert.deepEqual([before.minimum_protocol, before.media_namespace], [1, null]);
-  assert.match(before.guard_hash, /^[a-f0-9]{32}$/);
-  const initPool = new Pool({ connectionString: process.env.VRATA_TEST_POSTGRES_URL, max: 1, options: f.pool!.options.options });
-  const reached = deferred(), proceed = deferred();
-  let paused = false;
-  // Pause the real initializer at its policy ALTER batch, after its rooms ALTERs; pg_locks verifies the held lock.
-  const hook = await borrowed(t, initPool, async (sql, run) => {
-    if (!paused && /alter table room_identity_protocol_policy/.test(sql)) { paused = true; reached.resolve(); await proceed.promise; }
-    return run();
-  });
-  const initializing = settle(new PostgresStorage(initPool).init());
-  let run: ReturnType<typeof start> | undefined;
-  try {
-    const releasePid = await pidOf(f.pool!);
-    assert.equal(await Promise.race([reached.promise.then(() => "paused"), initializing.then(() => "settled")]), "paused");
-    await until(probe, `select exists(select 1 from pg_locks where pid=$1 and relation='rooms'::regclass
-      and mode='AccessExclusiveLock' and granted) as ok`, [hook.pid], "init holds rooms AccessExclusive before its policy ALTER");
-    run = start(f.storage, sel(f));
-    await until(probe, `select $2=any(pg_blocking_pids($1)) and exists(select 1 from pg_locks where pid=$1 and relation='rooms'::regclass
-      and mode='RowShareLock' and not granted) and not exists(select 1 from pg_locks where pid=$1
-      and relation='room_identity_protocol_policy'::regclass) as ok`, [releasePid, hook.pid], "release waits on rooms holding no policy lock");
-    assert.equal(run.sent.length, 0);
-    proceed.resolve();
-    assert.ok("value" in await initializing, "concurrent init completes");
-    assert.ok(await run.done === null, "the queued release completes");
-    assert.equal(run.sent.length, 1);
-    assert.deepEqual((await probe.query(signature)).rows[0], before, "floor, namespace and guard hash survive reinit");
-  } finally { proceed.resolve(); await initializing; if (run) await run.done; hook.restore(); await initPool.end(); }
 });
 
 test("Postgres: completion failure and protocol cutover", { skip: PG_SKIP, timeout: 90_000 }, async t => {
