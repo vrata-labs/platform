@@ -1,5 +1,12 @@
 export const ROOM_PLUGIN_SCHEMA_VERSION = 1 as const;
 export const ROOM_PLUGIN_SDK_API_VERSION = 1 as const;
+export const ROOM_PLUGIN_V2_SCHEMA_VERSION = 2 as const;
+export const ROOM_PLUGIN_V2_SDK_API_VERSION = 2 as const;
+export const ROOM_PLUGIN_SUPPORTED_SCHEMA_VERSIONS = Object.freeze([
+  ROOM_PLUGIN_SCHEMA_VERSION,
+  ROOM_PLUGIN_V2_SCHEMA_VERSION
+] as const);
+export type RoomPluginSchemaVersion = (typeof ROOM_PLUGIN_SUPPORTED_SCHEMA_VERSIONS)[number];
 
 export const ROOM_PLUGIN_CAPABILITIES = Object.freeze([
   "seating.claimSelfOnEntry",
@@ -79,6 +86,25 @@ export interface RoomPluginArtifact {
   /** Exactly one bundled ECMAScript module. Never a URL or path. */
   entry: string;
 }
+
+export interface RoomPluginV2Manifest {
+  schemaVersion: typeof ROOM_PLUGIN_V2_SCHEMA_VERSION;
+  sdkApiVersion: typeof ROOM_PLUGIN_V2_SDK_API_VERSION;
+  id: string;
+  /** Release versions MAJOR.MINOR.PATCH only. */
+  version: string;
+  displayName: string;
+  configSchema: RoomPluginConfigSchema;
+  /** Lowercase hex SHA-256 of the UTF-8 bytes of decoded client module, without normalization. */
+  clientSha256: string;
+}
+export interface RoomPluginV2Artifact {
+  manifest: RoomPluginV2Manifest;
+  /** Exactly one bundled ECMAScript client module. Never a URL or path. */
+  client: string;
+}
+export type AnyRoomPluginManifest = RoomPluginManifest | RoomPluginV2Manifest;
+export type AnyRoomPluginArtifact = RoomPluginArtifact | RoomPluginV2Artifact;
 
 /** Host-only state. Never copy credentials, room identity or this object into the VM. */
 export interface RoomPluginInstanceIdentity {

@@ -6,5 +6,17 @@ export type { RoomPluginDataLimits, RoomPluginJson } from "./data.js";
 export * from "./config.js";
 export * from "./messages.js";
 export { isRoomPluginPlainText } from "./text.js";
-export { parseRoomPluginArtifactEnvelope, validateRoomPluginManifest, validateRoomPluginSha256 } from "./manifest.js";
-export type { RoomPluginArtifactEnvelope } from "./manifest.js";
+export {
+  parseAnyRoomPluginArtifactEnvelope,
+  parseRoomPluginArtifactEnvelope,
+  parseRoomPluginV2ArtifactEnvelope,
+  validateAnyRoomPluginManifest,
+  validateRoomPluginManifest,
+  validateRoomPluginSha256,
+  validateRoomPluginV2Manifest
+} from "./manifest.js";
+export type {
+  AnyRoomPluginArtifactEnvelope,
+  RoomPluginArtifactEnvelope,
+  RoomPluginV2ArtifactEnvelope
+} from "./manifest.js";
