@@ -7,19 +7,22 @@ import { fileURLToPath } from "node:url";
 import {
   createRoomPluginArtifact,
   createRoomPluginV2Artifact,
+  extractRoomPluginV2ClientArtifact,
   validateAnyRoomPluginArtifact,
   validateAnyRoomPluginManifest,
   validateRoomPluginArtifact,
   validateRoomPluginManifest,
   validateRoomPluginV2Artifact,
+  validateRoomPluginV2ClientArtifact,
   validateRoomPluginV2Manifest
 } from "../artifact.js";
-import { ROOM_PLUGIN_LIMITS, type RoomPluginManifest, type RoomPluginV2Manifest } from "../contracts.js";
+import { ROOM_PLUGIN_LIMITS, type RoomPluginManifest, type RoomPluginV2Channel, type RoomPluginV2Manifest, type RoomPluginV2ManifestInput } from "../contracts.js";
 import { RoomPluginValidationError, type RoomPluginValidationErrorCode } from "../errors.js";
 import {
   parseAnyRoomPluginArtifactEnvelope,
   parseRoomPluginArtifactEnvelope,
-  parseRoomPluginV2ArtifactEnvelope
+  parseRoomPluginV2ArtifactEnvelope,
+  parseRoomPluginV2ClientArtifactEnvelope
 } from "../manifest.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -310,19 +313,252 @@ test("v2 rejects forbidden imports, invalid or missing client modules, and disal
   error(() => createRoomPluginV2Artifact(v2Manifest, ""), "invalid_module", "$.client");
   error(() => createRoomPluginV2Artifact(v2Manifest, "   \n"), "invalid_module", "$.client");
 
-  // Disallowed fields in envelope and manifest (including v1-only and future fields).
+  // Disallowed fields in envelope and manifest (including v1-only and unpaired room fields).
   invalidV2(v => { v.entry = v2Client; }, "unknown_field", "$.entry");
-  invalidV2(v => { v.room = "export function decide() {}"; }, "unknown_field", "$.room");
+  invalidV2(v => { v.room = "export function decide() {}"; }, "missing_field", "$.manifest.roomSha256");
   invalidV2(v => { v.extra = true; }, "unknown_field", "$.extra");
   invalidV2(v => { v.manifest.entrySha256 = sha(v2Client); }, "unknown_field", "$.manifest.entrySha256");
   invalidV2(v => { v.manifest.requestedCapabilities = ["status.set"]; }, "unknown_field", "$.manifest.requestedCapabilities");
-  invalidV2(v => { v.manifest.roomSha256 = sha("room"); }, "unknown_field", "$.manifest.roomSha256");
+  invalidV2(v => { v.manifest.roomSha256 = sha("room"); }, "missing_field", "$.manifest.channels");
   invalidV2(v => { v.manifest.extra = 1; }, "unknown_field", "$.manifest.extra");
-  error(() => createRoomPluginV2Artifact({ ...v2Manifest, clientSha256: sha(v2Client) } as unknown as Omit<RoomPluginV2Manifest, "clientSha256">, v2Client), "unknown_field", "$.manifest.clientSha256");
+  error(() => createRoomPluginV2Artifact({ ...v2Manifest, clientSha256: sha(v2Client) } as unknown as RoomPluginV2ManifestInput, v2Client), "unknown_field", "$.manifest.clientSha256");
+  error(() => createRoomPluginV2Artifact({ ...v2Manifest, roomSha256: sha("export function init() {}") } as unknown as RoomPluginV2ManifestInput, v2Client), "unknown_field", "$.manifest.roomSha256");
 
   // Unsafe keys and duplicate keys in JSON are rejected.
   const withProto = JSON.stringify(rawV2()).replace("\"client\":", "\"__proto__\":{},\"client\":");
   error(() => validateRoomPluginV2Artifact(withProto), "unsafe_key");
   const withDuplicateClient = JSON.stringify(rawV2()).replace("\"client\":", "\"client\":\"export const a = 1;\",\"client\":");
   error(() => validateRoomPluginV2Artifact(withDuplicateClient), "duplicate_field");
+});
+
+const roomBoardChannel: RoomPluginV2Channel = {
+  name: "board",
+  owner: "room",
+  stateVersion: 1,
+  commands: [
+    {
+      name: "move",
+      schemaVersion: 1,
+      payloadSchema: {
+        type: "object",
+        properties: {
+          from: { type: "string", minBytes: 2, maxBytes: 2, plainText: true },
+          to: { type: "string", minBytes: 2, maxBytes: 2, plainText: true }
+        },
+        required: ["from", "to"]
+      },
+      outcomeSchema: {
+        type: "object",
+        properties: { acceptedMove: { type: "string", minBytes: 4, maxBytes: 5, plainText: true } },
+        required: ["acceptedMove"]
+      }
+    }
+  ],
+  publicSnapshot: {
+    schemaVersion: 1,
+    visibility: "public",
+    schema: {
+      type: "object",
+      properties: {
+        turn: { type: "enum", values: ["white", "black"] },
+        plies: { type: "number", minimum: 0, maximum: 500, integer: true }
+      },
+      required: ["turn", "plies"]
+    }
+  }
+};
+
+const externalModelChannel: RoomPluginV2Channel = {
+  name: "model",
+  owner: "external",
+  connection: "simulator",
+  protocolVersion: 1,
+  stateVersion: 2,
+  commands: [],
+  publicSnapshot: {
+    schemaVersion: 1,
+    schema: {
+      type: "object",
+      properties: { speed: { type: "number", minimum: 0, maximum: 100 } },
+      required: ["speed"]
+    }
+  }
+};
+
+test("v2 two-part artifact validates room module, per-part hashes, channel contracts and extracts verifiable client part without room source", () => {
+  const serverMarker = "SERVER_ONLY_CHESS_SECRET_MARKER_8812";
+  const roomSource = `const marker = "${serverMarker}";\nexport function decide(state) { return { state, publicView: { turn: "white", plies: 0 }, marker }; }\n`;
+  const twoPartManifest: RoomPluginV2ManifestInput = {
+    ...v2Manifest,
+    id: "chess-two-part",
+    displayName: "Шахматы",
+    channels: [roomBoardChannel]
+  };
+
+  const packed = createRoomPluginV2Artifact(twoPartManifest, v2Client, roomSource);
+  const packedAgain = createRoomPluginV2Artifact(twoPartManifest, v2Client, roomSource);
+  assert.deepEqual(packed.bytes, packedAgain.bytes);
+  assert.equal(packed.schemaVersion, 2);
+  assert.equal(packed.clientSha256, sha(v2Client));
+  assert.equal(packed.roomSha256, sha(roomSource));
+  assert.equal(packed.roomByteLength, Buffer.byteLength(roomSource, "utf8"));
+  assert.equal(packed.artifact.room, roomSource);
+  assert.equal(packed.artifact.manifest.roomSha256, sha(roomSource));
+
+  const validated = validateAnyRoomPluginArtifact(packed.bytes, packed.artifactSha256);
+  assert.equal(validated.schemaVersion, 2);
+  if (validated.schemaVersion !== 2) assert.fail("expected v2");
+  assert.equal(validated.roomSha256, packed.roomSha256);
+  assert.equal(validated.clientSha256, packed.clientSha256);
+
+  const envelope = parseRoomPluginV2ArtifactEnvelope(packed.bytes);
+  assert.deepEqual(envelope.roomBytes, new TextEncoder().encode(roomSource));
+  assert.equal(envelope.roomByteLength, packed.roomByteLength);
+
+  // Extract verifiable client-only delivery artifact without any room source.
+  const extractedFromBytes = extractRoomPluginV2ClientArtifact(packed.bytes, packed.artifactSha256);
+  const extractedFromValidated = extractRoomPluginV2ClientArtifact(packed);
+  assert.deepEqual(extractedFromBytes.bytes, extractedFromValidated.bytes);
+  assert.equal(extractedFromBytes.sourceArtifactSha256, packed.artifactSha256);
+  assert.equal(extractedFromBytes.clientSha256, packed.clientSha256);
+  assert.equal(extractedFromBytes.clientPartSha256, sha(extractedFromBytes.bytes));
+  assert.equal(extractedFromBytes.artifact.client, v2Client);
+
+  const extractedText = new TextDecoder().decode(extractedFromBytes.bytes);
+  assert.equal(extractedText.includes(serverMarker), false, "room source marker must not appear in extracted client part");
+  assert.equal(Object.hasOwn(JSON.parse(extractedText), "room"), false);
+
+  const verifiedClientPart = validateRoomPluginV2ClientArtifact(extractedFromBytes.bytes, {
+    expectedClientPartSha256: extractedFromBytes.clientPartSha256,
+    expectedSourceArtifactSha256: packed.artifactSha256,
+    expectedClientSha256: packed.clientSha256
+  });
+  assert.equal(verifiedClientPart.clientSha256, packed.clientSha256);
+  assert.equal(parseRoomPluginV2ClientArtifactEnvelope(extractedFromBytes.bytes).clientByteLength, packed.clientByteLength);
+
+  // Extracted client part cannot be mistaken for a full artifact and rejects injected room field.
+  error(() => validateRoomPluginV2Artifact(extractedFromBytes.bytes), "unknown_field", "$.sourceArtifactSha256");
+  const injectedRoom = JSON.stringify({ ...JSON.parse(extractedText), room: roomSource });
+  error(() => parseRoomPluginV2ClientArtifactEnvelope(injectedRoom), "unknown_field", "$.room");
+  error(() => validateRoomPluginV2ClientArtifact(injectedRoom), "unknown_field", "$.room");
+
+  // Client-only artifact with an external-owned channel needs no room module.
+  const externalManifest: RoomPluginV2ManifestInput = {
+    ...v2Manifest,
+    id: "external-sim",
+    displayName: "Внешняя модель",
+    channels: [externalModelChannel]
+  };
+  const externalPacked = createRoomPluginV2Artifact(externalManifest, v2Client);
+  assert.equal(externalPacked.roomSha256, null);
+  assert.equal(externalPacked.roomByteLength, null);
+  assert.equal(externalPacked.artifact.room, undefined);
+  const externalExtracted = extractRoomPluginV2ClientArtifact(externalPacked.bytes);
+  assert.equal(externalExtracted.sourceArtifactSha256, externalPacked.artifactSha256);
+  assert.equal(externalExtracted.clientSha256, externalPacked.clientSha256);
+});
+
+test("v2 rejects channel owner conflicts, missing room pairings, personal snapshot declarations and single-module tampering", () => {
+  const roomSource = "export function decide(state) { return { state, publicView: { turn: 'white', plies: 0 } }; }\n";
+
+  // Duplicate channel name (competing owners) -> owner_conflict.
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [roomBoardChannel, { ...externalModelChannel, name: "board" }]
+  }, v2Client, roomSource), "owner_conflict", "$.manifest.channels[1].name");
+
+  // Duplicate channel name with same owner -> owner_conflict.
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [roomBoardChannel, { ...roomBoardChannel }]
+  }, v2Client, roomSource), "owner_conflict", "$.manifest.channels[1].name");
+
+  // Multiple owners array on one channel -> owner_conflict.
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [{ ...roomBoardChannel, owner: ["room", "external"] as unknown as "room" }]
+  }, v2Client, roomSource), "owner_conflict", "$.manifest.channels[0].owner");
+
+  // Room-owned channel with external connection -> owner_conflict.
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [{ ...roomBoardChannel, connection: "simulator" } as unknown as RoomPluginV2Channel]
+  }, v2Client, roomSource), "owner_conflict", "$.manifest.channels[0].connection");
+
+  // Client cannot own a shared channel.
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [{ ...roomBoardChannel, owner: "client" as unknown as "room" }]
+  }, v2Client), "invalid_manifest", "$.manifest.channels[0].owner");
+
+  // Room-owned channel without room module is rejected.
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [roomBoardChannel]
+  }, v2Client), "missing_field", "$.manifest.roomSha256");
+
+  // Room module without any room-owned channel is rejected.
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [externalModelChannel]
+  }, v2Client, roomSource), "invalid_manifest", "$.manifest.channels");
+  error(() => createRoomPluginV2Artifact(v2Manifest, v2Client, roomSource), "missing_field", "$.manifest.channels");
+
+  // Invalid stateVersion, duplicate command names and personal snapshots are rejected.
+  for (const badStateVersion of [0, "1"]) {
+    error(() => createRoomPluginV2Artifact({
+      ...v2Manifest,
+      channels: [{ ...roomBoardChannel, stateVersion: badStateVersion as unknown as number }]
+    }, v2Client, roomSource), "unsupported_version", "$.manifest.channels[0].stateVersion");
+  }
+  for (const badStateVersion of [-1, 1.5, Number.NaN]) {
+    error(() => createRoomPluginV2Artifact({
+      ...v2Manifest,
+      channels: [{ ...roomBoardChannel, stateVersion: badStateVersion }]
+    }, v2Client, roomSource), badStateVersion !== badStateVersion ? "invalid_data" : "invalid_number");
+  }
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [{ ...roomBoardChannel, commands: [roomBoardChannel.commands[0]!, roomBoardChannel.commands[0]!] }]
+  }, v2Client, roomSource), "name_conflict", "$.manifest.channels[0].commands[1].name");
+  error(() => createRoomPluginV2Artifact({
+    ...v2Manifest,
+    channels: [{ ...roomBoardChannel, publicSnapshot: { ...roomBoardChannel.publicSnapshot, visibility: "personal" as unknown as "public" } }]
+  }, v2Client, roomSource), "unsupported_personal_snapshots", "$.manifest.channels[0].publicSnapshot.visibility");
+
+  // Invalid or importing room module fails at $.room.
+  error(() => createRoomPluginV2Artifact({ ...v2Manifest, channels: [roomBoardChannel] }, v2Client, "   \n"), "invalid_module", "$.room");
+  error(() => createRoomPluginV2Artifact({ ...v2Manifest, channels: [roomBoardChannel] }, v2Client, "import x from 'y'; export const a = x;"), "module_import_forbidden", "$.room");
+
+  // Single-module tampering in a two-part artifact.
+  const packed = createRoomPluginV2Artifact({ ...v2Manifest, channels: [roomBoardChannel] }, v2Client, roomSource);
+  const parsed = JSON.parse(new TextDecoder().decode(packed.bytes));
+
+  // Missing room field when manifest declares roomSha256.
+  const missingRoom = { manifest: parsed.manifest, client: parsed.client };
+  error(() => validateRoomPluginV2Artifact(JSON.stringify(missingRoom)), "missing_field", "$.room");
+
+  // Tamper only room module -> room_checksum_mismatch.
+  const tamperedRoom = JSON.stringify({ ...parsed, room: roomSource + " " });
+  error(() => validateRoomPluginV2Artifact(tamperedRoom), "room_checksum_mismatch", "$.manifest.roomSha256");
+  error(() => validateAnyRoomPluginArtifact(tamperedRoom), "room_checksum_mismatch", "$.manifest.roomSha256");
+  error(() => extractRoomPluginV2ClientArtifact(tamperedRoom), "room_checksum_mismatch", "$.manifest.roomSha256");
+
+  // Tamper only client module -> entry_checksum_mismatch.
+  const tamperedClient = JSON.stringify({ ...parsed, client: v2Client + " " });
+  error(() => validateRoomPluginV2Artifact(tamperedClient), "entry_checksum_mismatch", "$.manifest.clientSha256");
+  error(() => extractRoomPluginV2ClientArtifact(tamperedClient), "entry_checksum_mismatch", "$.manifest.clientSha256");
+
+  // Tamper extracted client part and check expectation guards.
+  const extracted = extractRoomPluginV2ClientArtifact(packed.bytes);
+  const extractedObj = JSON.parse(new TextDecoder().decode(extracted.bytes));
+  const tamperedExtracted = JSON.stringify({ ...extractedObj, client: v2Client + " " });
+  error(() => validateRoomPluginV2ClientArtifact(tamperedExtracted), "entry_checksum_mismatch", "$.manifest.clientSha256");
+  error(() => validateRoomPluginV2ClientArtifact(extracted.bytes, { expectedSourceArtifactSha256: "0".repeat(64) }), "artifact_checksum_mismatch", "$.sourceArtifactSha256");
+  error(() => validateRoomPluginV2ClientArtifact(extracted.bytes, { expectedClientSha256: "0".repeat(64) }), "entry_checksum_mismatch", "$.manifest.clientSha256");
+  error(() => validateRoomPluginV2ClientArtifact(extracted.bytes, { expectedClientPartSha256: "0".repeat(64) }), "artifact_checksum_mismatch");
+
+  // Extracting from v1 fails explicitly.
+  const v1Packed = createRoomPluginArtifact(manifest, entry);
+  error(() => extractRoomPluginV2ClientArtifact(v1Packed.bytes), "unsupported_schema_version", "$.manifest.schemaVersion");
 });

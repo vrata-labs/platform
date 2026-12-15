@@ -123,3 +123,60 @@ test("capability selection, bounded data schemas and v2 messages match across ES
     isGraphError(esm.RoomPluginValidationError, "write_not_allowed")
   );
 });
+
+test("two-part v2 artifacts and verifiable client extraction match across ESM and CommonJS graphs", () => {
+  const cjs = require("@vrata/room-plugin-sdk");
+  const cjsArtifact = require("@vrata/room-plugin-sdk/artifact");
+  const serverMarker = "CJS_ESM_SERVER_ONLY_MARKER";
+  const manifestInput = {
+    schemaVersion: 2 as const,
+    sdkApiVersion: 2 as const,
+    id: "dual-two-part",
+    version: "1.0.0",
+    displayName: "Dual two-part",
+    configSchema: {},
+    channels: [
+      {
+        name: "board",
+        owner: "room" as const,
+        stateVersion: 1,
+        commands: [
+          {
+            name: "move",
+            schemaVersion: 1,
+            payloadSchema: { type: "object" as const, properties: { to: { type: "string" as const, minBytes: 2, maxBytes: 2 } }, required: ["to"] }
+          }
+        ],
+        publicSnapshot: {
+          schemaVersion: 1,
+          visibility: "public" as const,
+          schema: { type: "object" as const, properties: { turn: { type: "enum" as const, values: ["white", "black"] } }, required: ["turn"] }
+        }
+      }
+    ]
+  };
+  const client = "export function init() { return 'client'; }\n";
+  const room = `const secret = "${serverMarker}";\nexport function decide(s) { return { state: s, publicView: { turn: 'white' }, secret }; }\n`;
+
+  const esmCreated = esmArtifact.createRoomPluginV2Artifact(manifestInput, client, room);
+  const cjsCreated = cjsArtifact.createRoomPluginV2Artifact(manifestInput, client, room);
+  assert.deepEqual(cjsCreated.bytes, esmCreated.bytes);
+  assert.equal(cjsCreated.roomSha256, esmCreated.roomSha256);
+
+  const esmExtracted = esmArtifact.extractRoomPluginV2ClientArtifact(cjsCreated.bytes, cjsCreated.artifactSha256);
+  const cjsExtracted = cjsArtifact.extractRoomPluginV2ClientArtifact(esmCreated.bytes, esmCreated.artifactSha256);
+  assert.deepEqual(cjsExtracted.bytes, esmExtracted.bytes);
+  assert.equal(cjsExtracted.clientPartSha256, esmExtracted.clientPartSha256);
+  assert.equal(new TextDecoder().decode(esmExtracted.bytes).includes(serverMarker), false);
+
+  assert.deepEqual(cjs.parseRoomPluginV2ClientArtifactEnvelope(esmExtracted.bytes).clientBytes, esm.parseRoomPluginV2ClientArtifactEnvelope(cjsExtracted.bytes).clientBytes);
+  assert.equal(cjsArtifact.validateRoomPluginV2ClientArtifact(esmExtracted.bytes, { expectedSourceArtifactSha256: esmCreated.artifactSha256 }).clientSha256, esmCreated.clientSha256);
+
+  const tamperedRoom = JSON.stringify({ ...JSON.parse(new TextDecoder().decode(esmCreated.bytes)), room: room + " " });
+  assert.throws(() => cjsArtifact.validateRoomPluginV2Artifact(tamperedRoom), isGraphError(cjs.RoomPluginValidationError, "room_checksum_mismatch"));
+  assert.throws(() => esmArtifact.validateRoomPluginV2Artifact(tamperedRoom), isGraphError(esm.RoomPluginValidationError, "room_checksum_mismatch"));
+
+  const conflictingOwners = { ...manifestInput, channels: [manifestInput.channels[0], manifestInput.channels[0]] };
+  assert.throws(() => cjsArtifact.createRoomPluginV2Artifact(conflictingOwners, client, room), isGraphError(cjs.RoomPluginValidationError, "owner_conflict"));
+  assert.throws(() => esmArtifact.createRoomPluginV2Artifact(conflictingOwners, client, room), isGraphError(esm.RoomPluginValidationError, "owner_conflict"));
+});

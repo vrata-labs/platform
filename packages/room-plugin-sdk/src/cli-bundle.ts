@@ -14,11 +14,24 @@ const loaders: Readonly<Record<string, Loader>> = {
 const graphMaximumBytes = 8 * 1024 * 1024;
 const graphMaximumFiles = 128;
 
+export interface RoomPluginBundleOptions {
+  modulePath?: "$.entry" | "$.client" | "$.room";
+  forbiddenSources?: ReadonlySet<string>;
+}
+
+export interface RoomPluginBundledModules {
+  readonly client: Uint8Array;
+  readonly room: Uint8Array | null;
+}
+
 /** Fixed local compiler policy; no author plugins, lifecycle scripts, config execution or fetch. */
-export async function bundleRoomPluginFile(path: string, explicitRoot?: string): Promise<Uint8Array> {
+export async function bundleRoomPluginFile(path: string, explicitRoot?: string, options?: RoomPluginBundleOptions): Promise<Uint8Array> {
   if (version !== "0.25.12") throw new RoomPluginCliError("bundler_version_mismatch", 5);
+  const modulePath = options?.modulePath ?? "$.entry";
+  const forbiddenSources = options?.forbiddenSources;
   const root = await roomPluginProjectRoot(explicitRoot);
   const source = await roomPluginSourcePath(root, path);
+  if (forbiddenSources?.has(source)) throw new RoomPluginCliError("module_import_forbidden", 3);
   const input = await readRoomPluginFile(source, ROOM_PLUGIN_LIMITS.artifactBytes, "entry_too_large");
   const loader = loaders[extname(source).toLowerCase()];
   if (!loader || loader === "json") throw new RoomPluginCliError("unsupported_entry_type", 3);
@@ -98,6 +111,7 @@ export async function bundleRoomPluginFile(path: string, explicitRoot?: string):
           builder.onLoad({ filter: /.*/ }, async args => {
             try {
               const dependency = await roomPluginSourcePath(root, args.path);
+              if (forbiddenSources?.has(dependency)) throw new RoomPluginCliError("module_import_forbidden", 3);
               const dependencyLoader = loaders[extname(dependency).toLowerCase()];
               if (!dependencyLoader) throw new RoomPluginCliError("unsupported_source_type", 3);
               return { ...await loadSource(dependency, dependencyLoader), resolveDir: dirname(dependency) };
@@ -114,11 +128,36 @@ export async function bundleRoomPluginFile(path: string, explicitRoot?: string):
     if (bytes.byteLength > ROOM_PLUGIN_LIMITS.artifactBytes) throw new RoomPluginCliError("entry_too_large", 3);
     const entry = decodeRoomPluginFile(bytes);
     roomPluginUtf8ByteLength(entry, ROOM_PLUGIN_LIMITS.artifactBytes, "artifact_too_large");
-    validateRoomPluginModule(entry);
+    validateRoomPluginModule(entry, modulePath);
     return bytes;
   } catch (error) {
     if (inputError) throw inputError;
     if (error instanceof RoomPluginCliError || error instanceof RoomPluginValidationError) throw error;
     throw new RoomPluginCliError("bundle_failed", 5);
   }
+}
+
+/** Bundles client and optional standalone room modules independently under the same project boundary. */
+export async function bundleRoomPluginModules(input: {
+  client: string;
+  room?: string;
+  root?: string;
+}): Promise<RoomPluginBundledModules> {
+  const projectRoot = await roomPluginProjectRoot(input.root);
+  const clientSource = await roomPluginSourcePath(projectRoot, input.client);
+  if (input.room === undefined) {
+    const client = await bundleRoomPluginFile(input.client, projectRoot, { modulePath: "$.client" });
+    return Object.freeze({ client, room: null });
+  }
+  const roomSource = await roomPluginSourcePath(projectRoot, input.room);
+  if (clientSource === roomSource) throw new RoomPluginCliError("module_import_forbidden", 3);
+  const client = await bundleRoomPluginFile(input.client, projectRoot, {
+    modulePath: "$.client",
+    forbiddenSources: new Set([roomSource])
+  });
+  const room = await bundleRoomPluginFile(input.room, projectRoot, {
+    modulePath: "$.room",
+    forbiddenSources: new Set([clientSource])
+  });
+  return Object.freeze({ client, room });
 }

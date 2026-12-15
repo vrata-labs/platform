@@ -1,3 +1,5 @@
+import type { RoomPluginDataSchema } from "./data.js";
+
 export const ROOM_PLUGIN_SCHEMA_VERSION = 1 as const;
 export const ROOM_PLUGIN_SDK_API_VERSION = 1 as const;
 export const ROOM_PLUGIN_V2_SCHEMA_VERSION = 2 as const;
@@ -62,6 +64,9 @@ export const ROOM_PLUGIN_V2_LIMITS = Object.freeze({
   dataDepth: ROOM_PLUGIN_LIMITS.dataDepth,
   capabilities: 32,
   messageDefinitions: 64,
+  channels: 16,
+  manifestBytes: 128 * 1024,
+  artifactDepth: 20,
   logicalNameBytes: 64
 });
 
@@ -104,6 +109,42 @@ export interface RoomPluginArtifact {
   entry: string;
 }
 
+export const ROOM_PLUGIN_V2_CHANNEL_OWNERS = Object.freeze(["room", "external"] as const);
+export type RoomPluginV2ChannelOwner = (typeof ROOM_PLUGIN_V2_CHANNEL_OWNERS)[number];
+
+export interface RoomPluginV2ChannelCommand {
+  readonly name: string;
+  readonly schemaVersion: number;
+  readonly payloadSchema: RoomPluginDataSchema;
+  readonly outcomeSchema?: RoomPluginDataSchema;
+}
+
+export interface RoomPluginV2ChannelPublicSnapshot {
+  readonly schemaVersion: number;
+  readonly schema: RoomPluginDataSchema;
+  readonly visibility?: "public";
+}
+
+export interface RoomPluginV2RoomOwnedChannel {
+  readonly name: string;
+  readonly owner: "room";
+  readonly stateVersion: number;
+  readonly commands: readonly RoomPluginV2ChannelCommand[];
+  readonly publicSnapshot: RoomPluginV2ChannelPublicSnapshot;
+}
+
+export interface RoomPluginV2ExternalOwnedChannel {
+  readonly name: string;
+  readonly owner: "external";
+  readonly connection: string;
+  readonly protocolVersion?: number;
+  readonly stateVersion: number;
+  readonly commands: readonly RoomPluginV2ChannelCommand[];
+  readonly publicSnapshot: RoomPluginV2ChannelPublicSnapshot;
+}
+
+export type RoomPluginV2Channel = RoomPluginV2RoomOwnedChannel | RoomPluginV2ExternalOwnedChannel;
+
 export interface RoomPluginV2Manifest {
   schemaVersion: typeof ROOM_PLUGIN_V2_SCHEMA_VERSION;
   sdkApiVersion: typeof ROOM_PLUGIN_V2_SDK_API_VERSION;
@@ -114,11 +155,26 @@ export interface RoomPluginV2Manifest {
   configSchema: RoomPluginConfigSchema;
   /** Lowercase hex SHA-256 of the UTF-8 bytes of decoded client module, without normalization. */
   clientSha256: string;
+  /** Optional lowercase hex SHA-256 of the UTF-8 bytes of decoded room module, without normalization. */
+  roomSha256?: string;
+  /** Optional shared-state channel declarations. Required with at least one room-owned channel when roomSha256 is present. */
+  channels?: readonly RoomPluginV2Channel[];
 }
+export type RoomPluginV2ManifestInput = Omit<RoomPluginV2Manifest, "clientSha256" | "roomSha256">;
 export interface RoomPluginV2Artifact {
   manifest: RoomPluginV2Manifest;
   /** Exactly one bundled ECMAScript client module. Never a URL or path. */
   client: string;
+  /** Optional standalone bundled ECMAScript room module. Never delivered to browser clients. */
+  room?: string;
+}
+/** Verifiable client-only delivery artifact extracted from a v2 artifact without any room source. */
+export interface RoomPluginV2ClientArtifact {
+  manifest: RoomPluginV2Manifest;
+  /** Exactly one bundled ECMAScript client module. Never a URL or path. */
+  client: string;
+  /** Lowercase hex SHA-256 of the full v2 artifact bytes from which this client part was extracted. */
+  sourceArtifactSha256: string;
 }
 export type AnyRoomPluginManifest = RoomPluginManifest | RoomPluginV2Manifest;
 export type AnyRoomPluginArtifact = RoomPluginArtifact | RoomPluginV2Artifact;

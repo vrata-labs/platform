@@ -30,6 +30,7 @@ export {
   parseAnyRoomPluginArtifactEnvelope,
   parseRoomPluginArtifactEnvelope,
   parseRoomPluginV2ArtifactEnvelope,
+  parseRoomPluginV2ClientArtifactEnvelope,
   validateAnyRoomPluginManifest,
   validateRoomPluginManifest,
   validateRoomPluginSha256,
@@ -38,5 +39,6 @@ export {
 export type {
   AnyRoomPluginArtifactEnvelope,
   RoomPluginArtifactEnvelope,
-  RoomPluginV2ArtifactEnvelope
+  RoomPluginV2ArtifactEnvelope,
+  RoomPluginV2ClientArtifactEnvelope
 } from "./manifest.js";
