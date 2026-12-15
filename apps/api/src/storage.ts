@@ -1683,9 +1683,12 @@ export class PostgresStorage implements Storage {
       release();
     });
   }
-  /** A managed room's epoch row FOR SHARE: a rotation (an UPDATE of that row) waits for the release or is seen by it. */
+  /** The epoch row FOR SHARE: a rotation waits for the release or is seen by it. */
   private async lockedAccessEpoch(client: PoolClient, roomId: string): Promise<string | null> {
-    return (await client.query("select access_epoch::text as access_epoch from integration_rooms where room_id=$1 for share", [roomId])).rows[0]?.access_epoch ?? null;
+    return (await client.query<{ access_epoch: string | null }>(`select coalesce(
+      (select access_epoch::text from integration_rooms where room_id=$1 for share),
+      (select media_epoch::text from shared_demo_rooms where room_id=$1 for share)
+    ) as access_epoch`, [roomId])).rows[0].access_epoch;
   }
   async withLegacyRoomEffect<T>(scope: { tenantId: string; roomId: string }, options: LegacyRoomEffectOptions,
     effect: (scoped: RoomIdentityEffectStorage) => Promise<T>): Promise<T> {
@@ -1851,7 +1854,8 @@ export class PostgresStorage implements Storage {
 
   private async seedSharedDemos(client: PoolClient): Promise<void> {
     const bindings = readSharedDemoBindings(process.env.VRATA_SHARED_DEMO_ROOMS);
-    await client.query(`update shared_demo_rooms set enabled=false where enabled and not (catalog_id=any($1::text[]))`,
+    await client.query(`update shared_demo_rooms set enabled=false, media_epoch=gen_random_uuid()
+      where enabled and not (catalog_id=any($1::text[]))`,
       [bindings.map(binding => binding.catalogId)]);
     for (const binding of bindings) {
       const template = resolveSharedDemoTemplate(binding, referenceTemplateVersions);
@@ -1872,15 +1876,19 @@ export class PostgresStorage implements Storage {
       const seeded = await this.insertSeedRoom(client, room);
       const registered = await client.query(`insert into shared_demo_rooms (room_id,catalog_id,capacity,scene_release_id,enabled)
         select $1,$2,$3,$4,true where $5::boolean
-        on conflict (room_id) do nothing`, [room.roomId, binding.catalogId, template.scene.seats.maximum,
+         on conflict (room_id) do nothing`, [room.roomId, binding.catalogId, binding.guestLimit,
         template.assetLock.sceneReleaseId, seeded.rowCount === 1]);
       if (registered.rowCount === 1) continue;
-      const existing = await client.query(`update shared_demo_rooms d set enabled=true
-        from rooms r where r.room_id=d.room_id and d.room_id=$1 and d.catalog_id=$2 and d.capacity=$3
+      // LiveKit does not change the capacity of an already active media room.
+      // Changing the limit selects a new media room while preserving the visitors.
+      const existing = await client.query(`update shared_demo_rooms d
+        set enabled=true, capacity=$3, media_epoch=case
+          when d.capacity is distinct from $3 or not d.enabled then gen_random_uuid() else d.media_epoch end
+        from rooms r where r.room_id=d.room_id and d.room_id=$1 and d.catalog_id=$2
           and d.scene_release_id=$4 and r.tenant_id=$5 and r.template_snapshot=$6::jsonb
           and r.room_type='standard' and r.visibility='unlisted' and r.guest_allowed=false
           and r.scene_bundle_url=$7 and r.features=$8::jsonb`,
-      [room.roomId, binding.catalogId, template.scene.seats.maximum, template.assetLock.sceneReleaseId, room.tenantId,
+      [room.roomId, binding.catalogId, binding.guestLimit, template.assetLock.sceneReleaseId, room.tenantId,
         JSON.stringify(room.templateSnapshot), room.sceneBundleUrl, JSON.stringify(room.features)]);
       if (existing.rowCount !== 1) throw new Error(`shared_demo_room_binding_conflict:${binding.catalogId}`);
     }
@@ -2225,7 +2233,7 @@ export class PostgresStorage implements Storage {
              r.status, r.disabled_at, r.disabled_by, r.visibility, r.remote_browser_url_policy, r.scene_bundle_url, r.features,
              r.asset_ids, r.theme, r.guest_allowed, r.avatar_config, r.session_control, r.personal_state,
              r.remote_browser_policy_revision, ir.remote_browser_policy_revision as managed_browser_policy_revision,
-             d.capacity as shared_demo_capacity, d.enabled as shared_demo_enabled,
+             d.capacity as shared_demo_capacity, d.enabled as shared_demo_enabled, d.media_epoch as shared_demo_media_epoch,
              ${MANAGED_ROOM_COLUMNS_SQL}
       from rooms r
       left join templates t on t.template_id = r.template_id

@@ -4,7 +4,7 @@ import type { RoomTemplateVersionContractV1 } from "@vrata/shared-types";
 import { IdentityStorageError, type RoomIdentityRecord, type RoomIdentityScope } from "./identity/contracts.js";
 import { ROOM_PRESENCE_TTL_MS, type RoomPresenceMark } from "./room-page-presence.js";
 
-type DemoBinding = { catalogId: string; templateId: string; templateVersion: string };
+type DemoBinding = { catalogId: string; templateId: string; templateVersion: string; guestLimit: number | null };
 const CATALOG_ID = /^[a-z][a-z0-9-]{0,47}$/;
 
 export function readSharedDemoBindings(raw: string | undefined): DemoBinding[] {
@@ -19,8 +19,13 @@ export function readSharedDemoBindings(raw: string | undefined): DemoBinding[] {
       || typeof entry.templateVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(entry.templateVersion)) {
       throw new Error("invalid_shared_demo_room_binding");
     }
+    const guestLimit = "guestLimit" in entry ? entry.guestLimit : null;
+    // The limit is stored in a PostgreSQL integer column.
+    if (guestLimit !== null && (typeof guestLimit !== "number" || !Number.isInteger(guestLimit) || guestLimit < 1 || guestLimit > 2_147_483_647)) {
+      throw new Error(`invalid_shared_demo_guest_limit:${entry.catalogId}`);
+    }
     ids.add(entry.catalogId);
-    return { catalogId: entry.catalogId, templateId: entry.templateId, templateVersion: entry.templateVersion };
+    return { catalogId: entry.catalogId, templateId: entry.templateId, templateVersion: entry.templateVersion, guestLimit };
   });
 }
 
@@ -43,10 +48,13 @@ export async function installSharedDemoSchema(client: PoolClient): Promise<void>
     create table if not exists shared_demo_rooms (
       room_id text primary key references rooms(room_id) on delete cascade,
       catalog_id text unique not null,
-      capacity integer not null check (capacity > 0),
+      capacity integer check (capacity > 0),
       scene_release_id text not null,
-      enabled boolean not null
+      enabled boolean not null,
+      media_epoch uuid not null default gen_random_uuid()
     );
+    alter table shared_demo_rooms alter column capacity drop not null;
+    alter table shared_demo_rooms add column if not exists media_epoch uuid not null default gen_random_uuid();
     create table if not exists shared_demo_visits (
       room_id text not null references shared_demo_rooms(room_id) on delete cascade,
       identity_id text not null,
@@ -61,16 +69,20 @@ export async function installSharedDemoSchema(client: PoolClient): Promise<void>
 }
 
 /** Callers hold the room lock for the entire admission, including insertion of the identity. */
-export async function reserveSharedDemoVisit(client: PoolClient, roomId: string, capacity: number): Promise<number> {
+export async function reserveSharedDemoVisit(client: PoolClient, roomId: string): Promise<number> {
+  const { rows: [room] } = await client.query<{ capacity: number | null; enabled: boolean }>(
+    "select capacity, enabled from shared_demo_rooms where room_id=$1 for share", [roomId]);
+  if (!room?.enabled) throw new IdentityStorageError("identity_forbidden");
   // Visits are disposable. Durable room identities never contain a demo
   // visitor, so a rollback cannot resolve one as an ordinary guest.
   await client.query(`delete from shared_demo_visits
     where room_id=$1 and expires_at <= statement_timestamp()`, [roomId]);
-  const { rows: [visit] } = await client.query<{ active: number; initial_until: Date }>(`
-    select count(*)::integer as active, statement_timestamp() + $2 * interval '1 millisecond' as initial_until
+  const { rows: [visit] } = await client.query<{ full: boolean; initial_until: Date }>(`
+    select $3::integer is not null and count(*) >= $3 as full,
+           statement_timestamp() + $2 * interval '1 millisecond' as initial_until
        from shared_demo_visits where room_id=$1 and expires_at > statement_timestamp()`,
-  [roomId, ROOM_PRESENCE_TTL_MS * 4]);
-  if (visit.active >= capacity) throw new IdentityStorageError("shared_demo_full");
+  [roomId, ROOM_PRESENCE_TTL_MS * 4, room.capacity]);
+  if (visit.full) throw new IdentityStorageError("shared_demo_full");
   return visit.initial_until.getTime();
 }
 
@@ -107,9 +119,9 @@ export async function refreshSharedDemoVisit(client: PoolClient, roomId: string,
 }
 
 export async function readSharedDemoStatus(pool: Pool | PoolClient, catalogId: string) {
-  const { rows: [room] } = await pool.query<{ roomId: string; sceneReleaseId: string; capacity: number; count: number; available: boolean }>(`
+  const { rows: [room] } = await pool.query<{ roomId: string; sceneReleaseId: string; capacity: number | null; count: number; available: boolean }>(`
     select d.room_id as "roomId", d.scene_release_id as "sceneReleaseId", d.capacity,
-           occupied.count, occupied.reserved < d.capacity as available
+           occupied.count, d.capacity is null or occupied.reserved < d.capacity as available
        from shared_demo_rooms d join rooms r using (room_id)
        join room_identity_protocol_policy policy on policy.singleton and policy.minimum_protocol >= 2 and policy.media_codec = 3
        left join room_identity_authority_v2 a on a.room_id=r.room_id and a.tenant_id=r.tenant_id

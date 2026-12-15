@@ -26,7 +26,7 @@ test("the public workspace admits one visitor and retires their room-state and L
       identityProtocol: 2, livekitUrl: livekit.url, devRoleQuery: false,
       extraEnv: () => ({
         VRATA_PORTAL_MANAGED: "true", VRATA_ADHOC_ROOMS: "false",
-        VRATA_SHARED_DEMO_ROOMS: JSON.stringify([{ catalogId, templateId: "personal-room-basic", templateVersion: "2.0.0" }]),
+        VRATA_SHARED_DEMO_ROOMS: JSON.stringify([{ catalogId, templateId: "personal-room-basic", templateVersion: "2.0.0", guestLimit: 1 }]),
         LIVEKIT_API_URL: livekit.httpUrl
       })
     }));

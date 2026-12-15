@@ -190,7 +190,7 @@ export interface IdentityManagedAccessWindow {
 export interface IdentityTransaction {
   room: IdentityRoomBinding;
   roomManaged: boolean;
-  sharedDemo?: { capacity: number; canAdmit: boolean; initialUntilMs?: number };
+  sharedDemo?: { canAdmit: boolean; initialUntilMs?: number };
   standaloneStandard?: boolean;
   /** Volatile row/object observation token, not a credential or durable room incarnation. */
   roomObservationVersion?: string;

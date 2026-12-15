@@ -4,7 +4,7 @@ import { createIntegrationRoutes } from "./integration-routes.js";
 import { loadDemoPolicies } from "./demo-policies.js";
 import { loadReturnTargets } from "./return-targets.js";
 import { createManagedMediaControl } from "./managed-media.js";
-import { currentMediaRoomName } from "./managed-media-names.js";
+import { currentMediaRoomName, roomMediaEpoch } from "./managed-media-names.js";
 import { createManagedRoomEnforcer } from "./managed-room-enforcer.js";
 import { exchangeRoomGrant } from "./room-grant-exchange.js";
 import { loadIntegrationKeyring, parseIntegrationKeys } from "./integration-auth.js";
@@ -4730,7 +4730,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     // Codec 3 binds the original proof's epoch and the room generation; the fence re-checks both.
     // A managed room's grant also names its access epoch; the fence re-checks it against a rotation.
     let media: MediaGrantPin | undefined;
-    const accessEpoch = initialRoom?.managed ? { accessEpoch: initialRoom.managed.accessEpoch } : {};
+    const epoch = roomMediaEpoch(initialRoom);
+    const accessEpoch = epoch ? { accessEpoch: epoch } : {};
     if (boundary?.codec === 3) {
       const incarnation = await storage.roomIdentities.mediaIncarnation({ tenantId: proof.tenantId, roomId: proof.roomId });
       if (!incarnation) return writeRoomStateChanged(response);
@@ -4755,7 +4756,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       }
       // An epoch rotated meanwhile retires the room just created; the client asks again for the new one.
       const latest = await storage.getRoom(proof.roomId);
-      if (initialRoom.managed && latest?.managed?.accessEpoch !== initialRoom.managed.accessEpoch) {
+      if (roomMediaEpoch(latest) !== epoch) {
         await control.deleteRoom(mediaRoom).catch(() => undefined);
         return json(response, 503, { error: "media_unavailable", reason: "media_epoch_changed", requestId });
       }

@@ -188,7 +188,7 @@ export interface RoomRecord {
   sessionControl?: RoomSessionControlState;
   personalState?: RoomPersonalState;
   managed?: ManagedRoomState;
-  sharedDemo?: { capacity: number; enabled: boolean };
+  sharedDemo?: { capacity: number | null; enabled: boolean; mediaEpoch: string };
 }
 
 export type RoomPageVisibility = "public" | "authenticated";

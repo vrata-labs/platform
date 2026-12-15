@@ -103,7 +103,7 @@ export async function assertPostgresEffect(client: PoolClient, guard: RoomEffect
 
 async function load(client: PoolClient, scope: RoomIdentityScope, selection: IdentitySelection, lock: boolean, currentAt: string): Promise<IdentityTransaction | null> {
   const binding = await client.query(`select r.tenant_id, r.room_id, room_type, owner_participant_id, visibility, guest_allowed, r.status, disabled_at, session_control,
-    r.xmin::text as media_observation_version, media_incarnation, d.capacity as shared_demo_capacity, d.enabled as shared_demo_enabled,
+    r.xmin::text as media_observation_version, media_incarnation, d.enabled as shared_demo_enabled,
     (${standaloneStandardRoomSql}) as standalone_standard,
     (exists (select 1 from integration_rooms m where m.room_id=r.room_id)
       or (r.room_type='standard' and exists (select 1 from integration_tenants t where t.tenant_id=r.tenant_id))) as managed,
@@ -136,14 +136,13 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   [scope.tenantId, scope.roomId, rawInvite.invite_id, currentAt])).rows[0] : null;
   const authority = (await client.query(`select * from room_identity_authority_v2 where tenant_id=$1 and room_id=$2`, [scope.tenantId, scope.roomId])).rows[0];
   const lifecycle = authority?.lifecycle ?? room.session_control;
-  const sharedDemo: IdentityTransaction["sharedDemo"] = room.shared_demo_capacity === null ? undefined : {
-    capacity: room.shared_demo_capacity,
+  const sharedDemo: IdentityTransaction["sharedDemo"] = room.shared_demo_enabled === null ? undefined : {
     canAdmit: room.shared_demo_enabled && protocol.minimum_protocol >= 2 && protocol.media_codec === 3 && !room.managed && room.room_type === "standard"
       && room.visibility === "unlisted" && !room.guest_allowed && room.status === "active" && !room.disabled_at
       && !lifecycle?.lockedAt && !lifecycle?.endedAt
   };
   if (sharedDemo?.canAdmit && lock && selection.admitPublicGuest) {
-    sharedDemo.initialUntilMs = await reserveSharedDemoVisit(client, scope.roomId, sharedDemo.capacity);
+    sharedDemo.initialUntilMs = await reserveSharedDemoVisit(client, scope.roomId);
   }
   const raw = selection.recoveryId ? (await client.query(`select * from room_identity_recoveries_v2 where tenant_id=$1 and room_id=$2 and recovery_id=$3`, [scope.tenantId, scope.roomId, selection.recoveryId])).rows[0] : null;
   const recovery: RoomIdentityRecovery | null = raw ? {

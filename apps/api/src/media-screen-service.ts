@@ -1,6 +1,7 @@
 import { RoomServiceClient } from "livekit-server-sdk";
 import type { RoomRecord, RoomSessionControlState, Storage } from "./storage-contracts.js";
 import { getLivekitCredentials, getMediaTokenConfigError } from "./livekit-config.js";
+import { roomMediaEpoch } from "./managed-media-names.js";
 import { roomAllowsScreenShare } from "./room-media-policy.js";
 import { createMediaScreenReconciler, MEDIA_RECONCILIATION_VERSION, type ExecutorAuthorityAnswer, type MediaScreenAuthority, type MediaScreenReconciliationStatus } from "./media-screen-reconciler.js";
 
@@ -29,7 +30,7 @@ export async function readMediaScreenAuthority(storage: Storage, roomId: string,
   delegatedScreenSharing = true): Promise<MediaScreenAuthority> {
   const room = await storage.getRoom(roomId);
   if (!room) return { tenantId: null, authority: null, accessEpoch: null };
-  // A portal-managed room has one native room per access epoch; any other epoch is a retired generation.
+  // Only the native room for the current access or capacity epoch is active.
   let authority = await storage.roomIdentities.screenSourceAuthority(room, participantIds);
   if (authority && !delegatedScreenSharing) {
     const participants = authority.participants && Object.fromEntries(Object.entries(authority.participants)
@@ -39,8 +40,7 @@ export async function readMediaScreenAuthority(storage: Storage, roomId: string,
   if (authority && !roomAllowsScreenShare(room)) {
     authority = { ...authority, publisherParticipantIds: [], screenAdministratorAssignments: undefined };
   }
-  return { tenantId: room.tenantId, authority,
-    accessEpoch: room.managed?.accessEpoch ?? null };
+  return { tenantId: room.tenantId, authority, accessEpoch: roomMediaEpoch(room) };
 }
 
 function unconfirmedStatus(status: MediaScreenReconciliationStatus, desiredVersion = status.desiredVersion): MediaScreenReconciliationStatus {

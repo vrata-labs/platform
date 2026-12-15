@@ -23,6 +23,7 @@ import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
 import { ROOM_SCENE_FILES_ROUTE, serveRoomSceneFile } from "./room-scene-files.js";
 import { runBuiltInRoomPageCommand } from "./builtin-room-page-cli.js";
+import { MediaBoundaryChanged } from "./identity/effect-write-guard.js";
 import { PostgresStorage } from "./storage.js";
 import { createStoredZip } from "./stored-zip.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
@@ -204,15 +205,14 @@ test("room page controls share settings, invitations, waiting decisions and iden
   assert.equal((await view(await tokenFor(delegate))).capabilities.roster, true);
 });
 
-test("a permanent demo reserves the last place across replicas and releases it on leave or expiry", {
+test("a permanent demo enforces an optional guest limit across replicas and releases places on leave or expiry", {
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
 }, async t => {
   const { storage, pool, start } = await postgresFixture(t);
   const catalogId = "personal-workspace";
   const roomId = `shared-demo-${catalogId}`;
-  const config = {
-    VRATA_SHARED_DEMO_ROOMS: JSON.stringify([{ catalogId, templateId: "personal-room-basic", templateVersion: "2.0.0" }]),
-  };
+  const binding = { catalogId, templateId: "personal-room-basic", templateVersion: "2.0.0" };
+  const config = { VRATA_SHARED_DEMO_ROOMS: JSON.stringify([{ ...binding, guestLimit: 1 }]) };
   // Production already has the foreign keys between templates and their current versions.
   await storage.init();
   const api = await start(config);
@@ -223,11 +223,11 @@ test("a permanent demo reserves the last place across replicas and releases it o
 
   const admit = (server: ApiProcess, identityCredential?: string) =>
     apiRequest(server, "/api/tokens/state", "POST", { roomId, identityProtocolVersion: 2, displayName: "Visitor", identityCredential });
-  const status = async (count: number, available: boolean) => {
+  const status = async (count: number, available: boolean, capacity: number | null = 1) => {
     const response = await apiRequest(replica, `/api/v1/demo-rooms/${catalogId}`, "GET");
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
-    assert.deepEqual(await response.json(), { roomId, sceneReleaseId: "personal-workspace-v1@0.4.2", count, capacity: 1, available });
+    assert.deepEqual(await response.json(), { roomId, sceneReleaseId: "personal-workspace-v1@0.4.2", count, capacity, available });
   };
   const [first, second] = await Promise.all([admit(api), admit(replica)]);
   assert.deepEqual([first.status, second.status].sort(), [200, 429]);
@@ -262,11 +262,34 @@ test("a permanent demo reserves the last place across replicas and releases it o
   assert.notEqual((await next.json()).participantId, visitor.participantId);
   await pool.query(`update shared_demo_visits set expires_at=statement_timestamp() where room_id=$1`, [roomId]);
   await status(0, true);
-  assert.equal((await admit(api)).status, 200);
+  const current = await admit(api);
+  assert.equal(current.status, 200);
+  const currentVisitor = await current.json();
   const { rows } = await pool.query(`select
     (select count(*)::integer from shared_demo_visits where room_id=$1) as visits,
     (select count(*)::integer from room_identities_v2 where room_id=$1) as identities`, [roomId]);
   assert.deepEqual(rows, [{ visits: 1, identities: 0 }]);
+
+  const limitedRoom = (await storage.getRoom(roomId))!;
+  await start({ VRATA_SHARED_DEMO_ROOMS: JSON.stringify([binding]) });
+  const unlimitedRoom = (await storage.getRoom(roomId))!;
+  assert.equal(unlimitedRoom.sharedDemo?.capacity, null);
+  assert.notEqual(unlimitedRoom.sharedDemo?.mediaEpoch, limitedRoom.sharedDemo?.mediaEpoch);
+  const mediaBoundary = (await storage.identityProtocol.mediaBoundary())!;
+  const incarnation = (await storage.roomIdentities.mediaIncarnation(limitedRoom))!;
+  const pin = { codec: 3 as const, namespace: mediaBoundary.namespace, incarnation };
+  await assert.rejects(storage.releaseMediaGrant(limitedRoom, { ...pin, accessEpoch: limitedRoom.sharedDemo!.mediaEpoch }, () => {
+    assert.fail("A credential for the previous media room must not be released");
+  }), MediaBoundaryChanged);
+  await storage.releaseMediaGrant(unlimitedRoom, { ...pin, accessEpoch: unlimitedRoom.sharedDemo!.mediaEpoch }, () => undefined);
+  const sameVisitor = await admit(api, currentVisitor.identityCredential);
+  assert.equal(sameVisitor.status, 200);
+  assert.equal((await sameVisitor.json()).participantId, currentVisitor.participantId);
+  assert.equal((await admit(replica)).status, 200);
+  await status(0, true, null);
+  await start(config);
+  assert.equal((await admit(api)).status, 429);
+  await status(0, false);
 });
 
 test("presence summary projects only published fields, shares leases across replicas and ignores revoked identities", {
