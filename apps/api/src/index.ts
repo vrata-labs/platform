@@ -4,7 +4,7 @@ import { createIntegrationRoutes } from "./integration-routes.js";
 import { loadDemoPolicies } from "./demo-policies.js";
 import { loadReturnTargets } from "./return-targets.js";
 import { createManagedMediaControl } from "./managed-media.js";
-import { currentMediaRoomName } from "./managed-media-names.js";
+import { currentMediaRoomName, roomMediaEpoch } from "./managed-media-names.js";
 import { createManagedRoomEnforcer } from "./managed-room-enforcer.js";
 import { exchangeRoomGrant } from "./room-grant-exchange.js";
 import { loadIntegrationKeyring, parseIntegrationKeys } from "./integration-auth.js";
@@ -2387,6 +2387,12 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
 
 async function handleApiRequest(request: IncomingMessage, response: ServerResponse, url: URL, method: string, requestId: string): Promise<void> {
   const storage = await storagePromise;
+  const sharedDemoStatus = /^\/api\/v1\/demo-rooms\/([a-z][a-z0-9-]{0,47})$/.exec(url.pathname);
+  if (method === "GET" && sharedDemoStatus) {
+    response.setHeader("cache-control", "no-store");
+    const status = await storage.readSharedDemoStatus?.(sharedDemoStatus[1]);
+    return status ? json(response, 200, status) : json(response, 404, { error: "room_not_found" });
+  }
 
   // This optional protocol family owns its admission/response boundary. At
   // floor 1 it denies before legacy actors, artifact buffering or blob IO.
@@ -4422,7 +4428,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       if (!actorResult.ok) return json(response, 403, { error: "forbidden" });
       // Publish before this callback resolves: remove/end must be ordered after
       // the map write, not between a returned authority snapshot and the write.
-      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", persist);
+      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", persist, { roomWrite: !!room.sharedDemo });
     } else if (room) {
       await runLegacyRoomEffect(storage, room, {}, scoped => persist(scoped, null));
     } else {
@@ -4451,7 +4457,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       if (!room) return json(response, 404, { error: "room_not_found" });
       const actorResult = resolveControlPlaneActor(request);
       if (!actorResult.ok) return json(response, 403, { error: "forbidden" });
-      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", leave);
+      await runGuardedRoomEffect(storage, actorResult.actor, room, "room.join", leave, { roomWrite: !!room.sharedDemo });
+      if (room.sharedDemo) mediaScreenService.invalidate(roomId);
     } else if (room) {
       await runLegacyRoomEffect(storage, room, {}, leave);
     } else {
@@ -4639,6 +4646,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       return json(response, sessionBlockStatusCode(managedBlock), { error: "room_access_denied", reason: managedBlock, requestId });
     }
     // A portal-managed room is entered only through a grant exchange, which needs identity v2.
+    if (room?.sharedDemo) return json(response, 426, { error: "identity_required", reason: "identity_upgrade_required" });
     if (room?.managed) {
       incrementCounter(metrics.roomAccessDeniedTotal, "grant_required");
       return json(response, 403, { error: "room_access_denied", reason: "grant_required", requestId });
@@ -4710,7 +4718,10 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       return json(response, 503, { error: "livekit_config_invalid", reason: "media_token_ttl_invalid" });
     }
     // A managed room's credential never outlives its access cutoff.
-    const ttlSeconds = capTokenTtlSeconds(initialRoom, configuredTtlSeconds, Math.floor(Date.now() / 1000));
+    const joinTtlSeconds = initialRoom?.sharedDemo
+      ? Math.min(configuredTtlSeconds, Math.max(1, Math.floor(ROOM_PRESENCE_TTL_MS / 1000)))
+      : configuredTtlSeconds;
+    const ttlSeconds = capTokenTtlSeconds(initialRoom, joinTtlSeconds, Math.floor(Date.now() / 1000));
     const livekitUrl = getDefaultLivekitUrl(request), roomPrefix = process.env.LIVEKIT_ROOM_PREFIX ?? "vrata-";
     const boundary = proof.identityProtocolVersion === 2 ? await storage.identityProtocol.mediaBoundary() : null;
     if (proof.identityProtocolVersion === 2 && !boundary) {
@@ -4719,7 +4730,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     // Codec 3 binds the original proof's epoch and the room generation; the fence re-checks both.
     // A managed room's grant also names its access epoch; the fence re-checks it against a rotation.
     let media: MediaGrantPin | undefined;
-    const accessEpoch = initialRoom?.managed ? { accessEpoch: initialRoom.managed.accessEpoch } : {};
+    const epoch = roomMediaEpoch(initialRoom);
+    const accessEpoch = epoch ? { accessEpoch: epoch } : {};
     if (boundary?.codec === 3) {
       const incarnation = await storage.roomIdentities.mediaIncarnation({ tenantId: proof.tenantId, roomId: proof.roomId });
       if (!incarnation) return writeRoomStateChanged(response);
@@ -4727,12 +4739,13 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     } else if (boundary) media = Object.freeze({ codec: 2, namespace: boundary.namespace, ...accessEpoch });
     const mediaNamespace = boundary?.namespace ?? null;
     const mediaRoom = currentMediaRoomName(initialRoom, proof.roomId, roomPrefix, mediaNamespace, media?.incarnation);
-    if (initialRoom?.managed) {
+    if (initialRoom?.managed || initialRoom?.sharedDemo) {
       // Portal targets run LiveKit with auto_create:false: only the platform creates the room of the current epoch.
       if (!mediaNamespace) return json(response, 503, { error: "identity_authority_unavailable" });
       if (ttlSeconds <= 0) return json(response, 410, { error: "room_access_denied", reason: "access_expired" });
       const control = managedMedia();
-      const limit = initialRoom.managed.maxParticipants ? initialRoom.managed.maxParticipants * 2 : null;
+      const managedLimit = initialRoom.managed?.maxParticipants;
+      const limit = initialRoom.sharedDemo?.capacity ?? (managedLimit ? managedLimit * 2 : null);
       try {
         if (!control) throw new Error("livekit_api_unavailable");
         await control.ensureRoom(mediaRoom, { maxParticipants: limit });
@@ -4743,7 +4756,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       }
       // An epoch rotated meanwhile retires the room just created; the client asks again for the new one.
       const latest = await storage.getRoom(proof.roomId);
-      if (latest?.managed?.accessEpoch !== initialRoom.managed.accessEpoch) {
+      if (roomMediaEpoch(latest) !== epoch) {
         await control.deleteRoom(mediaRoom).catch(() => undefined);
         return json(response, 503, { error: "media_unavailable", reason: "media_epoch_changed", requestId });
       }

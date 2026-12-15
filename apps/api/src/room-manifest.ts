@@ -76,7 +76,7 @@ export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, 
         joinMode: "link",
         guestAllowed: room.managed?.kind === "custom"
           ? privateRoomGuestAccessApproved(room) && ["invite", "public"].includes(room.managed.guestAccess ?? "owner")
-          : room.guestAllowed ?? true,
+          : room.sharedDemo?.enabled ?? room.guestAllowed ?? true,
         roleQueryAllowed: isDevRoleQueryAllowed(), visibility: sanitizeRoomVisibility(room.visibility), disabled: isRoomDisabled(room)
       }
     };

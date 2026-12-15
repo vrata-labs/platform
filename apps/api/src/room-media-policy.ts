@@ -26,7 +26,7 @@ export function effectiveRoomMediaPolicy(room: RoomRecord): RoomMediaPolicy | un
 }
 
 export function roomAllowsScreenShare(room: RoomRecord | null): boolean {
-  return room?.managed?.features?.screenShare !== false;
+  return !room?.sharedDemo && room?.managed?.features?.screenShare !== false;
 }
 
 export function roomAllowsDocument(room: RoomRecord, contentType: string): boolean {

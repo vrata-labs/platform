@@ -40,6 +40,10 @@ export async function admitV2RoomSession(input: {
   const payload = input.payload;
   if (payload?.identityProtocolVersion !== 2) return deny(426, "identity_upgrade_required");
   if (!input.room || typeof payload.roomId !== "string" || payload.roomId !== input.room.roomId) return { status: 404, body: { error: "room_not_found" } };
+  if (input.room.sharedDemo && !input.room.sharedDemo.enabled) return { status: 404, body: { error: "room_not_found" } };
+  if (input.room.sharedDemo && (payload.inviteToken !== undefined || payload.waitingCredential !== undefined || payload.recoveryCredential !== undefined)) {
+    return { status: 403, body: { error: "room_access_denied", reason: "invite_required" } };
+  }
   const scope = { tenantId: input.room.tenantId, roomId: input.room.roomId };
   if (input.bearer || payload.sessionToken) return deny(426, "identity_upgrade_required");
   const rawDisplayName = typeof payload.displayName === "string" ? payload.displayName : "";
@@ -113,9 +117,13 @@ export async function admitV2RoomSession(input: {
     if (error.code === "waiting_room_pending") return { status: 202, body: { error: "room_access_denied", reason: "waiting_room_pending" } };
     if (error.code === "waiting_room_rejected") return { status: 403, body: { error: "room_access_denied", reason: "waiting_room_rejected" } };
     if (error.code === "waiting_room_capacity_reached") return { status: 429, body: { error: "room_access_denied", reason: "waiting_room_full" } };
+    if (error.code === "shared_demo_full") return { status: 429, body: { error: "room_access_denied", reason: "capacity_full" } };
     if (error.code === "identity_capacity_reached") return { status: 429, body: { error: "room_access_denied", reason: "room_identity_full" } };
     if (error.code === "room_blocked") return { status: 403, body: { error: "room_access_denied", reason: "room_locked" } };
     if (error.code === "room_not_found") return { status: 404, body: { error: "room_not_found" } };
+    if (error.code === "identity_not_active" && input.room.sharedDemo && payload.identityCredential !== undefined) {
+      return deny(409, "shared_demo_visit_ended");
+    }
     // The managed window closed while the request waited for storage.
     if (error.code === "identity_session_expired" && cutoffMs !== null) return { status: 410, body: { error: "room_access_denied", reason: "access_expired" } };
     return deny(error.code === "identity_forbidden" ? 403 : 409,

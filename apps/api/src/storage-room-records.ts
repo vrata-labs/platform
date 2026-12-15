@@ -225,6 +225,9 @@ export function mapRoomRow(row: {
   avatar_config: Partial<RoomAvatarConfig>;
   session_control: Partial<RoomSessionControlState> | null;
   personal_state?: Partial<RoomPersonalState> | null;
+  shared_demo_capacity?: number | null;
+  shared_demo_enabled?: boolean | null;
+  shared_demo_media_epoch?: string | null;
 } & ManagedRoomRow): RoomRecord {
   const roomType = defaultRoomType(row.room_type);
   const room: RoomRecordWithoutTemplateMetadata = {
@@ -247,6 +250,9 @@ export function mapRoomRow(row: {
     avatarConfig: defaultAvatarConfig(row.avatar_config),
     sessionControl: defaultSessionControl(row.session_control),
     personalState: defaultPersonalState(row.personal_state),
+    ...(row.shared_demo_media_epoch ? {
+      sharedDemo: { capacity: row.shared_demo_capacity ?? null, enabled: row.shared_demo_enabled === true, mediaEpoch: row.shared_demo_media_epoch },
+    } : {}),
     ...(row.managed_by ? { managed: mapManagedRoomState(row) } : {})
   };
   if (

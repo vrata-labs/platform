@@ -18,8 +18,13 @@ export function managedMediaRoomName(roomId: string, accessEpoch: string, prefix
 /** The LiveKit room a participant of this room joins now; `incarnation` only past the codec-3 boundary. */
 export function currentMediaRoomName(room: RoomRecord | null, roomId: string, prefix: string, mediaNamespace: string | null,
   incarnation?: string): string {
-  if (room?.managed && mediaNamespace) return managedMediaRoomName(roomId, room.managed.accessEpoch, prefix, mediaNamespace, incarnation);
+  const epoch = roomMediaEpoch(room);
+  if (epoch && mediaNamespace) return managedMediaRoomName(roomId, epoch, prefix, mediaNamespace, incarnation);
   return roomMediaGrantName(roomId, prefix, mediaNamespace, incarnation);
+}
+
+export function roomMediaEpoch(room: RoomRecord | null): string | null {
+  return room?.managed?.accessEpoch ?? room?.sharedDemo?.mediaEpoch ?? null;
 }
 
 export interface ParsedMediaRoom {

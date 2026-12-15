@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg";
 import { identityLifecycle } from "./authority.js";
 import { activatedIdentityRoomGuard, legacyIdentityRoomGuard } from "./protocol-guard.js";
+import { installSharedDemoSchema } from "../shared-demo-rooms.js";
 
 const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
@@ -430,4 +431,5 @@ export async function installRoomIdentitySchema(client: PoolClient): Promise<voi
       end loop;
     end; $guard$;
   `);
+  await installSharedDemoSchema(client);
 }
