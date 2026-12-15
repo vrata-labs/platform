@@ -123,7 +123,7 @@ export async function readSharedDemoStatus(pool: Pool | PoolClient, catalogId: s
     select d.room_id as "roomId", d.scene_release_id as "sceneReleaseId", d.capacity,
            occupied.count, d.capacity is null or occupied.reserved < d.capacity as available
        from shared_demo_rooms d join rooms r using (room_id)
-       join room_identity_protocol_policy policy on policy.singleton and policy.minimum_protocol >= 2 and policy.media_codec = 3
+       join room_identity_protocol_policy policy on policy.singleton and policy.minimum_protocol >= 2
        left join room_identity_authority_v2 a on a.room_id=r.room_id and a.tenant_id=r.tenant_id
        cross join lateral (
          select count(*) as reserved, count(*) filter (where exists (

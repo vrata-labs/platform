@@ -9,7 +9,7 @@ import { startReferenceTemplateFixture } from "./reference-template-fixture.js";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-test("the public workspace admits one visitor and retires their room-state and LiveKit access on departure", async ({ browser, page, request }) => {
+for (const mediaCodec of [2, 3] as const) test(`the public workspace admits one visitor and retires their room-state and LiveKit access on departure (media codec ${mediaCodec})`, async ({ browser, page, request }) => {
   test.setTimeout(360_000);
   const dsn = process.env.VRATA_TEST_POSTGRES_URL;
   expect(dsn).toBeTruthy();
@@ -31,8 +31,11 @@ test("the public workspace admits one visitor and retires their room-state and L
       })
     }));
     const pool = new Pool({ connectionString: dsn, options: `-c search_path=${fixture.schema},public` });
-    try { await new PostgresStorage(pool).identityProtocol.raiseMediaCodec(3); }
-    finally { await pool.end(); }
+    try {
+      const protocol = new PostgresStorage(pool).identityProtocol;
+      if (mediaCodec === 3) await protocol.raiseMediaCodec(mediaCodec);
+      expect((await protocol.mediaBoundary())?.codec).toBe(mediaCodec);
+    } finally { await pool.end(); }
     const { origin, stateOrigin } = fixture;
     const status = async () => {
       const response = await request.get(`${origin}/api/v1/demo-rooms/${catalogId}`);
@@ -108,6 +111,9 @@ test("the public workspace admits one visitor and retires their room-state and L
       await expect.poll(() => socket.readyState, { timeout: 35_000 }).toBe(WebSocket.CLOSED);
       await expect.poll(() => observer.evaluate(() => (window as any).demoMediaDisconnected), { timeout: 35_000 }).toBe(true);
       await observer.close();
+      const next = await request.post(`${origin}/api/tokens/state`, { data: { identityProtocolVersion: 2, roomId } });
+      expect(next.status()).toBe(200);
+      expect((await next.json()).participantId).not.toBe(participantId);
     } finally { socket.close(); }
   } finally {
     try { await fixture?.close(); }
