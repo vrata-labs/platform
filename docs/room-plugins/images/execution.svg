@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="494" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
+  <title id="title">Три способа подключить данные</title>
+  <desc id="desc">График получает котировки прямо с биржи. В шахматах решение принимает код на сервере комнаты. Команды симулятора и результаты расчёта проходят через сервер Vrata.</desc>
+  <defs>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path fill="#405871" d="M0 0L7 3.5 0 7Z"/></marker>
+    <style>
+      text{font-family:"DejaVu Sans",sans-serif;font-size:16px;fill:#344d65;text-anchor:middle}
+      .head{font-size:15px;letter-spacing:1px;font-weight:bold}
+      .name{font-size:19px;fill:#122e47;font-weight:bold}
+      .note{font-size:15px}
+      .link{fill:none;stroke:#405871;stroke-width:2;marker-end:url(#tip)}
+      .client{fill:#e2eeff;stroke:#9cbde4}
+      .room{fill:#ddf5ee;stroke:#85c9b9}
+      .ext{fill:#ffefd6;stroke:#e5bc7b}
+    </style>
+  </defs>
+  <rect width="960" height="494" rx="18" fill="#f7f9fc"/>
+  <g class="head">
+    <text class="head" x="146" y="40" style="fill:#245899">БРАУЗЕР</text>
+    <text class="head" x="480" y="40" style="fill:#106b59">СЕРВЕР VRATA</text>
+    <text class="head" x="814" y="40" style="fill:#8c500a">ВНЕШНИЙ API</text>
+  </g>
+  <path d="M24 192H936M24 334H936" stroke="#d4dfe8"/>
+  <rect class="client" x="24" y="72" width="244" height="100" rx="12"/>
+  <text class="name" x="146" y="114">График</text>
+  <text x="146" y="143">Масштаб и вид</text>
+  <rect class="ext" x="692" y="72" width="244" height="100" rx="12"/>
+  <text class="name" x="814" y="114">Биржа</text>
+  <text x="814" y="143">Открытые данные</text>
+  <text x="480" y="109">Котировки прямо в браузер</text>
+  <path class="link" d="M680 123H280"/>
+  <text class="note" x="480" y="150">Без серверного модуля плагина</text>
+  <rect class="client" x="24" y="213" width="244" height="100" rx="12"/>
+  <text class="name" x="146" y="255">Шахматы</text>
+  <text x="146" y="284">Доска и выбор хода</text>
+  <rect class="room" x="372" y="213" width="216" height="100" rx="12"/>
+  <text class="name" x="480" y="255">Партия</text>
+  <text x="480" y="284">Правила и позиция</text>
+  <path class="link" d="M278 248H362"/>
+  <path class="link" d="M362 277H278"/>
+  <text class="note" x="320" y="239">Ход</text>
+  <text class="note" x="320" y="299">Снимок</text>
+  <text x="814" y="259">Отдельный сервер</text>
+  <text x="814" y="282">не требуется</text>
+  <rect class="client" x="24" y="356" width="244" height="110" rx="12"/>
+  <text class="name" x="146" y="403">Водоход</text>
+  <text x="146" y="432">Модель и приборы</text>
+  <rect class="room" x="372" y="356" width="216" height="110" rx="12"/>
+  <text class="name" x="480" y="391">Комната</text>
+  <text x="480" y="417">Контроль доступа</text>
+  <text x="480" y="440">и адаптер API</text>
+  <rect class="ext" x="692" y="356" width="244" height="110" rx="12"/>
+  <text class="name" x="814" y="403">Симулятор</text>
+  <text x="814" y="432">Расчёт и история</text>
+  <path class="link" d="M278 396H362"/>
+  <path class="link" d="M362 425H278"/>
+  <path class="link" d="M598 396H682"/>
+  <path class="link" d="M682 425H598"/>
+  <text class="note" x="320" y="387">Действие</text>
+  <text class="note" x="320" y="447">Данные</text>
+  <text class="note" x="640" y="387">Команда</text>
+  <text class="note" x="640" y="447">Расчёт</text>
+</svg>
