@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="494" viewBox="0 0 960 494" role="img" aria-labelledby="title desc">
-  <title id="title">Три способа подключить данные</title>
-  <desc id="desc">График получает котировки прямо с биржи. В шахматах решение принимает код на сервере комнаты. Команды симулятора и результаты расчёта проходят через сервер Vrata.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="636" viewBox="0 0 960 636" role="img" aria-labelledby="title desc">
+  <title id="title">Где обрабатываются данные плагина</title>
+  <desc id="desc">Тренажёр хранит прогресс в браузере. График получает котировки прямо с биржи. В шахматах решение принимает код на сервере комнаты. Команды симулятора и результаты расчёта проходят через сервер Vrata.</desc>
   <defs>
     <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path fill="#405871" d="M0 0L7 3.5 0 7Z"/></marker>
     <style>
@@ -14,12 +14,21 @@
       .ext{fill:#ffefd6;stroke:#e5bc7b}
     </style>
   </defs>
-  <rect width="960" height="494" rx="18" fill="#f7f9fc"/>
+  <rect width="960" height="636" rx="18" fill="#f7f9fc"/>
   <g class="head">
     <text class="head" x="146" y="40" style="fill:#245899">БРАУЗЕР</text>
     <text class="head" x="480" y="40" style="fill:#106b59">СЕРВЕР VRATA</text>
     <text class="head" x="814" y="40" style="fill:#8c500a">ВНЕШНИЙ API</text>
   </g>
+  <rect class="client" x="24" y="72" width="244" height="100" rx="12"/>
+  <text class="name" x="146" y="114">Тренажёр сборки</text>
+  <text x="146" y="143">Правила и прогресс</text>
+  <text x="480" y="117">Шаги упражнения</text>
+  <text x="480" y="140">не передаются</text>
+  <text x="814" y="117">Внешние данные</text>
+  <text x="814" y="140">не нужны</text>
+  <path d="M24 192H936" stroke="#d4dfe8"/>
+  <g transform="translate(0 142)">
   <path d="M24 192H936M24 334H936" stroke="#d4dfe8"/>
   <rect class="client" x="24" y="72" width="244" height="100" rx="12"/>
   <text class="name" x="146" y="114">График</text>
@@ -60,4 +69,5 @@
   <text class="note" x="320" y="447">Данные</text>
   <text class="note" x="640" y="387">Команда</text>
   <text class="note" x="640" y="447">Расчёт</text>
+  </g>
 </svg>
