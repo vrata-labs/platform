@@ -7,6 +7,7 @@ import { assertMemoryEffect, type RoomEffectGuard, type RoomEffectActor } from "
 import { resolveRoomPageAuthority } from "../room-page-authority.js";
 import { supportsStandardRoomOwner } from "./authority.js";
 import { RoomFenceUnavailable } from "./fence-transaction.js";
+import { insertSharedDemoVisit, loadSharedDemoVisits, reserveSharedDemoVisit } from "../shared-demo-rooms.js";
 
 /** Caller holds the parent room fence. */
 export async function loadPostgresRoomPageAuthority(client: PoolClient, proof: RoomIdentityProof) {
@@ -17,7 +18,8 @@ export async function loadPostgresRoomPageAuthority(client: PoolClient, proof: R
 const iso = (date: Date | string) => new Date(date).toISOString();
 const nullableIso = (date: Date | string | null) => date === null ? null : iso(date);
 export const standaloneStandardRoomSql = `r.room_type='standard'
-  and not exists (select 1 from integration_rooms m where m.room_id=r.room_id)`;
+  and not exists (select 1 from integration_rooms m where m.room_id=r.room_id)
+  and not exists (select 1 from shared_demo_rooms d where d.room_id=r.room_id)`;
 
 /** Caller holds the room write lock and saves the assignment in the same transaction. */
 export async function provisionPostgresStandaloneAdministrator(client: PoolClient, scope: RoomIdentityScope,
@@ -101,16 +103,17 @@ export async function assertPostgresEffect(client: PoolClient, guard: RoomEffect
 
 async function load(client: PoolClient, scope: RoomIdentityScope, selection: IdentitySelection, lock: boolean, currentAt: string): Promise<IdentityTransaction | null> {
   const binding = await client.query(`select r.tenant_id, r.room_id, room_type, owner_participant_id, visibility, guest_allowed, r.status, disabled_at, session_control,
-    r.xmin::text as media_observation_version, media_incarnation,
+    r.xmin::text as media_observation_version, media_incarnation, d.capacity as shared_demo_capacity, d.enabled as shared_demo_enabled,
     (${standaloneStandardRoomSql}) as standalone_standard,
     (exists (select 1 from integration_rooms m where m.room_id=r.room_id)
       or (r.room_type='standard' and exists (select 1 from integration_tenants t where t.tenant_id=r.tenant_id))) as managed,
     (select m.kind from integration_rooms m where m.room_id=r.room_id and m.tenant_id=r.tenant_id
       and (m.kind='demo-instance' or (m.kind='custom' and m.owner_subject is not null))) as managed_roster_kind
-    from rooms r where r.tenant_id = $1 and r.room_id = $2 ${lock ? "for update of r" : ""}`, [scope.tenantId, scope.roomId]);
+    from rooms r left join shared_demo_rooms d on d.room_id=r.room_id
+    where r.tenant_id = $1 and r.room_id = $2 ${lock ? "for update of r" : ""}`, [scope.tenantId, scope.roomId]);
   const room = binding.rows[0];
   if (!room) return null;
-  const protocol = (await client.query(`select minimum_protocol from room_identity_protocol_policy where singleton=true ${lock ? "for share" : ""}`)).rows[0];
+  const protocol = (await client.query(`select minimum_protocol, media_codec from room_identity_protocol_policy where singleton=true ${lock ? "for share" : ""}`)).rows[0];
   if (!protocol || !Number.isSafeInteger(protocol.minimum_protocol)) throw new Error("identity_protocol_policy_missing");
   const rawPending = selection.pendingId ? (await client.query(`select * from room_identity_pending_v2 where tenant_id=$1 and room_id=$2 and pending_id=$3`,
     [scope.tenantId, scope.roomId, selection.pendingId])).rows[0] : null;
@@ -132,6 +135,16 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     where tenant_id=$1 and room_id=$2`,
   [scope.tenantId, scope.roomId, rawInvite.invite_id, currentAt])).rows[0] : null;
   const authority = (await client.query(`select * from room_identity_authority_v2 where tenant_id=$1 and room_id=$2`, [scope.tenantId, scope.roomId])).rows[0];
+  const lifecycle = authority?.lifecycle ?? room.session_control;
+  const sharedDemo: IdentityTransaction["sharedDemo"] = room.shared_demo_capacity === null ? undefined : {
+    capacity: room.shared_demo_capacity,
+    canAdmit: room.shared_demo_enabled && protocol.minimum_protocol >= 2 && protocol.media_codec === 3 && !room.managed && room.room_type === "standard"
+      && room.visibility === "unlisted" && !room.guest_allowed && room.status === "active" && !room.disabled_at
+      && !lifecycle?.lockedAt && !lifecycle?.endedAt
+  };
+  if (sharedDemo?.canAdmit && lock && selection.admitPublicGuest) {
+    sharedDemo.initialUntilMs = await reserveSharedDemoVisit(client, scope.roomId, sharedDemo.capacity);
+  }
   const raw = selection.recoveryId ? (await client.query(`select * from room_identity_recoveries_v2 where tenant_id=$1 and room_id=$2 and recovery_id=$3`, [scope.tenantId, scope.roomId, selection.recoveryId])).rows[0] : null;
   const recovery: RoomIdentityRecovery | null = raw ? {
     tenantId: raw.tenant_id, roomId: raw.room_id, recoveryId: raw.recovery_id,
@@ -141,7 +154,7 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   } : null;
   const identityV2 = protocol.minimum_protocol >= 2;
   const personalV2 = identityV2 && room.room_type === "personal";
-  const standardPageRoster = selection.pageAdministrators && identityV2
+  const standardPageRoster = selection.pageAdministrators && identityV2 && !sharedDemo
     && supportsStandardRoomOwner({ roomId: scope.roomId, roomType: room.room_type }, room.managed);
   const managedCustom = room.managed_roster_kind === "custom";
   const managedRoster = identityV2 && (managedCustom || room.managed_roster_kind === "demo-instance");
@@ -159,13 +172,15 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   const participantId = selection.participantId ?? recovery?.targetParticipantId ?? null;
   const participantIds = [...(selection.participantIds ?? [])];
   const accountSubject = selection.accountSubject ?? null;
-  const rows = ids.length || participantId !== null || participantIds.length || accountSubject !== null ? (await client.query(`select * from room_identities_v2
+  const rows = !sharedDemo && (ids.length || participantId !== null || participantIds.length || accountSubject !== null) ? (await client.query(`select * from room_identities_v2
     where tenant_id=$1 and room_id=$2 and (identity_id=any($3::text[]) or participant_id=$4 or participant_id=any($5::text[])
       or (provenance->>'subject' = $6 and (provenance->>'kind' = 'grant'
          or (provenance->>'kind' in ('managed-room-administrator', 'operator-custom-room-administrator')
            and provenance->>'assignmentId' = $7))))`,
-  [scope.tenantId, scope.roomId, ids, participantId, participantIds, accountSubject, selection.managedAdministratorAssignmentId ?? null])).rows : [];
-  const identities = new Map<string, RoomIdentityRecord>(rows.map(row => [row.identity_id, {
+   [scope.tenantId, scope.roomId, ids, participantId, participantIds, accountSubject, selection.managedAdministratorAssignmentId ?? null])).rows : [];
+  const identities = sharedDemo?.canAdmit && (ids.length || participantId !== null || participantIds.length)
+    ? await loadSharedDemoVisits(client, scope, ids, participantId === null ? participantIds : [...participantIds, participantId])
+    : new Map<string, RoomIdentityRecord>(rows.map(row => [row.identity_id, {
     tenantId: row.tenant_id, roomId: row.room_id, identityId: row.identity_id, participantId: row.participant_id,
     authEpoch: row.auth_epoch, baseRole: row.base_role, provenance: row.provenance, displayName: row.display_name,
     createdAt: iso(row.created_at), revokedAt: nullableIso(row.revoked_at)
@@ -199,13 +214,14 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
         for share of m`,
       [scope.roomId, accountSubject, selection.managedAdministratorAssignmentId])).rows[0]?.kind
     : undefined;
-  const identityCount = selection.admissionCount ? (await client.query(`select count(*)::integer as total from room_identities_v2
+  const identityCount = selection.admissionCount && !sharedDemo ? (await client.query(`select count(*)::integer as total from room_identities_v2
     where tenant_id=$1 and room_id=$2`, [scope.tenantId, scope.roomId])).rows[0]?.total as number : null;
   return {
     roomObservationVersion: `pg:${room.media_observation_version}`,
     mediaIncarnation: room.media_incarnation,
     minimumProtocol: protocol.minimum_protocol,
-    roomManaged: room.managed,
+    roomManaged: room.managed || Boolean(sharedDemo),
+    sharedDemo,
     standaloneStandard: room.standalone_standard,
     room: { tenantId: room.tenant_id, roomId: room.room_id, roomType: room.room_type, ownerParticipantId: room.owner_participant_id,
       visibility: room.visibility, guestAllowed: room.guest_allowed,
@@ -229,6 +245,13 @@ async function saveIdentity(client: PoolClient, identity: RoomIdentityRecord): P
 }
 
 async function save(client: PoolClient, state: IdentityTransaction): Promise<void> {
+  if (state.sharedDemo) {
+    const visit = state.identities.values().next().value;
+    if (state.sharedDemo.initialUntilMs === undefined || state.identities.size !== 1 || !visit
+      || visit.baseRole !== "guest" || visit.provenance.kind !== "guest") throw new IdentityStorageError("identity_forbidden");
+    await insertSharedDemoVisit(client, visit, state.sharedDemo.initialUntilMs);
+    return;
+  }
   // Canonicalise legacy defaults before installing the v2 authority boundary.
   // Later name/theme edits must not appear to mutate lifecycle merely because
   // the pre-migration JSON omitted nullable keys.

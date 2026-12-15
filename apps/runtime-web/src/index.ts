@@ -589,8 +589,13 @@ export async function bootRuntime(
 ): Promise<RuntimeBootResult> {
   const health = await fetchRuntimeHealth(apiBaseUrl, { required: true });
   const healthFeatures = health.features ?? {};
-  const accessResponse = accessRequest ? await fetchStateToken(apiBaseUrl, roomId,
-    { ...accessRequest, identityProtocolVersion: healthFeatures.identityProtocolVersion === 2 ? 2 : undefined }) : null;
+  const identityProtocolVersion = healthFeatures.identityProtocolVersion === 2 ? 2 as const : undefined;
+  const accessResponse = accessRequest ? await fetchStateToken(apiBaseUrl, roomId, { ...accessRequest, identityProtocolVersion })
+    .catch((error: unknown) => {
+      // An expired public demo visit is a new arrival; the same admission limit and rate budget apply.
+      if (!(error instanceof RuntimeAccessError) || error.reason !== "shared_demo_visit_ended" || !accessRequest.identityCredential) throw error;
+      return fetchStateToken(apiBaseUrl, roomId, { ...accessRequest, identityProtocolVersion, identityCredential: undefined });
+    }) : null;
   const accessDebug = accessResponse?.access ?? createRoomAccessDebugState("guest");
   const manifest = await fetchRoomManifest(apiBaseUrl, roomId, accessResponse?.token);
   const roomScenePath = roomScenePathFromManifest(manifest, roomId);

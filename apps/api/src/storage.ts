@@ -131,6 +131,7 @@ import { assertPluginAuthor, pluginSessionGuard } from "./plugins/access-policy.
 import { MemoryIntegrationOperations, PostgresIntegrationOperations } from "./storage-integration-operations.js";
 import { insertManagedRoomGrant, MemoryManagedRooms, PostgresManagedRooms } from "./storage-managed-rooms.js";
 import { createPostgresManagedRoomAdministrators, executeManagedOwnerRoster } from "./storage-managed-room-administrators.js";
+import { readSharedDemoBindings, readSharedDemoStatus, refreshSharedDemoVisit, resolveSharedDemoTemplate } from "./shared-demo-rooms.js";
 
 export { initPostgresStorageWithRetry } from "./storage-init-retry.js";
 
@@ -1832,14 +1833,56 @@ export class PostgresStorage implements Storage {
     for (const room of builtInRooms()) {
       // Built-in links are available independently of the active template
       // catalog. Never replace a room that already occupies the slug.
-      await client.query(
-        `insert into rooms (room_id, tenant_id, template_id, name, room_type, owner_participant_id, status, disabled_at, disabled_by, visibility, scene_bundle_url, features, asset_ids, theme, guest_allowed, avatar_config, session_control, personal_state, template_version, template_snapshot)
-         values ($1,$2,$3,$4,$5,null,$6,null,null,$7,$8,$9::jsonb,'[]'::jsonb,$10::jsonb,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16::jsonb)
-         on conflict (room_id) do nothing`,
-        [room.roomId, room.tenantId, room.templateId, room.name, room.roomType, room.status, room.visibility, room.sceneBundleUrl ?? null,
-          JSON.stringify(room.features), JSON.stringify(room.theme), room.guestAllowed, JSON.stringify(room.avatarConfig),
-          DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, room.templateVersion, JSON.stringify(room.templateSnapshot)]
-      );
+      await this.insertSeedRoom(client, room);
+    }
+    await this.seedSharedDemos(client);
+  }
+
+  private insertSeedRoom(client: PoolClient, room: RoomRecord) {
+    return client.query(
+      `insert into rooms (room_id, tenant_id, template_id, name, room_type, owner_participant_id, status, disabled_at, disabled_by, visibility, scene_bundle_url, features, asset_ids, theme, guest_allowed, avatar_config, session_control, personal_state, template_version, template_snapshot)
+       values ($1,$2,$3,$4,$5,null,$6,null,null,$7,$8,$9::jsonb,'[]'::jsonb,$10::jsonb,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16::jsonb)
+       on conflict (room_id) do nothing`,
+      [room.roomId, room.tenantId, room.templateId, room.name, room.roomType, room.status, room.visibility, room.sceneBundleUrl ?? null,
+        JSON.stringify(room.features), JSON.stringify(room.theme), room.guestAllowed, JSON.stringify(room.avatarConfig),
+        DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, room.templateVersion, JSON.stringify(room.templateSnapshot)]
+    );
+  }
+
+  private async seedSharedDemos(client: PoolClient): Promise<void> {
+    const bindings = readSharedDemoBindings(process.env.VRATA_SHARED_DEMO_ROOMS);
+    await client.query(`update shared_demo_rooms set enabled=false where enabled and not (catalog_id=any($1::text[]))`,
+      [bindings.map(binding => binding.catalogId)]);
+    for (const binding of bindings) {
+      const template = resolveSharedDemoTemplate(binding, referenceTemplateVersions);
+      if (template.templateId !== binding.templateId) {
+        await client.query(`insert into templates (template_id,label,asset_slots,status)
+          values ($1,$2,$3::jsonb,'deprecated') on conflict do nothing`,
+        [template.templateId, template.label, JSON.stringify(template.assetSlots)]);
+        await this.ensureTemplateVersion(client, template);
+        await client.query(`update templates set current_version=$2 where template_id=$1 and current_version is null`,
+          [template.templateId, template.version]);
+      }
+      const input = materializeStoredRoomInput(template, { roomType: "standard", visibility: "unlisted", guestAllowed: false,
+        features: { ...template.defaults.features, screenShare: false } });
+      const room = bindRoomTemplateMetadata({
+        ...createBuiltInRoom(`shared-demo-${binding.catalogId}`, template.label),
+        ...input, templateId: template.templateId,
+      }, template);
+      const seeded = await this.insertSeedRoom(client, room);
+      const registered = await client.query(`insert into shared_demo_rooms (room_id,catalog_id,capacity,scene_release_id,enabled)
+        select $1,$2,$3,$4,true where $5::boolean
+        on conflict (room_id) do nothing`, [room.roomId, binding.catalogId, template.scene.seats.maximum,
+        template.assetLock.sceneReleaseId, seeded.rowCount === 1]);
+      if (registered.rowCount === 1) continue;
+      const existing = await client.query(`update shared_demo_rooms d set enabled=true
+        from rooms r where r.room_id=d.room_id and d.room_id=$1 and d.catalog_id=$2 and d.capacity=$3
+          and d.scene_release_id=$4 and r.tenant_id=$5 and r.template_snapshot=$6::jsonb
+          and r.room_type='standard' and r.visibility='unlisted' and r.guest_allowed=false
+          and r.scene_bundle_url=$7 and r.features=$8::jsonb`,
+      [room.roomId, binding.catalogId, template.scene.seats.maximum, template.assetLock.sceneReleaseId, room.tenantId,
+        JSON.stringify(room.templateSnapshot), room.sceneBundleUrl, JSON.stringify(room.features)]);
+      if (existing.rowCount !== 1) throw new Error(`shared_demo_room_binding_conflict:${binding.catalogId}`);
     }
   }
 
@@ -2092,6 +2135,12 @@ export class PostgresStorage implements Storage {
   async recordRoomPagePresence(roomId: string, mark: RoomPresenceMark, left: boolean): Promise<boolean> {
     if (!this.effectClient) throw new Error("room_read_fence_required");
     const client = this.effectClient;
+    const demo = await client.query(`select 1 from shared_demo_rooms where room_id=$1`, [roomId]);
+    if (demo.rowCount) {
+      const recorded = await writePostgresPagePresence(client, roomId, mark, left);
+      if (recorded) await refreshSharedDemoVisit(client, roomId, mark);
+      return recorded;
+    }
     await client.query("savepoint room_page_presence_write");
     try {
       const recorded = await writePostgresPagePresence(client, roomId, mark, left);
@@ -2157,6 +2206,9 @@ export class PostgresStorage implements Storage {
     const row = await this.readRoomRow(roomId, database);
     return row ? mapRoomRow(row) : null;
   }
+  readSharedDemoStatus(catalogId: string) {
+    return readSharedDemoStatus(this.effectDatabase, catalogId);
+  }
   async getRoomForRemoteBrowser(roomId: string): Promise<{ room: RoomRecord; policyRevision: string } | null> {
     const row = await this.readRoomRow(roomId);
     return row ? { room: mapRoomRow(row), policyRevision: row.managed_browser_policy_revision
@@ -2173,9 +2225,11 @@ export class PostgresStorage implements Storage {
              r.status, r.disabled_at, r.disabled_by, r.visibility, r.remote_browser_url_policy, r.scene_bundle_url, r.features,
              r.asset_ids, r.theme, r.guest_allowed, r.avatar_config, r.session_control, r.personal_state,
              r.remote_browser_policy_revision, ir.remote_browser_policy_revision as managed_browser_policy_revision,
+             d.capacity as shared_demo_capacity, d.enabled as shared_demo_enabled,
              ${MANAGED_ROOM_COLUMNS_SQL}
       from rooms r
       left join templates t on t.template_id = r.template_id
+      left join shared_demo_rooms d on d.room_id = r.room_id
       left join integration_rooms ir on ir.room_id = r.room_id
       left join integration_private_room_versions pv on pv.room_id = ir.room_id
       left join template_versions tv on tv.template_id = r.template_id and tv.version = coalesce(r.template_version, t.current_version)

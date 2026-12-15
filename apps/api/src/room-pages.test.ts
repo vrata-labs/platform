@@ -204,6 +204,71 @@ test("room page controls share settings, invitations, waiting decisions and iden
   assert.equal((await view(await tokenFor(delegate))).capabilities.roster, true);
 });
 
+test("a permanent demo reserves the last place across replicas and releases it on leave or expiry", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
+}, async t => {
+  const { storage, pool, start } = await postgresFixture(t);
+  const catalogId = "personal-workspace";
+  const roomId = `shared-demo-${catalogId}`;
+  const config = {
+    VRATA_SHARED_DEMO_ROOMS: JSON.stringify([{ catalogId, templateId: "personal-room-basic", templateVersion: "2.0.0" }]),
+  };
+  // Production already has the foreign keys between templates and their current versions.
+  await storage.init();
+  const api = await start(config);
+  const replica = await start(config);
+  assert.equal((await apiRequest(api, "/api/tokens/state", "POST", { roomId, participantId: "old-client" })).status, 426);
+  await storage.identityProtocol.raise(2);
+  await storage.identityProtocol.raiseMediaCodec(3);
+
+  const admit = (server: ApiProcess, identityCredential?: string) =>
+    apiRequest(server, "/api/tokens/state", "POST", { roomId, identityProtocolVersion: 2, displayName: "Visitor", identityCredential });
+  const status = async (count: number, available: boolean) => {
+    const response = await apiRequest(replica, `/api/v1/demo-rooms/${catalogId}`, "GET");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { roomId, sceneReleaseId: "personal-workspace-v1@0.4.2", count, capacity: 1, available });
+  };
+  const [first, second] = await Promise.all([admit(api), admit(replica)]);
+  assert.deepEqual([first.status, second.status].sort(), [200, 429]);
+  const visitor = await (first.ok ? first : second).json();
+  assert.equal((await (first.ok ? second : first).json()).reason, "capacity_full");
+  await status(0, false);
+  const resumed = await admit(replica, visitor.identityCredential);
+  assert.equal(resumed.status, 200);
+  assert.equal((await resumed.json()).participantId, visitor.participantId);
+  const manifest = await apiRequest(api, `/api/rooms/${roomId}/manifest`, "GET", undefined, visitor.token);
+  assert.equal(manifest.status, 200);
+  const scene = await manifest.json();
+  assert.equal(scene.roomType, "standard");
+  assert.equal(scene.templateSnapshot.assetLock.sceneReleaseId, "personal-workspace-v1@0.4.2");
+  assert.equal((await storage.getTemplateVersion("personal-room-basic", "2.0.0"))?.defaults?.guestAllowed, false);
+
+  const heartbeat = (server: ApiProcess, method: "PUT" | "DELETE", tab: string) =>
+    apiRequest(server, `/api/rooms/${roomId}/presence/${visitor.participantId}?connection=${tab}`, method,
+      method === "PUT" ? { displayName: "Visitor", rootTransform: { x: 0, y: 0, z: 0 } } : undefined, visitor.token);
+  const tabA = "1234567890abcdef", tabB = "fedcba0987654321";
+  assert.equal((await heartbeat(api, "PUT", tabA)).status, 200);
+  assert.equal((await heartbeat(replica, "PUT", tabB)).status, 200);
+  assert.equal((await heartbeat(api, "DELETE", tabA)).status, 200);
+  await status(1, false);
+  assert.equal((await heartbeat(replica, "DELETE", tabB)).status, 200);
+  await status(0, true);
+  assert.equal((await heartbeat(api, "PUT", tabA)).status, 409);
+  assert.equal((await (await admit(replica, visitor.identityCredential)).json()).reason, "shared_demo_visit_ended");
+
+  const next = await admit(replica);
+  assert.equal(next.status, 200, replica.logs());
+  assert.notEqual((await next.json()).participantId, visitor.participantId);
+  await pool.query(`update shared_demo_visits set expires_at=statement_timestamp() where room_id=$1`, [roomId]);
+  await status(0, true);
+  assert.equal((await admit(api)).status, 200);
+  const { rows } = await pool.query(`select
+    (select count(*)::integer from shared_demo_visits where room_id=$1) as visits,
+    (select count(*)::integer from room_identities_v2 where room_id=$1) as identities`, [roomId]);
+  assert.deepEqual(rows, [{ visits: 1, identities: 0 }]);
+});
+
 test("presence summary projects only published fields, shares leases across replicas and ignores revoked identities", {
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
 }, async t => {

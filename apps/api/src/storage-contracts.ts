@@ -188,6 +188,7 @@ export interface RoomRecord {
   sessionControl?: RoomSessionControlState;
   personalState?: RoomPersonalState;
   managed?: ManagedRoomState;
+  sharedDemo?: { capacity: number; enabled: boolean };
 }
 
 export type RoomPageVisibility = "public" | "authenticated";
@@ -618,6 +619,7 @@ export interface Storage extends IntegrationStore {
     listedPageVisibility?: RoomPageVisibility;
   })[]>;
   getRoom(roomId: string): Promise<RoomRecord | null>;
+  readSharedDemoStatus?(catalogId: string): ReturnType<typeof import("./shared-demo-rooms.js").readSharedDemoStatus>;
   readRoomPageSource(roomId: string): Promise<RoomPageSource | null>;
   readPublicRoomPage(roomId: string, withPresence: boolean, release: (room: RoomPageSource) => void): Promise<void>;
   pageParticipants(roomId: string): Promise<import("@vrata/shared-types").RoomPageControls["participants"]>;

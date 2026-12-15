@@ -36,7 +36,9 @@ export function publicPrejoinSettings(room: RoomRecord): RoomTemplateSettings | 
 export async function readPrejoinSettings(storage: Pick<Storage, "getRoom">, boundary: { assertCompatible(roomId?: string): Promise<void> },
   roomId: string): Promise<PrejoinSettingsResponse> {
   const room = await storage.getRoom(roomId);
-  if (openToAnonymousGuests(room)) return { status: 200, body: { roomId, settings: publicPrejoinSettings(room) } };
+  if ((room?.sharedDemo?.enabled && !isRoomDisabled(room)) || openToAnonymousGuests(room)) {
+    return { status: 200, body: { roomId, settings: publicPrejoinSettings(room) } };
+  }
   await boundary.assertCompatible(roomId);
   return { status: 404, body: { error: "room_not_found" } };
 }
