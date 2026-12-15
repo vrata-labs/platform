@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "node:http";
+import type { Readable } from "node:stream";
 
 export function parseBody<T>(request: IncomingMessage): Promise<T | null> {
   return new Promise((resolve, reject) => {
@@ -45,7 +46,7 @@ export function readRequestBuffer(request: IncomingMessage, maxBytes: number): P
 
 // Unlike readRequestBuffer, let an HTTP upload handler return 408/413 before closing
 // the connection. Stop accumulating data as soon as the budget is exceeded.
-export function readBoundedUpload(request: IncomingMessage, maxBytes: number, timeoutMs: number,
+export function readBoundedUpload(request: Readable, maxBytes: number, timeoutMs: number,
   failure: (status: 400 | 408 | 413) => Error): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];

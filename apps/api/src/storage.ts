@@ -77,16 +77,17 @@ import { initializePostgresStorage } from "./storage-postgres-init.js";
 import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, installManagedRoomReadKeyGuard, installRoomPageSchema } from "./storage-postgres-schema.js";
 import type { RoomMonitorChange } from "@vrata/shared-types";
 import type { PageObservation } from "./room-monitor.js";
-import { readPostgresRoomMonitor, saveMonitorChange } from "./storage-room-monitor.js";
+import { monitorPageChange, readPostgresRoomMonitor, saveMonitorChange } from "./storage-room-monitor.js";
 import { createMemoryRoomReadKeys, createPostgresRoomReadKeys } from "./storage-room-read-keys.js";
 import { createMemoryRoomPageSessions, createPostgresRoomPageSessions } from "./storage-room-page-sessions.js";
 import { createPostgresManagedRoomPageSessions } from "./storage-managed-room-page-sessions.js";
 import type { PageControlStorage } from "./room-page-controls.js";
 import { createMemoryPagePresence, presenceRequested, prunePostgresPagePresence, readPostgresPagePresence,
   readPostgresPageParticipants, ROOM_PRESENCE_TTL_MS, unknownPagePresence, writePostgresPagePresence, type RoomPresenceMark } from "./room-page-presence.js";
-import type { StoredPageImage } from "./room-page-images.js";
+import type { NormalizedPageImage, StoredPageImage } from "./room-page-images.js";
 import { createMemoryRoomSceneLibrary, postgresRoomSceneLibrary, readPostgresRoomSceneArchive } from "./storage-room-scene-library.js";
-import { canReadRoomCard, canReadRoomPageImages, readRoomPageImage, roomPagePublicationOptIn, type GalleryChange } from "./storage-room-page-settings.js";
+import { canReadRoomCard, canReadRoomPageImages, currentPageSettings, legacyPublicCard, prepareBuiltInRoomPage,
+  readRoomPageImage, roomPagePublicationOptIn, saveRoomPageSettings, type GalleryChange } from "./storage-room-page-settings.js";
 import { assertRoomTemplatePatch, materializeStoredRoomInput } from "./room-template-policy.js";
 import { roomSupportsRemoteBrowserUrlPolicy } from "./room-browser-url-policy.js";
 import { transitionPostgresReferenceCatalog } from "./storage-template-catalog.js";
@@ -2047,6 +2048,28 @@ export class PostgresStorage implements Storage {
   }
   async readRoomPageSource(roomId: string): Promise<RoomPageSource | null> {
     return this.readRoomPageSourceFrom(this.effectDatabase, roomId);
+  }
+  async configureBuiltInRoomPage(tenantId: string, roomId: string,
+    publication?: { expectedRevision: number; description: string; image: NormalizedPageImage }) {
+    if (!builtInRooms().some(room => room.tenantId === tenantId && room.roomId === roomId)) {
+      throw new Error("not_a_builtin_room");
+    }
+    return roomFenceTransaction(this.pool, {}, async client => {
+      const lock = publication ? "for no key update" : "for share";
+      const locked = await client.query(`select 1 from rooms where room_id=$1 and tenant_id=$2 ${lock}`, [roomId, tenantId]);
+      const room = locked.rowCount ? await this.readRoomPageSourceFrom(client, roomId) : null;
+      if (!room || !legacyPublicCard(room)) throw new Error("builtin_room_is_not_public");
+
+      if (!publication) return { action: "status", ...currentPageSettings(room), imageCount: room.images.length };
+      const result = prepareBuiltInRoomPage(room, publication.expectedRevision, publication.description, publication.image);
+      if (result.kind === "unchanged") {
+        return { action: "unchanged", ...result.settings, imageCount: result.images.length };
+      }
+      if (result.kind !== "updated") throw new Error(`builtin_room_page_${result.kind}`);
+      await saveRoomPageSettings(client, roomId, result.settings, result.gallery);
+      await saveMonitorChange(client, roomId, monitorPageChange(result, Boolean(result.gallery?.addition), this.identityNow()));
+      return { action: "updated", ...result.settings, imageCount: result.gallery?.images.length ?? room.images.length };
+    });
   }
   async readPublicRoomPage(roomId: string, withPresence: boolean, release: (room: RoomPageSource) => void): Promise<void> {
     await roomFenceTransaction(this.pool, {}, async (client, checkAlive) => {

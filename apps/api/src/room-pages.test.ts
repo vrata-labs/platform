@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -21,6 +22,7 @@ import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
 import { ROOM_SCENE_FILES_ROUTE, serveRoomSceneFile } from "./room-scene-files.js";
+import { runBuiltInRoomPageCommand } from "./builtin-room-page-cli.js";
 import { PostgresStorage } from "./storage.js";
 import { createStoredZip } from "./stored-zip.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
@@ -353,6 +355,44 @@ test("presence summary projects only published fields, shares leases across repl
   await flags(true, true);
   assert.equal((await heartbeat(api, disconnected)).ok, false);
   await project({ count: 0, names: [] });
+});
+
+test("operator publishes a built-in public card atomically without changing room access", { skip: !postgresUrl }, async t => {
+  const { pool, storage, start } = await postgresFixture(t);
+  const api = await start();
+  const roomId = "demo-room";
+  const original = await storage.getRoom(roomId);
+  const imageSha = "a".repeat(40);
+  const operatorEnv = { POSTGRES_URL: pool.options.connectionString, VRATA_DEPLOY_SHA: imageSha };
+  const screenshot = await sharp({ create: { width: 20, height: 12, channels: 3, background: "blue" } }).png().toBuffer();
+  const description = "Public demo room";
+  const publish = (room = roomId, revision = "0", text = description, image = screenshot) =>
+    runBuiltInRoomPageCommand(["publish", tenantId, room, imageSha, revision, text, "image/png"], Readable.from([image]), operatorEnv);
+
+  await assert.rejects(publish(roomId, "0", description, Buffer.from("invalid")), /invalid_room_page_image/);
+  assert.equal((await storage.readRoomPageSource(roomId))?.settings, null);
+  await assert.rejects(publish("avatar-fitting-room"), /builtin_room_is_not_public/);
+  await create(api, "other-public-room");
+  await assert.rejects(publish("other-public-room"), /not_a_builtin_room/);
+  const receipt = await publish();
+  assert.deepEqual(receipt, { action: "updated", tenantId, roomId, imageSha, revision: 1, imageCount: 1,
+    description, visibility: "public", showCount: true, showNames: false });
+  assert.deepEqual(await publish(), { ...receipt, action: "unchanged" });
+  await assert.rejects(publish(roomId, "0", "Different description"), /builtin_room_page_conflict/);
+  assert.deepEqual(await storage.getRoom(roomId), original);
+
+  const card = await page(api, roomId);
+  assert.equal(card.status, 200);
+  const payload = card.body as { description: string; joinUrl: string; images: { url: string }[]; presence: object };
+  assert.equal(payload.description, description);
+  assert.equal(payload.joinUrl, `/rooms/${roomId}`);
+  assert.ok(payload.presence);
+  assert.ok(!("names" in payload.presence));
+  assert.equal(payload.images.length, 1);
+  const thumbnail = await fetch(`${api.baseUrl}${payload.images[0]?.url}`);
+  assert.equal(thumbnail.status, 200);
+  assert.equal(thumbnail.headers.get("content-type"), "image/webp");
+  assert.equal((await sharp(Buffer.from(await thumbnail.arrayBuffer())).metadata()).width, 20);
 });
 
 test("gallery writes and thumbnails share the live room policy and revision across PostgreSQL replicas", {
