@@ -8,6 +8,11 @@ import { isPublicPageRoomEligible } from "./storage-room-records.js";
 
 export const MAX_PAGE_DESCRIPTION_LENGTH = 1000;
 
+export function validRoomPageDescription(value: unknown): value is string {
+  return typeof value === "string" && value.length <= MAX_PAGE_DESCRIPTION_LENGTH
+    && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\p{Surrogate}]/u.test(value);
+}
+
 export type PageSettingsResult =
   | { kind: "updated"; settings: RoomPageSettings; actorId: string; gallery?: GalleryChange }
   | { kind: "unchanged"; settings: RoomPageSettings; images: StoredPageImage[] }
@@ -50,6 +55,25 @@ export function currentPageSettings(room: RoomPageSource): RoomPageSettings {
 export function prepareRoomPageSettings(roomId: string, room: RoomPageSource, patch: RoomPageSettingsPatch, actorId: string,
   upload?: NormalizedPageImage): PageSettingsResult | null {
   if (!canEditRoomPage(roomId, room)) return null;
+  return planRoomPageSettings(room, patch, actorId, upload);
+}
+
+/** The storage caller checks the built-in room registry under the room lock. */
+export function prepareBuiltInRoomPage(room: RoomPageSource, expectedRevision: number, description: string,
+  upload: NormalizedPageImage): PageSettingsResult {
+  const current = currentPageSettings(room);
+  const hasImage = room.images.some(image => image.checksum === upload.checksum);
+  const alreadyPublished = current.visibility === "public" && current.description === description && current.showCount
+    && !current.showNames && hasImage;
+  if (alreadyPublished && (current.revision === expectedRevision || current.revision === expectedRevision + 1)) {
+    return { kind: "unchanged", settings: current, images: room.images };
+  }
+  return planRoomPageSettings(room, { expectedRevision, visibility: "public", description, showCount: true, showNames: false },
+    "built-in-room-page-operator", hasImage ? undefined : upload);
+}
+
+function planRoomPageSettings(room: RoomPageSource, patch: RoomPageSettingsPatch, actorId: string,
+  upload?: NormalizedPageImage): PageSettingsResult {
   const current = currentPageSettings(room);
   if (upload && room.images.some(image => image.checksum === upload.checksum
     && (current.revision === patch.expectedRevision || current.revision === patch.expectedRevision + 1
