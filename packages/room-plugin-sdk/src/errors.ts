@@ -4,7 +4,11 @@ export const ROOM_PLUGIN_VALIDATION_ERROR_CODES = Object.freeze([
   "unknown_field", "missing_field", "unsupported_schema_version", "unsupported_sdk_api_version",
   "invalid_manifest", "unknown_capability", "duplicate_capability", "invalid_config_schema",
   "invalid_config", "invalid_hash", "entry_checksum_mismatch", "artifact_checksum_mismatch",
-  "invalid_module", "module_import_forbidden", "invalid_request", "invalid_event", "invalid_response", "invalid_instance_identity"
+  "invalid_module", "module_import_forbidden", "invalid_request", "invalid_event", "invalid_response", "invalid_instance_identity",
+  "invalid_data_schema", "invalid_number", "schema_validation_failed",
+  "invalid_name", "name_conflict", "invalid_direction", "write_not_allowed",
+  "unsupported_capability", "unsupported_personal_snapshots", "invalid_capability_fallback",
+  "unsupported_version", "invalid_message"
 ] as const);
 export type RoomPluginValidationErrorCode = (typeof ROOM_PLUGIN_VALIDATION_ERROR_CODES)[number];
 

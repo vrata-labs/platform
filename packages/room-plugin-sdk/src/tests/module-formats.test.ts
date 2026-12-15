@@ -83,3 +83,43 @@ test("v2 artifacts round-trip identically from ESM and CommonJS and reject tampe
   assert.throws(() => cjs.parseAnyRoomPluginArtifactEnvelope(unknownVersion), isGraphError(cjs.RoomPluginValidationError, "unsupported_schema_version"));
   assert.throws(() => esm.parseAnyRoomPluginArtifactEnvelope(unknownVersion), isGraphError(esm.RoomPluginValidationError, "unsupported_schema_version"));
 });
+
+test("capability selection, bounded data schemas and v2 messages match across ESM and CommonJS graphs", () => {
+  const cjs = require("@vrata/room-plugin-sdk");
+  assert.deepEqual(cjs.ROOM_PLUGIN_V2_LIMITS, esm.ROOM_PLUGIN_V2_LIMITS);
+  assert.deepEqual(cjs.ROOM_PLUGIN_V2_CAPABILITIES, esm.ROOM_PLUGIN_V2_CAPABILITIES);
+  assert.deepEqual(cjs.ROOM_PLUGIN_V2_REJECTED_CAPABILITIES, esm.ROOM_PLUGIN_V2_REJECTED_CAPABILITIES);
+
+  const reqs = [
+    { name: "boardRead", capability: "shared.snapshot.read", version: 1, access: "read" as const, required: true },
+    { name: "hullView", capability: "view.scene", version: 1, access: "write" as const, required: false, fallback: { mode: "panel-only" } }
+  ];
+  const host = [{ capability: "shared.snapshot.read" as const, versions: [1], access: "read" as const }];
+  const esmSelected = esm.selectRoomPluginV2Capabilities(reqs, host);
+  const cjsSelected = cjs.selectRoomPluginV2Capabilities(reqs, host);
+  assert.deepEqual(cjsSelected, esmSelected);
+
+  assert.throws(
+    () => cjs.selectRoomPluginV2Capabilities([{ name: "hand", capability: "shared.personalSnapshots", version: 1, access: "read", required: true }], host),
+    isGraphError(cjs.RoomPluginValidationError, "unsupported_personal_snapshots")
+  );
+  assert.throws(
+    () => esm.selectRoomPluginV2Capabilities([{ name: "hand", capability: "shared.personalSnapshots", version: 1, access: "read", required: true }], host),
+    isGraphError(esm.RoomPluginValidationError, "unsupported_personal_snapshots")
+  );
+
+  const contract = {
+    sdkApiVersion: 2 as const,
+    commands: [{ channel: "board", name: "move", schemaVersion: 1, payloadSchema: { type: "object" as const, properties: { to: { type: "string" as const, minBytes: 2, maxBytes: 2 } }, required: ["to"] } }]
+  };
+  const cmd = { sdkApiVersion: 2, kind: "command", direction: "client->host", channel: "board", name: "move", schemaVersion: 1, commandId: "c1", expectedRevision: 0, payload: { to: "e4" } };
+  assert.deepEqual(cjs.validateRoomPluginV2Message(contract, cmd, { grantedAccess: "write" }), esm.validateRoomPluginV2Message(contract, cmd, { grantedAccess: "write" }));
+  assert.throws(
+    () => cjs.validateRoomPluginV2Message(contract, cmd, { grantedAccess: "read" }),
+    isGraphError(cjs.RoomPluginValidationError, "write_not_allowed")
+  );
+  assert.throws(
+    () => esm.validateRoomPluginV2Message(contract, cmd, { grantedAccess: "read" }),
+    isGraphError(esm.RoomPluginValidationError, "write_not_allowed")
+  );
+});

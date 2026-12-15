@@ -48,6 +48,23 @@ export const ROOM_PLUGIN_LIMITS = Object.freeze({
   identifierBytes: 128
 });
 
+/** Resource bounds for v2 declarative data schemas, capability selection and messages. */
+export const ROOM_PLUGIN_V2_LIMITS = Object.freeze({
+  dataSchemaBytes: 16 * 1024,
+  dataSchemaDepth: 6,
+  dataSchemaNodes: 128,
+  objectProperties: 32,
+  arrayItems: 256,
+  stringBytes: 4096,
+  enumValues: 32,
+  enumValueBytes: 256,
+  messageBytes: ROOM_PLUGIN_LIMITS.messageBytes,
+  dataDepth: ROOM_PLUGIN_LIMITS.dataDepth,
+  capabilities: 32,
+  messageDefinitions: 64,
+  logicalNameBytes: 64
+});
+
 interface ConfigFieldBase { required: boolean }
 export interface RoomPluginStringField extends ConfigFieldBase {
   type: "string";

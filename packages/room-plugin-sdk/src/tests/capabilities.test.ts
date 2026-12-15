@@ -1,0 +1,314 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  assertRoomPluginV2CapabilityAccess,
+  selectRoomPluginV2Capabilities,
+  validateRoomPluginLogicalName,
+  validateRoomPluginV2CapabilityRequirements,
+  validateRoomPluginV2HostCapabilities,
+  validateRoomPluginV2ResourceBindings,
+  type RoomPluginV2CapabilityRequirement,
+  type RoomPluginV2HostCapability,
+  type RoomPluginV2ResourceBinding
+} from "../capabilities.js";
+import { RoomPluginValidationError, type RoomPluginValidationErrorCode } from "../errors.js";
+
+function error(action: () => unknown, code: RoomPluginValidationErrorCode, path?: string): void {
+  assert.throws(action, (cause: unknown) =>
+    cause instanceof RoomPluginValidationError
+    && cause.code === code
+    && (path === undefined || cause.path === path));
+}
+
+const fullHost: readonly RoomPluginV2HostCapability[] = [
+  { capability: "input.ui", versions: [1], access: "read" },
+  { capability: "input.scene", versions: [1], access: "read" },
+  { capability: "view.ui", versions: [1], access: "write" },
+  { capability: "view.series", versions: [1], access: "write" },
+  { capability: "view.scene", versions: [1], access: "write", resources: [{ name: "ship.hull", access: "write" }] },
+  { capability: "data.public.read", versions: [1], access: "read", resources: [{ name: "market.quotes", access: "read", protocolVersion: 1 }] },
+  { capability: "shared.snapshot.read", versions: [1], access: "read", resources: [{ name: "chess.board", access: "read", protocolVersion: 1 }] },
+  { capability: "shared.command.send", versions: [1], access: "write", resources: [{ name: "chess.board", access: "write", protocolVersion: 1 }] },
+  { capability: "room.execute", versions: [1], access: "write" },
+  { capability: "motion.stream.read", versions: [1], access: "read", resources: [{ name: "ship.pose", access: "read", protocolVersion: 2 }] },
+  { capability: "motion.bind", versions: [1], access: "write" }
+];
+
+test("selectRoomPluginV2Capabilities negotiates required capabilities, installer bindings and independent versions", () => {
+  const requirements: readonly RoomPluginV2CapabilityRequirement[] = [
+    { name: "controls", capability: "input.ui", version: 1, access: "read", required: true },
+    { name: "instruments", capability: "view.ui", version: 1, access: "write", required: true },
+    { name: "boardRead", capability: "shared.snapshot.read", version: 1, access: "read", required: true, snapshotScope: "public" },
+    { name: "boardWrite", capability: "shared.command.send", version: 1, access: "write", required: true },
+    { name: "poseStream", capability: "motion.stream.read", version: 1, access: "read", required: true }
+  ];
+  const bindings: readonly RoomPluginV2ResourceBinding[] = [
+    { logicalName: "boardRead", hostResource: "chess.board", grantedAccess: "read", protocolVersion: 1 },
+    { logicalName: "boardWrite", hostResource: "chess.board", grantedAccess: "write", protocolVersion: 1 },
+    { logicalName: "poseStream", hostResource: "ship.pose", grantedAccess: "read", protocolVersion: 2 }
+  ];
+
+  const selection = selectRoomPluginV2Capabilities(requirements, fullHost, bindings);
+  assert.equal(selection.capabilities.length, 5);
+  assert.equal(selection.byName.boardRead?.status, "enabled");
+  assert.equal(selection.byName.boardRead?.access, "read");
+  assert.equal(selection.byName.boardRead?.hostResource, "chess.board");
+  assert.equal(selection.byName.boardWrite?.status, "enabled");
+  assert.equal(selection.byName.boardWrite?.access, "write");
+  assert.equal(selection.byName.poseStream?.protocolVersion, 2);
+  assert.deepEqual(selection.activeFallbackModes, []);
+
+  // Independent capability version and protocol version mismatches fail explicitly.
+  error(() => selectRoomPluginV2Capabilities(
+    [{ name: "boardRead", capability: "shared.snapshot.read", version: 2, access: "read", required: true }],
+    fullHost
+  ), "unsupported_version", "$.capabilities[0].version");
+
+  error(() => selectRoomPluginV2Capabilities(
+    [{ name: "poseStream", capability: "motion.stream.read", version: 1, access: "read", required: true }],
+    fullHost,
+    [{ logicalName: "poseStream", hostResource: "ship.pose", grantedAccess: "read", protocolVersion: 1 }]
+  ), "unsupported_version", "$.resourceBindings.poseStream");
+});
+
+test("unknown required capability is explicitly rejected", () => {
+  error(() => selectRoomPluginV2Capabilities(
+    [{ name: "hands", capability: "xr.handTracking", version: 1, access: "read", required: true }],
+    fullHost
+  ), "unsupported_capability", "$.capabilities[0].capability");
+
+  // Required known capability missing from a constrained host is also rejected.
+  const readOnlyHost = fullHost.filter(item => item.access === "read");
+  error(() => selectRoomPluginV2Capabilities(
+    [{ name: "boardWrite", capability: "shared.command.send", version: 1, access: "write", required: true }],
+    readOnlyHost
+  ), "unsupported_capability", "$.capabilities[0].capability");
+});
+
+test("optional capability activates only declared fallback mode or fallback capability without escalating access", () => {
+  const hostWithoutScene = fullHost.filter(item => item.capability !== "view.scene");
+
+  // Optional 3D view degrades to declared instruments-only mode when scene capability is absent.
+  const degraded = selectRoomPluginV2Capabilities([
+    { name: "instruments", capability: "view.ui", version: 1, access: "write", required: true },
+    {
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "instruments-only" }
+    }
+  ], hostWithoutScene);
+
+  assert.equal(degraded.byName.instruments?.status, "enabled");
+  assert.equal(degraded.byName.hullView?.status, "fallback");
+  assert.equal(degraded.byName.hullView?.capability, null);
+  assert.equal(degraded.byName.hullView?.fallbackMode, "instruments-only");
+  assert.deepEqual(degraded.activeFallbackModes, ["instruments-only"]);
+
+  // Optional capability with declared alternate capability switches to that capability.
+  const alternate = selectRoomPluginV2Capabilities([
+    {
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "ui-fallback", capability: "view.ui", capabilityVersion: 1 }
+    }
+  ], hostWithoutScene);
+  assert.equal(alternate.byName.hullView?.status, "fallback");
+  assert.equal(alternate.byName.hullView?.capability, "view.ui");
+  assert.equal(alternate.byName.hullView?.version, 1);
+  assert.equal(alternate.byName.hullView?.fallbackMode, "ui-fallback");
+
+  // Unknown optional capability with declared fallback still succeeds in fallback mode.
+  const unknownOptional = selectRoomPluginV2Capabilities([
+    {
+      name: "haptics",
+      capability: "xr.haptics",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "visual-only" }
+    }
+  ], fullHost);
+  assert.equal(unknownOptional.byName.haptics?.status, "fallback");
+  assert.equal(unknownOptional.byName.haptics?.fallbackMode, "visual-only");
+
+  // Optional capability without declared fallback is rejected.
+  error(() => validateRoomPluginV2CapabilityRequirements([
+    { name: "hullView", capability: "view.scene", version: 1, access: "write", required: false }
+  ]), "invalid_capability_fallback", "$.capabilities[0].fallback");
+
+  // Required capability cannot declare a fallback.
+  error(() => validateRoomPluginV2CapabilityRequirements([
+    { name: "hullView", capability: "view.scene", version: 1, access: "write", required: true, fallback: { mode: "none" } }
+  ]), "invalid_capability_fallback", "$.capabilities[0].fallback");
+
+  // Fallback capability cannot escalate read -> write.
+  error(() => validateRoomPluginV2CapabilityRequirements([
+    {
+      name: "feed",
+      capability: "data.public.read",
+      version: 1,
+      access: "read",
+      required: false,
+      fallback: { mode: "bad-escalation", capability: "view.ui", capabilityVersion: 1 }
+    }
+  ]), "write_not_allowed", "$.capabilities[0].fallback.capability");
+
+  // Fallback capability absent on host is rejected.
+  error(() => selectRoomPluginV2Capabilities([
+    {
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "missing-alt", capability: "view.series", capabilityVersion: 1 }
+    }
+  ], hostWithoutScene.filter(item => item.capability !== "view.series")), "unsupported_capability");
+});
+
+test("hidden-hand personal snapshots are explicitly rejected and never advertised", () => {
+  // Card game requiring per-recipient hidden hand fails explicitly.
+  error(() => selectRoomPluginV2Capabilities([
+    { name: "table", capability: "shared.snapshot.read", version: 1, access: "read", required: true },
+    { name: "hand", capability: "shared.personalSnapshots", version: 1, access: "read", required: true }
+  ], fullHost), "unsupported_personal_snapshots", "$.capabilities[1].capability");
+
+  // Requesting personal scope on shared.snapshot.read fails explicitly.
+  error(() => validateRoomPluginV2CapabilityRequirements([
+    { name: "hand", capability: "shared.snapshot.read", version: 1, access: "read", required: true, snapshotScope: "personal" }
+  ]), "unsupported_personal_snapshots", "$.capabilities[0].snapshotScope");
+
+  // Host is forbidden from advertising shared.personalSnapshots.
+  error(() => validateRoomPluginV2HostCapabilities([
+    { capability: "shared.personalSnapshots" as unknown as "shared.snapshot.read", versions: [1], access: "read" }
+  ]), "unsupported_personal_snapshots", "$.hostCapabilities[0].capability");
+
+  // Optional fallback cannot target shared.personalSnapshots.
+  error(() => validateRoomPluginV2CapabilityRequirements([
+    {
+      name: "table",
+      capability: "shared.snapshot.read",
+      version: 1,
+      access: "read",
+      required: false,
+      fallback: { mode: "hidden", capability: "shared.personalSnapshots", capabilityVersion: 1 }
+    }
+  ]), "unsupported_personal_snapshots", "$.capabilities[0].fallback.capability");
+
+  // Optional personalSnapshots with a declared public-only fallback never enables personalSnapshots.
+  const openCards = selectRoomPluginV2Capabilities([
+    {
+      name: "hand",
+      capability: "shared.personalSnapshots",
+      version: 1,
+      access: "read",
+      required: false,
+      fallback: { mode: "open-table" }
+    }
+  ], fullHost);
+  assert.equal(openCards.byName.hand?.status, "fallback");
+  assert.equal(openCards.byName.hand?.capability, null);
+  assert.equal(openCards.byName.hand?.fallbackMode, "open-table");
+});
+
+test("logical name validation and name conflicts are detected across requirements, resources and bindings", () => {
+  for (const badName of ["", " ", "1part", ".a", "a.", "a..b", "a/b", "a b", "a.b.c.d", "__proto__", "constructor", "a.prototype", "a".repeat(65)]) {
+    error(() => validateRoomPluginLogicalName(badName), "invalid_name");
+  }
+  assert.equal(validateRoomPluginLogicalName("model.pose"), "model.pose");
+
+  // Duplicate requirement logical names.
+  error(() => validateRoomPluginV2CapabilityRequirements([
+    { name: "board", capability: "shared.snapshot.read", version: 1, access: "read", required: true },
+    { name: "board", capability: "shared.command.send", version: 1, access: "write", required: true }
+  ]), "name_conflict", "$.capabilities[1].name");
+
+  // Two write requirements claiming the same scene resource.
+  error(() => validateRoomPluginV2CapabilityRequirements([
+    { name: "hullA", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" },
+    { name: "hullB", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }
+  ]), "name_conflict", "$.capabilities[1].resource");
+
+  // Two read requirements reading the same resource are allowed.
+  assert.equal(validateRoomPluginV2CapabilityRequirements([
+    { name: "readA", capability: "shared.snapshot.read", version: 1, access: "read", required: true, resource: "chess.board" },
+    { name: "readB", capability: "motion.stream.read", version: 1, access: "read", required: true, resource: "chess.board" }
+  ]).length, 2);
+
+  // Conflicting installer bindings (duplicate logicalName or two writers targeting same hostResource).
+  error(() => validateRoomPluginV2ResourceBindings([
+    { logicalName: "a", hostResource: "node1", grantedAccess: "write" },
+    { logicalName: "a", hostResource: "node2", grantedAccess: "write" }
+  ]), "name_conflict", "$.resourceBindings[1].logicalName");
+
+  error(() => validateRoomPluginV2ResourceBindings([
+    { logicalName: "writerA", hostResource: "ship.hull", grantedAccess: "write" },
+    { logicalName: "writerB", hostResource: "ship.hull", grantedAccess: "write" }
+  ]), "name_conflict", "$.resourceBindings[1].hostResource");
+
+  // Duplicate host resource names inside a capability offering.
+  error(() => validateRoomPluginV2HostCapabilities([
+    {
+      capability: "view.scene",
+      versions: [1],
+      access: "write",
+      resources: [
+        { name: "ship.hull", access: "write" },
+        { name: "ship.hull", access: "write" }
+      ]
+    }
+  ]), "name_conflict", "$.hostCapabilities[0].resources[1].name");
+});
+
+test("read permission never expands to write during requirement validation, binding or runtime access checks", () => {
+  // Read-only capability cannot be requested with write access.
+  for (const readCap of ["input.ui", "data.public.read", "shared.snapshot.read", "motion.stream.read"]) {
+    error(() => validateRoomPluginV2CapabilityRequirements([
+      { name: "bad", capability: readCap, version: 1, access: "write", required: true }
+    ]), "write_not_allowed", "$.capabilities[0].access");
+  }
+
+  // Binding a write capability with grantedAccess: "read" fails with write_not_allowed.
+  error(() => selectRoomPluginV2Capabilities(
+    [{ name: "boardWrite", capability: "shared.command.send", version: 1, access: "write", required: true }],
+    fullHost,
+    [{ logicalName: "boardWrite", hostResource: "chess.board", grantedAccess: "read" }]
+  ), "write_not_allowed", "$.resourceBindings.boardWrite");
+
+  // Binding a write capability to a read-only host resource fails with write_not_allowed.
+  const hostWithReadOnlyBoard: readonly RoomPluginV2HostCapability[] = [
+    { capability: "shared.command.send", versions: [1], access: "write", resources: [{ name: "chess.board", access: "read" }] }
+  ];
+  error(() => selectRoomPluginV2Capabilities(
+    [{ name: "boardWrite", capability: "shared.command.send", version: 1, access: "write", required: true }],
+    hostWithReadOnlyBoard,
+    [{ logicalName: "boardWrite", hostResource: "chess.board", grantedAccess: "write" }]
+  ), "write_not_allowed", "$.resourceBindings.boardWrite");
+
+  // Negotiated read-only capability cannot authorize write operations.
+  const readSelection = selectRoomPluginV2Capabilities(
+    [{ name: "boardRead", capability: "shared.snapshot.read", version: 1, access: "read", required: true }],
+    fullHost
+  );
+  assert.equal(assertRoomPluginV2CapabilityAccess(readSelection, "boardRead", "read").capability, "shared.snapshot.read");
+  error(() => assertRoomPluginV2CapabilityAccess(readSelection, "boardRead", "write"), "write_not_allowed");
+  error(() => assertRoomPluginV2CapabilityAccess(readSelection, "boardWrite", "write"), "unsupported_capability");
+
+  // Invalid numeric versions are rejected cleanly.
+  for (const badVersion of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    error(() => validateRoomPluginV2CapabilityRequirements([
+      { name: "boardRead", capability: "shared.snapshot.read", version: badVersion, access: "read", required: true }
+    ]), "invalid_number");
+  }
+  for (const badVersion of [0, "1", null]) {
+    error(() => validateRoomPluginV2CapabilityRequirements([
+      { name: "boardRead", capability: "shared.snapshot.read", version: badVersion, access: "read", required: true }
+    ]), "unsupported_version");
+  }
+});
