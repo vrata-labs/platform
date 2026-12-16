@@ -220,6 +220,18 @@ async function createIsolatedPostgres(onCleanup: (fn: () => Promise<void>) => vo
   return { schema, pool, connectionHref: connection.href };
 }
 
+async function requiredPluginReader(pool: Pool, packageId?: string): Promise<number> {
+  const guard = new URL("../../../../tools/identity-rollback-guard.mjs", import.meta.url).href;
+  const { ROOM_PLUGIN_READER_SQL }: { ROOM_PLUGIN_READER_SQL: string } = await import(guard);
+  // Isolate each real fixture row without changing its state or removing bindings.
+  const prefix = packageId === undefined ? "" :
+    "with room_plugin_packages as (select * from room_plugin_packages where package_id = $1) ";
+  const result = await pool.query<{ required_reader: number }>(prefix + ROOM_PLUGIN_READER_SQL,
+    packageId === undefined ? [] : [packageId]);
+  assert.equal(result.rows.length, 1);
+  return result.rows[0]!.required_reader;
+}
+
 async function stripTask4Schema(pool: Pool): Promise<void> {
   await pool.query(`
     drop trigger if exists vrata_identity_room_plugin_schema_monotonic on room_identity_protocol_policy;
@@ -607,6 +619,7 @@ test("PostgreSQL catalog and constraints before and after two schema installs pr
     JSON.stringify(["status.set"]), JSON.stringify({ label: "old-row" })
   ]);
 
+  assert.equal(await requiredPluginReader(pool), 1);
   const before = await snapshotCatalog(pool);
   assert.equal(before.columns.some(col => col.table_name === "room_identity_protocol_policy" && col.column_name === "room_plugin_schema_version"), false);
   assert.equal(before.columns.some(col => col.table_name === "room_plugin_bindings" && col.column_name === "descriptor"), false);
@@ -714,7 +727,9 @@ test("PostgreSQL policy threshold room_plugin_schema_version starts at v1, enfor
   );
 
   // At floor 2, threshold 2 is valid, readable by R, monotonic and survives re-init.
+  assert.equal(await requiredPluginReader(pool), 1);
   await pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 2 where singleton = true");
+  assert.equal(await requiredPluginReader(pool), 2);
   assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 2);
   assert.equal(
     await adapter.repository.transaction(scope, async tx => tx.pluginSchemaVersion, { readOnly: true, access: {} }),
@@ -734,6 +749,8 @@ test("PostgreSQL policy threshold room_plugin_schema_version starts at v1, enfor
   );
   await storage.init();
   assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 2);
+  assert.equal(await requiredPluginReader(pool), 2);
+  assert.equal((await pool.query("select count(*)::int as total from room_plugin_packages")).rows[0].total, 0);
 });
 
 test("PostgreSQL lock timeout rolls back schema installation and runtime plugin transactions atomically", {
@@ -1077,6 +1094,21 @@ async function checkMixedCleanup(pool: Pool, storage: PostgresStorage) {
   assert.deepEqual(neighborBindings, { revision: neighborFixture.revision, bindings: sortBindings(neighborFixture.bindings) });
 }
 
+test("Unknown, missing and nonnumeric package formats override known versions in the rollback probe", {
+  skip: skipPostgres
+}, async t => {
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  await new PostgresStorage(pool).init();
+  const guard = new URL("../../../../tools/identity-rollback-guard.mjs", import.meta.url).href;
+  const { ROOM_PLUGIN_READER_SQL }: { ROOM_PLUGIN_READER_SQL: string } = await import(guard);
+  for (const manifest of [{}, { schemaVersion: null }, { schemaVersion: "2" }, { schemaVersion: 3 }]) {
+    const result = await pool.query(`with room_plugin_packages(manifest) as (
+      values ('{"schemaVersion":2}'::jsonb), ($1::jsonb)
+    ) ${ROOM_PLUGIN_READER_SQL}`, [JSON.stringify(manifest)]);
+    assert.equal(result.rows[0].required_reader, 3);
+  }
+});
+
 test("PostgreSQL and Memory adapters match identically on the full mixed R-fixture, errors and cleanup", {
   skip: skipPostgres,
   timeout: 60_000
@@ -1097,6 +1129,10 @@ test("PostgreSQL and Memory adapters match identically on the full mixed R-fixtu
 
   const fixture = await seedMixedLibraryFixture(pgAdapter.repository, scope);
   await seedMixedLibraryFixture(memAdapter.repository, scope);
+  assert.equal(await requiredPluginReader(pool), 2);
+  for (const { record } of fixture.packages) {
+    assert.equal(await requiredPluginReader(pool, record.packageId), record.manifest.schemaVersion, record.state);
+  }
 
   // Full read parity: active packages, full package history, individual lookups, quota, bindings, revision and policy threshold.
   assert.deepEqual(

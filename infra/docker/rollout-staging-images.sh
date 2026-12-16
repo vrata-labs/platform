@@ -59,8 +59,23 @@ PY
 compose() { docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"; }
 compose config --quiet
 
+# The release host pulled and inspected these immutable references before
+# checkout. Confirm the effective Compose model and do not pull them again.
+if [[ -n "${VRATA_CHECKED_PLUGIN_IMAGES:-}" ]]; then
+  compose config --format json | python3 -c '
+import json, os, sys
+services = json.load(sys.stdin)["services"]
+checked = json.loads(os.environ["VRATA_CHECKED_PLUGIN_IMAGES"])
+if any(services[name]["image"] != checked[name] for name in ("api", "room-state")):
+    raise SystemExit("staging_room_plugin_image_mismatch")
+'
+fi
+
 # The pinned MinIO compatibility helper wraps this command and supplies effective images.
 for service in postgres livekit minio minio-bootstrap room-state remote-browser api caddy; do
+  if [[ -n "${VRATA_CHECKED_PLUGIN_IMAGES:-}" && ( "$service" == api || "$service" == room-state ) ]]; then
+    continue
+  fi
   compose pull "$service"
 done
 compose up -d --no-build --pull never --wait postgres livekit minio

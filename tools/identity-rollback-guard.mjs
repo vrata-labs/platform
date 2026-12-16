@@ -20,6 +20,31 @@ export const OWNERLESS_REFERENCE_PERSONAL_SQL = "select exists(select 1 from roo
   + " where r.room_type = 'personal' and r.owner_participant_id is null"
   + " and (s.snapshot is null or jsonb_typeof(s.snapshot) <> 'object' or s.snapshot ?| array['defaults', 'scene', 'assetLock']))";
 
+// One snapshot, including unbound packages and tombstones. Only an absent
+// policy column means legacy v1; nulls and unknown formats dominate the max.
+export const ROOM_PLUGIN_READER_SQL = `select greatest(
+  case
+    when not (to_jsonb(p) ? 'room_plugin_schema_version') then 1
+    when to_jsonb(p)->'room_plugin_schema_version' = '1'::jsonb then 1
+    when to_jsonb(p)->'room_plugin_schema_version' = '2'::jsonb and minimum_protocol >= 2 then 2
+    else 3 end,
+  (select max(case manifest->'schemaVersion'
+    when '1'::jsonb then 1 when '2'::jsonb then 2 else 3 end)
+   from room_plugin_packages)
+) as required_reader from room_identity_protocol_policy p where singleton=true`;
+
+function checkPluginReader(run, image, service, required) {
+  const raw = run(["image", "inspect", "--format", "{{json .Config.Labels}}", image]);
+  let labels;
+  try { labels = JSON.parse(raw); } catch { throw new Error("room_plugin_rollout_invalid_labels"); }
+  if (!labels || typeof labels !== "object" || Array.isArray(labels)) throw new Error("room_plugin_rollout_invalid_labels");
+  const key = "io.vrata.room-plugin-formats";
+  const formats = Object.hasOwn(labels, key) ? labels[key] : "1";
+  if (formats !== "1,2" && !(formats === "1" && required === "1")) {
+    throw new Error(`room_plugin_rollback_incompatible:${service}`);
+  }
+}
+
 /** Runs before a production/self-host rollback edits its env file or services. */
 export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag }, run = docker) {
   if (typeof imageTag !== "string" || imageTag === "latest" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(imageTag)) throw new Error("invalid_image_tag");
@@ -83,13 +108,17 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
   const boundary = minimum >= 2 || bound;
   // At floor two the running API may create ownerless records after this probe.
   const reader = minimum >= 2 || ownerless;
-  if (!boundary && !reader) return;
+  const packages = exists("room_plugin_packages", "room_plugin_rollout_invalid_schema");
+  if (packages !== policy) throw new Error("room_plugin_rollout_invalid_schema");
+  const pluginReader = packages ? sql(ROOM_PLUGIN_READER_SQL) : undefined;
+  if (packages && pluginReader !== "1" && pluginReader !== "2") throw new Error("room_plugin_rollout_invalid_format");
+  if (!boundary && !reader && !packages) return;
   if (!/^[a-f0-9]{40}$/.test(imageTag)) throw new Error("identity_rollback_requires_immutable_sha");
   // Shell environment overrides the file only for rendering this candidate.
   let model;
   try { model = JSON.parse(run([...compose, "config", "--format", "json"], { ...process.env, IMAGE_TAG: imageTag })); }
   catch { throw new Error("identity_rollout_invalid_compose_model"); }
-  for (const service of boundary ? ["api", "room-state"] : ["api"]) {
+  for (const service of boundary || packages ? ["api", "room-state"] : ["api"]) {
     const image = model.services?.[service]?.image;
     if (typeof image !== "string" || !image.endsWith(`:${imageTag}`)) throw new Error("identity_rollout_image_tag_mismatch");
     run(["pull", image]);
@@ -101,6 +130,9 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
       const value = run(["image", "inspect", "--format", '{{ index .Config.Labels "io.vrata.room-record-reader" }}', image]);
       if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 2) throw new Error("room_record_rollback_requires_reader2:api");
     }
+  }
+  if (packages) {
+    for (const service of ["api", "room-state"]) checkPluginReader(run, model.services[service].image, service, pluginReader);
   }
   // Frame-token v2 follows the identity boundary; checked last so boundary/reader failures keep their codes.
   if (!boundary) return;

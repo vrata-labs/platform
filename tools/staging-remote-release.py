@@ -28,12 +28,42 @@ accepted = load("staging-accepted-release")
 catalog = load("staging-template-catalog")
 minio = load("staging-minio-rollout")
 
+# Kept identical to the standalone rollback probe by the guard tests.
+ROOM_PLUGIN_READER_SQL = """select greatest(
+  case
+    when not (to_jsonb(p) ? 'room_plugin_schema_version') then 1
+    when to_jsonb(p)->'room_plugin_schema_version' = '1'::jsonb then 1
+    when to_jsonb(p)->'room_plugin_schema_version' = '2'::jsonb and minimum_protocol >= 2 then 2
+    else 3 end,
+  (select max(case manifest->'schemaVersion'
+    when '1'::jsonb then 1 when '2'::jsonb then 2 else 3 end)
+   from room_plugin_packages)
+) as required_reader from room_identity_protocol_policy p where singleton=true"""
+
+
+class ReleaseCatalog(catalog.CatalogHost):
+    """Keep the live database and target checks together before any checkout."""
+
+    def __init__(self, host):
+        super().__init__(host.root)
+        self.host = host
+        self.checked_images = {}
+
+    def prepare(self, target):
+        status = super().prepare(target)
+        previous = self.host.state.manifest()
+        # Preflight and recovery use the already accepted local pair, without
+        # changing tags or requiring a registry login in read-only preflight.
+        pull = previous is None or previous["imageSha"] != target
+        self.checked_images[target] = self.host.require_plugin_readers(target, pull=pull)
+        return status
+
 
 class ReleaseHost:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.state = accepted.AcceptedState(root)
-        self.catalog = catalog.CatalogHost(root)
+        self.catalog = ReleaseCatalog(self)
         self.env_path = self.root / "infra/docker/.env.staging"
 
     def env(self):
@@ -62,6 +92,31 @@ class ReleaseHost:
         if not quiet and result.stdout:
             print(result.stdout, file=sys.stderr, end="")
         return result.stdout.strip()
+
+    def require_plugin_readers(self, image_sha, *, pull=False, fresh=False):
+        required = "1" if fresh else self.catalog.run(self.catalog.compose + [
+            "exec", "-T", "postgres", "sh", "-c",
+            'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"',
+            "sh", ROOM_PLUGIN_READER_SQL])
+        if required not in ("1", "2"):
+            raise ValueError("staging_room_plugin_invalid_format")
+        values = self.env()
+        images = {}
+        for service, repository in (("api", "API_IMAGE_REPO"), ("room-state", "ROOM_STATE_IMAGE_REPO")):
+            if not values.get(repository):
+                raise ValueError("staging_room_plugin_image_missing:" + service)
+            image = f"{values[repository]}:{checked_sha(image_sha)}"
+            if pull:
+                self.catalog.run(["docker", "pull", image])
+            raw = self.catalog.run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image])
+            labels = json.loads(raw)
+            if not isinstance(labels, dict):
+                raise ValueError("staging_room_plugin_invalid_labels")
+            formats = labels.get("io.vrata.room-plugin-formats", "1")
+            if formats != "1,2" and not (formats == "1" and required == "1"):
+                raise ValueError("staging_room_plugin_incompatible:" + service)
+            images[service] = image
+        return images
 
     def preflight(self, image_sha, bootstrap=False):
         checked_sha(image_sha)
@@ -104,6 +159,10 @@ class ReleaseHost:
                 schema = self.catalog.schema_state()["schema"]
             if schema == "initialized":
                 self.catalog.prepare(image_sha)
+            elif schema in ("absent", "empty"):
+                self.catalog.checked_images[image_sha] = self.require_plugin_readers(image_sha, pull=True, fresh=True)
+            else:
+                raise ValueError("staging_room_plugin_preparation_missing")
         else:
             self.catalog.prepare(image_sha)
             self.catalog.require_room_pages_model_fixture(image_sha)
@@ -118,7 +177,11 @@ class ReleaseHost:
         return {"rolledOut": image_sha}
 
     def raw_rollout(self, image_sha):
+        images = self.catalog.checked_images.get(image_sha)
+        if images is None:
+            raise ValueError("staging_room_plugin_preparation_missing")
         env = {**os.environ, "VRATA_STAGING_APP_DIR": str(self.root),
+               "VRATA_CHECKED_PLUGIN_IMAGES": json.dumps(images),
                "VRATA_STAGING_PUBLIC_IP": self.env()["LIVEKIT_NODE_IP"]}
         script = Path(__file__).with_name("rollout-staging-images.sh")
         if not script.is_file():
