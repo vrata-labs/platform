@@ -1,6 +1,7 @@
-import { validateRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { extractRoomPluginV2ClientArtifact, validateRoomPluginArtifact, validateRoomPluginV2Artifact } from "@vrata/room-plugin-sdk/artifact";
+import { isDeepStrictEqual } from "node:util";
 import { RoomPluginAccessError, type RoomPluginAccessFactory, type RoomPluginAuthorActor, type RoomPluginCleanupTicket,
-  type RoomPluginContentTicket, type RoomPluginSessionActor, type RoomPluginUploadTicket } from "./access-contracts.js";
+  type RoomPluginContentAccess, type RoomPluginContentTicket, type RoomPluginSessionActor, type RoomPluginUploadTicket } from "./access-contracts.js";
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginRepository, type RoomPluginScope,
   type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
 import { allowsPluginChannel, bindingDescriptorSha256, pluginSessionGuard, resolvePluginBinding,
@@ -10,7 +11,6 @@ import { createRoomPluginStorage, legacyUploadPolicy, roomPluginPrefix } from ".
 interface Upload { scope: RoomPluginScope; package: RoomPluginPackage; owner: object; disposition: RoomPluginUploadTicket["disposition"];
   outcome?: "acked" | "rejected" }
 interface Cleanup { scope: RoomPluginScope; package: RoomPluginPackage; pageDeletion?: boolean }
-interface Content extends Cleanup { owner: object; binding: StoredRoomPluginBinding; revision: number }
 
 function invalidTicket(): never { throw new RoomPluginAccessError("plugin_ticket_invalid"); }
 const open = (tx: RoomPluginTransaction) => { if (tx.state.deleting) throw new RoomPluginStorageError("room_plugin_cleanup_pending"); };
@@ -44,18 +44,108 @@ function freeze<T>(value: T): T {
   if (value && typeof value === "object") { for (const item of Object.values(value)) freeze(item); Object.freeze(value); }
   return value;
 }
-/** Non-enumerable server-only members prevent accidental JSON DTO serialization. Identity is checked by WeakMap, not these members. */
+/** Non-enumerable server-only members prevent accidental JSON DTO serialization. Ticket identity is checked separately. */
 function opaque<T>(members: object): T {
   const ticket = Object.create(null);
   for (const [key, value] of Object.entries(members)) Object.defineProperty(ticket, key, { value: freeze(structuredClone(value)) });
   return Object.freeze(ticket) as T;
 }
 
+type ContentTransaction = <T>(operation: (tx: RoomPluginTransaction) => Promise<T>) => Promise<T>;
+
+function boundContent<T>(transact: ContentTransaction,
+  allowed: (tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage) => boolean,
+  select: (bytes: Uint8Array, pkg: RoomPluginPackage) => T): RoomPluginContentAccess<T> {
+  // Each reader owns a separate ticket namespace, including readers for different parts of one package.
+  const tickets = new WeakSet<RoomPluginContentTicket>();
+  return {
+    async prepareBoundContent(packageId) {
+      const admitted = await transact(async tx => {
+        const pkg = await tx.getPackage(packageId);
+        const binding = pkg && await tx.getBinding(pkg.pluginId);
+        check(tx);
+        if (!binding || !bound(binding, pkg) || !allowed(tx, binding, pkg)) {
+          throw new RoomPluginAccessError("plugin_content_not_bound");
+        }
+        return { package: pkg, binding, revision: tx.state.revision };
+      });
+      const ticket = opaque<RoomPluginContentTicket>(admitted);
+      tickets.add(ticket);
+      return ticket;
+    },
+    async releaseBoundContent(ticket, original, send) {
+      if (!tickets.has(ticket)) invalidTicket();
+      const bytes = new Uint8Array(original);
+      const part = select(bytes, ticket.package);
+      if (bytes.byteLength !== ticket.package.byteLength) throw new RoomPluginAccessError("plugin_binding_changed");
+      await transact(async tx => {
+        const pkg = await tx.getPackage(ticket.package.packageId);
+        const binding = await tx.getBinding(ticket.binding.pluginId);
+        check(tx);
+        if (tx.state.revision !== ticket.revision || !binding || !bound(binding, pkg)
+          || !sameBinding(binding, ticket.binding) || !samePackage(pkg, ticket.package)
+          || !isDeepStrictEqual(binding.descriptor, ticket.binding.descriptor)
+          || !isDeepStrictEqual(pkg.manifest, ticket.package.manifest) || !allowed(tx, binding, pkg)) {
+          throw new RoomPluginAccessError("plugin_binding_changed");
+        }
+        release(tx, send, part);
+      });
+    }
+  };
+}
+
+type ModuleTarget = Pick<StoredRoomPluginBinding, "tenantId" | "roomId" | "bindingId" | "generation">;
+
+// Not installed on the R access factory, even when reading a database already at threshold 2.
+function moduleReader<T>(repository: RoomPluginRepository, policy: RoomPluginBindingPolicy, target: ModuleTarget,
+  actor: RoomPluginSessionActor | undefined,
+  admit: (tx: RoomPluginTransaction, binding: StoredRoomPluginBinding) => boolean,
+  select: (bytes: Uint8Array, pkg: RoomPluginPackage) => T) {
+  const { tenantId, roomId, bindingId, generation } = target;
+  const transact: ContentTransaction = operation => repository.transaction({ tenantId, roomId },
+    async tx => { open(tx); return operation(tx); }, { readOnly: true, access: actor ? { actor, channel: true } : {} });
+  return boundContent(transact, (tx, binding, pkg) => {
+    if (tx.pluginSchemaVersion !== 2 || pkg.manifest.schemaVersion !== 2 || !binding.descriptor
+      || binding.tenantId !== tenantId || binding.roomId !== roomId
+      || binding.bindingId !== bindingId || binding.generation !== generation) return false;
+    return bindingDescriptorSha256(resolvePluginBinding(policy, pkg)) === bindingDescriptorSha256(binding.descriptor)
+      && admit(tx, binding);
+  }, select);
+}
+
+export function clientModuleReader(repository: RoomPluginRepository, policy: RoomPluginBindingPolicy,
+  target: ModuleTarget, original: RoomPluginSessionActor) {
+  const actor = structuredClone(original);
+  pluginSessionGuard(actor);
+  if (actor.proof.tenantId !== target.tenantId || actor.proof.roomId !== target.roomId) invalidTicket();
+  return moduleReader(repository, policy, target, actor,
+    (tx, binding) => tx.sessionRoles?.some(role => binding.descriptor!.readRoles.includes(role)) === true,
+    (bytes, pkg) => {
+      const client = extractRoomPluginV2ClientArtifact(bytes, pkg.artifactSha256);
+      if (!isDeepStrictEqual(structuredClone(client.artifact.manifest), pkg.manifest)) invalidTicket();
+      const { sourceArtifactSha256, clientPartSha256, clientSha256 } = client;
+      return { bytes: client.bytes, sourceArtifactSha256, clientPartSha256, clientSha256 };
+    });
+}
+
+/** Internal only. The service must still own this exact binding generation at release. */
+export function roomModuleReader(repository: RoomPluginRepository, policy: RoomPluginBindingPolicy,
+  target: ModuleTarget, active: (scope: ModuleTarget) => boolean) {
+  return moduleReader(repository, policy, target, undefined, (_tx, binding) => {
+    const { tenantId, roomId, bindingId, generation, descriptor } = binding;
+    return descriptor!.capabilities.includes("room.execute") && descriptor!.channels.some(channel => channel.owner === "room")
+      && active({ tenantId, roomId, bindingId, generation }) === true;
+  }, (bytes, pkg) => {
+    const { artifact, roomSha256 } = validateRoomPluginV2Artifact(bytes, pkg.artifactSha256);
+    if (!artifact.room || !roomSha256 || !isDeepStrictEqual(structuredClone(artifact.manifest), pkg.manifest)) invalidTicket();
+    return { bytes: new TextEncoder().encode(artifact.room), roomSha256 };
+  });
+}
+
 export function createRoomPluginAccess(repository: RoomPluginRepository, now = Date.now,
   uploadPolicy = legacyUploadPolicy, bindingPolicy?: RoomPluginBindingPolicy): RoomPluginAccessFactory {
   const uploads = new WeakMap<object, Upload>();
   const cleanups = new WeakMap<object, Cleanup>();
-  const contents = new WeakMap<object, Content>();
   const cleanupTicket = (value: RoomPluginPackage, pageDeletion?: boolean): RoomPluginCleanupTicket => {
     const ticket = opaque<RoomPluginCleanupTicket>({ package: value });
     cleanups.set(ticket, { scope: { tenantId: value.tenantId, roomId: value.roomId }, package: structuredClone(value), pageDeletion });
@@ -139,7 +229,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
     runtime(original) {
       // Administrator tokens do not become room runtime credentials, even if a JS caller bypasses the type.
       pluginSessionGuard(original);
-      const actor: RoomPluginSessionActor = structuredClone(original), scope = actorScope(actor), owner = {};
+      const actor: RoomPluginSessionActor = structuredClone(original), scope = actorScope(actor);
       const transact = <T>(operation: (tx: RoomPluginTransaction) => Promise<T>) =>
         repository.transaction(scope, async tx => { open(tx); return operation(tx); }, { readOnly: true, access: { actor } });
       return {
@@ -170,36 +260,8 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           const leaseExpiresAtMs = Math.min(now() + 5000, actor.expiresAtSeconds * 1000);
           release(tx, send, { revision: tx.state.revision, bindings, leaseExpiresAtMs });
         }),
-        async prepareBoundContent(packageId) {
-          const admitted = await transact(async tx => {
-            const value = await tx.getPackage(packageId);
-            const binding = (await tx.listBindings()).find(binding => binding.packageId === packageId && bound(binding, value));
-            if (!binding || binding.descriptor || value?.manifest.schemaVersion !== 1) {
-              throw new RoomPluginAccessError("plugin_content_not_bound");
-            }
-            return { package: value, binding, revision: tx.state.revision };
-          });
-          const ticket = opaque<RoomPluginContentTicket>(admitted);
-          contents.set(ticket, { ...structuredClone(admitted), scope, owner });
-          return ticket;
-        },
-        async releaseBoundContent(ticket, originalBytes, send) {
-          const admitted = contents.get(ticket);
-          if (!admitted || admitted.owner !== owner) invalidTicket();
-          // Validation and the independent copy are outside the parent fence; original buffers never reach send.
-          const bytes = new Uint8Array(originalBytes);
-          const validated = validateRoomPluginArtifact(bytes, admitted.package.artifactSha256);
-          if (validated.byteLength !== admitted.package.byteLength) throw new RoomPluginAccessError("plugin_binding_changed");
-          await transact(async tx => {
-            const value = await tx.getPackage(admitted.package.packageId);
-            const binding = await tx.getBinding(admitted.binding.pluginId);
-            if (tx.state.revision !== admitted.revision || !binding || !bound(binding, value)
-              || !sameBinding(binding, admitted.binding) || !samePackage(value, admitted.package)) {
-              throw new RoomPluginAccessError("plugin_binding_changed");
-            }
-            release(tx, send, bytes);
-          });
-        }
+        ...boundContent(transact, (_tx, binding, pkg) => !binding.descriptor && pkg.manifest.schemaVersion === 1,
+          (bytes, pkg) => validateRoomPluginArtifact(bytes, pkg.artifactSha256).bytes)
       };
     },
     continuation: {

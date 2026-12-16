@@ -4,7 +4,7 @@ import { IdentityStorageError } from "../identity/contracts.js";
 import { IdentityBoundaryError } from "../identity/legacy-boundary.js";
 import { identityFenceUnavailable, uncertainRoomCommit } from "../identity/fence-transaction.js";
 import { RoomPluginAccessError, type RoomPluginAccessFactory, type RoomPluginAuthorAccess,
-  type RoomPluginCleanupTicket, type RoomPluginRuntimeAccess, type RoomPluginUploadTicket } from "./access-contracts.js";
+  type RoomPluginCleanupTicket, type RoomPluginContentAccess, type RoomPluginRuntimeAccess, type RoomPluginUploadTicket } from "./access-contracts.js";
 import { RoomPluginBlobConfigurationError, RoomPluginBlobIoError } from "./blob-errors.js";
 import { RoomPluginBlobWriteUncertain, type RoomPluginBlobStorage } from "./blob-storage.js";
 import { RoomPluginStorageError, type RoomPluginPackage } from "./contracts.js";
@@ -21,6 +21,26 @@ function confirmedAuthorDenial(error: unknown): boolean {
   return error instanceof RoomPluginAccessError && ["plugin_author_forbidden", "plugin_identity_not_active"].includes(error.code)
     || error instanceof IdentityBoundaryError && error.status === 401
     || error instanceof IdentityStorageError && ["identity_forbidden", "identity_not_active", "identity_session_expired", "room_blocked"].includes(error.code);
+}
+
+function sameBackend(value: Readonly<RoomPluginPackage>, blobs: RoomPluginBlobStorage) {
+  if (!value.backendFingerprint || value.backendFingerprint !== blobs.backendFingerprint) {
+    throw new RoomPluginBlobConfigurationError("plugin_blob_backend_mismatch");
+  }
+}
+const scope = (value: Readonly<RoomPluginPackage>) => ({ tenantId: value.tenantId, roomId: value.roomId });
+
+/** The reader fixes the projection before admission. No HTTP parameter selects a module. */
+export async function releasePackagePart<T>(reader: RoomPluginContentAccess<T>, getBlobs: () => RoomPluginBlobStorage,
+  packageId: string, version: 1 | 2, send: (part: T, value: Pick<RoomPluginPackage, "packageId" | "artifactSha256">) => undefined): Promise<void> {
+  const ticket = await reader.prepareBoundContent(packageId);
+  const pkg = ticket.package;
+  if (pkg.packageId !== packageId || pkg.manifest.schemaVersion !== version) throw new RoomPluginAccessError("plugin_content_not_bound");
+  const blobs = getBlobs();
+  sameBackend(pkg, blobs);
+  const bytes = await blobs.read(scope(pkg), pkg.storageKey);
+  const metadata = { packageId, artifactSha256: pkg.artifactSha256 };
+  await reader.releaseBoundContent(ticket, bytes, part => send(part, metadata));
 }
 
 export function createRoomPluginHttpPackageService(access: RoomPluginAccessFactory, getBlobs: () => RoomPluginBlobStorage) {
@@ -41,12 +61,6 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
       }
     }
   }
-  const sameBackend = (value: Readonly<RoomPluginPackage>, blobs: RoomPluginBlobStorage) => {
-    if (!value.backendFingerprint || value.backendFingerprint !== blobs.backendFingerprint) {
-      throw new RoomPluginBlobConfigurationError("plugin_blob_backend_mismatch");
-    }
-  };
-  const scope = (value: Readonly<RoomPluginPackage>) => ({ tenantId: value.tenantId, roomId: value.roomId });
   async function cleanup(ticket: RoomPluginCleanupTicket, blobs?: RoomPluginBlobStorage): Promise<void> {
     const value = ticket.package;
     if (value.state === "deleted") return;
@@ -124,13 +138,8 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
       return ticket.package;
     },
     async releaseContent(runtime: RoomPluginRuntimeAccess, packageId: string,
-      send: (bytes: Uint8Array, value: Readonly<RoomPluginPackage>) => undefined): Promise<void> {
-      const ticket = await runtime.prepareBoundContent(packageId);
-      if (ticket.package.manifest.schemaVersion !== 1) throw new RoomPluginAccessError("plugin_content_not_bound");
-      const blobs = getBlobs(); sameBackend(ticket.package, blobs);
-      const bytes = await blobs.read(scope(ticket.package), ticket.package.storageKey);
-      // The backend validates a private copy and the exact captured binding tuple at final release.
-      await runtime.releaseBoundContent(ticket, bytes, validated => send(validated, ticket.package));
+      send: (bytes: Uint8Array, value: Pick<RoomPluginPackage, "packageId" | "artifactSha256">) => undefined): Promise<void> {
+      await releasePackagePart(runtime, getBlobs, packageId, 1, send);
     }
   };
 }

@@ -65,14 +65,16 @@ export interface RoomPluginAuthorAccess {
   beginPackageDeletion(packageId: string): Promise<RoomPluginCleanupTicket>;
   releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined): Promise<void>;
 }
-export interface RoomPluginRuntimeAccess {
+export interface RoomPluginContentAccess<T> {
+  prepareBoundContent(packageId: string): Promise<RoomPluginContentTicket>;
+  /** Validates the private object, then rechecks admission before synchronous delivery of only T. */
+  releaseBoundContent(ticket: RoomPluginContentTicket, bytes: Uint8Array, send: (part: T) => undefined): Promise<void>;
+}
+export interface RoomPluginRuntimeAccess extends RoomPluginContentAccess<Uint8Array> {
   /** Point-in-time decision only; never a transferable grant. */
   allowsChannel(pluginId: string, bindingId: string, generation: number,
     action: import("./access-policy.js").PluginChannelAction): Promise<boolean>;
   releaseSnapshot(send: (snapshot: RoomPluginRuntimeSnapshot) => undefined): Promise<void>;
-  prepareBoundContent(packageId: string): Promise<RoomPluginContentTicket>;
-  /** Validates a private byte copy, then rechecks session/tuple at synchronous release. */
-  releaseBoundContent(ticket: RoomPluginContentTicket, bytes: Uint8Array, send: (validatedBytes: Uint8Array) => undefined): Promise<void>;
 }
 /** Continuations can settle/clean an admitted operation; they cannot publish or bind. */
 export interface RoomPluginContinuation {

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { createRoomPluginArtifact, validateRoomPluginV2ClientArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { clientModuleReader, roomModuleReader } from "./access.js";
+import { releasePackagePart } from "./package-http-service.js";
 import { createMemoryRoomPlugins } from "./memory.js";
 import { seedMixedLibraryFixture } from "./rw-storage-fixture.test-helper.js";
 import { RoomPluginAccessError } from "./access-contracts.js";
@@ -60,7 +62,7 @@ for (const threshold of [1, 2] as const) {
     assert.equal(mixed.revision, fixture.revision);
     assert.equal(mixed.packages.length, fixture.packages.filter(p => p.record.state !== "deleted").length);
     assert.equal(mixed.bindings.length, fixture.bindings.length);
-    assert.doesNotMatch(JSON.stringify(mixed), /storageKey|backendFingerprint|VRATA_ROOM_ONLY_MARKER/);
+    assert.doesNotMatch(JSON.stringify(mixed), /storageKey|backendFingerprint|VRATA_ROOM_ONLY_MARKER|chess-client|export function/);
     const snapshot = (await call(f, "GET", "runtime?schemaVersion=2")).json();
     assert.equal(snapshot.schemaVersion, 2);
     assert.equal(snapshot.revision, fixture.revision);
@@ -73,7 +75,16 @@ for (const threshold of [1, 2] as const) {
       "runtime?schemaVersion=2&room=other", `packages/${chess.record.packageId}/content?schemaVersion=2`]) {
       assert.equal((await call(f, "GET", path)).captured.statusCode, 400);
     }
-    assert.equal((await call(f, "GET", `packages/${chess.record.packageId}/content`)).captured.statusCode, 403);
+    const path = `packages/${chess.record.packageId}/content`;
+    const denied = await call(f, "GET", path);
+    assert.equal(denied.captured.statusCode, 403);
+    assert.deepEqual(denied.json(), { error: "plugin_content_not_bound" });
+    noSource(denied.captured);
+    const page = pluginHttpResponse();
+    await handleRoomPluginHttp(pluginHttpRequest("GET"), page.response,
+      new URL(`/api/v1/rooms/room/admin/plugins/${path}`, base), f.deps);
+    assert.equal(page.captured.statusCode, 404);
+    noSource(page.captured);
     assert.equal((await call(f, "POST", "packages", chess.artifact.bytes)).captured.statusCode, 400);
     assert.equal((await call(f, "POST", "packages?schemaVersion=2", chess.artifact.bytes)).captured.statusCode, 400);
     for (const { record } of fixture.packages.filter(p => p.record.manifest.schemaVersion === 2)) {
@@ -83,6 +94,8 @@ for (const threshold of [1, 2] as const) {
     const content = await call(f, "GET", `packages/${legacy.packageId}/content`);
     assert.equal(content.captured.statusCode, 200);
     assert.deepEqual(content.captured.bytes, Buffer.from(fixture.byKey.legacyWelcome.artifact.bytes));
+    assert.equal(content.captured.headers["x-artifact-sha256"], legacy.artifactSha256);
+    assert.equal(content.captured.headers.etag, `"${legacy.artifactSha256}"`);
     await assert.rejects(adapter.storage.publishPackage(scope, fixture.byKey.v2ReservedSettled.record.packageId),
       /plugin_invalid_transition/);
     const updated = await call(f, "PUT", `bindings/${legacy.pluginId}`, encode({ expectedRevision: library.revision,
@@ -111,3 +124,130 @@ for (const threshold of [1, 2] as const) {
     assert.deepEqual((await call(f, "GET", "runtime")).json().bindings, []);
   });
 }
+
+function noSource(response: ReturnType<typeof pluginHttpResponse>["captured"]) {
+  assert.equal(response.sends, 1);
+  for (const header of ["content-disposition", "x-artifact-sha256", "etag", "x-client-sha256", "x-room-sha256"]) {
+    assert.equal(response.headers[header], undefined);
+  }
+  assert.doesNotMatch(JSON.stringify(response.headers) + response.bytes.toString(),
+    /VRATA_ROOM_ONLY_MARKER|chess-client|export function|storageKey|backendFingerprint|private-object/);
+}
+
+async function contentFixture() {
+  const f = pluginHttpFixture();
+  const scope = { tenantId: "tenant", roomId: "room" };
+  const identity = { ...scope, identityId: "identity", participantId: "participant", authEpoch: 1 };
+  let revoked = false;
+  const adapter = createMemoryRoomPlugins(() => scope, {
+    minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check: () => {
+      if (revoked) throw new RoomPluginAccessError("plugin_identity_not_active");
+      return { identity, role: "member" as const, permissions: [], isOwner: false };
+    }
+  });
+  const fixture = await seedMixedLibraryFixture(adapter.repository, scope);
+  Object.defineProperty(f.deps.storage, "roomPluginAccess", { value: adapter.access });
+  for (const { record, artifact } of fixture.packages) f.objects.set(record.storageKey, artifact.bytes);
+  const legacy = fixture.byKey.legacyWelcome.record;
+  const chess = fixture.byKey.v2RoomChess;
+  const binding = fixture.bindings.find(item => item.packageId === chess.record.packageId)!;
+  const descriptor = binding.descriptor!;
+  const policy = () => ({ descriptor, currentScene: descriptor.scene,
+    availableResources: descriptor.resources, availableCatalogRefs: descriptor.catalogRefs });
+  const actor = { actorType: "room-session" as const, proof: identity, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 };
+  const client = clientModuleReader(adapter.repository, policy, binding, actor);
+  let active = true;
+  const room = roomModuleReader(adapter.repository, policy, binding, target => active
+    && target.tenantId === scope.tenantId && target.roomId === scope.roomId
+    && target.bindingId === binding.bindingId && target.generation === binding.generation);
+  const changeGeneration = (pluginId: string) => adapter.repository.transaction(scope, async tx => {
+    const current = (await tx.getBinding(pluginId))!;
+    await tx.saveBinding({ ...current, generation: current.generation + 1 });
+  });
+  return { f, adapter, scope, legacy, chess, binding, policy, actor, client, room, changeGeneration,
+    revoke: () => { revoked = true; }, deactivate: () => { active = false; } };
+}
+
+test("isolated v2 delivery verifies both modules but releases only the admitted part and its hashes", async () => {
+  const { f, chess, client, room, adapter, binding, policy, actor } = await contentFixture();
+  const { packageId, artifactSha256, manifest } = chess.record;
+  assert.ok(manifest.schemaVersion === 2);
+  let releases = 0;
+  await releasePackagePart(client, f.deps.getBlobs, packageId, 2, (part, metadata) => {
+    assert.deepEqual(metadata, { packageId, artifactSha256 });
+    assert.deepEqual(Object.keys(part).sort(), ["bytes", "clientPartSha256", "clientSha256", "sourceArtifactSha256"]);
+    assert.equal(part.sourceArtifactSha256, artifactSha256);
+    assert.equal(part.clientSha256, manifest.clientSha256);
+    const checked = validateRoomPluginV2ClientArtifact(part.bytes, { expectedClientPartSha256: part.clientPartSha256,
+      expectedClientSha256: manifest.clientSha256, expectedSourceArtifactSha256: artifactSha256 });
+    assert.match(checked.artifact.client, /chess-client/);
+    assert.doesNotMatch(Buffer.from(part.bytes).toString(), /VRATA_ROOM_ONLY_MARKER|export function decide/);
+    releases++;
+  });
+  await releasePackagePart(room, f.deps.getBlobs, packageId, 2, part => {
+    assert.equal(part.roomSha256, manifest.roomSha256);
+    assert.match(Buffer.from(part.bytes).toString(), /VRATA_ROOM_ONLY_MARKER_CHESS/);
+    assert.doesNotMatch(Buffer.from(part.bytes).toString(), /chess-client/);
+    releases++;
+  });
+  assert.equal(releases, 2);
+  const ticket = await client.prepareBoundContent(packageId);
+  const denied = () => assert.fail("unexpected release");
+  await assert.rejects(room.releaseBoundContent(ticket, chess.artifact.bytes, denied), /plugin_ticket_invalid/);
+  assert.throws(() => clientModuleReader(adapter.repository, policy, { ...binding, roomId: "other" }, actor), /plugin_ticket_invalid/);
+  const damaged = Buffer.from(chess.artifact.bytes);
+  const marker = damaged.indexOf("VRATA_ROOM_ONLY_MARKER");
+  assert.ok(marker >= 0);
+  damaged[marker] = 65;
+  await assert.rejects(client.releaseBoundContent(ticket, damaged, denied), /room_checksum_mismatch/);
+});
+
+test("v2 release rejects stale service ownership, generation and session after private reads", async () => {
+  const { f, client, room, chess, changeGeneration, deactivate, revoke } = await contentFixture();
+  const { packageId, pluginId, storageKey } = chess.record;
+  const denied = () => assert.fail("unexpected release");
+  const roomTicket = await room.prepareBoundContent(packageId);
+  const clientTicket = await client.prepareBoundContent(packageId);
+  const bytes = await f.blobs.read(chess.record, storageKey);
+  deactivate();
+  await assert.rejects(room.releaseBoundContent(roomTicket, bytes, denied), /plugin_binding_changed/);
+  await changeGeneration(pluginId);
+  await assert.rejects(client.releaseBoundContent(clientTicket, bytes, denied), /plugin_binding_changed/);
+  await assert.rejects(client.prepareBoundContent(packageId), /plugin_content_not_bound/);
+  revoke();
+  await assert.rejects(client.releaseBoundContent(clientTicket, bytes, denied), /plugin_identity_not_active/);
+});
+
+for (const reason of ["revision", "generation", "revocation", "read error"] as const) {
+  test(`HTTP content withholds bytes and headers after ${reason} during private read`, async () => {
+    const { f, adapter, scope, legacy, changeGeneration, revoke } = await contentFixture();
+    const read = f.blobs.read;
+    f.blobs.read = async (target, key) => {
+      const bytes = await read(target, key);
+      if (reason === "read error") throw new Error("private-object VRATA_ROOM_ONLY_MARKER chess-client");
+      if (reason === "revocation") revoke();
+      if (reason === "generation") await changeGeneration(legacy.pluginId);
+      if (reason === "revision") await adapter.repository.transaction(scope, async tx => {
+        tx.state.revision++;
+        await tx.saveState();
+      });
+      return bytes;
+    };
+    const result = await call(f, "GET", `packages/${legacy.packageId}/content`);
+    assert.ok(f.calls.includes("read"));
+    assert.equal(result.captured.statusCode, reason === "read error" ? 503 : 409);
+    assert.deepEqual(result.json(), { error: reason === "read error" ? "plugin_backend_unavailable"
+      : reason === "revocation" ? "plugin_identity_not_active" : "plugin_binding_changed" });
+    noSource(result.captured);
+  });
+}
+
+test("HTTP content rejects a session for another room before blob access", async () => {
+  const { f, legacy, actor } = await contentFixture();
+  f.deps.resolveActor = async () => ({ ...actor, proof: { ...actor.proof, roomId: "other" } });
+  const result = await call(f, "GET", `packages/${legacy.packageId}/content`);
+  assert.equal(result.captured.statusCode, 401);
+  assert.ok(!f.calls.includes("config"));
+  noSource(result.captured);
+});
