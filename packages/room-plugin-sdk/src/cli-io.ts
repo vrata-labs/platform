@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { lstat, open, realpath, rename, stat, unlink } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 export class RoomPluginCliError extends Error {
@@ -49,8 +49,16 @@ export function decodeRoomPluginFile(bytes: Uint8Array): string {
 }
 
 interface ResolvedOutputTarget {
+  canonicalParent: string;
+  parentKey: string;
+  name: string;
   canonicalPath: string;
   fileId: string | null;
+  exists: boolean;
+}
+
+function fileIdFromStats(stats: { dev: bigint; ino: bigint }): string | null {
+  return stats.dev !== 0n || stats.ino !== 0n ? `${stats.dev}:${stats.ino}` : null;
 }
 
 async function resolveOutputTarget(path: string, strict: boolean): Promise<ResolvedOutputTarget | null> {
@@ -73,23 +81,117 @@ async function resolveOutputTarget(path: string, strict: boolean): Promise<Resol
     return null;
   }
   let canonicalParent: string;
+  let parentKey: string;
   try {
     canonicalParent = await realpath(dirname(path));
-    if (!(await stat(canonicalParent)).isDirectory()) {
+    const parentStat = await stat(canonicalParent, { bigint: true });
+    if (!parentStat.isDirectory()) {
       if (strict) throw new RoomPluginCliError("io_error", 4);
       return null;
     }
+    parentKey = fileIdFromStats(parentStat) ?? canonicalParent;
   } catch (error) {
     if (error instanceof RoomPluginCliError) throw error;
     if (strict) throw new RoomPluginCliError("io_error", 4);
     return null;
   }
-  const fileId = target && (target.dev !== 0n || target.ino !== 0n) ? `${target.dev}:${target.ino}` : null;
-  return { canonicalPath: join(canonicalParent, basename(path)), fileId };
+  const name = basename(path);
+  const fileId = target ? fileIdFromStats(target) : null;
+  return {
+    canonicalParent,
+    parentKey,
+    name,
+    canonicalPath: join(canonicalParent, name),
+    fileId,
+    exists: target !== undefined
+  };
+}
+
+async function probeExclusivePaths(
+  paths: readonly string[],
+  strict: boolean,
+  isDirect: boolean
+): Promise<"ok" | "enametoolong"> {
+  const createdPaths: string[] = [];
+  const createdFileIds = new Set<string>();
+  try {
+    for (const probePath of paths) {
+      let handle;
+      try {
+        handle = await open(probePath, "wx", 0o600);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EEXIST") {
+          if (!isDirect) {
+            throw new RoomPluginCliError("cli_usage", 2);
+          }
+          try {
+            const existing = await lstat(probePath, { bigint: true });
+            const existingId = fileIdFromStats(existing);
+            if (existingId === null || createdFileIds.has(existingId)) {
+              throw new RoomPluginCliError("cli_usage", 2);
+            }
+          } catch (statError) {
+            if (statError instanceof RoomPluginCliError) throw statError;
+          }
+          if (strict) throw new RoomPluginCliError("io_error", 4);
+          return "ok";
+        }
+        if (code === "ENAMETOOLONG" && !isDirect) {
+          return "enametoolong";
+        }
+        if (strict) throw new RoomPluginCliError("io_error", 4);
+        return "ok";
+      }
+      createdPaths.push(probePath);
+      try {
+        const probeStat = await handle.stat({ bigint: true });
+        const fileId = fileIdFromStats(probeStat);
+        if (fileId !== null) {
+          if (createdFileIds.has(fileId)) {
+            throw new RoomPluginCliError("cli_usage", 2);
+          }
+          createdFileIds.add(fileId);
+        }
+      } catch (error) {
+        if (error instanceof RoomPluginCliError) throw error;
+        if (strict) throw new RoomPluginCliError("io_error", 4);
+        return "ok";
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    }
+    return "ok";
+  } finally {
+    for (const created of createdPaths) {
+      await unlink(created).catch(() => {});
+    }
+  }
+}
+
+async function probeDistinctNamesInDirectory(
+  canonicalParent: string,
+  names: readonly string[],
+  strict: boolean,
+  allowDirectFallback: boolean
+): Promise<void> {
+  if (names.length < 2) return;
+  const prefix = `.vrata-plugin-check-${randomBytes(8).toString("hex")}-`;
+  const prefixedPaths = names.map(name => join(canonicalParent, `${prefix}${name}`));
+  const result = await probeExclusivePaths(prefixedPaths, strict, false);
+  if (result === "enametoolong") {
+    if (!allowDirectFallback) {
+      if (strict) throw new RoomPluginCliError("io_error", 4);
+      return;
+    }
+    const directPaths = names.map(name => join(canonicalParent, name));
+    await probeExclusivePaths(directPaths, strict, true);
+  }
 }
 
 /**
- * Refuses coinciding output destinations (both between outputs and against input files)
+ * Refuses coinciding output destinations (both between outputs and against input files,
+ * including new names that collide under the target filesystem's own naming rules)
  * before writing anything, preserving existing original files.
  */
 export async function checkDistinctRoomPluginPaths(
@@ -99,7 +201,9 @@ export async function checkDistinctRoomPluginPaths(
 ): Promise<void> {
   const unresolvedLexicalOutputs = new Set<string>();
   const canonicalOutputs = new Set<string>();
+  const outputParentEntries = new Set<string>();
   const outputFileIds = new Set<string>();
+  const probeGroups = new Map<string, { canonicalParent: string; targets: ResolvedOutputTarget[] }>();
 
   for (const output of outputs) {
     checkLocalPath(output);
@@ -107,15 +211,38 @@ export async function checkDistinctRoomPluginPaths(
     if (resolved !== null) {
       if (canonicalOutputs.has(resolved.canonicalPath)) throw new RoomPluginCliError("cli_usage", 2);
       canonicalOutputs.add(resolved.canonicalPath);
+
+      const parentEntryKey = `${resolved.parentKey}\0${resolved.name}`;
+      if (outputParentEntries.has(parentEntryKey)) throw new RoomPluginCliError("cli_usage", 2);
+      outputParentEntries.add(parentEntryKey);
+
       if (resolved.fileId !== null) {
         if (outputFileIds.has(resolved.fileId)) throw new RoomPluginCliError("cli_usage", 2);
         outputFileIds.add(resolved.fileId);
+      } else {
+        let group = probeGroups.get(resolved.parentKey);
+        if (group === undefined) {
+          group = { canonicalParent: resolved.canonicalParent, targets: [] };
+          probeGroups.set(resolved.parentKey, group);
+        }
+        group.targets.push(resolved);
       }
     } else {
       const lexical = resolve(output);
       if (unresolvedLexicalOutputs.has(lexical)) throw new RoomPluginCliError("cli_usage", 2);
       unresolvedLexicalOutputs.add(lexical);
     }
+  }
+
+  for (const group of probeGroups.values()) {
+    if (group.targets.length < 2) continue;
+    const allowDirectFallback = group.targets.every(target => !target.exists);
+    await probeDistinctNamesInDirectory(
+      group.canonicalParent,
+      group.targets.map(target => target.name),
+      strict,
+      allowDirectFallback
+    );
   }
 
   for (const input of inputs) {
@@ -125,8 +252,12 @@ export async function checkDistinctRoomPluginPaths(
     if (!/[\\/]$/.test(input)) {
       try {
         const canonicalParent = await realpath(dirname(input));
-        const entryPath = join(canonicalParent, basename(input));
+        const inputName = basename(input);
+        const entryPath = join(canonicalParent, inputName);
         if (canonicalOutputs.has(entryPath)) throw new RoomPluginCliError("cli_usage", 2);
+        const parentStat = await stat(canonicalParent, { bigint: true });
+        const parentKey = fileIdFromStats(parentStat) ?? canonicalParent;
+        if (outputParentEntries.has(`${parentKey}\0${inputName}`)) throw new RoomPluginCliError("cli_usage", 2);
       } catch (error) {
         if (error instanceof RoomPluginCliError) throw error;
       }
@@ -135,7 +266,7 @@ export async function checkDistinctRoomPluginPaths(
       const canonicalInput = await realpath(input);
       if (canonicalOutputs.has(canonicalInput)) throw new RoomPluginCliError("cli_usage", 2);
       const inputStat = await stat(canonicalInput, { bigint: true });
-      const fileId = inputStat.dev !== 0n || inputStat.ino !== 0n ? `${inputStat.dev}:${inputStat.ino}` : null;
+      const fileId = fileIdFromStats(inputStat);
       if (fileId !== null && outputFileIds.has(fileId)) throw new RoomPluginCliError("cli_usage", 2);
     } catch (error) {
       if (error instanceof RoomPluginCliError) throw error;

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -827,4 +827,329 @@ test("CLI refuses to write to coinciding destination paths and preserves origina
   }
   assert.equal(readFileSync(join(v1Dir, "manifest.json"), "utf8"), v1Manifest);
   assert.equal(readFileSync(join(v1Dir, "entry.bundle.mjs"), "utf8"), v1Bundled);
+}));
+
+function callWithPreload(cwd: string, preload: string, args: string[], expected = 0): Record<string, any> {
+  const result = spawnSync(process.execPath, ["--require", preload, cli, ...args], { cwd, encoding: "utf8", timeout: 30_000 });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, expected, result.stdout + result.stderr);
+  assert.equal(result.stderr, "", "source/paths/diagnostics must not escape through stderr");
+  const lines = result.stdout.trim().split("\n");
+  assert.equal(lines.length, 1);
+  const output = JSON.parse(lines[0]!);
+  assert.equal(output.ok, expected === 0);
+  return output;
+}
+
+function isDirectoryCaseSensitive(directory: string): boolean {
+  const lower = join(directory, ".vrata-case-probe-a");
+  const upper = join(directory, ".vrata-case-probe-A");
+  writeFileSync(lower, "probe");
+  try {
+    return !existsSync(upper);
+  } finally {
+    rmSync(lower, { force: true });
+  }
+}
+
+function writeFsRulesSimulator(
+  scriptPath: string,
+  options: {
+    targetRoot: string;
+    mode: "case-insensitive" | "nfd";
+    renameLogPath: string;
+    preserveRealpathCase?: boolean;
+    maxNameBytes?: number;
+  }
+): void {
+  writeFileSync(scriptPath, `
+const fs = require("node:fs");
+const fsp = require("node:fs/promises");
+const path = require("node:path");
+
+const targetRoot = ${JSON.stringify(options.targetRoot)};
+const mode = ${JSON.stringify(options.mode)};
+const renameLogPath = ${JSON.stringify(options.renameLogPath)};
+const preserveRealpathCase = ${JSON.stringify(Boolean(options.preserveRealpathCase))};
+const maxNameBytes = ${JSON.stringify(options.maxNameBytes ?? null)};
+
+function foldSegment(segment) {
+  return mode === "case-insensitive" ? segment.toLowerCase() : segment.normalize("NFD");
+}
+
+function getRelativeInsideTarget(raw) {
+  if (typeof raw !== "string") return null;
+  const abs = path.resolve(raw);
+  const rel = path.relative(targetRoot, abs);
+  if (rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel))) {
+    return rel;
+  }
+  return null;
+}
+
+function mapPath(raw) {
+  const rel = getRelativeInsideTarget(raw);
+  if (rel === null) return raw;
+  if (rel === "") return targetRoot;
+  const segments = rel.split(path.sep).map(foldSegment);
+  return path.join(targetRoot, ...segments);
+}
+
+function checkNameLength(raw) {
+  if (maxNameBytes === null || typeof raw !== "string") return;
+  if (getRelativeInsideTarget(raw) === null) return;
+  const name = path.basename(raw);
+  if (Buffer.byteLength(name, "utf8") > maxNameBytes) {
+    const err = new Error("ENAMETOOLONG");
+    err.code = "ENAMETOOLONG";
+    throw err;
+  }
+}
+
+const origOpen = fsp.open;
+const origLstat = fsp.lstat;
+const origStat = fsp.stat;
+const origRealpath = fsp.realpath;
+const origRename = fsp.rename;
+const origUnlink = fsp.unlink;
+
+fsp.open = async function(p, ...args) {
+  checkNameLength(p);
+  return origOpen(mapPath(p), ...args);
+};
+fsp.lstat = async function(p, ...args) {
+  checkNameLength(p);
+  return origLstat(mapPath(p), ...args);
+};
+fsp.stat = async function(p, ...args) {
+  checkNameLength(p);
+  return origStat(mapPath(p), ...args);
+};
+fsp.realpath = async function(p, ...args) {
+  const rel = getRelativeInsideTarget(p);
+  const real = await origRealpath(mapPath(p), ...args);
+  if (preserveRealpathCase && rel !== null) {
+    return path.resolve(p);
+  }
+  return real;
+};
+fsp.rename = async function(src, dst, ...args) {
+  checkNameLength(src);
+  checkNameLength(dst);
+  fs.appendFileSync(renameLogPath, String(dst) + "\\n");
+  return origRename(mapPath(src), mapPath(dst), ...args);
+};
+fsp.unlink = async function(p, ...args) {
+  return origUnlink(mapPath(p), ...args);
+};
+require("node:module").syncBuiltinESMExports();
+`);
+}
+
+test("CLI preserves distinct case-differing output names on case-sensitive filesystems", () => temporary(directory => {
+  const realDir = realpathSync(directory);
+  const serverMarker = "VRATA_CASE_SENSITIVE_SERVER_MARKER";
+  writeTwoPartProject(realDir, serverMarker);
+
+  if (isDirectoryCaseSensitive(realDir)) {
+    const bundled = call(realDir, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "dist/Bundle.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "dist/bundle.mjs"
+    ]);
+    assert.deepEqual(readdirSync(join(realDir, "dist")).sort(), ["Bundle.mjs", "bundle.mjs"]);
+    const clientBundle = readFileSync(join(realDir, "dist/Bundle.mjs"), "utf8");
+    const roomBundle = readFileSync(join(realDir, "dist/bundle.mjs"), "utf8");
+    assert.equal(bundled.clientSha256, sha(clientBundle));
+    assert.equal(bundled.roomSha256, sha(roomBundle));
+    assert.equal(clientBundle.includes(serverMarker), false);
+    assert.equal(roomBundle.includes(serverMarker), true);
+    assert.notEqual(clientBundle, roomBundle);
+
+    const packed = call(realDir, [
+      "pack",
+      "--manifest", "manifest.json",
+      "--client", "dist/Bundle.mjs",
+      "--room", "dist/bundle.mjs",
+      "--out", "dist/case-sensitive.vrata-plugin.json"
+    ]);
+    assert.equal(packed.clientSha256, bundled.clientSha256);
+    assert.equal(packed.roomSha256, bundled.roomSha256);
+    call(realDir, ["validate", "dist/case-sensitive.vrata-plugin.json"]);
+
+    // Distinct case-differing directories on a case-sensitive filesystem also keep identical basenames separate.
+    mkdirSync(join(realDir, "dist/Out"));
+    mkdirSync(join(realDir, "dist/out"));
+    const splitDirBundled = call(realDir, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "dist/Out/module.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "dist/out/module.mjs"
+    ]);
+    assert.deepEqual(readdirSync(join(realDir, "dist/Out")), ["module.mjs"]);
+    assert.deepEqual(readdirSync(join(realDir, "dist/out")), ["module.mjs"]);
+    const upperDirClient = readFileSync(join(realDir, "dist/Out/module.mjs"), "utf8");
+    const lowerDirRoom = readFileSync(join(realDir, "dist/out/module.mjs"), "utf8");
+    assert.equal(splitDirBundled.clientSha256, sha(upperDirClient));
+    assert.equal(splitDirBundled.roomSha256, sha(lowerDirRoom));
+    assert.equal(upperDirClient.includes(serverMarker), false);
+    assert.equal(lowerDirRoom.includes(serverMarker), true);
+  } else {
+    assert.deepEqual(
+      call(realDir, [
+        "bundle",
+        "--client", "src/client.ts",
+        "--client-out", "dist/Bundle.mjs",
+        "--room", "src/room.ts",
+        "--room-out", "dist/bundle.mjs"
+      ], 2).error,
+      { code: "cli_usage" }
+    );
+    assert.deepEqual(readdirSync(join(realDir, "dist")), []);
+  }
+}));
+
+test("CLI detects colliding new output names under target filesystem rules before writing", () => temporary(directory => {
+  const realDir = realpathSync(directory);
+  const serverMarker = "VRATA_FS_COLLISION_SERVER_MARKER";
+  writeTwoPartProject(realDir, serverMarker);
+
+  // Case-insensitive target filesystem (including realpath preserving requested directory case).
+  const ciRoot = join(realDir, "ci-root");
+  mkdirSync(join(ciRoot, "sub"), { recursive: true });
+  writeFileSync(join(ciRoot, "keep.txt"), "KEEP_UNTOUCHED");
+  symlinkSync(ciRoot, join(realDir, "ci-link"));
+  const ciRenameLog = join(realDir, "ci-renames.log");
+  const ciPreload = join(realDir, "ci-fs.cjs");
+  writeFsRulesSimulator(ciPreload, {
+    targetRoot: ciRoot,
+    mode: "case-insensitive",
+    renameLogPath: ciRenameLog,
+    preserveRealpathCase: true
+  });
+
+  for (const [clientOut, roomOut] of [
+    ["ci-root/Bundle.mjs", "ci-root/bundle.mjs"],
+    ["ci-root/Bundle.mjs", "ci-link/bundle.mjs"],
+    ["ci-root/Sub/out.mjs", "ci-root/sub/out.mjs"],
+    ["ci-root/Sub/Out.mjs", "ci-root/sub/out.mjs"]
+  ] as const) {
+    assert.deepEqual(
+      callWithPreload(realDir, ciPreload, [
+        "bundle",
+        "--client", "src/client.ts",
+        "--client-out", clientOut,
+        "--room", "src/room.ts",
+        "--room-out", roomOut
+      ], 2).error,
+      { code: "cli_usage" }
+    );
+    assert.equal(existsSync(ciRenameLog), false, `must reject colliding pair (${clientOut}, ${roomOut}) before writing`);
+  }
+  assert.deepEqual(readdirSync(ciRoot).sort(), ["keep.txt", "sub"]);
+  assert.deepEqual(readdirSync(join(ciRoot, "sub")), []);
+  assert.equal(readFileSync(join(ciRoot, "keep.txt"), "utf8"), "KEEP_UNTOUCHED");
+
+  // Positive: distinct new names on the same case-insensitive filesystem succeed and leave no probe files behind.
+  const ciBundled = callWithPreload(realDir, ciPreload, [
+    "bundle",
+    "--client", "src/client.ts",
+    "--client-out", "ci-root/Client.mjs",
+    "--room", "src/room.ts",
+    "--room-out", "ci-root/Room.mjs"
+  ]);
+  assert.deepEqual(readdirSync(ciRoot).sort(), ["client.mjs", "keep.txt", "room.mjs", "sub"]);
+  const ciClient = readFileSync(join(ciRoot, "client.mjs"), "utf8");
+  const ciRoom = readFileSync(join(ciRoot, "room.mjs"), "utf8");
+  assert.equal(ciBundled.clientSha256, sha(ciClient));
+  assert.equal(ciBundled.roomSha256, sha(ciRoom));
+  assert.equal(ciClient.includes(serverMarker), false);
+  assert.equal(ciRoom.includes(serverMarker), true);
+  assert.equal(readFileSync(join(ciRoot, "keep.txt"), "utf8"), "KEEP_UNTOUCHED");
+
+  // Direct O_EXCL fallback when the isolated probe prefix exceeds filesystem NAME_MAX.
+  const longRoot = join(realDir, "long-root");
+  mkdirSync(longRoot);
+  const longRenameLog = join(realDir, "long-renames.log");
+  const longPreload = join(realDir, "long-ci-fs.cjs");
+  writeFsRulesSimulator(longPreload, {
+    targetRoot: longRoot,
+    mode: "case-insensitive",
+    renameLogPath: longRenameLog,
+    maxNameBytes: 64
+  });
+
+  const longCollidingA = `${"a".repeat(40)}.mjs`;
+  const longCollidingB = `${"A".repeat(40)}.mjs`;
+  assert.deepEqual(
+    callWithPreload(realDir, longPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", `long-root/${longCollidingA}`,
+      "--room", "src/room.ts",
+      "--room-out", `long-root/${longCollidingB}`
+    ], 2).error,
+    { code: "cli_usage" }
+  );
+  assert.equal(existsSync(longRenameLog), false);
+  assert.deepEqual(readdirSync(longRoot), []);
+
+  const longClientName = `${"c".repeat(40)}.mjs`;
+  const longRoomName = `${"r".repeat(40)}.mjs`;
+  const longBundled = callWithPreload(realDir, longPreload, [
+    "bundle",
+    "--client", "src/client.ts",
+    "--client-out", `long-root/${longClientName}`,
+    "--room", "src/room.ts",
+    "--room-out", `long-root/${longRoomName}`
+  ]);
+  assert.deepEqual(readdirSync(longRoot).sort(), [longClientName, longRoomName]);
+  const longClient = readFileSync(join(longRoot, longClientName), "utf8");
+  const longRoom = readFileSync(join(longRoot, longRoomName), "utf8");
+  assert.equal(longBundled.clientSha256, sha(longClient));
+  assert.equal(longBundled.roomSha256, sha(longRoom));
+  assert.equal(longClient.includes(serverMarker), false);
+  assert.equal(longRoom.includes(serverMarker), true);
+
+  // Unicode-normalizing target filesystem (NFC vs NFD, as on HFS+/APFS).
+  const nfdRoot = join(realDir, "nfd-root");
+  mkdirSync(nfdRoot);
+  const nfdRenameLog = join(realDir, "nfd-renames.log");
+  const nfdPreload = join(realDir, "nfd-fs.cjs");
+  writeFsRulesSimulator(nfdPreload, {
+    targetRoot: nfdRoot,
+    mode: "nfd",
+    renameLogPath: nfdRenameLog
+  });
+
+  assert.deepEqual(
+    callWithPreload(realDir, nfdPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "nfd-root/caf\u00e9.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "nfd-root/cafe\u0301.mjs"
+    ], 2).error,
+    { code: "cli_usage" }
+  );
+  assert.equal(existsSync(nfdRenameLog), false);
+  assert.deepEqual(readdirSync(nfdRoot), []);
+
+  const nfdBundled = callWithPreload(realDir, nfdPreload, [
+    "bundle",
+    "--client", "src/client.ts",
+    "--client-out", "nfd-root/caf\u00e9-client.mjs",
+    "--room", "src/room.ts",
+    "--room-out", "nfd-root/caf\u00e9-room.mjs"
+  ]);
+  assert.deepEqual(readdirSync(nfdRoot).sort(), ["cafe\u0301-client.mjs", "cafe\u0301-room.mjs"]);
+  const nfdClient = readFileSync(join(nfdRoot, "cafe\u0301-client.mjs"), "utf8");
+  const nfdRoom = readFileSync(join(nfdRoot, "cafe\u0301-room.mjs"), "utf8");
+  assert.equal(nfdBundled.clientSha256, sha(nfdClient));
+  assert.equal(nfdBundled.roomSha256, sha(nfdRoom));
+  assert.equal(nfdClient.includes(serverMarker), false);
+  assert.equal(nfdRoom.includes(serverMarker), true);
 }));

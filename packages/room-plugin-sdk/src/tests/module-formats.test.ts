@@ -99,6 +99,41 @@ test("capability selection, bounded data schemas and v2 messages match across ES
   const cjsSelected = cjs.selectRoomPluginV2Capabilities(reqs, host);
   assert.deepEqual(cjsSelected, esmSelected);
 
+  const fallbackReqs = [
+    {
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write" as const,
+      required: false,
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }
+  ];
+  const fallbackHost = [
+    { capability: "motion.bind" as const, versions: [1], access: "write" as const, resources: [{ name: "ship.hull", access: "write" as const, protocolVersion: 2 }] }
+  ];
+  const fallbackBindings = [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write" as const, protocolVersion: 2 }];
+  assert.deepEqual(
+    cjs.selectRoomPluginV2Capabilities(fallbackReqs, fallbackHost, fallbackBindings),
+    esm.selectRoomPluginV2Capabilities(fallbackReqs, fallbackHost, fallbackBindings)
+  );
+  assert.throws(
+    () => cjs.selectRoomPluginV2Capabilities(
+      [...fallbackReqs, { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }],
+      fallbackHost,
+      fallbackBindings
+    ),
+    isGraphError(cjs.RoomPluginValidationError, "owner_conflict")
+  );
+  assert.throws(
+    () => esm.selectRoomPluginV2Capabilities(
+      [...fallbackReqs, { name: "hullMotion", capability: "motion.bind", version: 1, access: "write" as const, required: true, resource: "ship.hull" }],
+      fallbackHost,
+      fallbackBindings
+    ),
+    isGraphError(esm.RoomPluginValidationError, "owner_conflict")
+  );
+
   assert.throws(
     () => cjs.selectRoomPluginV2Capabilities([{ name: "hand", capability: "shared.personalSnapshots", version: 1, access: "read", required: true }], host),
     isGraphError(cjs.RoomPluginValidationError, "unsupported_personal_snapshots")

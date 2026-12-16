@@ -418,3 +418,375 @@ test("a resource has at most one write owner after resolving all bindings", () =
   assert.equal(distinctWriters.byName.hullLeft?.hostResource, "ship.hull.left");
   assert.equal(distinctWriters.byName.hullRight?.hostResource, "ship.hull.right");
 });
+
+test("active fallback modes enforce the same resource, access, version and single-writer checks as primary modes", () => {
+  const fallbackHost: readonly RoomPluginV2HostCapability[] = [
+    {
+      capability: "motion.bind",
+      versions: [1],
+      access: "write",
+      resources: [
+        { name: "ship.hull", access: "write", protocolVersion: 2 },
+        { name: "ship.readonly", access: "read", protocolVersion: 1 },
+        { name: "ship.unversioned", access: "write" }
+      ]
+    },
+    {
+      capability: "view.ui",
+      versions: [1],
+      access: "write",
+      resources: [{ name: "panel.main", access: "write", protocolVersion: 1 }]
+    },
+    {
+      capability: "shared.snapshot.read",
+      versions: [1],
+      access: "read",
+      resources: [{ name: "chess.board", access: "read", protocolVersion: 1 }]
+    },
+    { capability: "view.series", versions: [1], access: "write" }
+  ];
+
+  // Missing resource in active fallback offering is rejected for both binding and direct resource.
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }],
+    fallbackHost,
+    [{ logicalName: "hullView", hostResource: "ship.missing", grantedAccess: "write" }]
+  ), "unsupported_capability", "$.resourceBindings.hullView");
+
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      resource: "ship.missing",
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }],
+    fallbackHost
+  ), "unsupported_capability", "$.capabilities[0].resource");
+
+  // Read-only binding cannot satisfy a write active fallback (with or without explicit host resources).
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }],
+    fallbackHost,
+    [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "read", protocolVersion: 2 }]
+  ), "write_not_allowed", "$.resourceBindings.hullView");
+
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "series-alt", capability: "view.series", capabilityVersion: 1 }
+    }],
+    fallbackHost,
+    [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "read" }]
+  ), "write_not_allowed", "$.resourceBindings.hullView");
+
+  // Read-only host resource cannot satisfy a write active fallback (binding or direct resource).
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }],
+    fallbackHost,
+    [{ logicalName: "hullView", hostResource: "ship.readonly", grantedAccess: "write", protocolVersion: 1 }]
+  ), "write_not_allowed", "$.resourceBindings.hullView");
+
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      resource: "ship.readonly",
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }],
+    fallbackHost
+  ), "write_not_allowed", "$.capabilities[0].resource");
+
+  // Capability version and resource protocolVersion mismatches fail explicitly in active fallback.
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "motion-v2", capability: "motion.bind", capabilityVersion: 2 }
+    }],
+    fallbackHost
+  ), "unsupported_version", "$.capabilities[0].fallback.capabilityVersion");
+
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }],
+    fallbackHost,
+    [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write", protocolVersion: 1 }]
+  ), "unsupported_version", "$.resourceBindings.hullView");
+
+  error(() => selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }],
+    fallbackHost,
+    [{ logicalName: "hullView", hostResource: "ship.unversioned", grantedAccess: "write", protocolVersion: 1 }]
+  ), "unsupported_version", "$.resourceBindings.hullView");
+
+  // Single-writer ownership conflicts across primary + active fallback, active fallback + primary, and active fallback + active fallback.
+  error(() => selectRoomPluginV2Capabilities(
+    [
+      { name: "seriesWriter", capability: "view.series", version: 1, access: "write", required: true },
+      {
+        name: "hullView",
+        capability: "view.scene",
+        version: 1,
+        access: "write",
+        required: false,
+        resource: "ship.hull",
+        fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+      }
+    ],
+    fallbackHost,
+    [{ logicalName: "seriesWriter", hostResource: "ship.hull", grantedAccess: "write" }]
+  ), "owner_conflict", "$.capabilities[1].resource");
+
+  error(() => selectRoomPluginV2Capabilities(
+    [
+      {
+        name: "hullView",
+        capability: "view.scene",
+        version: 1,
+        access: "write",
+        required: false,
+        resource: "ship.hull",
+        fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+      },
+      { name: "seriesWriter", capability: "view.series", version: 1, access: "write", required: true }
+    ],
+    fallbackHost,
+    [{ logicalName: "seriesWriter", hostResource: "ship.hull", grantedAccess: "write" }]
+  ), "owner_conflict", "$.resourceBindings.seriesWriter");
+
+  error(() => selectRoomPluginV2Capabilities(
+    [
+      {
+        name: "hullView",
+        capability: "view.scene",
+        version: 1,
+        access: "write",
+        required: false,
+        resource: "ship.hull",
+        fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+      },
+      {
+        name: "boardCmd",
+        capability: "shared.command.send",
+        version: 1,
+        access: "write",
+        required: false,
+        fallback: { mode: "series-alt", capability: "view.series", capabilityVersion: 1 }
+      }
+    ],
+    fallbackHost,
+    [{ logicalName: "boardCmd", hostResource: "ship.hull", grantedAccess: "write" }]
+  ), "owner_conflict", "$.resourceBindings.boardCmd");
+
+  // Positive: active fallback resolves bound resource and protocolVersion identically to primary mode.
+  const boundFallback = selectRoomPluginV2Capabilities(
+    [
+      {
+        name: "hullView",
+        capability: "view.scene",
+        version: 1,
+        access: "write",
+        required: false,
+        fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+      },
+      {
+        name: "panelView",
+        capability: "shared.command.send",
+        version: 1,
+        access: "write",
+        required: false,
+        resource: "panel.main",
+        fallback: { mode: "ui-alt", capability: "view.ui", capabilityVersion: 1 }
+      }
+    ],
+    fallbackHost,
+    [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write", protocolVersion: 2 }]
+  );
+  assert.equal(boundFallback.byName.hullView?.status, "fallback");
+  assert.equal(boundFallback.byName.hullView?.capability, "motion.bind");
+  assert.equal(boundFallback.byName.hullView?.version, 1);
+  assert.equal(boundFallback.byName.hullView?.access, "write");
+  assert.equal(boundFallback.byName.hullView?.fallbackMode, "motion-alt");
+  assert.equal(boundFallback.byName.hullView?.hostResource, "ship.hull");
+  assert.equal(boundFallback.byName.hullView?.protocolVersion, 2);
+  assert.equal(boundFallback.byName.panelView?.status, "fallback");
+  assert.equal(boundFallback.byName.panelView?.capability, "view.ui");
+  assert.equal(boundFallback.byName.panelView?.hostResource, "panel.main");
+  assert.equal(boundFallback.byName.panelView?.protocolVersion, 1);
+  assert.equal(assertRoomPluginV2CapabilityAccess(boundFallback, "hullView", "write").hostResource, "ship.hull");
+
+  // Positive: primary capability present without the requested resource degrades to active fallback that owns it.
+  const hostWithDifferentSceneResource: readonly RoomPluginV2HostCapability[] = [
+    ...fallbackHost,
+    { capability: "view.scene", versions: [1], access: "write", resources: [{ name: "other.mesh", access: "write" }] }
+  ];
+  const degradedByMissingResource = selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      resource: "ship.hull",
+      fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
+    }],
+    hostWithDifferentSceneResource
+  );
+  assert.equal(degradedByMissingResource.byName.hullView?.status, "fallback");
+  assert.equal(degradedByMissingResource.byName.hullView?.capability, "motion.bind");
+  assert.equal(degradedByMissingResource.byName.hullView?.hostResource, "ship.hull");
+  assert.equal(degradedByMissingResource.byName.hullView?.protocolVersion, 2);
+
+  // Positive: write requirement degrading to an active read-only fallback accepts read binding and coexists with a single writer.
+  const readOnlyFallback = selectRoomPluginV2Capabilities(
+    [
+      {
+        name: "boardAccess",
+        capability: "shared.command.send",
+        version: 1,
+        access: "write",
+        required: false,
+        fallback: { mode: "observer-only", capability: "shared.snapshot.read", capabilityVersion: 1 }
+      },
+      { name: "boardWriter", capability: "view.series", version: 1, access: "write", required: true, resource: "chess.board" }
+    ],
+    fallbackHost,
+    [{ logicalName: "boardAccess", hostResource: "chess.board", grantedAccess: "read", protocolVersion: 1 }]
+  );
+  assert.equal(readOnlyFallback.byName.boardAccess?.status, "fallback");
+  assert.equal(readOnlyFallback.byName.boardAccess?.capability, "shared.snapshot.read");
+  assert.equal(readOnlyFallback.byName.boardAccess?.access, "read");
+  assert.equal(readOnlyFallback.byName.boardAccess?.hostResource, "chess.board");
+  assert.equal(readOnlyFallback.byName.boardAccess?.protocolVersion, 1);
+  assert.equal(readOnlyFallback.byName.boardWriter?.hostResource, "chess.board");
+  assert.equal(assertRoomPluginV2CapabilityAccess(readOnlyFallback, "boardAccess", "read").hostResource, "chess.board");
+  error(() => assertRoomPluginV2CapabilityAccess(readOnlyFallback, "boardAccess", "write"), "write_not_allowed");
+});
+
+test("fallback mode without a capability never receives a resource even when a resource or binding is supplied", () => {
+  const hostWithoutScene: readonly RoomPluginV2HostCapability[] = [
+    ...fullHost.filter(item => item.capability !== "view.scene" && item.capability !== "motion.bind"),
+    {
+      capability: "motion.bind",
+      versions: [1],
+      access: "write",
+      resources: [{ name: "ship.hull", access: "write", protocolVersion: 2 }]
+    }
+  ];
+
+  // Passive fallback with both direct resource and installer binding gets null resource/protocolVersion and does not block a writer.
+  const passiveWithBinding = selectRoomPluginV2Capabilities(
+    [
+      {
+        name: "hullView",
+        capability: "view.scene",
+        version: 1,
+        access: "write",
+        required: false,
+        resource: "logical.hull",
+        fallback: { mode: "instruments-only" }
+      },
+      { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }
+    ],
+    hostWithoutScene,
+    [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write", protocolVersion: 2 }]
+  );
+  assert.equal(passiveWithBinding.byName.hullView?.status, "fallback");
+  assert.equal(passiveWithBinding.byName.hullView?.capability, null);
+  assert.equal(passiveWithBinding.byName.hullView?.version, null);
+  assert.equal(passiveWithBinding.byName.hullView?.fallbackMode, "instruments-only");
+  assert.equal(passiveWithBinding.byName.hullView?.hostResource, null);
+  assert.equal(passiveWithBinding.byName.hullView?.protocolVersion, null);
+  assert.equal(passiveWithBinding.byName.hullMotion?.status, "enabled");
+  assert.equal(passiveWithBinding.byName.hullMotion?.hostResource, "ship.hull");
+  assert.equal(passiveWithBinding.byName.hullMotion?.protocolVersion, 2);
+  error(() => assertRoomPluginV2CapabilityAccess(passiveWithBinding, "hullView", "read"), "unsupported_capability");
+  error(() => assertRoomPluginV2CapabilityAccess(passiveWithBinding, "hullView", "write"), "unsupported_capability");
+
+  // Passive fallback triggered by missing resource on an otherwise present primary capability also receives no resource.
+  const hostWithOtherResource: readonly RoomPluginV2HostCapability[] = [
+    { capability: "view.scene", versions: [1], access: "write", resources: [{ name: "other.mesh", access: "write" }] }
+  ];
+  const missingResourcePassive = selectRoomPluginV2Capabilities(
+    [{
+      name: "hullView",
+      capability: "view.scene",
+      version: 1,
+      access: "write",
+      required: false,
+      fallback: { mode: "panel-only" }
+    }],
+    hostWithOtherResource,
+    [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write", protocolVersion: 2 }]
+  );
+  assert.equal(missingResourcePassive.byName.hullView?.status, "fallback");
+  assert.equal(missingResourcePassive.byName.hullView?.capability, null);
+  assert.equal(missingResourcePassive.byName.hullView?.hostResource, null);
+  assert.equal(missingResourcePassive.byName.hullView?.protocolVersion, null);
+
+  // Optional personalSnapshots degrading to passive open-table mode never receives a resource even with binding.
+  const openTable = selectRoomPluginV2Capabilities(
+    [{
+      name: "hand",
+      capability: "shared.personalSnapshots",
+      version: 1,
+      access: "read",
+      required: false,
+      resource: "chess.board",
+      fallback: { mode: "open-table" }
+    }],
+    fullHost,
+    [{ logicalName: "hand", hostResource: "chess.board", grantedAccess: "read", protocolVersion: 1 }]
+  );
+  assert.equal(openTable.byName.hand?.status, "fallback");
+  assert.equal(openTable.byName.hand?.capability, null);
+  assert.equal(openTable.byName.hand?.hostResource, null);
+  assert.equal(openTable.byName.hand?.protocolVersion, null);
+});

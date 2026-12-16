@@ -332,10 +332,106 @@ export function validateRoomPluginV2ResourceBindings(value: unknown): readonly R
   return raw as unknown as readonly RoomPluginV2ResourceBinding[];
 }
 
+interface ResolvedCapabilityMode {
+  readonly entry: RoomPluginV2SelectedCapability;
+  readonly capability: RoomPluginV2CapabilityId;
+  readonly resourcePath: string | null;
+}
+
+function resolveCapabilityMode(params: {
+  req: RoomPluginV2CapabilityRequirement;
+  reqPath: string;
+  binding: RoomPluginV2ResourceBinding | undefined;
+  offering: RoomPluginV2HostCapability;
+  version: number;
+  status: "enabled" | "fallback";
+  fallbackMode: string | null;
+  allowMissingResource: boolean;
+  accessErrorPath: string;
+}): ResolvedCapabilityMode | null {
+  const { req, reqPath, binding, offering, version, status, fallbackMode, allowMissingResource, accessErrorPath } = params;
+
+  if (req.access === "read" && offering.access === "write") {
+    fail("write_not_allowed", accessErrorPath);
+  }
+  if (status === "enabled" && req.access === "write" && offering.access === "read") {
+    fail("write_not_allowed", accessErrorPath);
+  }
+  const effectiveAccess: RoomPluginV2CapabilityAccess = status === "enabled" ? req.access : offering.access;
+
+  let hostResource: string | null = null;
+  let protocolVersion: number | null = null;
+  let resourcePath: string | null = null;
+
+  if (binding !== undefined) {
+    resourcePath = roomPluginDataPath("$.resourceBindings", req.name);
+    if (offering.resources !== undefined) {
+      const hostRes = offering.resources.find(item => item.name === binding.hostResource);
+      if (!hostRes) {
+        if (!allowMissingResource) {
+          if (effectiveAccess === "write" && binding.grantedAccess === "read") {
+            fail("write_not_allowed", resourcePath);
+          }
+          fail("unsupported_capability", resourcePath);
+        }
+        return null;
+      }
+      if (effectiveAccess === "write" && (binding.grantedAccess === "read" || hostRes.access === "read")) {
+        fail("write_not_allowed", resourcePath);
+      }
+      if (binding.protocolVersion !== undefined && hostRes.protocolVersion !== binding.protocolVersion) {
+        fail("unsupported_version", resourcePath);
+      }
+      hostResource = hostRes.name;
+      protocolVersion = binding.protocolVersion ?? hostRes.protocolVersion ?? null;
+    } else {
+      if (effectiveAccess === "write" && binding.grantedAccess === "read") {
+        fail("write_not_allowed", resourcePath);
+      }
+      hostResource = binding.hostResource;
+      protocolVersion = binding.protocolVersion ?? null;
+    }
+  } else if (req.resource !== undefined) {
+    resourcePath = roomPluginDataPath(reqPath, "resource");
+    if (offering.resources !== undefined) {
+      const hostRes = offering.resources.find(item => item.name === req.resource);
+      if (!hostRes) {
+        if (!allowMissingResource) fail("unsupported_capability", resourcePath);
+        return null;
+      }
+      if (effectiveAccess === "write" && hostRes.access === "read") {
+        fail("write_not_allowed", resourcePath);
+      }
+      hostResource = hostRes.name;
+      protocolVersion = hostRes.protocolVersion ?? null;
+    } else {
+      hostResource = req.resource;
+      protocolVersion = null;
+    }
+  }
+
+  return {
+    entry: Object.freeze({
+      name: req.name,
+      status,
+      capability: offering.capability,
+      version,
+      access: effectiveAccess,
+      fallbackMode,
+      hostResource,
+      protocolVersion
+    }),
+    capability: offering.capability,
+    resourcePath
+  };
+}
+
 /**
  * Matches plugin capability requirements against advertised host capabilities and optional installer bindings.
  * - Unknown required capabilities and hidden-hand personal snapshots fail explicitly.
  * - Optional capabilities activate only their declared fallback mode/capability without escalating read to write.
+ * - Active primary and fallback modes apply the same resource, access, version and single-writer ownership checks.
+ * - Fallback modes without a host capability never receive a resource.
  * - Read permissions never satisfy write requirements.
  */
 export function selectRoomPluginV2Capabilities(
@@ -367,6 +463,22 @@ export function selectRoomPluginV2Capabilities(
   const fallbackModesSet = new Set<string>();
   const seenResolvedWriteResources = new Set<string>();
 
+  function commitActiveCapability(resolved: ResolvedCapabilityMode): void {
+    const { entry, capability, resourcePath } = resolved;
+    if (entry.access === "write" && entry.hostResource !== null) {
+      if (seenResolvedWriteResources.has(entry.hostResource)) {
+        fail("owner_conflict", resourcePath ?? roomPluginDataPath("$.capabilities", entry.name));
+      }
+      seenResolvedWriteResources.add(entry.hostResource);
+    }
+    selected.push(entry);
+    byName[entry.name] = entry;
+    enabledSet.add(capability);
+    if (entry.fallbackMode !== null) {
+      fallbackModesSet.add(entry.fallbackMode);
+    }
+  }
+
   for (let i = 0; i < requirements.length; i++) {
     const req = requirements[i]!;
     const path = `$.capabilities[${i}]`;
@@ -376,103 +488,30 @@ export function selectRoomPluginV2Capabilities(
       if (req.required) fail("unsupported_personal_snapshots", roomPluginDataPath(path, "capability"));
     }
 
-    if (binding !== undefined && req.access === "write" && binding.grantedAccess === "read") {
-      fail("write_not_allowed", roomPluginDataPath("$.resourceBindings", req.name));
-    }
-
     const offering = isKnownCapability(req.capability) ? hostById.get(req.capability) : undefined;
-    let enabledEntry: RoomPluginV2SelectedCapability | null = null;
+    let resolvedPrimary: ResolvedCapabilityMode | null = null;
     let versionMismatch = false;
 
     if (offering !== undefined) {
       if (!offering.versions.includes(req.version)) {
         versionMismatch = true;
       } else {
-        if (req.access === "write" && offering.access === "read") {
-          fail("write_not_allowed", roomPluginDataPath(path, "access"));
-        }
-        if (binding !== undefined) {
-          if (offering.resources !== undefined) {
-            const hostRes = offering.resources.find(item => item.name === binding.hostResource);
-            if (!hostRes) {
-              if (req.required) fail("unsupported_capability", roomPluginDataPath("$.resourceBindings", req.name));
-            } else {
-              if (req.access === "write" && hostRes.access === "read") {
-                fail("write_not_allowed", roomPluginDataPath("$.resourceBindings", req.name));
-              }
-              if (binding.protocolVersion !== undefined && hostRes.protocolVersion !== binding.protocolVersion) {
-                fail("unsupported_version", roomPluginDataPath("$.resourceBindings", req.name));
-              }
-              enabledEntry = Object.freeze({
-                name: req.name,
-                status: "enabled",
-                capability: offering.capability,
-                version: req.version,
-                access: req.access,
-                fallbackMode: null,
-                hostResource: hostRes.name,
-                protocolVersion: binding.protocolVersion ?? hostRes.protocolVersion ?? null
-              });
-            }
-          } else {
-            enabledEntry = Object.freeze({
-              name: req.name,
-              status: "enabled",
-              capability: offering.capability,
-              version: req.version,
-              access: req.access,
-              fallbackMode: null,
-              hostResource: binding.hostResource,
-              protocolVersion: binding.protocolVersion ?? null
-            });
-          }
-        } else if (req.resource !== undefined && offering.resources !== undefined) {
-          const hostRes = offering.resources.find(item => item.name === req.resource);
-          if (!hostRes) {
-            if (req.required) fail("unsupported_capability", roomPluginDataPath(path, "resource"));
-          } else {
-            if (req.access === "write" && hostRes.access === "read") {
-              fail("write_not_allowed", roomPluginDataPath(path, "resource"));
-            }
-            enabledEntry = Object.freeze({
-              name: req.name,
-              status: "enabled",
-              capability: offering.capability,
-              version: req.version,
-              access: req.access,
-              fallbackMode: null,
-              hostResource: hostRes.name,
-              protocolVersion: hostRes.protocolVersion ?? null
-            });
-          }
-        } else {
-          enabledEntry = Object.freeze({
-            name: req.name,
-            status: "enabled",
-            capability: offering.capability,
-            version: req.version,
-            access: req.access,
-            fallbackMode: null,
-            hostResource: req.resource ?? null,
-            protocolVersion: null
-          });
-        }
+        resolvedPrimary = resolveCapabilityMode({
+          req,
+          reqPath: path,
+          binding,
+          offering,
+          version: req.version,
+          status: "enabled",
+          fallbackMode: null,
+          allowMissingResource: !req.required,
+          accessErrorPath: roomPluginDataPath(path, "access")
+        });
       }
     }
 
-    if (enabledEntry !== null) {
-      if (enabledEntry.access === "write" && enabledEntry.hostResource !== null) {
-        if (seenResolvedWriteResources.has(enabledEntry.hostResource)) {
-          fail(
-            "owner_conflict",
-            binding !== undefined ? roomPluginDataPath("$.resourceBindings", req.name) : roomPluginDataPath(path, "resource")
-          );
-        }
-        seenResolvedWriteResources.add(enabledEntry.hostResource);
-      }
-      selected.push(enabledEntry);
-      byName[req.name] = enabledEntry;
-      enabledSet.add(enabledEntry.capability!);
+    if (resolvedPrimary !== null) {
+      commitActiveCapability(resolvedPrimary);
       continue;
     }
 
@@ -505,23 +544,19 @@ export function selectRoomPluginV2Capabilities(
     if (!fbOffering.versions.includes(fallback.capabilityVersion!)) {
       fail("unsupported_version", roomPluginDataPath(fbPath, "capabilityVersion"));
     }
-    if (req.access === "read" && fbOffering.access === "write") {
-      fail("write_not_allowed", roomPluginDataPath(fbPath, "capability"));
-    }
-    const entry: RoomPluginV2SelectedCapability = Object.freeze({
-      name: req.name,
-      status: "fallback",
-      capability: fbOffering.capability,
+    const resolvedFallback = resolveCapabilityMode({
+      req,
+      reqPath: path,
+      binding,
+      offering: fbOffering,
       version: fallback.capabilityVersion!,
-      access: fbOffering.access,
+      status: "fallback",
       fallbackMode: fallback.mode,
-      hostResource: null,
-      protocolVersion: null
+      allowMissingResource: false,
+      accessErrorPath: roomPluginDataPath(fbPath, "capability")
     });
-    selected.push(entry);
-    byName[req.name] = entry;
-    enabledSet.add(fbOffering.capability);
-    fallbackModesSet.add(fallback.mode);
+    if (resolvedFallback === null) fail("unsupported_capability", roomPluginDataPath(fbPath, "capability"));
+    commitActiveCapability(resolvedFallback);
   }
 
   return Object.freeze({
