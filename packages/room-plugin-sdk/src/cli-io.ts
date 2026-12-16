@@ -54,7 +54,6 @@ interface ResolvedOutputTarget {
   name: string;
   canonicalPath: string;
   fileId: string | null;
-  exists: boolean;
 }
 
 function fileIdFromStats(stats: { dev: bigint; ino: bigint }): string | null {
@@ -102,46 +101,46 @@ async function resolveOutputTarget(path: string, strict: boolean): Promise<Resol
     parentKey,
     name,
     canonicalPath: join(canonicalParent, name),
-    fileId,
-    exists: target !== undefined
+    fileId
   };
 }
 
-async function probeExclusivePaths(
-  paths: readonly string[],
-  strict: boolean,
-  isDirect: boolean
-): Promise<"ok" | "enametoolong"> {
+/**
+ * Probes output name distinctness using only temporary filenames in the target directory.
+ * Refuses to proceed whenever safe probing or cleanup of every created temporary file fails.
+ */
+async function probeDistinctNamesInDirectory(
+  canonicalParent: string,
+  names: readonly string[]
+): Promise<void> {
+  if (names.length < 2) return;
+  const prefix = `.vrata-plugin-check-${randomBytes(8).toString("hex")}-`;
+  const probePaths = names.map(name => join(canonicalParent, `${prefix}${name}`));
   const createdPaths: string[] = [];
   const createdFileIds = new Set<string>();
+  let hasUnknownCreatedFileId = false;
+  let probeError: unknown;
+
   try {
-    for (const probePath of paths) {
+    for (const probePath of probePaths) {
       let handle;
       try {
         handle = await open(probePath, "wx", 0o600);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code === "EEXIST") {
-          if (!isDirect) {
+        if (code === "EEXIST" && createdPaths.length > 0) {
+          const existing = await lstat(probePath, { bigint: true }).catch(() => {
+            throw new RoomPluginCliError("io_error", 4);
+          });
+          const existingId = fileIdFromStats(existing);
+          if (
+            existing.isFile()
+            && ((existingId !== null && createdFileIds.has(existingId)) || (existingId === null && hasUnknownCreatedFileId))
+          ) {
             throw new RoomPluginCliError("cli_usage", 2);
           }
-          try {
-            const existing = await lstat(probePath, { bigint: true });
-            const existingId = fileIdFromStats(existing);
-            if (existingId === null || createdFileIds.has(existingId)) {
-              throw new RoomPluginCliError("cli_usage", 2);
-            }
-          } catch (statError) {
-            if (statError instanceof RoomPluginCliError) throw statError;
-          }
-          if (strict) throw new RoomPluginCliError("io_error", 4);
-          return "ok";
         }
-        if (code === "ENAMETOOLONG" && !isDirect) {
-          return "enametoolong";
-        }
-        if (strict) throw new RoomPluginCliError("io_error", 4);
-        return "ok";
+        throw new RoomPluginCliError("io_error", 4);
       }
       createdPaths.push(probePath);
       try {
@@ -149,44 +148,37 @@ async function probeExclusivePaths(
         const fileId = fileIdFromStats(probeStat);
         if (fileId !== null) {
           if (createdFileIds.has(fileId)) {
+            createdPaths.pop();
             throw new RoomPluginCliError("cli_usage", 2);
           }
           createdFileIds.add(fileId);
+        } else {
+          hasUnknownCreatedFileId = true;
         }
+        const closing = handle;
+        handle = undefined;
+        await closing.close();
       } catch (error) {
         if (error instanceof RoomPluginCliError) throw error;
-        if (strict) throw new RoomPluginCliError("io_error", 4);
-        return "ok";
+        throw new RoomPluginCliError("io_error", 4);
       } finally {
-        await handle.close().catch(() => {});
+        await handle?.close().catch(() => {});
       }
     }
-    return "ok";
-  } finally {
-    for (const created of createdPaths) {
-      await unlink(created).catch(() => {});
-    }
+  } catch (error) {
+    probeError = error;
   }
-}
 
-async function probeDistinctNamesInDirectory(
-  canonicalParent: string,
-  names: readonly string[],
-  strict: boolean,
-  allowDirectFallback: boolean
-): Promise<void> {
-  if (names.length < 2) return;
-  const prefix = `.vrata-plugin-check-${randomBytes(8).toString("hex")}-`;
-  const prefixedPaths = names.map(name => join(canonicalParent, `${prefix}${name}`));
-  const result = await probeExclusivePaths(prefixedPaths, strict, false);
-  if (result === "enametoolong") {
-    if (!allowDirectFallback) {
-      if (strict) throw new RoomPluginCliError("io_error", 4);
-      return;
+  let cleanupFailed = false;
+  for (const created of createdPaths) {
+    try {
+      await unlink(created);
+    } catch {
+      cleanupFailed = true;
     }
-    const directPaths = names.map(name => join(canonicalParent, name));
-    await probeExclusivePaths(directPaths, strict, true);
   }
+  if (cleanupFailed) throw new RoomPluginCliError("io_error", 4);
+  if (probeError !== undefined) throw probeError;
 }
 
 /**
@@ -203,7 +195,7 @@ export async function checkDistinctRoomPluginPaths(
   const canonicalOutputs = new Set<string>();
   const outputParentEntries = new Set<string>();
   const outputFileIds = new Set<string>();
-  const probeGroups = new Map<string, { canonicalParent: string; targets: ResolvedOutputTarget[] }>();
+  const probeGroups = new Map<string, { canonicalParent: string; names: string[] }>();
 
   for (const output of outputs) {
     checkLocalPath(output);
@@ -222,27 +214,16 @@ export async function checkDistinctRoomPluginPaths(
       } else {
         let group = probeGroups.get(resolved.parentKey);
         if (group === undefined) {
-          group = { canonicalParent: resolved.canonicalParent, targets: [] };
+          group = { canonicalParent: resolved.canonicalParent, names: [] };
           probeGroups.set(resolved.parentKey, group);
         }
-        group.targets.push(resolved);
+        group.names.push(resolved.name);
       }
     } else {
       const lexical = resolve(output);
       if (unresolvedLexicalOutputs.has(lexical)) throw new RoomPluginCliError("cli_usage", 2);
       unresolvedLexicalOutputs.add(lexical);
     }
-  }
-
-  for (const group of probeGroups.values()) {
-    if (group.targets.length < 2) continue;
-    const allowDirectFallback = group.targets.every(target => !target.exists);
-    await probeDistinctNamesInDirectory(
-      group.canonicalParent,
-      group.targets.map(target => target.name),
-      strict,
-      allowDirectFallback
-    );
   }
 
   for (const input of inputs) {
@@ -270,6 +251,13 @@ export async function checkDistinctRoomPluginPaths(
       if (fileId !== null && outputFileIds.has(fileId)) throw new RoomPluginCliError("cli_usage", 2);
     } catch (error) {
       if (error instanceof RoomPluginCliError) throw error;
+    }
+  }
+
+  if (strict) {
+    for (const group of probeGroups.values()) {
+      if (group.names.length < 2) continue;
+      await probeDistinctNamesInDirectory(group.canonicalParent, group.names);
     }
   }
 }

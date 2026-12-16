@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS } from "../contracts.js";
 
@@ -852,14 +852,48 @@ function isDirectoryCaseSensitive(directory: string): boolean {
   }
 }
 
+type ProbeMutationEntry = { op: "open" | "unlink"; rel: string };
+type MutationLogEntry =
+  | ProbeMutationEntry
+  | { op: "rename"; src: string | null; dst: string | null };
+
+function readMutationLog(logPath: string): MutationLogEntry[] {
+  if (!existsSync(logPath)) return [];
+  return readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map(line => JSON.parse(line) as MutationLogEntry);
+}
+
+function assertOnlyProbeTempMutations(logPath: string): ProbeMutationEntry[] {
+  const entries = readMutationLog(logPath);
+  const result: ProbeMutationEntry[] = [];
+  for (const entry of entries) {
+    if (entry.op === "rename") {
+      assert.fail(`refusal must not rename into target directory: ${JSON.stringify(entry)}`);
+    }
+    assert.equal(
+      basename(entry.rel).startsWith(".vrata-plugin-check-"),
+      true,
+      `refusal must only touch temporary probe names, got: ${entry.rel}`
+    );
+    result.push(entry);
+  }
+  return result;
+}
+
 function writeFsRulesSimulator(
   scriptPath: string,
   options: {
     targetRoot: string;
-    mode: "case-insensitive" | "nfd";
+    mode: "case-sensitive" | "case-insensitive" | "nfd";
     renameLogPath: string;
+    mutationLogPath?: string;
     preserveRealpathCase?: boolean;
     maxNameBytes?: number;
+    failOpenCode?: string;
+    failUnlinkCalls?: number[];
   }
 ): void {
   writeFileSync(scriptPath, `
@@ -870,11 +904,17 @@ const path = require("node:path");
 const targetRoot = ${JSON.stringify(options.targetRoot)};
 const mode = ${JSON.stringify(options.mode)};
 const renameLogPath = ${JSON.stringify(options.renameLogPath)};
+const mutationLogPath = ${JSON.stringify(options.mutationLogPath ?? null)};
 const preserveRealpathCase = ${JSON.stringify(Boolean(options.preserveRealpathCase))};
 const maxNameBytes = ${JSON.stringify(options.maxNameBytes ?? null)};
+const failOpenCode = ${JSON.stringify(options.failOpenCode ?? null)};
+const failUnlinkCalls = new Set(${JSON.stringify(options.failUnlinkCalls ?? [])});
+let unlinkCount = 0;
 
 function foldSegment(segment) {
-  return mode === "case-insensitive" ? segment.toLowerCase() : segment.normalize("NFD");
+  if (mode === "case-insensitive") return segment.toLowerCase();
+  if (mode === "nfd") return segment.normalize("NFD");
+  return segment;
 }
 
 function getRelativeInsideTarget(raw) {
@@ -887,6 +927,18 @@ function getRelativeInsideTarget(raw) {
   return null;
 }
 
+function resolveRelativeInsideTarget(raw) {
+  const direct = getRelativeInsideTarget(raw);
+  if (direct !== null) return direct;
+  if (typeof raw !== "string") return null;
+  try {
+    const realParent = fs.realpathSync(path.dirname(path.resolve(raw)));
+    return getRelativeInsideTarget(path.join(realParent, path.basename(raw)));
+  } catch {
+    return null;
+  }
+}
+
 function mapPath(raw) {
   const rel = getRelativeInsideTarget(raw);
   if (rel === null) return raw;
@@ -897,7 +949,8 @@ function mapPath(raw) {
 
 function checkNameLength(raw) {
   if (maxNameBytes === null || typeof raw !== "string") return;
-  if (getRelativeInsideTarget(raw) === null) return;
+  const rel = resolveRelativeInsideTarget(raw);
+  if (rel === null || rel === "") return;
   const name = path.basename(raw);
   if (Buffer.byteLength(name, "utf8") > maxNameBytes) {
     const err = new Error("ENAMETOOLONG");
@@ -914,7 +967,16 @@ const origRename = fsp.rename;
 const origUnlink = fsp.unlink;
 
 fsp.open = async function(p, ...args) {
+  const rel = resolveRelativeInsideTarget(p);
+  if (mutationLogPath !== null && rel !== null) {
+    fs.appendFileSync(mutationLogPath, JSON.stringify({ op: "open", rel }) + "\\n");
+  }
   checkNameLength(p);
+  if (failOpenCode !== null && rel !== null) {
+    const err = new Error(failOpenCode);
+    err.code = failOpenCode;
+    throw err;
+  }
   return origOpen(mapPath(p), ...args);
 };
 fsp.lstat = async function(p, ...args) {
@@ -934,12 +996,31 @@ fsp.realpath = async function(p, ...args) {
   return real;
 };
 fsp.rename = async function(src, dst, ...args) {
+  if (mutationLogPath !== null) {
+    const srcRel = resolveRelativeInsideTarget(src);
+    const dstRel = resolveRelativeInsideTarget(dst);
+    if (srcRel !== null || dstRel !== null) {
+      fs.appendFileSync(mutationLogPath, JSON.stringify({ op: "rename", src: srcRel, dst: dstRel }) + "\\n");
+    }
+  }
   checkNameLength(src);
   checkNameLength(dst);
   fs.appendFileSync(renameLogPath, String(dst) + "\\n");
   return origRename(mapPath(src), mapPath(dst), ...args);
 };
 fsp.unlink = async function(p, ...args) {
+  const rel = resolveRelativeInsideTarget(p);
+  if (mutationLogPath !== null && rel !== null) {
+    fs.appendFileSync(mutationLogPath, JSON.stringify({ op: "unlink", rel }) + "\\n");
+  }
+  if (rel !== null) {
+    unlinkCount += 1;
+    if (failUnlinkCalls.has(unlinkCount)) {
+      const err = new Error("EACCES");
+      err.code = "EACCES";
+      throw err;
+    }
+  }
   return origUnlink(mapPath(p), ...args);
 };
 require("node:module").syncBuiltinESMExports();
@@ -1023,11 +1104,13 @@ test("CLI detects colliding new output names under target filesystem rules befor
   writeFileSync(join(ciRoot, "keep.txt"), "KEEP_UNTOUCHED");
   symlinkSync(ciRoot, join(realDir, "ci-link"));
   const ciRenameLog = join(realDir, "ci-renames.log");
+  const ciMutationLog = join(realDir, "ci-mutations.log");
   const ciPreload = join(realDir, "ci-fs.cjs");
   writeFsRulesSimulator(ciPreload, {
     targetRoot: ciRoot,
     mode: "case-insensitive",
     renameLogPath: ciRenameLog,
+    mutationLogPath: ciMutationLog,
     preserveRealpathCase: true
   });
 
@@ -1037,6 +1120,7 @@ test("CLI detects colliding new output names under target filesystem rules befor
     ["ci-root/Sub/out.mjs", "ci-root/sub/out.mjs"],
     ["ci-root/Sub/Out.mjs", "ci-root/sub/out.mjs"]
   ] as const) {
+    rmSync(ciMutationLog, { force: true });
     assert.deepEqual(
       callWithPreload(realDir, ciPreload, [
         "bundle",
@@ -1048,6 +1132,7 @@ test("CLI detects colliding new output names under target filesystem rules befor
       { code: "cli_usage" }
     );
     assert.equal(existsSync(ciRenameLog), false, `must reject colliding pair (${clientOut}, ${roomOut}) before writing`);
+    assertOnlyProbeTempMutations(ciMutationLog);
   }
   assert.deepEqual(readdirSync(ciRoot).sort(), ["keep.txt", "sub"]);
   assert.deepEqual(readdirSync(join(ciRoot, "sub")), []);
@@ -1070,59 +1155,17 @@ test("CLI detects colliding new output names under target filesystem rules befor
   assert.equal(ciRoom.includes(serverMarker), true);
   assert.equal(readFileSync(join(ciRoot, "keep.txt"), "utf8"), "KEEP_UNTOUCHED");
 
-  // Direct O_EXCL fallback when the isolated probe prefix exceeds filesystem NAME_MAX.
-  const longRoot = join(realDir, "long-root");
-  mkdirSync(longRoot);
-  const longRenameLog = join(realDir, "long-renames.log");
-  const longPreload = join(realDir, "long-ci-fs.cjs");
-  writeFsRulesSimulator(longPreload, {
-    targetRoot: longRoot,
-    mode: "case-insensitive",
-    renameLogPath: longRenameLog,
-    maxNameBytes: 64
-  });
-
-  const longCollidingA = `${"a".repeat(40)}.mjs`;
-  const longCollidingB = `${"A".repeat(40)}.mjs`;
-  assert.deepEqual(
-    callWithPreload(realDir, longPreload, [
-      "bundle",
-      "--client", "src/client.ts",
-      "--client-out", `long-root/${longCollidingA}`,
-      "--room", "src/room.ts",
-      "--room-out", `long-root/${longCollidingB}`
-    ], 2).error,
-    { code: "cli_usage" }
-  );
-  assert.equal(existsSync(longRenameLog), false);
-  assert.deepEqual(readdirSync(longRoot), []);
-
-  const longClientName = `${"c".repeat(40)}.mjs`;
-  const longRoomName = `${"r".repeat(40)}.mjs`;
-  const longBundled = callWithPreload(realDir, longPreload, [
-    "bundle",
-    "--client", "src/client.ts",
-    "--client-out", `long-root/${longClientName}`,
-    "--room", "src/room.ts",
-    "--room-out", `long-root/${longRoomName}`
-  ]);
-  assert.deepEqual(readdirSync(longRoot).sort(), [longClientName, longRoomName]);
-  const longClient = readFileSync(join(longRoot, longClientName), "utf8");
-  const longRoom = readFileSync(join(longRoot, longRoomName), "utf8");
-  assert.equal(longBundled.clientSha256, sha(longClient));
-  assert.equal(longBundled.roomSha256, sha(longRoom));
-  assert.equal(longClient.includes(serverMarker), false);
-  assert.equal(longRoom.includes(serverMarker), true);
-
   // Unicode-normalizing target filesystem (NFC vs NFD, as on HFS+/APFS).
   const nfdRoot = join(realDir, "nfd-root");
   mkdirSync(nfdRoot);
   const nfdRenameLog = join(realDir, "nfd-renames.log");
+  const nfdMutationLog = join(realDir, "nfd-mutations.log");
   const nfdPreload = join(realDir, "nfd-fs.cjs");
   writeFsRulesSimulator(nfdPreload, {
     targetRoot: nfdRoot,
     mode: "nfd",
-    renameLogPath: nfdRenameLog
+    renameLogPath: nfdRenameLog,
+    mutationLogPath: nfdMutationLog
   });
 
   assert.deepEqual(
@@ -1136,6 +1179,9 @@ test("CLI detects colliding new output names under target filesystem rules befor
     { code: "cli_usage" }
   );
   assert.equal(existsSync(nfdRenameLog), false);
+  const nfdEntries = assertOnlyProbeTempMutations(nfdMutationLog);
+  assert.equal(nfdEntries.filter(entry => entry.op === "open").length, 2);
+  assert.equal(nfdEntries.filter(entry => entry.op === "unlink").length, 1);
   assert.deepEqual(readdirSync(nfdRoot), []);
 
   const nfdBundled = callWithPreload(realDir, nfdPreload, [
@@ -1152,4 +1198,270 @@ test("CLI detects colliding new output names under target filesystem rules befor
   assert.equal(nfdBundled.roomSha256, sha(nfdRoom));
   assert.equal(nfdClient.includes(serverMarker), false);
   assert.equal(nfdRoom.includes(serverMarker), true);
+}));
+
+test("CLI probes two outputs using only temporary names and aborts without touching final paths on name limits or cleanup errors", () => temporary(directory => {
+  const realDir = realpathSync(directory);
+  const serverMarker = "VRATA_TEMP_PROBE_ONLY_SERVER_MARKER";
+  writeTwoPartProject(realDir, serverMarker);
+
+  // Name length limit: temporary probe exceeds NAME_MAX -> fail safely without touching final destination paths.
+  const longRoot = join(realDir, "long-root");
+  mkdirSync(longRoot);
+  writeFileSync(join(longRoot, "keep.txt"), "KEEP_LONG");
+  const longRenameLog = join(realDir, "long-renames.log");
+  const longMutationLog = join(realDir, "long-mutations.log");
+  const longPreload = join(realDir, "long-ci-fs.cjs");
+  writeFsRulesSimulator(longPreload, {
+    targetRoot: longRoot,
+    mode: "case-insensitive",
+    renameLogPath: longRenameLog,
+    mutationLogPath: longMutationLog,
+    maxNameBytes: 64
+  });
+
+  const longCollidingA = `${"a".repeat(40)}.mjs`;
+  const longCollidingB = `${"A".repeat(40)}.mjs`;
+  assert.deepEqual(
+    callWithPreload(realDir, longPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", `long-root/${longCollidingA}`,
+      "--room", "src/room.ts",
+      "--room-out", `long-root/${longCollidingB}`
+    ], 4).error,
+    { code: "io_error" }
+  );
+  assert.equal(existsSync(longRenameLog), false);
+  const longCollidingEntries = assertOnlyProbeTempMutations(longMutationLog);
+  assert.equal(longCollidingEntries.filter(entry => entry.op === "open").length, 1);
+  assert.equal(longCollidingEntries.filter(entry => entry.op === "unlink").length, 0);
+  assert.deepEqual(readdirSync(longRoot), ["keep.txt"]);
+
+  const longClientName = `${"c".repeat(40)}.mjs`;
+  const longRoomName = `${"r".repeat(40)}.mjs`;
+  rmSync(longMutationLog, { force: true });
+  assert.deepEqual(
+    callWithPreload(realDir, longPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", `long-root/${longClientName}`,
+      "--room", "src/room.ts",
+      "--room-out", `long-root/${longRoomName}`
+    ], 4).error,
+    { code: "io_error" }
+  );
+  assert.equal(existsSync(longRenameLog), false);
+  const longDistinctEntries = assertOnlyProbeTempMutations(longMutationLog);
+  assert.equal(longDistinctEntries.filter(entry => entry.op === "open").length, 1);
+  assert.equal(longDistinctEntries.filter(entry => entry.op === "unlink").length, 0);
+  assert.deepEqual(readdirSync(longRoot), ["keep.txt"]);
+
+  // Asymmetric lengths: first temporary probe succeeds, second hits ENAMETOOLONG -> first temp is cleaned up, final paths stay untouched.
+  rmSync(longMutationLog, { force: true });
+  assert.deepEqual(
+    callWithPreload(realDir, longPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "long-root/client.mjs",
+      "--room", "src/room.ts",
+      "--room-out", `long-root/${longRoomName}`
+    ], 4).error,
+    { code: "io_error" }
+  );
+  assert.equal(existsSync(longRenameLog), false);
+  const asymEntries = assertOnlyProbeTempMutations(longMutationLog);
+  const asymOpens = asymEntries.filter(entry => entry.op === "open");
+  const asymUnlinks = asymEntries.filter(entry => entry.op === "unlink");
+  assert.equal(asymOpens.length, 2);
+  assert.deepEqual(asymUnlinks.map(entry => entry.rel), [asymOpens[0]!.rel]);
+  assert.deepEqual(readdirSync(longRoot), ["keep.txt"]);
+
+  // Positive: short distinct names whose temporary probes fit within NAME_MAX succeed on the same directory.
+  const shortBundled = callWithPreload(realDir, longPreload, [
+    "bundle",
+    "--client", "src/client.ts",
+    "--client-out", "long-root/c.mjs",
+    "--room", "src/room.ts",
+    "--room-out", "long-root/r.mjs"
+  ]);
+  assert.deepEqual(readdirSync(longRoot).sort(), ["c.mjs", "keep.txt", "r.mjs"]);
+  const shortClient = readFileSync(join(longRoot, "c.mjs"), "utf8");
+  const shortRoom = readFileSync(join(longRoot, "r.mjs"), "utf8");
+  assert.equal(shortBundled.clientSha256, sha(shortClient));
+  assert.equal(shortBundled.roomSha256, sha(shortRoom));
+  assert.equal(shortClient.includes(serverMarker), false);
+  assert.equal(shortRoom.includes(serverMarker), true);
+  assert.equal(readFileSync(join(longRoot, "keep.txt"), "utf8"), "KEEP_LONG");
+
+  // Cleanup error on the 1st of 2 created temporary files: still removes the 2nd temp file, reports io_error and aborts packaging without touching final paths.
+  const cleanupFirstRoot = join(realDir, "cleanup-first-root");
+  mkdirSync(cleanupFirstRoot);
+  writeFileSync(join(cleanupFirstRoot, "keep.txt"), "KEEP_CLEANUP_1");
+  const cleanupFirstRenameLog = join(realDir, "cleanup-first-renames.log");
+  const cleanupFirstMutationLog = join(realDir, "cleanup-first-mutations.log");
+  const cleanupFirstPreload = join(realDir, "cleanup-first-fs.cjs");
+  writeFsRulesSimulator(cleanupFirstPreload, {
+    targetRoot: cleanupFirstRoot,
+    mode: "case-sensitive",
+    renameLogPath: cleanupFirstRenameLog,
+    mutationLogPath: cleanupFirstMutationLog,
+    failUnlinkCalls: [1]
+  });
+
+  assert.deepEqual(
+    callWithPreload(realDir, cleanupFirstPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "cleanup-first-root/Client.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "cleanup-first-root/Room.mjs"
+    ], 4).error,
+    { code: "io_error" }
+  );
+  assert.equal(existsSync(cleanupFirstRenameLog), false);
+  const cleanupFirstEntries = assertOnlyProbeTempMutations(cleanupFirstMutationLog);
+  const cleanupFirstOpens = cleanupFirstEntries.filter(entry => entry.op === "open");
+  const cleanupFirstUnlinks = cleanupFirstEntries.filter(entry => entry.op === "unlink");
+  assert.equal(cleanupFirstOpens.length, 2);
+  assert.deepEqual(cleanupFirstUnlinks.map(entry => entry.rel), cleanupFirstOpens.map(entry => entry.rel));
+  assert.deepEqual(readdirSync(cleanupFirstRoot).filter(name => name !== "keep.txt"), [cleanupFirstOpens[0]!.rel]);
+  assert.equal(readFileSync(join(cleanupFirstRoot, "keep.txt"), "utf8"), "KEEP_CLEANUP_1");
+
+  // Cleanup error on the 2nd of 2 created temporary files: 1st temp file is removed, io_error is reported, final paths untouched.
+  const cleanupSecondRoot = join(realDir, "cleanup-second-root");
+  mkdirSync(cleanupSecondRoot);
+  writeFileSync(join(cleanupSecondRoot, "keep.txt"), "KEEP_CLEANUP_2");
+  const cleanupSecondRenameLog = join(realDir, "cleanup-second-renames.log");
+  const cleanupSecondMutationLog = join(realDir, "cleanup-second-mutations.log");
+  const cleanupSecondPreload = join(realDir, "cleanup-second-fs.cjs");
+  writeFsRulesSimulator(cleanupSecondPreload, {
+    targetRoot: cleanupSecondRoot,
+    mode: "case-sensitive",
+    renameLogPath: cleanupSecondRenameLog,
+    mutationLogPath: cleanupSecondMutationLog,
+    failUnlinkCalls: [2]
+  });
+
+  assert.deepEqual(
+    callWithPreload(realDir, cleanupSecondPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "cleanup-second-root/Client.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "cleanup-second-root/Room.mjs"
+    ], 4).error,
+    { code: "io_error" }
+  );
+  assert.equal(existsSync(cleanupSecondRenameLog), false);
+  const cleanupSecondEntries = assertOnlyProbeTempMutations(cleanupSecondMutationLog);
+  const cleanupSecondOpens = cleanupSecondEntries.filter(entry => entry.op === "open");
+  const cleanupSecondUnlinks = cleanupSecondEntries.filter(entry => entry.op === "unlink");
+  assert.equal(cleanupSecondOpens.length, 2);
+  assert.deepEqual(cleanupSecondUnlinks.map(entry => entry.rel), cleanupSecondOpens.map(entry => entry.rel));
+  assert.deepEqual(readdirSync(cleanupSecondRoot).filter(name => name !== "keep.txt"), [cleanupSecondOpens[1]!.rel]);
+  assert.equal(readFileSync(join(cleanupSecondRoot, "keep.txt"), "utf8"), "KEEP_CLEANUP_2");
+
+  // Cleanup error during a colliding-names refusal reports the cleanup failure without touching final paths.
+  const cleanupCollisionRoot = join(realDir, "cleanup-collision-root");
+  mkdirSync(cleanupCollisionRoot);
+  writeFileSync(join(cleanupCollisionRoot, "keep.txt"), "KEEP_CLEANUP_COLLISION");
+  const cleanupCollisionRenameLog = join(realDir, "cleanup-collision-renames.log");
+  const cleanupCollisionMutationLog = join(realDir, "cleanup-collision-mutations.log");
+  const cleanupCollisionPreload = join(realDir, "cleanup-collision-fs.cjs");
+  writeFsRulesSimulator(cleanupCollisionPreload, {
+    targetRoot: cleanupCollisionRoot,
+    mode: "case-insensitive",
+    renameLogPath: cleanupCollisionRenameLog,
+    mutationLogPath: cleanupCollisionMutationLog,
+    failUnlinkCalls: [1]
+  });
+
+  assert.deepEqual(
+    callWithPreload(realDir, cleanupCollisionPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "cleanup-collision-root/Bundle.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "cleanup-collision-root/bundle.mjs"
+    ], 4).error,
+    { code: "io_error" }
+  );
+  assert.equal(existsSync(cleanupCollisionRenameLog), false);
+  const cleanupCollisionEntries = assertOnlyProbeTempMutations(cleanupCollisionMutationLog);
+  const cleanupCollisionOpens = cleanupCollisionEntries.filter(entry => entry.op === "open");
+  const cleanupCollisionUnlinks = cleanupCollisionEntries.filter(entry => entry.op === "unlink");
+  assert.equal(cleanupCollisionOpens.length, 2);
+  assert.deepEqual(cleanupCollisionUnlinks.map(entry => entry.rel), [cleanupCollisionOpens[0]!.rel]);
+  assert.deepEqual(readdirSync(cleanupCollisionRoot).filter(name => name !== "keep.txt"), [cleanupCollisionOpens[0]!.rel.toLowerCase()]);
+  assert.equal(readFileSync(join(cleanupCollisionRoot, "keep.txt"), "utf8"), "KEEP_CLEANUP_COLLISION");
+
+  // Combined name-length limit and cleanup error on the 1st created temporary file leaves final paths untouched.
+  const longCleanupRoot = join(realDir, "long-cleanup-root");
+  mkdirSync(longCleanupRoot);
+  writeFileSync(join(longCleanupRoot, "keep.txt"), "KEEP_LONG_CLEANUP");
+  const longCleanupRenameLog = join(realDir, "long-cleanup-renames.log");
+  const longCleanupMutationLog = join(realDir, "long-cleanup-mutations.log");
+  const longCleanupPreload = join(realDir, "long-cleanup-fs.cjs");
+  writeFsRulesSimulator(longCleanupPreload, {
+    targetRoot: longCleanupRoot,
+    mode: "case-insensitive",
+    renameLogPath: longCleanupRenameLog,
+    mutationLogPath: longCleanupMutationLog,
+    maxNameBytes: 64,
+    failUnlinkCalls: [1]
+  });
+
+  assert.deepEqual(
+    callWithPreload(realDir, longCleanupPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "long-cleanup-root/client.mjs",
+      "--room", "src/room.ts",
+      "--room-out", `long-cleanup-root/${longRoomName}`
+    ], 4).error,
+    { code: "io_error" }
+  );
+  assert.equal(existsSync(longCleanupRenameLog), false);
+  const longCleanupEntries = assertOnlyProbeTempMutations(longCleanupMutationLog);
+  const longCleanupOpens = longCleanupEntries.filter(entry => entry.op === "open");
+  const longCleanupUnlinks = longCleanupEntries.filter(entry => entry.op === "unlink");
+  assert.equal(longCleanupOpens.length, 2);
+  assert.deepEqual(longCleanupUnlinks.map(entry => entry.rel), [longCleanupOpens[0]!.rel]);
+  assert.deepEqual(readdirSync(longCleanupRoot).filter(name => name !== "keep.txt"), [longCleanupOpens[0]!.rel]);
+  assert.equal(readFileSync(join(longCleanupRoot, "keep.txt"), "utf8"), "KEEP_LONG_CLEANUP");
+
+  // Unable to open temporary probe safely (EACCES or pre-existing temp EEXIST) returns io_error without touching final paths.
+  for (const failOpenCode of ["EACCES", "EEXIST"] as const) {
+    const blockedRoot = join(realDir, `blocked-${failOpenCode.toLowerCase()}-root`);
+    mkdirSync(blockedRoot);
+    writeFileSync(join(blockedRoot, "keep.txt"), `KEEP_${failOpenCode}`);
+    const blockedRenameLog = join(realDir, `blocked-${failOpenCode.toLowerCase()}-renames.log`);
+    const blockedMutationLog = join(realDir, `blocked-${failOpenCode.toLowerCase()}-mutations.log`);
+    const blockedPreload = join(realDir, `blocked-${failOpenCode.toLowerCase()}-fs.cjs`);
+    writeFsRulesSimulator(blockedPreload, {
+      targetRoot: blockedRoot,
+      mode: "case-sensitive",
+      renameLogPath: blockedRenameLog,
+      mutationLogPath: blockedMutationLog,
+      failOpenCode
+    });
+
+    assert.deepEqual(
+      callWithPreload(realDir, blockedPreload, [
+        "bundle",
+        "--client", "src/client.ts",
+        "--client-out", `blocked-${failOpenCode.toLowerCase()}-root/Client.mjs`,
+        "--room", "src/room.ts",
+        "--room-out", `blocked-${failOpenCode.toLowerCase()}-root/Room.mjs`
+      ], 4).error,
+      { code: "io_error" }
+    );
+    assert.equal(existsSync(blockedRenameLog), false);
+    const blockedEntries = assertOnlyProbeTempMutations(blockedMutationLog);
+    assert.equal(blockedEntries.filter(entry => entry.op === "open").length, 1);
+    assert.equal(blockedEntries.filter(entry => entry.op === "unlink").length, 0);
+    assert.deepEqual(readdirSync(blockedRoot), ["keep.txt"]);
+    assert.equal(readFileSync(join(blockedRoot, "keep.txt"), "utf8"), `KEEP_${failOpenCode}`);
+  }
 }));
