@@ -113,7 +113,7 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
     where r.tenant_id = $1 and r.room_id = $2 ${lock ? "for update of r" : ""}`, [scope.tenantId, scope.roomId]);
   const room = binding.rows[0];
   if (!room) return null;
-  const protocol = (await client.query(`select minimum_protocol, media_codec from room_identity_protocol_policy where singleton=true ${lock ? "for share" : ""}`)).rows[0];
+  const protocol = (await client.query(`select minimum_protocol from room_identity_protocol_policy where singleton=true ${lock ? "for share" : ""}`)).rows[0];
   if (!protocol || !Number.isSafeInteger(protocol.minimum_protocol)) throw new Error("identity_protocol_policy_missing");
   const rawPending = selection.pendingId ? (await client.query(`select * from room_identity_pending_v2 where tenant_id=$1 and room_id=$2 and pending_id=$3`,
     [scope.tenantId, scope.roomId, selection.pendingId])).rows[0] : null;
@@ -137,7 +137,8 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   const authority = (await client.query(`select * from room_identity_authority_v2 where tenant_id=$1 and room_id=$2`, [scope.tenantId, scope.roomId])).rows[0];
   const lifecycle = authority?.lifecycle ?? room.session_control;
   const sharedDemo: IdentityTransaction["sharedDemo"] = room.shared_demo_enabled === null ? undefined : {
-    canAdmit: room.shared_demo_enabled && protocol.minimum_protocol >= 2 && protocol.media_codec === 3 && !room.managed && room.room_type === "standard"
+    // Each new visit gets its own participant ID, so codec 2 can retire it without an auth epoch.
+    canAdmit: room.shared_demo_enabled && protocol.minimum_protocol >= 2 && !room.managed && room.room_type === "standard"
       && room.visibility === "unlisted" && !room.guest_allowed && room.status === "active" && !room.disabled_at
       && !lifecycle?.lockedAt && !lifecycle?.endedAt
   };
