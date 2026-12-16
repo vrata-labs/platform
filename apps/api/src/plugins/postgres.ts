@@ -12,8 +12,7 @@ import { ApiPostgresPool } from "../room-session-poll-pool.js";
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginPackageState, type RoomPluginScope,
   type RoomPluginRepository, type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
 import { assertValidPluginSchemaThreshold, validatePersistedRoomPluginBinding,
-  validatePersistedRoomPluginManifest, validatePersistedRoomPluginPackage,
-  validateRoomPluginBindingDescriptor } from "./format.js";
+  validatePersistedRoomPluginManifest, validatePersistedRoomPluginPackage } from "./format.js";
 import { createRoomPluginStorage } from "./storage.js";
 import { createRoomPluginAccess } from "./access.js";
 import { assertPluginAuthor, assertPluginClock, assertPluginIdentityFloor, pluginSessionGuard } from "./access-policy.js";
@@ -45,19 +44,19 @@ function mapPackage(row: Record<string, unknown>): RoomPluginPackage {
     backendFingerprint: row.backend_fingerprint as string | null,
     state: row.state as RoomPluginPackageState, uploadSettled: row.upload_settled as boolean, createdAt: new Date(row.created_at as string).toISOString() };
 }
+// Join on the complete binding FK so both projections use the same immutable package identity.
+const bindingQuery = `select * from room_plugin_packages
+  join room_plugin_bindings using (tenant_id, room_id, package_id, plugin_id, version, artifact_sha256)
+  where tenant_id=$1 and room_id=$2`;
+
 function mapBinding(row: Record<string, unknown>): StoredRoomPluginBinding {
   const binding: StoredRoomPluginBinding = { tenantId: String(row.tenant_id), roomId: String(row.room_id), pluginId: String(row.plugin_id),
     packageId: String(row.package_id), version: String(row.version), artifactSha256: String(row.artifact_sha256),
     bindingId: String(row.binding_id), generation: number(row.generation), bindingRevision: number(row.binding_revision),
     enabled: row.enabled as boolean, approvedCapabilities: row.approved_capabilities as StoredRoomPluginBinding["approvedCapabilities"],
-    config: row.config as StoredRoomPluginBinding["config"] };
-  if (row.descriptor !== null && row.descriptor !== undefined) {
-    if (!Array.isArray(row.approved_capabilities) || row.approved_capabilities.length !== 0) {
-      throw new RoomPluginStorageError("plugin_invalid_binding");
-    }
-    binding.descriptor = validateRoomPluginBindingDescriptor(row.descriptor);
-  }
-  return binding;
+    config: row.config as StoredRoomPluginBinding["config"],
+    descriptor: (row.descriptor ?? undefined) as StoredRoomPluginBinding["descriptor"] };
+  return validatePersistedRoomPluginBinding(binding, mapPackage(row));
 }
 
 export function createPostgresRoomPlugins(pool: Pool, now = Date.now) {
@@ -199,8 +198,13 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
             throw error;
           }
         },
-        async listBindings() { return (await query('select * from room_plugin_bindings where tenant_id=$1 and room_id=$2 order by plugin_id collate "C"')).rows.map(mapBinding); },
-        async getBinding(id) { const row = (await query("select * from room_plugin_bindings where tenant_id=$1 and room_id=$2 and plugin_id=$3", [id])).rows[0]; return row ? mapBinding(row) : null; },
+        async listBindings() {
+          return (await query(`${bindingQuery} order by plugin_id collate "C"`)).rows.map(mapBinding);
+        },
+        async getBinding(id) {
+          const row = (await query(`${bindingQuery} and plugin_id=$3`, [id])).rows[0];
+          return row ? mapBinding(row) : null;
+        },
         async saveBinding(value) {
           assertWritable();
           const pkgRow = (await query("select * from room_plugin_packages where tenant_id=$1 and room_id=$2 and package_id=$3", [value.packageId])).rows[0];

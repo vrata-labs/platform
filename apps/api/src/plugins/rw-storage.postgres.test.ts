@@ -9,6 +9,8 @@ import {
   ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
   RoomPluginStorageError,
   type RoomPluginBindingDescriptorV2,
+  type RoomPluginRepository,
+  type RoomPluginRoomState,
   type RoomPluginScope,
   type StoredRoomPluginBinding
 } from "./contracts.js";
@@ -310,6 +312,50 @@ test("R/W format validation rejects secrets, source fields, malformed descriptor
   assert.throws(() => assertValidPluginSchemaThreshold(2, 1), /room_plugin_schema_version_invalid/);
   assert.throws(() => assertValidPluginSchemaThreshold(0, 2), /room_plugin_schema_version_invalid/);
   assert.throws(() => assertValidPluginSchemaThreshold(3, 2), /room_plugin_schema_version_invalid/);
+});
+
+async function assertIndependentReads(repository: RoomPluginRepository, scope: RoomPluginScope) {
+  const fixture = await seedMixedLibraryFixture(repository, scope);
+  const pkg = fixture.byKey.v2RoomChess.record;
+  const binding = fixture.bindings.find(item => item.packageId === pkg.packageId)!;
+  const metadata: RoomPluginRoomState = { revision: fixture.revision, deleting: false, deletionId: null, cleanupPackageIds: [] };
+  await repository.transaction(scope, async tx => {
+    assert.deepEqual(tx.state, metadata);
+    for (const snapshot of [
+      await tx.getPackage(pkg.packageId),
+      await tx.findVersion(pkg.pluginId, pkg.version),
+      (await tx.listPackages(true)).find(item => item.packageId === pkg.packageId)
+    ]) {
+      assert.ok(snapshot);
+      assert.deepEqual(snapshot, pkg);
+      snapshot.state = "deleted";
+      Object.assign(snapshot.manifest, { displayName: "Local edit" });
+      assert.deepEqual(await tx.getPackage(pkg.packageId), pkg);
+    }
+    for (const snapshot of [
+      await tx.getBinding(pkg.pluginId),
+      (await tx.listBindings()).find(item => item.pluginId === pkg.pluginId)
+    ]) {
+      assert.ok(snapshot?.descriptor);
+      assert.deepEqual(snapshot, binding);
+      Object.assign(snapshot.config, { localEdit: true });
+      Object.assign(snapshot.descriptor.channels[0]!, { stateVersion: 999 });
+      assert.deepEqual(await tx.getBinding(pkg.pluginId), binding);
+    }
+    await tx.saveState();
+    tx.state.revision++;
+    tx.state.cleanupPackageIds.push(pkg.packageId);
+  });
+  await repository.transaction(scope, async tx => {
+    assert.deepEqual(tx.state, metadata);
+    assert.deepEqual(await tx.listPackages(true), fixture.packages.map(item => item.record));
+    assert.deepEqual(await tx.listBindings(), sortBindings(fixture.bindings));
+  }, { readOnly: true });
+}
+
+test("Memory returns independent snapshots in writable transactions", async () => {
+  const scope = { tenantId: "demo-tenant", roomId: "snapshot-room" };
+  await assertIndependentReads(createMemoryRoomPlugins(() => scope).repository, scope);
 });
 
 test("Memory policy exposes separate plugin schema threshold starting at v1", async () => {
@@ -773,6 +819,33 @@ test("PostgreSQL preserves hashes, enforces DB CHECK constraints and trigger imm
   assert.deepEqual(updatedV1.config, { greeting: "Updated v1 inside mixed room" });
   const survivingV2 = updated.bindings.find(item => item.pluginId === v2LocalBinding.pluginId)!;
   assert.deepEqual(survivingV2.descriptor, validDesc);
+});
+
+test("PostgreSQL returns independent snapshots and rejects mismatched or missing v2 descriptors on both reads", {
+  skip: skipPostgres,
+  timeout: 60_000
+}, async t => {
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+  const room = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Snapshot Room" });
+  const scope = { tenantId: room.tenantId, roomId: room.roomId };
+  const { repository } = createPostgresRoomPluginAdapter(pool);
+  await assertIndependentReads(repository, scope);
+  const { bindings } = await storage.roomPlugins.readBindings(scope);
+  const target = bindings.find(item => item.pluginId === "v2-room-chess")!;
+  const other = bindings.find(item => item.pluginId === "v2-external-sim")!;
+  assert.ok(other.descriptor);
+  for (const descriptor of [JSON.stringify(other.descriptor), null]) {
+    const result = await pool.query(`update room_plugin_bindings set descriptor=$1::jsonb
+      where tenant_id=$2 and room_id=$3 and plugin_id=$4`, [descriptor, scope.tenantId, scope.roomId, target.pluginId]);
+    assert.equal(result.rowCount, 1);
+    await assert.rejects(
+      repository.transaction(scope, tx => tx.getBinding(target.pluginId), { readOnly: true }),
+      hasStorageError("plugin_invalid_binding")
+    );
+    await assert.rejects(storage.roomPlugins.readBindings(scope), hasStorageError("plugin_invalid_binding"));
+  }
 });
 
 test("PostgreSQL cleans up dependent mixed v1/v2 data safely while preserving hashes through tombstones and isolating other rooms", {

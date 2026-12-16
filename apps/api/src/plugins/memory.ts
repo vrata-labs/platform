@@ -52,10 +52,12 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         // Work on a private copy so a validation/error rolls back all metadata, like Postgres.
         const data: MemoryRoomPlugins = structuredClone(rooms.get(id) ?? { revision: 0, deleting: false, deletionId: null,
           cleanupPackageIds: [], packages: new Map(), bindings: new Map() });
+        const state: RoomPluginRoomState = { revision: data.revision, deleting: data.deleting,
+          deletionId: data.deletionId, cleanupPackageIds: [...data.cleanupPackageIds] };
         const writing = () => { checkAccess(); if (options?.readOnly) throw new Error("plugin_read_only_transaction"); };
         let pageChange: RoomMonitorChange | undefined;
         const tx: RoomPluginTransaction = {
-          state: data,
+          state,
           ...(pluginSchemaVersion !== undefined ? { pluginSchemaVersion } : {}),
           actorId: actorId ?? undefined,
           ...((options?.access?.actor?.actorType === "page-session" || options?.pageDeletion) && access?.recordPageChange ? {
@@ -65,13 +67,22 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
             }
           } : {}),
           checkAccess,
-          async saveState() { writing(); },
-          async findVersion(pluginId, version) { return [...data.packages.values()].find(value => value.pluginId === pluginId && value.version === version) ?? null; },
-          async getPackage(packageId) { return data.packages.get(packageId) ?? null; },
+          async saveState() {
+            writing();
+            data.revision = state.revision;
+            data.deleting = state.deleting;
+            data.deletionId = state.deletionId;
+            data.cleanupPackageIds = [...state.cleanupPackageIds];
+          },
+          async findVersion(pluginId, version) {
+            const pkg = [...data.packages.values()].find(value => value.pluginId === pluginId && value.version === version);
+            return structuredClone(pkg ?? null);
+          },
+          async getPackage(packageId) { return structuredClone(data.packages.get(packageId) ?? null); },
           async listPackages(includeDeleted = false) {
-            return [...data.packages.values()]
+            return structuredClone([...data.packages.values()]
               .filter(value => includeDeleted || value.state !== "deleted")
-              .sort((a, b) => a.packageId < b.packageId ? -1 : a.packageId > b.packageId ? 1 : 0);
+              .sort((a, b) => a.packageId < b.packageId ? -1 : a.packageId > b.packageId ? 1 : 0));
           },
           async quota() { const values = [...data.packages.values()].filter(value => value.state !== "deleted"); return { count: values.length, bytes: values.reduce((sum, value) => sum + value.byteLength, 0), lifetimeCount: data.packages.size }; },
           async insertPackage(value) {
@@ -104,8 +115,10 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
             assertValidPackageTransition(current, { uploadSettled: true });
             current.uploadSettled = true;
           },
-          async listBindings() { return [...data.bindings.values()].sort((a, b) => a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0); },
-          async getBinding(pluginId) { return data.bindings.get(pluginId) ?? null; },
+          async listBindings() {
+            return structuredClone([...data.bindings.values()].sort((a, b) => a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0));
+          },
+          async getBinding(pluginId) { return structuredClone(data.bindings.get(pluginId) ?? null); },
           async saveBinding(value) {
             writing();
             const pkg = data.packages.get(value.packageId);
