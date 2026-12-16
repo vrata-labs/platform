@@ -893,6 +893,7 @@ function writeFsRulesSimulator(
     preserveRealpathCase?: boolean;
     maxNameBytes?: number;
     failOpenCode?: string;
+    sameProbeFileId?: boolean;
     failUnlinkCalls?: number[];
   }
 ): void {
@@ -908,6 +909,7 @@ const mutationLogPath = ${JSON.stringify(options.mutationLogPath ?? null)};
 const preserveRealpathCase = ${JSON.stringify(Boolean(options.preserveRealpathCase))};
 const maxNameBytes = ${JSON.stringify(options.maxNameBytes ?? null)};
 const failOpenCode = ${JSON.stringify(options.failOpenCode ?? null)};
+const sameProbeFileId = ${JSON.stringify(options.sameProbeFileId ?? false)};
 const failUnlinkCalls = new Set(${JSON.stringify(options.failUnlinkCalls ?? [])});
 let unlinkCount = 0;
 
@@ -977,7 +979,12 @@ fsp.open = async function(p, ...args) {
     err.code = failOpenCode;
     throw err;
   }
-  return origOpen(mapPath(p), ...args);
+  const handle = await origOpen(mapPath(p), ...args);
+  if (sameProbeFileId && rel !== null && path.basename(rel).startsWith(".vrata-plugin-check-")) {
+    const stat = handle.stat.bind(handle);
+    handle.stat = async (...options) => Object.assign(await stat(...options), { dev: 1n, ino: 1n });
+  }
+  return handle;
 };
 fsp.lstat = async function(p, ...args) {
   checkNameLength(p);
@@ -1200,10 +1207,42 @@ test("CLI detects colliding new output names under target filesystem rules befor
   assert.equal(nfdRoom.includes(serverMarker), true);
 }));
 
-test("CLI probes two outputs using only temporary names and aborts without touching final paths on name limits or cleanup errors", () => temporary(directory => {
+test("CLI probes two outputs using only temporary names and aborts without touching final paths on matching IDs, name limits or cleanup errors", () => temporary(directory => {
   const realDir = realpathSync(directory);
   const serverMarker = "VRATA_TEMP_PROBE_ONLY_SERVER_MARKER";
   writeTwoPartProject(realDir, serverMarker);
+
+  // Both exclusive opens succeed, so both paths need cleanup even when stat reports the same identity.
+  const sameIdRoot = join(realDir, "same-id-root");
+  mkdirSync(sameIdRoot);
+  const sameIdPreload = join(realDir, "same-id-fs.cjs");
+  const sameIdMutationLog = join(realDir, "same-id-mutations.log");
+  const sameIdRenameLog = join(realDir, "same-id-renames.log");
+  writeFsRulesSimulator(sameIdPreload, {
+    targetRoot: sameIdRoot,
+    mode: "case-sensitive",
+    renameLogPath: sameIdRenameLog,
+    mutationLogPath: sameIdMutationLog,
+    sameProbeFileId: true
+  });
+  assert.deepEqual(
+    callWithPreload(realDir, sameIdPreload, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "same-id-root/client.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "same-id-root/room.mjs"
+    ], 2).error,
+    { code: "cli_usage" }
+  );
+  assert.equal(existsSync(sameIdRenameLog), false);
+  const sameIdEntries = assertOnlyProbeTempMutations(sameIdMutationLog);
+  const opened = sameIdEntries.filter(entry => entry.op === "open").map(entry => entry.rel);
+  const removed = sameIdEntries.filter(entry => entry.op === "unlink").map(entry => entry.rel);
+  assert.equal(opened.length, 2);
+  assert.notEqual(opened[0], opened[1]);
+  assert.deepEqual(removed.sort(), opened.sort());
+  assert.deepEqual(readdirSync(sameIdRoot), []);
 
   // Name length limit: temporary probe exceeds NAME_MAX -> fail safely without touching final destination paths.
   const longRoot = join(realDir, "long-root");

@@ -148,7 +148,6 @@ async function probeDistinctNamesInDirectory(
         const fileId = fileIdFromStats(probeStat);
         if (fileId !== null) {
           if (createdFileIds.has(fileId)) {
-            createdPaths.pop();
             throw new RoomPluginCliError("cli_usage", 2);
           }
           createdFileIds.add(fileId);
