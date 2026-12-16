@@ -99,17 +99,25 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
     // Runtime and source bytes require an actual session, never an administrator author override.
     const runtimeRoute = route === "runtime" || packageRoute?.[2] === "/content";
     if (runtimeRoute && actor.actorType !== "room-session") throw new RoomPluginHttpError(401, "identity_required");
+    // Only metadata GETs negotiate a representation. No claims or credentials in URLs.
+    const requestedFormat = (): 1 | 2 => {
+      if (!url.search) return 1;
+      if (request.method === "GET" && (route === "packages" || route === "runtime")) {
+        if (url.search === "?schemaVersion=1") return 1;
+        if (url.search === "?schemaVersion=2") return 2;
+      }
+      throw new RoomPluginHttpError(400, "plugin_invalid_request");
+    };
     const access = deps.storage.roomPluginAccess;
     const service = createRoomPluginHttpPackageService(access, deps.getBlobs);
     if (runtimeRoute) {
       if (request.method !== "GET") throw new RoomPluginHttpError(405, "plugin_method_not_allowed");
       if (actor.actorType !== "room-session") throw new RoomPluginHttpError(401, "identity_required");
       const runtime = access.runtime(actor);
-      // Reject all URL credentials/claims, including optional caller-selected binding tuples.
-      if (url.search) throw new RoomPluginHttpError(400, "plugin_invalid_request");
+      const format = requestedFormat();
       if (route === "runtime") {
         let body: unknown;
-        await fenced(release => runtime.releaseSnapshot(snapshot => { body = roomPluginRuntimeHttpDto(roomId, snapshot); release(); }),
+        await fenced(release => runtime.releaseSnapshot(snapshot => { body = roomPluginRuntimeHttpDto(roomId, snapshot, format); release(); }),
           () => send(200, body));
       } else {
         const packageId = segment(packageRoute![1], "package");
@@ -130,14 +138,14 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
     const auditAction = (action: string) => {
       if (pageRoute && actorId) audit = { roomId, actorId, action };
     };
-    if (url.search) throw new RoomPluginHttpError(400, "plugin_invalid_request");
+    const format = requestedFormat();
     const ack = async (status: number, body: unknown) => {
       // Ignore fresh library metadata: only the known own result may be acknowledged after live authorization.
       await fenced(release => author.releaseLibrary(() => { release(); }), () => send(status, body));
     };
     if (route === "packages" && request.method === "GET") {
       let body: unknown;
-      await fenced(release => author.releaseLibrary(library => { body = roomPluginLibraryHttpDto(library); release(); }), () => send(200, body));
+      await fenced(release => author.releaseLibrary(library => { body = roomPluginLibraryHttpDto(library, format); release(); }), () => send(200, body));
     } else if (route === "packages" && request.method === "POST") {
       auditAction("upload");
       const bytes = await readRoomPluginRequestBytes(request, ROOM_PLUGIN_LIMITS.artifactBytes);

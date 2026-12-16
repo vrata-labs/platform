@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
 import { Pool } from "pg";
 import { RoomPluginValidationError } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
@@ -23,6 +23,7 @@ import {
   validateRoomPluginBindingDescriptor
 } from "./format.js";
 import { createMemoryRoomPlugins } from "./memory.js";
+import { roomPluginLibraryHttpDto } from "./http-dto.js";
 import { createPostgresRoomPluginAdapter } from "./postgres.js";
 import {
   RW_FIXTURE_BACKEND_FINGERPRINT,
@@ -679,13 +680,30 @@ test("PostgreSQL lock timeout rolls back schema installation and runtime plugin 
   });
 });
 
-test("PostgreSQL preserves hashes, enforces DB CHECK constraints and trigger immutability on mixed R-fixture", {
-  skip: skipPostgres,
-  timeout: 60_000
-}, async t => {
-  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
-  const storage = new PostgresStorage(pool);
-  await storage.init();
+// These cases mutate only their own rooms. Install the full schema and template
+// catalog once; migration, lock and protocol-changing tests retain separate schemas.
+describe("PostgreSQL mixed libraries", { skip: skipPostgres, concurrency: false }, () => {
+  let pool: Pool;
+  let storage: PostgresStorage;
+  let cleanup: (() => Promise<void>) | undefined;
+  const options = { timeout: 60_000 };
+  before(async () => {
+    const isolated = await createIsolatedPostgres(fn => { cleanup = fn; });
+    pool = isolated.pool;
+    storage = new PostgresStorage(pool);
+    await storage.init();
+  }, options);
+  after(async () => { await cleanup?.(); }, options);
+
+  test("PostgreSQL preserves hashes, enforces DB CHECK constraints and trigger immutability on mixed R-fixture",
+    options, () => checkMixedConstraints(pool, storage));
+  test("PostgreSQL returns independent snapshots and rejects mismatched or missing v2 descriptors on both reads",
+    options, () => checkMixedSnapshots(pool, storage));
+  test("PostgreSQL cleans up dependent mixed v1/v2 data safely while preserving hashes through tombstones and isolating other rooms",
+    options, () => checkMixedCleanup(pool, storage));
+});
+
+async function checkMixedConstraints(pool: Pool, storage: PostgresStorage) {
   const adapter = createPostgresRoomPluginAdapter(pool);
   const room = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Mixed Constraint Room" });
   const scope: RoomPluginScope = { tenantId: room.tenantId, roomId: room.roomId };
@@ -819,15 +837,14 @@ test("PostgreSQL preserves hashes, enforces DB CHECK constraints and trigger imm
   assert.deepEqual(updatedV1.config, { greeting: "Updated v1 inside mixed room" });
   const survivingV2 = updated.bindings.find(item => item.pluginId === v2LocalBinding.pluginId)!;
   assert.deepEqual(survivingV2.descriptor, validDesc);
-});
+  const legacy = roomPluginLibraryHttpDto({ ...updated, packages: allPackages.filter(pkg => pkg.state !== "deleted") });
+  assert.equal(legacy.revision, updated.revision);
+  assert.deepEqual(legacy.bindings.map(binding => binding.packageId), [v1Pkg.packageId]);
+  assert.deepEqual(legacy.bindings[0]!.config, updatedV1.config);
+  assert.ok(legacy.packages.every(pkg => pkg.manifest.schemaVersion === 1));
+}
 
-test("PostgreSQL returns independent snapshots and rejects mismatched or missing v2 descriptors on both reads", {
-  skip: skipPostgres,
-  timeout: 60_000
-}, async t => {
-  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
-  const storage = new PostgresStorage(pool);
-  await storage.init();
+async function checkMixedSnapshots(pool: Pool, storage: PostgresStorage) {
   const room = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Snapshot Room" });
   const scope = { tenantId: room.tenantId, roomId: room.roomId };
   const { repository } = createPostgresRoomPluginAdapter(pool);
@@ -846,15 +863,9 @@ test("PostgreSQL returns independent snapshots and rejects mismatched or missing
     );
     await assert.rejects(storage.roomPlugins.readBindings(scope), hasStorageError("plugin_invalid_binding"));
   }
-});
+}
 
-test("PostgreSQL cleans up dependent mixed v1/v2 data safely while preserving hashes through tombstones and isolating other rooms", {
-  skip: skipPostgres,
-  timeout: 60_000
-}, async t => {
-  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
-  const storage = new PostgresStorage(pool);
-  await storage.init();
+async function checkMixedCleanup(pool: Pool, storage: PostgresStorage) {
   const adapter = createPostgresRoomPluginAdapter(pool);
 
   const targetRoom = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Target Cleanup Room" });
@@ -918,7 +929,7 @@ test("PostgreSQL cleans up dependent mixed v1/v2 data safely while preserving ha
   assert.deepEqual(neighborPackages, neighborFixture.packages.map(item => item.record));
   const neighborBindings = await storage.roomPlugins.readBindings(neighborScope);
   assert.deepEqual(neighborBindings, { revision: neighborFixture.revision, bindings: sortBindings(neighborFixture.bindings) });
-});
+}
 
 test("PostgreSQL and Memory adapters match identically on the full mixed R-fixture, errors and cleanup", {
   skip: skipPostgres,
@@ -976,6 +987,18 @@ test("PostgreSQL and Memory adapters match identically on the full mixed R-fixtu
   // Error parity on invalid package insert, invalid transition, missing package and invalid v2 binding.
   const duplicatePkg = fixture.byKey.v2RoomChess.record;
   for (const adapter of [pgAdapter, memAdapter]) {
+    const author = adapter.access.author({ actorType: "administrator", scope });
+    await author.releaseLibrary(library => {
+      const legacy = roomPluginLibraryHttpDto(library);
+      assert.equal(legacy.revision, fixture.revision);
+      assert.deepEqual(legacy.bindings.map(binding => binding.packageId), [fixture.byKey.legacyWelcome.record.packageId]);
+      assert.ok(legacy.packages.every(pkg => pkg.manifest.schemaVersion === 1));
+      assert.equal(roomPluginLibraryHttpDto(library, 2).bindings.length, fixture.bindings.length);
+    });
+    await assert.rejects(author.removeBinding(duplicatePkg.pluginId, fixture.revision), hasStorageError("plugin_invalid_binding"));
+    await assert.rejects(author.beginPackageDeletion(fixture.byKey.v2CleanupPending.record.packageId),
+      hasStorageError("plugin_package_not_found"));
+    assert.equal(await adapter.storage.readRevision(scope), fixture.revision);
     await assert.rejects(
       adapter.repository.transaction(scope, tx => tx.insertPackage({ ...duplicatePkg, state: "reserved", uploadSettled: false })),
       hasStorageError("plugin_version_conflict")

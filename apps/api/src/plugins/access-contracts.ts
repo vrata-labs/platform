@@ -78,6 +78,7 @@ export interface RoomPluginContinuation {
   confirmDeletion(ticket: RoomPluginCleanupTicket): Promise<void>;
 }
 export interface RoomPluginAccessFactory {
+  readonly uploadPolicy?: import("./storage.js").RoomPluginUploadPolicy;
   author(actor: RoomPluginAuthorActor): RoomPluginAuthorAccess;
   runtime(actor: RoomPluginSessionActor): RoomPluginRuntimeAccess;
   readonly continuation: RoomPluginContinuation;

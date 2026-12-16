@@ -24,6 +24,11 @@ function confirmedAuthorDenial(error: unknown): boolean {
 }
 
 export function createRoomPluginHttpPackageService(access: RoomPluginAccessFactory, getBlobs: () => RoomPluginBlobStorage) {
+  const validate = access.uploadPolicy?.validate ?? validateRoomPluginArtifact;
+  async function verifyStored(value: Readonly<RoomPluginPackage>, blobs: RoomPluginBlobStorage) {
+    const stored = validate(await blobs.read(scope(value), value.storageKey), value.artifactSha256);
+    if (stored.byteLength !== value.byteLength) throw new RoomPluginStorageError("plugin_package_not_ready");
+  }
   async function settleUpload(ticket: RoomPluginUploadTicket, outcome: "acked" | "rejected"): Promise<RoomPluginCleanupTicket | null> {
     const backoffMs = [100, 250] as const;
     for (let attempt = 0; ; attempt++) {
@@ -76,7 +81,7 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
   return {
     async savePackage(author: RoomPluginAuthorAccess, input: Uint8Array): Promise<RoomPluginPackage> {
       await author.authorize();
-      const validated = validateRoomPluginArtifact(input);
+      const validated = validate(input);
       const blobs = getBlobs();
       const ticket = await author.reservePackage(validated.bytes, blobs.backendFingerprint);
       const value = ticket.package;
@@ -88,8 +93,7 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
       if (ticket.disposition === "resume") {
         if (value.state !== "reserved" || !value.uploadSettled) throw new RoomPluginStorageError("plugin_upload_pending");
         // A matching GET proves bytes, never the termination of an unknown original PUT.
-        const stored = validateRoomPluginArtifact(await blobs.read(scope(value), value.storageKey), value.artifactSha256);
-        if (stored.byteLength !== value.byteLength) throw new RoomPluginStorageError("plugin_package_not_ready");
+        await verifyStored(value, blobs);
         return publish(author, ticket, blobs);
       }
       if (ticket.disposition !== "write" || value.state !== "reserved" || value.uploadSettled) {
@@ -109,6 +113,7 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
           throw new RoomPluginStorageError("room_plugin_cleanup_pending");
         }
       } catch (error) { throw new RoomPluginHttpOperationPending(error); }
+      if (value.manifest.schemaVersion === 2) await verifyStored(value, blobs);
       return publish(author, ticket, blobs);
     },
     async deletePackage(author: RoomPluginAuthorAccess, packageId: string): Promise<Readonly<RoomPluginPackage>> {
@@ -121,6 +126,7 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
     async releaseContent(runtime: RoomPluginRuntimeAccess, packageId: string,
       send: (bytes: Uint8Array, value: Readonly<RoomPluginPackage>) => undefined): Promise<void> {
       const ticket = await runtime.prepareBoundContent(packageId);
+      if (ticket.package.manifest.schemaVersion !== 1) throw new RoomPluginAccessError("plugin_content_not_bound");
       const blobs = getBlobs(); sameBackend(ticket.package, blobs);
       const bytes = await blobs.read(scope(ticket.package), ticket.package.storageKey);
       // The backend validates a private copy and the exact captured binding tuple at final release.

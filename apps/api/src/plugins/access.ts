@@ -4,7 +4,7 @@ import { RoomPluginAccessError, type RoomPluginAccessFactory, type RoomPluginAut
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginRepository, type RoomPluginScope,
   type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
 import { pluginSessionGuard } from "./access-policy.js";
-import { createRoomPluginStorage, roomPluginPrefix } from "./storage.js";
+import { createRoomPluginStorage, legacyUploadPolicy, roomPluginPrefix } from "./storage.js";
 
 interface Upload { scope: RoomPluginScope; package: RoomPluginPackage; owner: object; disposition: RoomPluginUploadTicket["disposition"];
   outcome?: "acked" | "rejected" }
@@ -50,7 +50,8 @@ function opaque<T>(members: object): T {
   return Object.freeze(ticket) as T;
 }
 
-export function createRoomPluginAccess(repository: RoomPluginRepository, now = Date.now): RoomPluginAccessFactory {
+export function createRoomPluginAccess(repository: RoomPluginRepository, now = Date.now,
+  uploadPolicy = legacyUploadPolicy): RoomPluginAccessFactory {
   const uploads = new WeakMap<object, Upload>();
   const cleanups = new WeakMap<object, Cleanup>();
   const contents = new WeakMap<object, Content>();
@@ -68,7 +69,8 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
   const continuation = <T>(value: Cleanup, operation: (tx: RoomPluginTransaction) => Promise<T>) =>
     repository.transaction(value.scope, operation, { pageDeletion: value.pageDeletion });
   // Reuse T04 reducers on the already-held transaction. This facade never escapes and never calls the pool again.
-  const metadata = (tx: RoomPluginTransaction) => createRoomPluginStorage({ transaction: (_scope, operation) => operation(tx) }, { resumeSettledUploads: true });
+  const metadata = (tx: RoomPluginTransaction) => createRoomPluginStorage({ transaction: (_scope, operation) => operation(tx) },
+    { resumeSettledUploads: true, uploadPolicy });
   const actorScope = (actor: RoomPluginAuthorActor): RoomPluginScope => {
     if (actor?.actorType !== "room-session" && actor?.actorType !== "administrator" && actor?.actorType !== "page-session") {
       throw new RoomPluginAccessError("plugin_author_forbidden");
@@ -80,6 +82,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
     return owned;
   };
   return {
+    uploadPolicy,
     author(original) {
       const actor = structuredClone(original), scope = actorScope(actor), owner = {};
       const transact = <T>(operation: (tx: RoomPluginTransaction) => Promise<T>, readOnly = false) =>
@@ -116,7 +119,11 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           return { ...result, previous: previous ? { version: previous.version, artifactSha256: previous.artifactSha256 } : undefined };
         }),
         async beginPackageDeletion(packageId) {
-          const value = await transact(tx => metadata(tx).beginPackageDeletion(scope, packageId));
+          const value = await transact(async tx => {
+            const current = await tx.getPackage(packageId);
+            if (current?.manifest.schemaVersion !== 1) throw new RoomPluginStorageError("plugin_package_not_found");
+            return metadata(tx).beginPackageDeletion(scope, packageId);
+          });
           return cleanupTicket(value, actor.actorType === "page-session");
         },
         releaseLibrary: send => transact(async tx => {
@@ -143,7 +150,9 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           const admitted = await transact(async tx => {
             const value = await tx.getPackage(packageId);
             const binding = (await tx.listBindings()).find(binding => binding.packageId === packageId && bound(binding, value));
-            if (!binding || !value) throw new RoomPluginAccessError("plugin_content_not_bound");
+            if (!binding || binding.descriptor || value?.manifest.schemaVersion !== 1) {
+              throw new RoomPluginAccessError("plugin_content_not_bound");
+            }
             return { package: value, binding, revision: tx.state.revision };
           });
           const ticket = opaque<RoomPluginContentTicket>(admitted);

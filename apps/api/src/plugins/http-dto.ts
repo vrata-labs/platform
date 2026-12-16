@@ -1,4 +1,4 @@
-import { ROOM_PLUGIN_LIMITS, parseRoomPluginJson, validateRoomPluginCapabilities,
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_SDK_API_VERSION, parseRoomPluginJson, validateRoomPluginCapabilities,
   validateRoomPluginData, type AnyRoomPluginManifest, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import { validateRoomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
 import type { RoomPluginAuthorLibrary, RoomPluginRuntimeSnapshot } from "./access-contracts.js";
@@ -49,6 +49,7 @@ export function parseRoomPluginUnbindHttpBody(bytes: Uint8Array): number {
 }
 
 function manifestDto(value: AnyRoomPluginManifest) {
+  if (value.schemaVersion === 2) return structuredClone(value);
   if (value.schemaVersion !== 1) throw new RoomPluginStorageError("plugin_invalid_binding");
   return { schemaVersion: value.schemaVersion, sdkApiVersion: value.sdkApiVersion, id: value.id,
     version: value.version, displayName: value.displayName, requestedCapabilities: [...value.requestedCapabilities],
@@ -64,11 +65,23 @@ export function roomPluginBindingHttpDto(value: StoredRoomPluginBinding) {
     artifactSha256: value.artifactSha256, enabled: value.enabled, generation: value.generation, bindingRevision: value.bindingRevision,
     config: structuredClone(value.config), approvedCapabilities: [...value.approvedCapabilities] };
 }
-export function roomPluginLibraryHttpDto(value: RoomPluginAuthorLibrary) {
-  return { packages: value.packages.map(roomPluginPackageHttpDto), bindings: value.bindings.map(roomPluginBindingHttpDto), revision: value.revision };
+export function roomPluginLibraryHttpDto(value: RoomPluginAuthorLibrary, format: 1 | 2 = 1) {
+  const packages = value.packages.filter(pkg => pkg.manifest.schemaVersion === 1 || format === 2);
+  const bindings = value.bindings.filter(binding => !binding.descriptor || format === 2);
+  return { ...(format === 2 ? { schemaVersion: format } : {}), packages: packages.map(roomPluginPackageHttpDto),
+    bindings: bindings.map(binding => ({ ...roomPluginBindingHttpDto(binding),
+      ...(binding.descriptor ? { descriptor: structuredClone(binding.descriptor) } : {}) })),
+    revision: value.revision };
 }
-export function roomPluginRuntimeHttpDto(roomId: string, value: RoomPluginRuntimeSnapshot) {
-  return { schemaVersion: 1, sdkApiVersion: 1, revision: value.revision, leaseExpiresAtMs: value.leaseExpiresAtMs,
-    bindings: value.bindings.filter(binding => binding.enabled).map(binding => ({ ...roomPluginBindingHttpDto(binding),
-      contentUrl: `/api/rooms/${encodeURIComponent(roomId)}/plugins/packages/${encodeURIComponent(binding.packageId)}/content` })) };
+export function roomPluginRuntimeHttpDto(roomId: string, value: RoomPluginRuntimeSnapshot, format: 1 | 2 = 1) {
+  return { schemaVersion: format, sdkApiVersion: format === 2 ? ROOM_PLUGIN_V2_SDK_API_VERSION : 1,
+    revision: value.revision, leaseExpiresAtMs: value.leaseExpiresAtMs,
+    bindings: value.bindings.filter(binding => binding.enabled && (!binding.descriptor || format === 2)).map(binding => {
+      // R can identify an installation, but grants no v2 execution, configuration or content access.
+      if (binding.descriptor) return { schemaVersion: 2, bindingId: binding.bindingId, pluginId: binding.pluginId,
+        packageId: binding.packageId, version: binding.version, generation: binding.generation,
+        bindingRevision: binding.bindingRevision, artifactSha256: binding.artifactSha256, available: false };
+      return { ...(format === 2 ? { schemaVersion: 1 } : {}), ...roomPluginBindingHttpDto(binding),
+        contentUrl: `/api/rooms/${encodeURIComponent(roomId)}/plugins/packages/${encodeURIComponent(binding.packageId)}/content` };
+    }) };
 }
