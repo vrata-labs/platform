@@ -132,6 +132,8 @@ export interface StoredRoomPluginBinding extends RoomPluginBinding, RoomPluginSc
 }
 export interface RoomPluginBindings { revision: number; bindings: StoredRoomPluginBinding[] }
 export interface RoomPluginBindingInput {
+  schemaVersion?: 2;
+  bindingApproval?: { artifactSha256: string; descriptorSha256: string };
   packageId: string;
   version: string;
   artifactSha256: string;
@@ -181,6 +183,7 @@ export interface RoomPluginTransaction {
   /** Active plugin schema threshold read from API policy when the transaction holds access admission. */
   pluginSchemaVersion?: RoomPluginSchemaVersion;
   actorId?: string;
+  sessionRoles?: readonly RoomPluginAccessRole[];
   recordPageChange?(result: RoomMonitorChange["result"]): Promise<void>;
   /** Synchronous check at mutation/release; adapters also check before committing. */
   checkAccess?(): void;
@@ -208,5 +211,5 @@ export interface RoomPluginTransactionOptions {
   /** Records a completed deletion that was already authorized before deleting the blob. */
   pageDeletion?: boolean;
   /** Internal server admission, never a caller/body-selected scope or role. */
-  access?: { actor?: import("./access-contracts.js").RoomPluginAuthorActor; author?: boolean };
+  access?: { actor?: import("./access-contracts.js").RoomPluginAuthorActor; author?: boolean; channel?: boolean };
 }

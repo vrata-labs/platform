@@ -1,7 +1,76 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { assertActorSession } from "../identity/authority.js";
 import type { RoomEffectActor, RoomEffectGuard } from "../identity/effect-write-guard.js";
 import type { RoomRecord } from "../storage-contracts.js";
 import { RoomPluginAccessError, type RoomPluginAuthorActor, type RoomPluginSessionActor } from "./access-contracts.js";
+import { RoomPluginStorageError, type RoomPluginAccessRole, type RoomPluginBindingDescriptor,
+  type RoomPluginPackage, type StoredRoomPluginBinding } from "./contracts.js";
+import { SCENE_CAPABILITIES, validateRoomPluginBindingDescriptor } from "./format.js";
+
+/** Synchronous server-side lookup under the room fence. No request fields are policy inputs. */
+export type RoomPluginBindingPolicy = (key: Pick<RoomPluginPackage, "tenantId" | "roomId" | "pluginId" | "packageId" | "artifactSha256">) => {
+  descriptor: RoomPluginBindingDescriptor;
+  currentScene: RoomPluginBindingDescriptor["scene"];
+  availableResources: RoomPluginBindingDescriptor["resources"];
+  availableCatalogRefs: RoomPluginBindingDescriptor["catalogRefs"];
+} | null;
+
+/** JSONB may reorder object keys. Arrays retain the exact order presented for approval. */
+export function bindingDescriptorSha256(descriptor: RoomPluginBindingDescriptor): string {
+  const json = JSON.stringify(descriptor, (_key, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+  return createHash("sha256").update(json).digest("hex");
+}
+
+export function resolvePluginBinding(policy: RoomPluginBindingPolicy, pkg: RoomPluginPackage): RoomPluginBindingDescriptor {
+  const { tenantId, roomId, pluginId, packageId, artifactSha256, manifest } = pkg;
+  const current = policy({ tenantId, roomId, pluginId, packageId, artifactSha256 });
+  if (!current || manifest.schemaVersion !== 2) throw new RoomPluginStorageError("plugin_invalid_binding");
+  const descriptor = validateRoomPluginBindingDescriptor(current.descriptor, manifest);
+  const { scene, resources, catalogRefs, channels, capabilities } = descriptor;
+  if ((scene && !isDeepStrictEqual(scene, current.currentScene))
+    || resources.some(ref => !current.availableResources.some(item => isDeepStrictEqual(item, ref)))
+    || catalogRefs.some(ref => !current.availableCatalogRefs.some(item => isDeepStrictEqual(item, ref)))
+    || capabilities.some(id => SCENE_CAPABILITIES.has(id)
+      && !resources.some(resource => resource.capability === id))
+    || capabilities.includes("data.public.read") !== catalogRefs.some(ref => ref.kind === "public-data")
+    || catalogRefs.some(ref => ref.kind === "external-api" && !channels.some(channel => channel.catalogRef === ref.logicalName))
+    || channels.some(channel => channel.owner === "room" && !capabilities.includes("room.execute"))) {
+    throw new RoomPluginStorageError("plugin_invalid_binding");
+  }
+  return descriptor;
+}
+
+export function pluginSessionRoles(current: RoomEffectActor): RoomPluginAccessRole[] {
+  const roles: RoomPluginAccessRole[] = [current.role === "admin" ? "administrator" : current.role];
+  if (current.isOwner) roles.push("owner");
+  if (current.roomAdministratorAssignmentId) roles.push("administrator");
+  return roles;
+}
+
+export type PluginChannelAction = { channel: string; kind: "read" } | { channel: string; kind: "command"; operation: string };
+
+export function allowsPluginChannel(binding: StoredRoomPluginBinding, roles: readonly RoomPluginAccessRole[],
+  action: PluginChannelAction): boolean {
+  const descriptor = binding.descriptor;
+  if (!binding.enabled || !descriptor) return false;
+  const channel = descriptor.channels.find(item => item.name === action.channel);
+  if (!channel) return false;
+  const permissions = channel.permissions;
+  if (action.kind === "read") {
+    return descriptor.capabilities.includes("shared.snapshot.read")
+      && roles.some(role => descriptor.readRoles.includes(role) && permissions.readRoles.includes(role));
+  }
+  if (action.kind !== "command" || typeof action.operation !== "string"
+    || !descriptor.capabilities.includes("shared.command.send")) return false;
+  const qualified = `${channel.name}.${action.operation}`;
+  if (!Object.hasOwn(permissions.operationRoles, action.operation) || !Object.hasOwn(descriptor.operationRoles, qualified)) return false;
+  return roles.some(role => permissions.operationRoles[action.operation].includes(role)
+    && descriptor.operationRoles[qualified].includes(role));
+}
 
 export function assertPluginIdentityFloor(minimum: number): void {
   if (!Number.isSafeInteger(minimum) || minimum < 2) throw new RoomPluginAccessError("plugin_identity_not_active");

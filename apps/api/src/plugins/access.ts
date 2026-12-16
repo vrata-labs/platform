@@ -3,7 +3,8 @@ import { RoomPluginAccessError, type RoomPluginAccessFactory, type RoomPluginAut
   type RoomPluginContentTicket, type RoomPluginSessionActor, type RoomPluginUploadTicket } from "./access-contracts.js";
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginRepository, type RoomPluginScope,
   type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
-import { pluginSessionGuard } from "./access-policy.js";
+import { allowsPluginChannel, bindingDescriptorSha256, pluginSessionGuard, resolvePluginBinding,
+  type RoomPluginBindingPolicy } from "./access-policy.js";
 import { createRoomPluginStorage, legacyUploadPolicy, roomPluginPrefix } from "./storage.js";
 
 interface Upload { scope: RoomPluginScope; package: RoomPluginPackage; owner: object; disposition: RoomPluginUploadTicket["disposition"];
@@ -51,7 +52,7 @@ function opaque<T>(members: object): T {
 }
 
 export function createRoomPluginAccess(repository: RoomPluginRepository, now = Date.now,
-  uploadPolicy = legacyUploadPolicy): RoomPluginAccessFactory {
+  uploadPolicy = legacyUploadPolicy, bindingPolicy?: RoomPluginBindingPolicy): RoomPluginAccessFactory {
   const uploads = new WeakMap<object, Upload>();
   const cleanups = new WeakMap<object, Cleanup>();
   const contents = new WeakMap<object, Content>();
@@ -70,7 +71,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
     repository.transaction(value.scope, operation, { pageDeletion: value.pageDeletion });
   // Reuse T04 reducers on the already-held transaction. This facade never escapes and never calls the pool again.
   const metadata = (tx: RoomPluginTransaction) => createRoomPluginStorage({ transaction: (_scope, operation) => operation(tx) },
-    { resumeSettledUploads: true, uploadPolicy });
+    { resumeSettledUploads: true, uploadPolicy, bindingPolicy });
   const actorScope = (actor: RoomPluginAuthorActor): RoomPluginScope => {
     if (actor?.actorType !== "room-session" && actor?.actorType !== "administrator" && actor?.actorType !== "page-session") {
       throw new RoomPluginAccessError("plugin_author_forbidden");
@@ -107,11 +108,14 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
             return value;
           });
         },
-        putBinding: (pluginId, input, expected) => transact(async tx => {
-          const result = await metadata(tx).putBinding(scope, pluginId, input, expected);
-          await tx.recordPageChange?.(result.revision === expected ? "unchanged" : "updated");
-          return result;
-        }),
+        async putBinding(pluginId, input, expected) {
+          const owned = input.schemaVersion === 2 ? structuredClone(input) : input;
+          return transact(async tx => {
+            const result = await metadata(tx).putBinding(scope, pluginId, owned, expected);
+            await tx.recordPageChange?.(result.revision === expected ? "unchanged" : "updated");
+            return result;
+          });
+        },
         removeBinding: (pluginId, expected) => transact(async tx => {
           const previous = await tx.getBinding(pluginId);
           const result = await metadata(tx).removeBinding(scope, pluginId, expected);
@@ -139,6 +143,26 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
       const transact = <T>(operation: (tx: RoomPluginTransaction) => Promise<T>) =>
         repository.transaction(scope, async tx => { open(tx); return operation(tx); }, { readOnly: true, access: { actor } });
       return {
+        async allowsChannel(pluginId, bindingId, generation, action) {
+          if (!bindingPolicy) return false;
+          const requested = structuredClone(action);
+          return repository.transaction(scope, async tx => {
+            open(tx);
+            if (tx.pluginSchemaVersion !== 2) return false;
+            const binding = await tx.getBinding(pluginId);
+            if (!binding?.descriptor || binding.bindingId !== bindingId || binding.generation !== generation) return false;
+            const pkg = await tx.getPackage(binding.packageId);
+            if (!bound(binding, pkg)) return false;
+            check(tx);
+            if (!allowsPluginChannel(binding, tx.sessionRoles ?? [], requested)) return false;
+            try {
+              return bindingDescriptorSha256(resolvePluginBinding(bindingPolicy, pkg)) === bindingDescriptorSha256(binding.descriptor);
+            } catch (error) {
+              if (error instanceof RoomPluginStorageError && error.code === "plugin_invalid_binding") return false;
+              throw error;
+            }
+          }, { readOnly: true, access: { actor, channel: true } });
+        },
         releaseSnapshot: send => transact(async tx => {
           const bindings: StoredRoomPluginBinding[] = [];
           for (const binding of await tx.listBindings()) if (bound(binding, await tx.getPackage(binding.packageId))) bindings.push(binding);

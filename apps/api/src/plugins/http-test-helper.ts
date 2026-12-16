@@ -52,6 +52,7 @@ export function pluginHttpFixture() {
       send({ revision, packages: value.state === "deleted" ? [] : [structuredClone(value)], bindings: structuredClone(bindings) }); }
   };
   const runtime: RoomPluginRuntimeAccess = {
+    async allowsChannel() { return false; },
     async releaseSnapshot(send) { calls.push("release-snapshot"); admit();
       send({ revision, bindings: structuredClone(bindings), leaseExpiresAtMs: Math.min(Date.now() + 5000, actor.expiresAtSeconds * 1000) }); },
     async prepareBoundContent() { calls.push("prepare-content"); admit();

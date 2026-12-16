@@ -66,6 +66,9 @@ export interface RoomPluginAuthorAccess {
   releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined): Promise<void>;
 }
 export interface RoomPluginRuntimeAccess {
+  /** Point-in-time decision only; never a transferable grant. */
+  allowsChannel(pluginId: string, bindingId: string, generation: number,
+    action: import("./access-policy.js").PluginChannelAction): Promise<boolean>;
   releaseSnapshot(send: (snapshot: RoomPluginRuntimeSnapshot) => undefined): Promise<void>;
   prepareBoundContent(packageId: string): Promise<RoomPluginContentTicket>;
   /** Validates a private byte copy, then rechecks session/tuple at synchronous release. */

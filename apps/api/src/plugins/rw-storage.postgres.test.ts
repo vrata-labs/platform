@@ -3,11 +3,16 @@ import { randomUUID } from "node:crypto";
 import test, { after, before, describe } from "node:test";
 import { Pool } from "pg";
 import { RoomPluginValidationError } from "@vrata/room-plugin-sdk";
-import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { createRoomPluginAccess } from "./access.js";
+import { bindingDescriptorSha256, type RoomPluginBindingPolicy } from "./access-policy.js";
+import { parseRoomPluginBindingHttpBody } from "./http-dto.js";
+import { createRoomPluginStorage } from "./storage.js";
 import { MemoryStorage, PostgresStorage } from "../storage.js";
 import {
   ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
   RoomPluginStorageError,
+  type RoomPluginBindingInput,
   type RoomPluginBindingDescriptorV2,
   type RoomPluginRepository,
   type RoomPluginRoomState,
@@ -34,6 +39,147 @@ import {
 } from "./rw-storage-fixture.test-helper.js";
 
 const skipPostgres = !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI;
+
+function isolatedBindingWriter(repository: RoomPluginRepository, policy: RoomPluginBindingPolicy) {
+  return createRoomPluginAccess(repository, Date.now, {
+    validate: validateAnyRoomPluginArtifact,
+    assertWritable(version, active) { assert.equal(version, active); }
+  }, policy);
+}
+
+function trustedPolicy(descriptor: RoomPluginBindingDescriptorV2) {
+  return { descriptor, currentScene: descriptor.scene, availableResources: descriptor.resources, availableCatalogRefs: descriptor.catalogRefs };
+}
+
+async function exerciseBindingRace(repository: RoomPluginRepository, scope: RoomPluginScope) {
+  const fixture = createMixedLibraryFixture(scope);
+  const first = fixture.byKey.v2RoomChess;
+  const { manifest } = first.record;
+  assert.ok(manifest.schemaVersion === 2);
+  const descriptor = fixture.bindings.find(item => item.pluginId === manifest.id)!.descriptor!;
+  const access = isolatedBindingWriter(repository, () => trustedPolicy(descriptor));
+  const author = access.author({ actorType: "administrator", scope });
+  const storage = createRoomPluginStorage(repository);
+  const publish = async (bytes: Uint8Array): Promise<RoomPluginBindingInput> => {
+    const ticket = await author.reservePackage(bytes, RW_FIXTURE_BACKEND_FINGERPRINT);
+    await access.continuation.settleUpload(ticket, "acked");
+    const { packageId, version, artifactSha256 } = await author.publishPackage(ticket);
+    return { schemaVersion: 2, packageId, version, artifactSha256, approvedCapabilities: [], config: { rated: true },
+      enabled: true, bindingApproval: { artifactSha256, descriptorSha256: bindingDescriptorSha256(descriptor) } };
+  };
+  const original = await publish(first.artifact.bytes);
+  const upgraded = await publish(createRoomPluginV2Artifact({
+    schemaVersion: manifest.schemaVersion, sdkApiVersion: manifest.sdkApiVersion, id: manifest.id,
+    displayName: manifest.displayName, version: "2.1.1", configSchema: manifest.configSchema, channels: manifest.channels
+  }, "export function mount() {}", "export function decide() {}").bytes);
+  const put = (input: RoomPluginBindingInput, revision: number) => author.putBinding(manifest.id, input, revision);
+  const initial = (await put(original, 0)).bindings[0];
+  assert.equal(initial.generation, 1);
+  await assert.rejects(put({ ...upgraded, bindingApproval: original.bindingApproval }, 1),
+    hasStorageError("plugin_capability_approval_required"));
+  const disable = { ...original, enabled: false };
+  delete disable.bindingApproval;
+  const results = await Promise.allSettled([put(disable, 1), put(upgraded, 1)]);
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  for (const result of results) if (result.status === "rejected") assert.ok(hasStorageError("plugin_revision_conflict")(result.reason));
+  const winner = (await storage.readBindings(scope)).bindings[0];
+  assert.equal(winner.bindingId, initial.bindingId);
+  assert.equal(winner.generation, 2);
+  assert.equal(winner.enabled, results[1].status === "fulfilled");
+  assert.equal(winner.packageId, winner.enabled ? upgraded.packageId : original.packageId);
+  const updated = (await put(upgraded, 2)).bindings[0];
+  assert.equal(updated.generation, 3);
+  assert.equal(updated.artifactSha256, upgraded.artifactSha256);
+  assert.deepEqual(updated.descriptor, descriptor);
+  const [deletion, edit] = await Promise.allSettled([storage.beginRoomDeletion(scope), put(original, 3)]);
+  assert.equal(deletion.status, "fulfilled");
+  if (edit.status === "rejected") assert.ok(hasStorageError("room_plugin_cleanup_pending")(edit.reason));
+  assert.deepEqual(await storage.readBindings(scope), { revision: edit.status === "fulfilled" ? 5 : 4, bindings: [] });
+  await assert.rejects(put(original, 4), hasStorageError("room_plugin_cleanup_pending"));
+}
+
+test("Memory serializes disable, package upgrade and room deletion on the binding revision", async () => {
+  const scope = { tenantId: "tenant", roomId: "race" };
+  const adapter = createMemoryRoomPlugins(() => scope, {
+    minimum: () => 2, pluginSchemaVersion: () => 2, check: () => undefined, now: Date.now
+  });
+  await exerciseBindingRace(adapter.repository, scope);
+});
+
+test("PostgreSQL serializes disable, package upgrade and room deletion after repeated schema installation",
+  { skip: skipPostgres, timeout: 60_000 }, async t => {
+    const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+    const storage = new PostgresStorage(pool);
+    await storage.init();
+    await storage.identityProtocol.raise(2);
+    await pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 2 where singleton = true");
+    await storage.init();
+    const { tenantId, roomId } = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Binding race" });
+    await exerciseBindingRace(createPostgresRoomPluginAdapter(pool).repository, { tenantId, roomId });
+  });
+
+test("Binding consent pins policy, targets and resources; current session roles gate each channel operation", async () => {
+  const scope = { tenantId: "tenant", roomId: "admission" };
+  const proof = { ...scope, identityId: "identity", participantId: "participant", authEpoch: 1 };
+  let role: "member" | "guest" | "host" = "member";
+  let threshold: 1 | 2 = 1;
+  const adapter = createMemoryRoomPlugins(() => scope, {
+    minimum: () => 2, pluginSchemaVersion: () => threshold, now: Date.now,
+    check: () => ({ identity: proof, role, permissions: [], isOwner: false })
+  });
+  const fixture = await seedMixedLibraryFixture(adapter.repository, scope);
+  const binding = fixture.bindings.find(item => item.packageId === fixture.byKey.v2RoomChess.record.packageId)!;
+  const descriptor = binding.descriptor!;
+  let policy = trustedPolicy(descriptor);
+  const access = isolatedBindingWriter(adapter.repository, () => policy);
+  const author = access.author({ actorType: "administrator", scope });
+  const runtime = access.runtime({ actorType: "room-session", proof, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 });
+  const body = { schemaVersion: 2, expectedRevision: fixture.revision, enabled: true, approvedCapabilities: [],
+    packageId: binding.packageId, version: binding.version, artifactSha256: binding.artifactSha256, config: binding.config,
+    bindingApproval: { artifactSha256: binding.artifactSha256, descriptorSha256: bindingDescriptorSha256(descriptor) } };
+  const parse = (data: unknown) => parseRoomPluginBindingHttpBody(Buffer.from(JSON.stringify(data)));
+  assert.throws(() => parse({ ...body, role: "host" }));
+  assert.throws(() => parse({ ...body, bindingApproval: undefined }));
+  const { input, expectedRevision } = parse(body);
+  const put = () => author.putBinding(binding.pluginId, input, expectedRevision);
+  await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+  threshold = 2;
+  await assert.rejects(adapter.access.author({ actorType: "administrator", scope }).putBinding(binding.pluginId, input, expectedRevision),
+    hasStorageError("plugin_invalid_binding"));
+  policy = { ...trustedPolicy(descriptor), availableResources: [] };
+  await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+  policy = { ...trustedPolicy(descriptor), currentScene: { version: "changed" } };
+  await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+  policy = trustedPolicy({ ...descriptor, operationRoles: { ...descriptor.operationRoles, "board.move": ["guest", "member"] } });
+  await assert.rejects(put(), hasStorageError("plugin_capability_approval_required"));
+  const external = fixture.bindings.find(item => item.packageId === fixture.byKey.v2ExternalSim.record.packageId)!;
+  const target = external.descriptor!;
+  policy = trustedPolicy({ ...target, catalogRefs: target.catalogRefs.map(ref => ({ ...ref, targetFingerprint: "1".repeat(64) })) });
+  await assert.rejects(author.putBinding(external.pluginId, {
+    ...input, packageId: external.packageId, artifactSha256: external.artifactSha256, version: external.version, config: {},
+    bindingApproval: { artifactSha256: external.artifactSha256, descriptorSha256: bindingDescriptorSha256(target) }
+  }, expectedRevision), hasStorageError("plugin_capability_approval_required"));
+  policy = trustedPolicy(descriptor);
+  const saved = (await put()).bindings.find(item => item.bindingId === binding.bindingId)!;
+  const allowed = (operation?: string, channel = "board") => runtime.allowsChannel(saved.pluginId, saved.bindingId, saved.generation,
+    operation ? { kind: "command", operation, channel } : { kind: "read", channel });
+  assert.equal(await allowed(), true);
+  assert.equal(await allowed("move"), true);
+  assert.equal(await allowed("reset"), false);
+  assert.equal(await allowed("other"), false);
+  assert.equal(await allowed(undefined, "other"), false);
+  role = "guest";
+  assert.equal(await allowed("move"), false);
+  role = "host";
+  assert.equal(await allowed("reset"), true);
+  policy = trustedPolicy({ ...descriptor, policyFingerprint: "2".repeat(64) });
+  assert.equal(await allowed(), false);
+  const disabled = { ...input, enabled: false };
+  delete disabled.bindingApproval;
+  await author.putBinding(saved.pluginId, disabled, saved.bindingRevision);
+  policy = trustedPolicy(descriptor);
+  assert.equal(await allowed(), false);
+});
 
 function hasStorageError(code: string) {
   return (error: unknown) => {

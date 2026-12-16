@@ -22,7 +22,9 @@ function revision(value: unknown): number {
 }
 export function parseRoomPluginBindingHttpBody(bytes: Uint8Array): { expectedRevision: number; input: RoomPluginBindingInput } {
   const body = record(parseRoomPluginJson(bytes, { maxBytes: ROOM_PLUGIN_BINDING_HTTP_BYTES }));
-  fields(body, ["expectedRevision", "packageId", "version", "artifactSha256", "enabled", "config", "approvedCapabilities"], ["capabilityApproval"]);
+  const v2 = body.schemaVersion === 2;
+  fields(body, ["expectedRevision", "packageId", "version", "artifactSha256", "enabled", "config", "approvedCapabilities"],
+    v2 ? ["schemaVersion", "bindingApproval"] : ["capabilityApproval"]);
   const expectedRevision = revision(body.expectedRevision);
   if (typeof body.packageId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.packageId)
     || typeof body.version !== "string" || body.version.length > 32 || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(body.version)
@@ -35,7 +37,16 @@ export function parseRoomPluginBindingHttpBody(bytes: Uint8Array): { expectedRev
   const input: RoomPluginBindingInput = { packageId: body.packageId, version: body.version,
     artifactSha256: validateRoomPluginSha256(body.artifactSha256), enabled: body.enabled,
     config: config as RoomPluginConfig, approvedCapabilities: validateRoomPluginCapabilities(body.approvedCapabilities) };
-  if (body.capabilityApproval !== undefined) {
+  if (v2) {
+    if (input.approvedCapabilities.length) throw new RoomPluginStorageError("plugin_invalid_binding");
+    input.schemaVersion = 2;
+    if (body.bindingApproval !== undefined) {
+      const approval = record(body.bindingApproval);
+      fields(approval, ["artifactSha256", "descriptorSha256"]);
+      if (approval.artifactSha256 !== input.artifactSha256) throw new RoomPluginStorageError("plugin_capability_approval_required");
+      input.bindingApproval = { artifactSha256: input.artifactSha256, descriptorSha256: validateRoomPluginSha256(approval.descriptorSha256) };
+    } else if (input.enabled) throw new RoomPluginStorageError("plugin_capability_approval_required");
+  } else if (body.capabilityApproval !== undefined) {
     const approval = record(body.capabilityApproval); fields(approval, ["artifactSha256", "capabilities"]);
     input.capabilityApproval = { artifactSha256: validateRoomPluginSha256(approval.artifactSha256),
       capabilities: validateRoomPluginCapabilities(approval.capabilities) };

@@ -15,7 +15,7 @@ import { assertValidPluginSchemaThreshold, validatePersistedRoomPluginBinding,
   validatePersistedRoomPluginManifest, validatePersistedRoomPluginPackage } from "./format.js";
 import { createRoomPluginStorage } from "./storage.js";
 import { createRoomPluginAccess } from "./access.js";
-import { assertPluginAuthor, assertPluginClock, assertPluginIdentityFloor, pluginSessionGuard } from "./access-policy.js";
+import { assertPluginAuthor, assertPluginClock, assertPluginIdentityFloor, pluginSessionGuard, pluginSessionRoles } from "./access-policy.js";
 
 function number(value: unknown): number {
   const parsed = Number(value);
@@ -89,11 +89,13 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
         pluginSchemaVersion = assertValidPluginSchemaThreshold(policy?.room_plugin_schema_version, policy?.minimum_protocol);
       }
       const actor = options?.access?.actor;
+      let sessionRoles: RoomPluginTransaction["sessionRoles"];
       let managedAccess: IdentityManagedAccessWindow | undefined;
       let pageAccess: RoomPagePluginAccess | undefined;
       if (actor?.actorType === "room-session") {
-        const guard = pluginSessionGuard(actor, options?.access?.author);
+        const guard = pluginSessionGuard(actor, options?.access?.author || options?.access?.channel);
         const current = await assertPostgresEffect(client, guard, now);
+        if (options?.access?.channel) sessionRoles = pluginSessionRoles(current);
         managedAccess = current.managedAccess;
         if (options?.access?.author) {
           assertPluginAuthor({ ...current, roomAdministratorAssignmentId: guard.roomAdministratorAssignmentId },
@@ -148,6 +150,7 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
       const tx: RoomPluginTransaction = {
         state,
         ...(pluginSchemaVersion !== undefined ? { pluginSchemaVersion } : {}),
+        sessionRoles,
         actorId: pageAccess?.actorId ?? (actor?.actorType === "room-session" ? actor.proof.identityId : undefined),
         ...((pageAccess || options?.pageDeletion) && !options?.readOnly ? {
           async recordPageChange(result) {

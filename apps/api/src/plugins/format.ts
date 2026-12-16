@@ -41,7 +41,7 @@ import {
 } from "./contracts.js";
 
 const PACKAGE_STATES = new Set<RoomPluginPackageState>(["reserved", "ready", "cleanup-pending", "deleted"]);
-const SCENE_CAPABILITIES = new Set<RoomPluginV2CapabilityId>(["view.scene", "input.scene", "motion.bind"]);
+export const SCENE_CAPABILITIES: ReadonlySet<RoomPluginV2CapabilityId> = new Set<RoomPluginV2CapabilityId>(["view.scene", "input.scene", "motion.bind"]);
 const CATALOG_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 const DESCRIPTOR_REQUIRED_FIELDS = Object.freeze([
