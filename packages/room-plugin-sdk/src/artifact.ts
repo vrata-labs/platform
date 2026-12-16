@@ -227,7 +227,7 @@ export function extractRoomPluginV2ClientArtifact(
       client: validated.artifact.client,
       sourceArtifactSha256: validated.artifactSha256
     },
-    { maxBytes: ROOM_PLUGIN_LIMITS.artifactBytes, maxDepth: ROOM_PLUGIN_V2_LIMITS.artifactDepth, sizeError: "artifact_too_large" }
+    { maxBytes: ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes, maxDepth: ROOM_PLUGIN_V2_LIMITS.artifactDepth, sizeError: "artifact_too_large" }
   );
   return validateRoomPluginV2ClientArtifact(JSON.stringify(canonical(clientEnvelope)) + "\n", {
     expectedSourceArtifactSha256: validated.artifactSha256,
@@ -277,7 +277,7 @@ export function createRoomPluginV2Artifact(
   room?: string
 ): ValidatedRoomPluginV2Artifact {
   const manifest = roomPluginRecord(
-    validateRoomPluginData(manifestInput, { maxBytes: ROOM_PLUGIN_LIMITS.artifactBytes, maxDepth: ROOM_PLUGIN_V2_LIMITS.artifactDepth, sizeError: "artifact_too_large" }),
+    validateRoomPluginData(manifestInput, { maxBytes: ROOM_PLUGIN_V2_LIMITS.manifestBytes, maxDepth: ROOM_PLUGIN_V2_LIMITS.artifactDepth, sizeError: "artifact_too_large" }),
     "$.manifest",
     "invalid_manifest"
   );

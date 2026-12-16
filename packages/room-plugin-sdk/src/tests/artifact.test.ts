@@ -16,7 +16,7 @@ import {
   validateRoomPluginV2ClientArtifact,
   validateRoomPluginV2Manifest
 } from "../artifact.js";
-import { ROOM_PLUGIN_LIMITS, type RoomPluginManifest, type RoomPluginV2Channel, type RoomPluginV2Manifest, type RoomPluginV2ManifestInput } from "../contracts.js";
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, type RoomPluginManifest, type RoomPluginV2Channel, type RoomPluginV2Manifest, type RoomPluginV2ManifestInput } from "../contracts.js";
 import { RoomPluginValidationError, type RoomPluginValidationErrorCode } from "../errors.js";
 import {
   parseAnyRoomPluginArtifactEnvelope,
@@ -561,4 +561,172 @@ test("v2 rejects channel owner conflicts, missing room pairings, personal snapsh
   // Extracting from v1 fails explicitly.
   const v1Packed = createRoomPluginArtifact(manifest, entry);
   error(() => extractRoomPluginV2ClientArtifact(v1Packed.bytes), "unsupported_schema_version", "$.manifest.schemaVersion");
+});
+
+function makeV2ManifestInputWithBytes(targetBytes: number): RoomPluginV2ManifestInput {
+  const fullValues = Array.from({ length: 32 }, (_, k) => `v${String(k).padStart(2, "0")}_${"a".repeat(240)}`);
+  const commands: Array<{ name: string; schemaVersion: number; payloadSchema: { type: "enum"; values: string[] } }> = [];
+  for (let i = 0; i < 16; i++) {
+    commands.push({
+      name: `c${String(i).padStart(2, "0")}`,
+      schemaVersion: 1,
+      payloadSchema: { type: "enum", values: fullValues }
+    });
+  }
+  const tailValues = Array.from({ length: 14 }, (_, k) => `t${String(k).padStart(2, "0")}_${"a".repeat(200)}`);
+  const padIndex = tailValues.length;
+  tailValues.push("p_");
+  commands.push({
+    name: "c16",
+    schemaVersion: 1,
+    payloadSchema: { type: "enum", values: tailValues }
+  });
+  const candidate: RoomPluginV2ManifestInput = {
+    schemaVersion: 2,
+    sdkApiVersion: 2,
+    id: "manifest-limit-test",
+    version: "1.0.0",
+    displayName: "Manifest limit",
+    configSchema: {},
+    channels: [
+      {
+        name: "model",
+        owner: "external",
+        connection: "sim",
+        stateVersion: 1,
+        commands,
+        publicSnapshot: {
+          schemaVersion: 1,
+          schema: { type: "boolean" }
+        }
+      }
+    ]
+  };
+  const baseBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+  const delta = targetBytes - baseBytes;
+  assert.ok(delta >= 0 && delta <= 250, `unexpected manifest padding delta ${delta} (base=${baseBytes}, target=${targetBytes})`);
+  tailValues[padIndex] = `p_${"a".repeat(delta)}`;
+  assert.equal(Buffer.byteLength(JSON.stringify(candidate), "utf8"), targetBytes);
+  return candidate;
+}
+
+test("v2 enforces identical-module rejection, unified manifest limit and separate delivered client envelope limit", () => {
+  const roomSource = "export function decide(state) { return { state, publicView: { turn: 'white', plies: 0 } }; }\n";
+
+  // Client and room modules cannot be identical (nor share identical hashes).
+  error(() => createRoomPluginV2Artifact({ ...v2Manifest, channels: [roomBoardChannel] }, v2Client, v2Client), "invalid_module", "$.manifest.roomSha256");
+  const sameHashManifest = {
+    ...v2Manifest,
+    channels: [roomBoardChannel],
+    clientSha256: sha(v2Client),
+    roomSha256: sha(v2Client)
+  };
+  error(() => validateRoomPluginV2Manifest(sameHashManifest), "invalid_module", "$.manifest.roomSha256");
+  error(() => validateAnyRoomPluginManifest(sameHashManifest), "invalid_module", "$.manifest.roomSha256");
+  const sameModuleArtifact = JSON.stringify({ manifest: sameHashManifest, client: v2Client, room: v2Client });
+  error(() => parseRoomPluginV2ArtifactEnvelope(sameModuleArtifact), "invalid_module", "$.manifest.roomSha256");
+  error(() => validateRoomPluginV2Artifact(sameModuleArtifact), "invalid_module", "$.manifest.roomSha256");
+  error(() => validateAnyRoomPluginArtifact(sameModuleArtifact), "invalid_module", "$.manifest.roomSha256");
+  error(() => extractRoomPluginV2ClientArtifact(sameModuleArtifact), "invalid_module", "$.manifest.roomSha256");
+  const sameModuleDifferentHash = JSON.stringify({
+    manifest: { ...v2Manifest, channels: [roomBoardChannel], clientSha256: sha(v2Client), roomSha256: sha(roomSource) },
+    client: v2Client,
+    room: v2Client
+  });
+  error(() => parseRoomPluginV2ArtifactEnvelope(sameModuleDifferentHash), "invalid_module", "$.room");
+  error(() => validateRoomPluginV2Artifact(sameModuleDifferentHash), "invalid_module", "$.room");
+  const sameHashClientPart = JSON.stringify({
+    manifest: sameHashManifest,
+    client: v2Client,
+    sourceArtifactSha256: "0".repeat(64)
+  });
+  error(() => parseRoomPluginV2ClientArtifactEnvelope(sameHashClientPart), "invalid_module", "$.manifest.roomSha256");
+  error(() => validateRoomPluginV2ClientArtifact(sameHashClientPart), "invalid_module", "$.manifest.roomSha256");
+
+  // Unified v2 manifest size limit (ROOM_PLUGIN_V2_LIMITS.manifestBytes) applies across manifest, artifact and client-part paths.
+  const clientHashOverhead = `,"clientSha256":"${"0".repeat(64)}"`.length;
+  const maxManifestInput = makeV2ManifestInputWithBytes(ROOM_PLUGIN_V2_LIMITS.manifestBytes - clientHashOverhead);
+  const maxManifestPacked = createRoomPluginV2Artifact(maxManifestInput, v2Client);
+  assert.equal(Buffer.byteLength(JSON.stringify(maxManifestPacked.artifact.manifest), "utf8"), ROOM_PLUGIN_V2_LIMITS.manifestBytes);
+  assert.equal(validateRoomPluginV2Manifest(maxManifestPacked.artifact.manifest).schemaVersion, 2);
+  assert.equal(validateAnyRoomPluginManifest(maxManifestPacked.artifact.manifest).schemaVersion, 2);
+  assert.equal(validateRoomPluginV2Artifact(maxManifestPacked.bytes, maxManifestPacked.artifactSha256).schemaVersion, 2);
+  const maxManifestClientPart = extractRoomPluginV2ClientArtifact(maxManifestPacked.bytes, maxManifestPacked.artifactSha256);
+  assert.equal(validateRoomPluginV2ClientArtifact(maxManifestClientPart.bytes).clientSha256, maxManifestPacked.clientSha256);
+
+  const overByOneManifestInput = makeV2ManifestInputWithBytes(ROOM_PLUGIN_V2_LIMITS.manifestBytes - clientHashOverhead + 1);
+  error(() => createRoomPluginV2Artifact(overByOneManifestInput, v2Client), "artifact_too_large");
+  const overManifest = { ...overByOneManifestInput, clientSha256: sha(v2Client) };
+  assert.equal(Buffer.byteLength(JSON.stringify(overManifest), "utf8"), ROOM_PLUGIN_V2_LIMITS.manifestBytes + 1);
+  error(() => validateRoomPluginV2Manifest(overManifest), "artifact_too_large");
+  error(() => validateAnyRoomPluginManifest(overManifest), "artifact_too_large");
+  const overManifestArtifact = JSON.stringify({ manifest: overManifest, client: v2Client });
+  assert.ok(Buffer.byteLength(overManifestArtifact, "utf8") < ROOM_PLUGIN_LIMITS.artifactBytes);
+  error(() => parseRoomPluginV2ArtifactEnvelope(overManifestArtifact), "artifact_too_large");
+  error(() => parseAnyRoomPluginArtifactEnvelope(overManifestArtifact), "artifact_too_large");
+  error(() => validateRoomPluginV2Artifact(overManifestArtifact), "artifact_too_large");
+  error(() => validateAnyRoomPluginArtifact(overManifestArtifact), "artifact_too_large");
+  const overManifestClientPart = JSON.stringify({ manifest: overManifest, client: v2Client, sourceArtifactSha256: "0".repeat(64) });
+  error(() => parseRoomPluginV2ClientArtifactEnvelope(overManifestClientPart), "artifact_too_large");
+  error(() => validateRoomPluginV2ClientArtifact(overManifestClientPart), "artifact_too_large");
+
+  // Maximum permissible client-only v2 package (1 MiB) can be created, validated, extracted and delivered using clientEnvelopeBytes.
+  const probeClient = "/**/export const ok = 1;";
+  const probePacked = createRoomPluginV2Artifact(v2Manifest, probeClient);
+  const maxPad = ROOM_PLUGIN_LIMITS.artifactBytes - probePacked.byteLength;
+  const maxClient = `/*${"a".repeat(maxPad)}*/export const ok = 1;`;
+  const maxPacked = createRoomPluginV2Artifact(v2Manifest, maxClient);
+  assert.equal(maxPacked.byteLength, ROOM_PLUGIN_LIMITS.artifactBytes);
+  assert.equal(validateRoomPluginV2Artifact(maxPacked.bytes, maxPacked.artifactSha256).byteLength, ROOM_PLUGIN_LIMITS.artifactBytes);
+  assert.equal(validateAnyRoomPluginArtifact(maxPacked.bytes, maxPacked.artifactSha256).byteLength, ROOM_PLUGIN_LIMITS.artifactBytes);
+
+  const extractedFromMaxPacked = extractRoomPluginV2ClientArtifact(maxPacked.bytes, maxPacked.artifactSha256);
+  assert.ok(extractedFromMaxPacked.byteLength > ROOM_PLUGIN_LIMITS.artifactBytes);
+  assert.equal(extractedFromMaxPacked.byteLength, ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes - 1);
+  assert.equal(parseRoomPluginV2ClientArtifactEnvelope(extractedFromMaxPacked.bytes).clientByteLength, maxPacked.clientByteLength);
+  const verifiedMaxPackedClient = validateRoomPluginV2ClientArtifact(extractedFromMaxPacked.bytes, {
+    expectedClientPartSha256: extractedFromMaxPacked.clientPartSha256,
+    expectedSourceArtifactSha256: maxPacked.artifactSha256,
+    expectedClientSha256: maxPacked.clientSha256
+  });
+  assert.equal(verifiedMaxPackedClient.clientSha256, maxPacked.clientSha256);
+
+  // Over-limit client-only artifact (+1 byte) is still rejected.
+  error(() => createRoomPluginV2Artifact(v2Manifest, `/*${"a".repeat(maxPad + 1)}*/export const ok = 1;`), "artifact_too_large");
+
+  // Maximal full v2 artifact without trailing LF (exact 1 MiB JSON) extracts to exact clientEnvelopeBytes (1 MiB + 91).
+  const maxNoNlClient = `/*${"a".repeat(maxPad + 1)}*/export const ok = 1;`;
+  const maxNoNlJson = JSON.stringify({ manifest: { ...v2Manifest, clientSha256: sha(maxNoNlClient) }, client: maxNoNlClient });
+  assert.equal(Buffer.byteLength(maxNoNlJson, "utf8"), ROOM_PLUGIN_LIMITS.artifactBytes);
+  const validatedMaxNoNl = validateRoomPluginV2Artifact(maxNoNlJson);
+  const extractedExactMax = extractRoomPluginV2ClientArtifact(maxNoNlJson, validatedMaxNoNl.artifactSha256);
+  assert.equal(extractedExactMax.byteLength, ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes);
+  assert.equal(
+    validateRoomPluginV2ClientArtifact(extractedExactMax.bytes, {
+      expectedClientPartSha256: extractedExactMax.clientPartSha256,
+      expectedSourceArtifactSha256: validatedMaxNoNl.artifactSha256,
+      expectedClientSha256: validatedMaxNoNl.clientSha256
+    }).byteLength,
+    ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes
+  );
+
+  // Delivered client envelope rejects > clientEnvelopeBytes before UTF-8 decoding and rejects manifest+client > artifactBytes.
+  const oversizedClientEnvelope = new Uint8Array(ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes + 1).fill(0xff);
+  error(() => parseRoomPluginV2ClientArtifactEnvelope(oversizedClientEnvelope), "artifact_too_large");
+  error(() => validateRoomPluginV2ClientArtifact(oversizedClientEnvelope), "artifact_too_large");
+  const paddedOverClientEnvelope = new Uint8Array(extractedExactMax.bytes.byteLength + 1);
+  paddedOverClientEnvelope.set(extractedExactMax.bytes);
+  paddedOverClientEnvelope[extractedExactMax.bytes.byteLength] = 0x20;
+  error(() => parseRoomPluginV2ClientArtifactEnvelope(paddedOverClientEnvelope), "artifact_too_large");
+  error(() => validateRoomPluginV2ClientArtifact(paddedOverClientEnvelope), "artifact_too_large");
+
+  const smuggledClient = `/*${"a".repeat(maxPad + 2)}*/export const ok = 1;`;
+  const smuggledClientEnvelope = JSON.stringify({
+    manifest: { ...v2Manifest, clientSha256: sha(smuggledClient) },
+    client: smuggledClient,
+    sourceArtifactSha256: "0".repeat(64)
+  });
+  assert.equal(Buffer.byteLength(smuggledClientEnvelope, "utf8"), ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes);
+  error(() => parseRoomPluginV2ClientArtifactEnvelope(smuggledClientEnvelope), "artifact_too_large");
+  error(() => validateRoomPluginV2ClientArtifact(smuggledClientEnvelope), "artifact_too_large");
 });

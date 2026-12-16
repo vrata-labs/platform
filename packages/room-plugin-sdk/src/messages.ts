@@ -582,7 +582,7 @@ function checkV2Message(
       if (Object.hasOwn(message, "revision")) validateNonnegativeSafeInt(message.revision, "$.revision");
       if (Object.hasOwn(message, "reason")) identifier(message.reason, "$.reason", "invalid_message");
       if (message.direction === "host->client") {
-        requireAccess("read", ["shared.command.send", "shared.snapshot.read"], "$.kind");
+        requireAccess("write", ["shared.command.send"], "$.kind");
       } else {
         requireAccess("write", ["room.execute"], "$.kind");
       }

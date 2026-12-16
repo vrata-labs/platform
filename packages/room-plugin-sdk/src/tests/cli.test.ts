@@ -2,11 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ROOM_PLUGIN_LIMITS } from "../contracts.js";
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS } from "../contracts.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const cli = join(root, "dist/cli.js");
@@ -423,4 +423,408 @@ test("CLI rejects channel owner conflicts, client importing room and single-modu
   // Injecting room into extracted client part is rejected.
   writeFileSync(join(directory, "dist/injected-room-part.json"), JSON.stringify({ ...clientPartObj, room: validObj.room }) + "\n");
   assert.deepEqual(call(directory, ["validate", "--client-part", "dist/injected-room-part.json"], 3).error, { code: "unknown_field" });
+}));
+
+function makeCliV2ManifestWithBytes(targetBytes: number): Record<string, unknown> {
+  const fullValues = Array.from({ length: 32 }, (_, k) => `v${String(k).padStart(2, "0")}_${"a".repeat(240)}`);
+  const commands: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < 16; i++) {
+    commands.push({
+      name: `c${String(i).padStart(2, "0")}`,
+      schemaVersion: 1,
+      payloadSchema: { type: "enum", values: fullValues }
+    });
+  }
+  const tailValues = Array.from({ length: 14 }, (_, k) => `t${String(k).padStart(2, "0")}_${"a".repeat(200)}`);
+  const padIndex = tailValues.length;
+  tailValues.push("p_");
+  commands.push({
+    name: "c16",
+    schemaVersion: 1,
+    payloadSchema: { type: "enum", values: tailValues }
+  });
+  const candidate: Record<string, unknown> = {
+    schemaVersion: 2,
+    sdkApiVersion: 2,
+    id: "cli-manifest-limit",
+    version: "1.0.0",
+    displayName: "CLI manifest limit",
+    configSchema: {},
+    channels: [
+      {
+        name: "model",
+        owner: "external",
+        connection: "sim",
+        stateVersion: 1,
+        commands,
+        publicSnapshot: {
+          schemaVersion: 1,
+          schema: { type: "boolean" }
+        }
+      }
+    ]
+  };
+  const baseBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+  const delta = targetBytes - baseBytes;
+  assert.ok(delta >= 0 && delta <= 250, `unexpected CLI manifest padding delta ${delta} (base=${baseBytes}, target=${targetBytes})`);
+  tailValues[padIndex] = `p_${"a".repeat(delta)}`;
+  assert.equal(Buffer.byteLength(JSON.stringify(candidate), "utf8"), targetBytes);
+  return candidate;
+}
+
+test("CLI rejects identical client and room modules in bundle and pack", () => temporary(directory => {
+  writeTwoPartProject(directory, "VRATA_SAME_MODULE_MARKER");
+
+  // Same source path passed to --client and --room -> rejected before emitting bundles.
+  assert.deepEqual(
+    call(directory, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "dist/same-c.mjs",
+      "--room", "src/client.ts",
+      "--room-out", "dist/same-r.mjs"
+    ], 3).error,
+    { code: "module_import_forbidden" }
+  );
+  assert.equal(existsSync(join(directory, "dist/same-c.mjs")), false);
+  assert.equal(existsSync(join(directory, "dist/same-r.mjs")), false);
+
+  // Distinct source files compiling to identical bundled JS -> rejected before emitting bundles.
+  writeFileSync(join(directory, "src/dup-client.ts"), "export { BOARD_CHANNEL, formatMove } from './shared.js';\n");
+  writeFileSync(join(directory, "src/dup-room.ts"), "export { BOARD_CHANNEL, formatMove } from './shared.js';\n");
+  assert.deepEqual(
+    call(directory, [
+      "bundle",
+      "--client", "src/dup-client.ts",
+      "--client-out", "dist/dup-c.mjs",
+      "--room", "src/dup-room.ts",
+      "--room-out", "dist/dup-r.mjs"
+    ], 3).error,
+    { code: "invalid_module" }
+  );
+  assert.equal(existsSync(join(directory, "dist/dup-c.mjs")), false);
+  assert.equal(existsSync(join(directory, "dist/dup-r.mjs")), false);
+
+  // Packing the same bundled module for both client and room is rejected without writing output.
+  call(directory, ["bundle", "--client", "src/client.ts", "--client-out", "dist/client.mjs"]);
+  assert.deepEqual(
+    call(directory, [
+      "pack",
+      "--manifest", "manifest.json",
+      "--client", "dist/client.mjs",
+      "--room", "dist/client.mjs",
+      "--out", "dist/same-pack.vrata-plugin.json"
+    ], 3).error,
+    { code: "invalid_module" }
+  );
+  assert.equal(existsSync(join(directory, "dist/same-pack.vrata-plugin.json")), false);
+
+  writeFileSync(join(directory, "dist/room-copy.mjs"), readFileSync(join(directory, "dist/client.mjs")));
+  assert.deepEqual(
+    call(directory, [
+      "pack",
+      "--manifest", "manifest.json",
+      "--client", "dist/client.mjs",
+      "--room", "dist/room-copy.mjs",
+      "--out", "dist/copy-pack.vrata-plugin.json"
+    ], 3).error,
+    { code: "invalid_module" }
+  );
+  assert.equal(existsSync(join(directory, "dist/copy-pack.vrata-plugin.json")), false);
+}));
+
+test("CLI enforces unified v2 manifest limit and delivers a maximum permissible client package", () => temporary(directory => {
+  mkdirSync(join(directory, "dist"), { recursive: true });
+  const smallClient = "export const ok = 1;\n";
+  writeFileSync(join(directory, "dist/small.mjs"), smallClient);
+
+  // Manifest file > manifestBytes -> manifest_too_large.
+  const overFileManifest = makeCliV2ManifestWithBytes(ROOM_PLUGIN_V2_LIMITS.manifestBytes + 1);
+  writeFileSync(join(directory, "over-file.manifest.json"), JSON.stringify(overFileManifest));
+  assert.deepEqual(
+    call(directory, [
+      "pack",
+      "--manifest", "over-file.manifest.json",
+      "--client", "dist/small.mjs",
+      "--out", "dist/over-file.vrata-plugin.json"
+    ], 3).error,
+    { code: "manifest_too_large" }
+  );
+  assert.equal(existsSync(join(directory, "dist/over-file.vrata-plugin.json")), false);
+
+  // Manifest input <= manifestBytes whose complete manifest with clientSha256 exceeds manifestBytes -> artifact_too_large.
+  const clientHashOverhead = `,"clientSha256":"${"0".repeat(64)}"`.length;
+  const overAfterHashInput = makeCliV2ManifestWithBytes(ROOM_PLUGIN_V2_LIMITS.manifestBytes - clientHashOverhead + 1);
+  writeFileSync(join(directory, "over-hash.manifest.json"), JSON.stringify(overAfterHashInput));
+  assert.deepEqual(
+    call(directory, [
+      "pack",
+      "--manifest", "over-hash.manifest.json",
+      "--client", "dist/small.mjs",
+      "--out", "dist/over-hash.vrata-plugin.json"
+    ], 3).error,
+    { code: "artifact_too_large" }
+  );
+  assert.equal(existsSync(join(directory, "dist/over-hash.vrata-plugin.json")), false);
+
+  // Artifact with embedded > manifestBytes manifest is rejected by validate and extract-client.
+  const overEmbeddedArtifact = JSON.stringify({
+    manifest: { ...overAfterHashInput, clientSha256: sha(smallClient) },
+    client: smallClient
+  });
+  writeFileSync(join(directory, "dist/over-manifest-artifact.vrata-plugin.json"), overEmbeddedArtifact);
+  assert.deepEqual(call(directory, ["validate", "dist/over-manifest-artifact.vrata-plugin.json"], 3).error, { code: "artifact_too_large" });
+  assert.deepEqual(
+    call(directory, [
+      "extract-client",
+      "--artifact", "dist/over-manifest-artifact.vrata-plugin.json",
+      "--out", "dist/over-manifest-client.json"
+    ], 3).error,
+    { code: "artifact_too_large" }
+  );
+  assert.equal(existsSync(join(directory, "dist/over-manifest-client.json")), false);
+
+  // Maximum permissible client-only v2 package (1 MiB) round-trips through pack, validate, extract-client and validate --client-part.
+  const maxClientManifest = {
+    schemaVersion: 2,
+    sdkApiVersion: 2,
+    id: "max-client-cli",
+    version: "1.0.0",
+    displayName: "Max client CLI",
+    configSchema: {}
+  };
+  writeFileSync(join(directory, "max.manifest.json"), JSON.stringify(maxClientManifest));
+  writeFileSync(join(directory, "dist/probe.mjs"), "/**/export const ok = 1;");
+  const probe = call(directory, [
+    "pack",
+    "--manifest", "max.manifest.json",
+    "--client", "dist/probe.mjs",
+    "--out", "dist/probe.vrata-plugin.json"
+  ]);
+  const maxPad = ROOM_PLUGIN_LIMITS.artifactBytes - probe.bytes;
+  const maxClientSource = `/*${"a".repeat(maxPad)}*/export const ok = 1;`;
+  writeFileSync(join(directory, "dist/max-client.mjs"), maxClientSource);
+
+  const packed = call(directory, [
+    "pack",
+    "--manifest", "max.manifest.json",
+    "--client", "dist/max-client.mjs",
+    "--out", "dist/max.vrata-plugin.json"
+  ]);
+  assert.equal(packed.bytes, ROOM_PLUGIN_LIMITS.artifactBytes);
+
+  const validated = call(directory, ["validate", "dist/max.vrata-plugin.json"]);
+  assert.equal(validated.artifactSha256, packed.artifactSha256);
+  assert.equal(validated.bytes, ROOM_PLUGIN_LIMITS.artifactBytes);
+
+  const extracted = call(directory, [
+    "extract-client",
+    "--artifact", "dist/max.vrata-plugin.json",
+    "--out", "dist/max.client.vrata-plugin.json"
+  ]);
+  assert.ok(extracted.bytes > ROOM_PLUGIN_LIMITS.artifactBytes);
+  assert.equal(extracted.bytes, ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes - 1);
+
+  const validatedClientPart = call(directory, [
+    "validate",
+    "--client-part", "dist/max.client.vrata-plugin.json",
+    "--expected-source-sha256", packed.artifactSha256,
+    "--expected-client-sha256", packed.clientSha256,
+    "--expected-part-sha256", extracted.clientPartSha256
+  ]);
+  assert.equal(validatedClientPart.bytes, extracted.bytes);
+  assert.equal(validatedClientPart.clientSha256, packed.clientSha256);
+
+  // Over-limit client-only artifact (+1 byte) is rejected by pack.
+  writeFileSync(join(directory, "dist/over-client.mjs"), `/*${"a".repeat(maxPad + 1)}*/export const ok = 1;`);
+  assert.deepEqual(
+    call(directory, [
+      "pack",
+      "--manifest", "max.manifest.json",
+      "--client", "dist/over-client.mjs",
+      "--out", "dist/over.vrata-plugin.json"
+    ], 3).error,
+    { code: "artifact_too_large" }
+  );
+  assert.equal(existsSync(join(directory, "dist/over.vrata-plugin.json")), false);
+
+  // Maximal 1 MiB artifact without trailing LF extracts to exact clientEnvelopeBytes and passes CLI client-part validation.
+  const maxNoNlClient = `/*${"a".repeat(maxPad + 1)}*/export const ok = 1;`;
+  const maxNoNlArtifact = JSON.stringify({
+    manifest: { ...maxClientManifest, clientSha256: sha(maxNoNlClient) },
+    client: maxNoNlClient
+  });
+  assert.equal(Buffer.byteLength(maxNoNlArtifact, "utf8"), ROOM_PLUGIN_LIMITS.artifactBytes);
+  writeFileSync(join(directory, "dist/max-nonl.vrata-plugin.json"), maxNoNlArtifact);
+  const validatedNoNl = call(directory, ["validate", "dist/max-nonl.vrata-plugin.json"]);
+  assert.equal(validatedNoNl.bytes, ROOM_PLUGIN_LIMITS.artifactBytes);
+  const extractedExactMax = call(directory, [
+    "extract-client",
+    "--artifact", "dist/max-nonl.vrata-plugin.json",
+    "--out", "dist/max-nonl.client.vrata-plugin.json"
+  ]);
+  assert.equal(extractedExactMax.bytes, ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes);
+  const validatedExactMax = call(directory, [
+    "validate",
+    "--client-part", "dist/max-nonl.client.vrata-plugin.json",
+    "--expected-source-sha256", validatedNoNl.artifactSha256,
+    "--expected-client-sha256", validatedNoNl.clientSha256,
+    "--expected-part-sha256", extractedExactMax.clientPartSha256
+  ]);
+  assert.equal(validatedExactMax.bytes, ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes);
+
+  // Client part exceeding clientEnvelopeBytes by 1 byte is rejected by CLI.
+  const exactMaxBytes = readFileSync(join(directory, "dist/max-nonl.client.vrata-plugin.json"));
+  writeFileSync(join(directory, "dist/over-client-part.vrata-plugin.json"), Buffer.concat([exactMaxBytes, Buffer.from(" ")]));
+  assert.deepEqual(
+    call(directory, ["validate", "--client-part", "dist/over-client-part.vrata-plugin.json"], 3).error,
+    { code: "artifact_too_large" }
+  );
+}));
+
+test("CLI refuses to write to coinciding destination paths and preserves original files", () => temporary(directory => {
+  const serverMarker = "VRATA_PRESERVE_ORIGINAL_SERVER_MARKER";
+  writeTwoPartProject(directory, serverMarker);
+  symlinkSync(join(directory, "dist"), join(directory, "dist-link"));
+  symlinkSync(join(directory, "src"), join(directory, "src-link"));
+
+  const existingPath = join(directory, "dist/existing.mjs");
+  const existingContent = "export const original = 'KEEP_ME';\n";
+  writeFileSync(existingPath, existingContent);
+  linkSync(existingPath, join(directory, "dist/existing-hl.mjs"));
+  symlinkSync(existingPath, join(directory, "dist/existing-sym.mjs"));
+
+  const originalClientSrc = readFileSync(join(directory, "src/client.ts"), "utf8");
+  const originalRoomSrc = readFileSync(join(directory, "src/room.ts"), "utf8");
+  const originalSharedSrc = readFileSync(join(directory, "src/shared.ts"), "utf8");
+  const originalManifest = readFileSync(join(directory, "manifest.json"), "utf8");
+
+  // Coinciding --client-out and --room-out (lexical, symlinked parent dir, hard link) preserve existing file.
+  for (const [clientOut, roomOut] of [
+    ["dist/existing.mjs", "./dist/existing.mjs"],
+    ["dist/existing.mjs", "dist-link/existing.mjs"],
+    ["dist/existing.mjs", "dist/existing-hl.mjs"]
+  ] as const) {
+    assert.deepEqual(
+      call(directory, [
+        "bundle",
+        "--client", "src/client.ts",
+        "--client-out", clientOut,
+        "--room", "src/room.ts",
+        "--room-out", roomOut
+      ], 2).error,
+      { code: "cli_usage" }
+    );
+    assert.equal(readFileSync(existingPath, "utf8"), existingContent);
+  }
+
+  // Symlink as --room-out fails before touching --client-out, preserving the existing file.
+  assert.deepEqual(
+    call(directory, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "dist/existing.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "dist/existing-sym.mjs"
+    ], 4).error,
+    { code: "output_not_regular" }
+  );
+  assert.equal(readFileSync(existingPath, "utf8"), existingContent);
+
+  // Bundle outputs coinciding with source entry or imported dependency preserve all original files.
+  assert.deepEqual(
+    call(directory, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "src-link/client.ts"
+    ], 2).error,
+    { code: "cli_usage" }
+  );
+  assert.equal(readFileSync(join(directory, "src/client.ts"), "utf8"), originalClientSrc);
+
+  assert.deepEqual(
+    call(directory, [
+      "bundle",
+      "--client", "src/client.ts",
+      "--client-out", "dist/existing.mjs",
+      "--room", "src/room.ts",
+      "--room-out", "src-link/shared.ts"
+    ], 2).error,
+    { code: "cli_usage" }
+  );
+  assert.equal(readFileSync(join(directory, "src/shared.ts"), "utf8"), originalSharedSrc);
+  assert.equal(readFileSync(existingPath, "utf8"), existingContent);
+  assert.equal(readFileSync(join(directory, "src/room.ts"), "utf8"), originalRoomSrc);
+
+  // Produce valid bundles and verify pack refuses outputs coinciding with manifest, client or room.
+  call(directory, [
+    "bundle",
+    "--client", "src/client.ts",
+    "--client-out", "dist/client.mjs",
+    "--room", "src/room.ts",
+    "--room-out", "dist/room.mjs"
+  ]);
+  const clientBundle = readFileSync(join(directory, "dist/client.mjs"), "utf8");
+  const roomBundle = readFileSync(join(directory, "dist/room.mjs"), "utf8");
+
+  for (const outPath of ["./manifest.json", "dist-link/client.mjs", "dist-link/room.mjs"]) {
+    assert.deepEqual(
+      call(directory, [
+        "pack",
+        "--manifest", "manifest.json",
+        "--client", "dist/client.mjs",
+        "--room", "dist/room.mjs",
+        "--out", outPath
+      ], 2).error,
+      { code: "cli_usage" }
+    );
+  }
+  assert.equal(readFileSync(join(directory, "manifest.json"), "utf8"), originalManifest);
+  assert.equal(readFileSync(join(directory, "dist/client.mjs"), "utf8"), clientBundle);
+  assert.equal(readFileSync(join(directory, "dist/room.mjs"), "utf8"), roomBundle);
+
+  // extract-client refuses to overwrite its source artifact (directly or through a symlinked directory).
+  call(directory, [
+    "pack",
+    "--manifest", "manifest.json",
+    "--client", "dist/client.mjs",
+    "--room", "dist/room.mjs",
+    "--out", "dist/valid.vrata-plugin.json"
+  ]);
+  const originalArtifact = readFileSync(join(directory, "dist/valid.vrata-plugin.json"), "utf8");
+  assert.equal(originalArtifact.includes(serverMarker), true);
+  for (const outPath of ["dist/valid.vrata-plugin.json", "dist-link/valid.vrata-plugin.json"]) {
+    assert.deepEqual(
+      call(directory, [
+        "extract-client",
+        "--artifact", "dist/valid.vrata-plugin.json",
+        "--out", outPath
+      ], 2).error,
+      { code: "cli_usage" }
+    );
+    assert.equal(readFileSync(join(directory, "dist/valid.vrata-plugin.json"), "utf8"), originalArtifact);
+  }
+
+  // v1 bundle and pack also refuse overwriting their input files through symlinked directories.
+  const v1Dir = join(directory, "v1");
+  mkdirSync(v1Dir);
+  author(v1Dir);
+  symlinkSync(v1Dir, join(directory, "v1-link"));
+  const v1Entry = readFileSync(join(v1Dir, "entry.ts"), "utf8");
+  const v1Manifest = readFileSync(join(v1Dir, "manifest.json"), "utf8");
+  assert.deepEqual(
+    call(directory, ["bundle", "--entry", "v1/entry.ts", "--out", "v1-link/entry.ts", "--root", "v1"], 2).error,
+    { code: "cli_usage" }
+  );
+  assert.equal(readFileSync(join(v1Dir, "entry.ts"), "utf8"), v1Entry);
+  call(directory, ["bundle", "--entry", "v1/entry.ts", "--out", "v1/entry.bundle.mjs", "--root", "v1"]);
+  const v1Bundled = readFileSync(join(v1Dir, "entry.bundle.mjs"), "utf8");
+  for (const outPath of ["v1-link/manifest.json", "v1-link/entry.bundle.mjs"]) {
+    assert.deepEqual(
+      call(directory, ["pack", "--manifest", "v1/manifest.json", "--entry", "v1/entry.bundle.mjs", "--out", outPath], 2).error,
+      { code: "cli_usage" }
+    );
+  }
+  assert.equal(readFileSync(join(v1Dir, "manifest.json"), "utf8"), v1Manifest);
+  assert.equal(readFileSync(join(v1Dir, "entry.bundle.mjs"), "utf8"), v1Bundled);
 }));

@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { resolve } from "node:path";
 import {
   createRoomPluginArtifact,
   createRoomPluginV2Artifact,
@@ -19,7 +18,7 @@ import {
 } from "./contracts.js";
 import { parseRoomPluginJson } from "./data.js";
 import { RoomPluginValidationError } from "./errors.js";
-import { decodeRoomPluginFile, readRoomPluginFile, RoomPluginCliError, writeRoomPluginFile } from "./cli-io.js";
+import { checkDistinctRoomPluginPaths, decodeRoomPluginFile, readRoomPluginFile, RoomPluginCliError, writeRoomPluginFile } from "./cli-io.js";
 
 type Command = "bundle" | "pack" | "validate" | "extract-client" | "help";
 const args = process.argv.slice(2);
@@ -93,9 +92,14 @@ async function run(): Promise<object> {
       const hasClient = flags.includes("--client");
       if (hasEntry && !hasClient) {
         const value = options(["--entry", "--out"], ["--root"]);
+        const inputs = [value["--entry"]!];
+        const outputs = [value["--out"]!];
+        await checkDistinctRoomPluginPaths(outputs, inputs, false);
         // Compiler loading is exclusive to this explicit author-local command, never the API validator.
         const { bundleRoomPluginFile } = await import("./cli-bundle.js");
-        const bytes = await bundleRoomPluginFile(value["--entry"]!, value["--root"]);
+        const loadedSources = new Set<string>();
+        const bytes = await bundleRoomPluginFile(value["--entry"]!, value["--root"], { loadedSources });
+        await checkDistinctRoomPluginPaths(outputs, [...inputs, ...loadedSources], true);
         await writeRoomPluginFile(value["--out"]!, bytes);
         return { entrySha256: roomPluginSha256(bytes), bytes: bytes.byteLength };
       }
@@ -104,16 +108,19 @@ async function run(): Promise<object> {
         const hasRoom = Object.hasOwn(value, "--room");
         const hasRoomOut = Object.hasOwn(value, "--room-out");
         if (hasRoom !== hasRoomOut) throw new RoomPluginCliError("cli_usage", 2);
-        if (hasRoom && resolve(value["--client-out"]!) === resolve(value["--room-out"]!)) {
-          throw new RoomPluginCliError("cli_usage", 2);
-        }
+        const inputs = hasRoom ? [value["--client"]!, value["--room"]!] : [value["--client"]!];
+        const outputs = hasRoom ? [value["--client-out"]!, value["--room-out"]!] : [value["--client-out"]!];
+        await checkDistinctRoomPluginPaths(outputs, inputs, false);
         // Compiler loading is exclusive to this explicit author-local command, never the API validator.
         const { bundleRoomPluginModules } = await import("./cli-bundle.js");
+        const loadedSources = new Set<string>();
         const bundled = await bundleRoomPluginModules({
           client: value["--client"]!,
           room: value["--room"],
-          root: value["--root"]
+          root: value["--root"],
+          loadedSources
         });
+        await checkDistinctRoomPluginPaths(outputs, [...inputs, ...loadedSources], true);
         await writeRoomPluginFile(value["--client-out"]!, bundled.client);
         if (bundled.room !== null) {
           await writeRoomPluginFile(value["--room-out"]!, bundled.room);
@@ -133,23 +140,33 @@ async function run(): Promise<object> {
       const hasClient = flags.includes("--client");
       if (hasEntry && !hasClient) {
         const value = options(["--manifest", "--entry", "--out"]);
+        const inputs = [value["--manifest"]!, value["--entry"]!];
+        const outputs = [value["--out"]!];
+        await checkDistinctRoomPluginPaths(outputs, inputs, false);
         const manifest = parseRoomPluginJson(await readRoomPluginFile(value["--manifest"]!, 32 * 1024, "manifest_too_large"), { maxBytes: 32 * 1024 });
         const entry = decodeRoomPluginFile(await readRoomPluginFile(value["--entry"]!, ROOM_PLUGIN_LIMITS.artifactBytes, "entry_too_large"));
         const artifact = createRoomPluginArtifact(manifest as unknown as Omit<RoomPluginManifest, "entrySha256">, entry);
+        await checkDistinctRoomPluginPaths(outputs, inputs, true);
         await writeRoomPluginFile(value["--out"]!, artifact.bytes);
         return v1Summary(artifact);
       }
       if (hasClient && !hasEntry) {
         const value = options(["--manifest", "--client", "--out"], ["--room"]);
+        const inputs = Object.hasOwn(value, "--room")
+          ? [value["--manifest"]!, value["--client"]!, value["--room"]!]
+          : [value["--manifest"]!, value["--client"]!];
+        const outputs = [value["--out"]!];
+        await checkDistinctRoomPluginPaths(outputs, inputs, false);
         const manifest = parseRoomPluginJson(
           await readRoomPluginFile(value["--manifest"]!, ROOM_PLUGIN_V2_LIMITS.manifestBytes, "manifest_too_large"),
-          { maxBytes: ROOM_PLUGIN_V2_LIMITS.manifestBytes, maxDepth: ROOM_PLUGIN_V2_LIMITS.artifactDepth }
+          { maxBytes: ROOM_PLUGIN_V2_LIMITS.manifestBytes, maxDepth: ROOM_PLUGIN_V2_LIMITS.artifactDepth, sizeError: "artifact_too_large" }
         );
         const client = decodeRoomPluginFile(await readRoomPluginFile(value["--client"]!, ROOM_PLUGIN_LIMITS.artifactBytes, "entry_too_large"));
         const room = Object.hasOwn(value, "--room")
           ? decodeRoomPluginFile(await readRoomPluginFile(value["--room"]!, ROOM_PLUGIN_LIMITS.artifactBytes, "entry_too_large"))
           : undefined;
         const artifact = createRoomPluginV2Artifact(manifest as unknown as RoomPluginV2ManifestInput, client, room);
+        await checkDistinctRoomPluginPaths(outputs, inputs, true);
         await writeRoomPluginFile(value["--out"]!, artifact.bytes);
         return v2Summary(artifact);
       }
@@ -163,7 +180,7 @@ async function run(): Promise<object> {
       if (flagKeys().includes("--client-part")) {
         const value = options(["--client-part"], ["--expected-source-sha256", "--expected-client-sha256", "--expected-part-sha256"]);
         const validated = validateRoomPluginV2ClientArtifact(
-          await readRoomPluginFile(value["--client-part"]!, ROOM_PLUGIN_LIMITS.artifactBytes, "artifact_too_large"),
+          await readRoomPluginFile(value["--client-part"]!, ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes, "artifact_too_large"),
           {
             expectedSourceArtifactSha256: value["--expected-source-sha256"],
             expectedClientSha256: value["--expected-client-sha256"],
@@ -176,9 +193,13 @@ async function run(): Promise<object> {
     }
     case "extract-client": {
       const value = options(["--artifact", "--out"]);
+      const inputs = [value["--artifact"]!];
+      const outputs = [value["--out"]!];
+      await checkDistinctRoomPluginPaths(outputs, inputs, false);
       const extracted = extractRoomPluginV2ClientArtifact(
         await readRoomPluginFile(value["--artifact"]!, ROOM_PLUGIN_LIMITS.artifactBytes, "artifact_too_large")
       );
+      await checkDistinctRoomPluginPaths(outputs, inputs, true);
       await writeRoomPluginFile(value["--out"]!, extracted.bytes);
       return clientPartSummary(extracted);
     }

@@ -122,6 +122,15 @@ test("capability selection, bounded data schemas and v2 messages match across ES
     () => esm.validateRoomPluginV2Message(contract, cmd, { grantedAccess: "read" }),
     isGraphError(esm.RoomPluginValidationError, "write_not_allowed")
   );
+  const outcome = { sdkApiVersion: 2, kind: "commandOutcome", direction: "host->client", channel: "board", name: "move", schemaVersion: 1, commandId: "c1", status: "accepted" };
+  assert.throws(
+    () => cjs.validateRoomPluginV2Message(contract, outcome, { grantedCapabilities: ["shared.snapshot.read"] }),
+    isGraphError(cjs.RoomPluginValidationError, "write_not_allowed")
+  );
+  assert.throws(
+    () => esm.validateRoomPluginV2Message(contract, outcome, { grantedCapabilities: ["shared.snapshot.read"] }),
+    isGraphError(esm.RoomPluginValidationError, "write_not_allowed")
+  );
 });
 
 test("two-part v2 artifacts and verifiable client extraction match across ESM and CommonJS graphs", () => {
@@ -179,4 +188,7 @@ test("two-part v2 artifacts and verifiable client extraction match across ESM an
   const conflictingOwners = { ...manifestInput, channels: [manifestInput.channels[0], manifestInput.channels[0]] };
   assert.throws(() => cjsArtifact.createRoomPluginV2Artifact(conflictingOwners, client, room), isGraphError(cjs.RoomPluginValidationError, "owner_conflict"));
   assert.throws(() => esmArtifact.createRoomPluginV2Artifact(conflictingOwners, client, room), isGraphError(esm.RoomPluginValidationError, "owner_conflict"));
+
+  assert.throws(() => cjsArtifact.createRoomPluginV2Artifact(manifestInput, client, client), isGraphError(cjs.RoomPluginValidationError, "invalid_module"));
+  assert.throws(() => esmArtifact.createRoomPluginV2Artifact(manifestInput, client, client), isGraphError(esm.RoomPluginValidationError, "invalid_module"));
 });

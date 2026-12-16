@@ -3,7 +3,7 @@ import { build, type Loader, version } from "esbuild";
 import { ROOM_PLUGIN_LIMITS } from "./contracts.js";
 import { validateRoomPluginModule } from "./artifact.js";
 import { roomPluginUtf8ByteLength } from "./data.js";
-import { RoomPluginValidationError } from "./errors.js";
+import { fail, RoomPluginValidationError } from "./errors.js";
 import { decodeRoomPluginFile, readRoomPluginFile, RoomPluginCliError } from "./cli-io.js";
 import { checkRoomPluginImport, roomPluginProjectRoot, roomPluginSourcePath } from "./cli-root.js";
 import { createLegacyRequireMainSelector } from "./cli-legacy-main.js";
@@ -17,6 +17,15 @@ const graphMaximumFiles = 128;
 export interface RoomPluginBundleOptions {
   modulePath?: "$.entry" | "$.client" | "$.room";
   forbiddenSources?: ReadonlySet<string>;
+  loadedSources?: Set<string>;
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let i = 0; i < left.byteLength; i++) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
 }
 
 export interface RoomPluginBundledModules {
@@ -31,6 +40,7 @@ export async function bundleRoomPluginFile(path: string, explicitRoot?: string, 
   const forbiddenSources = options?.forbiddenSources;
   const root = await roomPluginProjectRoot(explicitRoot);
   const source = await roomPluginSourcePath(root, path);
+  options?.loadedSources?.add(source);
   if (forbiddenSources?.has(source)) throw new RoomPluginCliError("module_import_forbidden", 3);
   const input = await readRoomPluginFile(source, ROOM_PLUGIN_LIMITS.artifactBytes, "entry_too_large");
   const loader = loaders[extname(source).toLowerCase()];
@@ -111,6 +121,7 @@ export async function bundleRoomPluginFile(path: string, explicitRoot?: string, 
           builder.onLoad({ filter: /.*/ }, async args => {
             try {
               const dependency = await roomPluginSourcePath(root, args.path);
+              options?.loadedSources?.add(dependency);
               if (forbiddenSources?.has(dependency)) throw new RoomPluginCliError("module_import_forbidden", 3);
               const dependencyLoader = loaders[extname(dependency).toLowerCase()];
               if (!dependencyLoader) throw new RoomPluginCliError("unsupported_source_type", 3);
@@ -142,22 +153,29 @@ export async function bundleRoomPluginModules(input: {
   client: string;
   room?: string;
   root?: string;
+  loadedSources?: Set<string>;
 }): Promise<RoomPluginBundledModules> {
   const projectRoot = await roomPluginProjectRoot(input.root);
   const clientSource = await roomPluginSourcePath(projectRoot, input.client);
   if (input.room === undefined) {
-    const client = await bundleRoomPluginFile(input.client, projectRoot, { modulePath: "$.client" });
+    const client = await bundleRoomPluginFile(input.client, projectRoot, {
+      modulePath: "$.client",
+      loadedSources: input.loadedSources
+    });
     return Object.freeze({ client, room: null });
   }
   const roomSource = await roomPluginSourcePath(projectRoot, input.room);
   if (clientSource === roomSource) throw new RoomPluginCliError("module_import_forbidden", 3);
   const client = await bundleRoomPluginFile(input.client, projectRoot, {
     modulePath: "$.client",
-    forbiddenSources: new Set([roomSource])
+    forbiddenSources: new Set([roomSource]),
+    loadedSources: input.loadedSources
   });
   const room = await bundleRoomPluginFile(input.room, projectRoot, {
     modulePath: "$.room",
-    forbiddenSources: new Set([clientSource])
+    forbiddenSources: new Set([clientSource]),
+    loadedSources: input.loadedSources
   });
+  if (bytesEqual(client, room)) fail("invalid_module", "$.room");
   return Object.freeze({ client, room });
 }

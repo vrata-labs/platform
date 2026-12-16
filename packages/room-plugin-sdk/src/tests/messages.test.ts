@@ -166,7 +166,7 @@ test("v2 validates input, output, command, commandOutcome, snapshot and measurem
   const outcomeMsg = validateRoomPluginV2Message(v2Contract, {
     sdkApiVersion: 2, kind: "commandOutcome", direction: "host->client", channel: "board", name: "move",
     schemaVersion: 3, commandId: "cmd-1", status: "accepted", epoch: 2, revision: 18, payload: { check: false }
-  }, { expectedDirection: "host->client", grantedAccess: "read", grantedCapabilities: ["shared.snapshot.read"] });
+  }, { expectedDirection: "host->client", grantedAccess: "write", grantedCapabilities: ["shared.command.send"] });
   assert.equal(outcomeMsg.kind, "commandOutcome");
 
   const snapshotMsg = validateRoomPluginV2Message(v2Contract, {
@@ -225,6 +225,42 @@ test("v2 enforces direction, read-does-not-expand-write, independent versions an
   error(() => validateRoomPluginV2Message(v2Contract, hintOutput, {
     grantedCapabilities: ["input.ui", "data.public.read"]
   }), "write_not_allowed", "$.kind");
+
+  // Snapshot read permission never grants access to a personal command outcome.
+  const moveOutcome = {
+    sdkApiVersion: 2, kind: "commandOutcome", direction: "host->client", channel: "board", name: "move",
+    schemaVersion: 3, commandId: "c1", status: "accepted", epoch: 2, revision: 18, payload: { check: false }
+  };
+  error(() => validateRoomPluginV2Message(v2Contract, moveOutcome, {
+    expectedDirection: "host->client", grantedAccess: "read"
+  }), "write_not_allowed", "$.kind");
+  error(() => validateRoomPluginV2Message(v2Contract, moveOutcome, {
+    expectedDirection: "host->client", grantedCapabilities: ["shared.snapshot.read"]
+  }), "write_not_allowed", "$.kind");
+  error(() => validateRoomPluginV2Message(v2Contract, moveOutcome, {
+    expectedDirection: "host->client", grantedAccess: "read", grantedCapabilities: ["shared.snapshot.read"]
+  }), "write_not_allowed", "$.kind");
+  error(() => validateRoomPluginV2Message(v2Contract, moveOutcome, {
+    expectedDirection: "host->client", grantedAccess: "write", grantedCapabilities: ["shared.snapshot.read"]
+  }), "write_not_allowed", "$.kind");
+  error(() => validateRoomPluginV2Message(v2Contract, moveOutcome, {
+    expectedDirection: "host->client", grantedAccess: "read", grantedCapabilities: ["shared.command.send"]
+  }), "write_not_allowed", "$.kind");
+  assert.equal(validateRoomPluginV2Message(v2Contract, moveOutcome, {
+    expectedDirection: "host->client", grantedCapabilities: ["shared.command.send"]
+  }).kind, "commandOutcome");
+
+  // Room-side commandOutcome still requires room.execute with write access.
+  const roomOutcome = { ...moveOutcome, direction: "room->host" as const };
+  error(() => validateRoomPluginV2Message(v2Contract, roomOutcome, {
+    expectedDirection: "room->host", grantedAccess: "read"
+  }), "write_not_allowed", "$.kind");
+  error(() => validateRoomPluginV2Message(v2Contract, roomOutcome, {
+    expectedDirection: "room->host", grantedCapabilities: ["shared.snapshot.read", "shared.command.send"]
+  }), "write_not_allowed", "$.kind");
+  assert.equal(validateRoomPluginV2Message(v2Contract, roomOutcome, {
+    expectedDirection: "room->host", grantedAccess: "write", grantedCapabilities: ["room.execute"]
+  }).kind, "commandOutcome");
 
   // Output definition in contract cannot bind to a read capability.
   error(() => validateRoomPluginV2MessageContract({

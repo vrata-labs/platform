@@ -365,6 +365,7 @@ export function selectRoomPluginV2Capabilities(
   const byName: Record<string, RoomPluginV2SelectedCapability> = Object.create(null);
   const enabledSet = new Set<RoomPluginV2CapabilityId>();
   const fallbackModesSet = new Set<string>();
+  const seenResolvedWriteResources = new Set<string>();
 
   for (let i = 0; i < requirements.length; i++) {
     const req = requirements[i]!;
@@ -460,6 +461,15 @@ export function selectRoomPluginV2Capabilities(
     }
 
     if (enabledEntry !== null) {
+      if (enabledEntry.access === "write" && enabledEntry.hostResource !== null) {
+        if (seenResolvedWriteResources.has(enabledEntry.hostResource)) {
+          fail(
+            "owner_conflict",
+            binding !== undefined ? roomPluginDataPath("$.resourceBindings", req.name) : roomPluginDataPath(path, "resource")
+          );
+        }
+        seenResolvedWriteResources.add(enabledEntry.hostResource);
+      }
       selected.push(enabledEntry);
       byName[req.name] = enabledEntry;
       enabledSet.add(enabledEntry.capability!);

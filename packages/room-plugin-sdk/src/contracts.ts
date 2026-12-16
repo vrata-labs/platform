@@ -50,6 +50,9 @@ export const ROOM_PLUGIN_LIMITS = Object.freeze({
   identifierBytes: 128
 });
 
+/** Mandatory canonical JSON overhead added when extracting a v2 client delivery envelope: ,"sourceArtifactSha256":"<64 hex>" + LF. */
+const V2_CLIENT_ENVELOPE_METADATA_BYTES = `,"sourceArtifactSha256":"${"0".repeat(64)}"\n`.length;
+
 /** Resource bounds for v2 declarative data schemas, capability selection and messages. */
 export const ROOM_PLUGIN_V2_LIMITS = Object.freeze({
   dataSchemaBytes: 16 * 1024,
@@ -66,6 +69,8 @@ export const ROOM_PLUGIN_V2_LIMITS = Object.freeze({
   messageDefinitions: 64,
   channels: 16,
   manifestBytes: 128 * 1024,
+  clientEnvelopeMetadataBytes: V2_CLIENT_ENVELOPE_METADATA_BYTES,
+  clientEnvelopeBytes: ROOM_PLUGIN_LIMITS.artifactBytes + V2_CLIENT_ENVELOPE_METADATA_BYTES,
   artifactDepth: 20,
   logicalNameBytes: 64
 });

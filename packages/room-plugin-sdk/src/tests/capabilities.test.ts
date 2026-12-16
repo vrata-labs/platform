@@ -312,3 +312,109 @@ test("read permission never expands to write during requirement validation, bind
     ]), "unsupported_version");
   }
 });
+
+test("a resource has at most one write owner after resolving all bindings", () => {
+  // Direct requirement resource collides with an installer resource binding targeting the same host resource.
+  error(() => selectRoomPluginV2Capabilities(
+    [
+      { name: "hullView", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" },
+      { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true }
+    ],
+    fullHost,
+    [{ logicalName: "hullMotion", hostResource: "ship.hull", grantedAccess: "write" }]
+  ), "owner_conflict", "$.resourceBindings.hullMotion");
+
+  // Reversed order: bound write resource followed by direct requirement resource targeting the same host resource.
+  error(() => selectRoomPluginV2Capabilities(
+    [
+      { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true },
+      { name: "hullView", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" }
+    ],
+    fullHost,
+    [{ logicalName: "hullMotion", hostResource: "ship.hull", grantedAccess: "write" }]
+  ), "owner_conflict", "$.capabilities[1].resource");
+
+  // Rebinding a distinct logical resource onto the same host resource as another direct writer fails.
+  error(() => selectRoomPluginV2Capabilities(
+    [
+      { name: "hullView", capability: "view.scene", version: 1, access: "write", required: true, resource: "logical.hull" },
+      { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }
+    ],
+    fullHost,
+    [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write" }]
+  ), "owner_conflict", "$.capabilities[1].resource");
+
+  // Two requirements using the same write capability cannot share one resolved host resource.
+  error(() => selectRoomPluginV2Capabilities(
+    [
+      { name: "hullA", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" },
+      { name: "hullB", capability: "view.scene", version: 1, access: "write", required: true }
+    ],
+    fullHost,
+    [{ logicalName: "hullB", hostResource: "ship.hull", grantedAccess: "write" }]
+  ), "owner_conflict", "$.resourceBindings.hullB");
+
+  // One reader and one writer resolving to the same host resource (mixed direct + bound) remain allowed.
+  const readAndWrite = selectRoomPluginV2Capabilities(
+    [
+      { name: "hullPick", capability: "input.scene", version: 1, access: "read", required: true, resource: "ship.hull" },
+      { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true }
+    ],
+    fullHost,
+    [{ logicalName: "hullMotion", hostResource: "ship.hull", grantedAccess: "write" }]
+  );
+  assert.equal(readAndWrite.byName.hullPick?.hostResource, "ship.hull");
+  assert.equal(readAndWrite.byName.hullPick?.access, "read");
+  assert.equal(readAndWrite.byName.hullMotion?.hostResource, "ship.hull");
+  assert.equal(readAndWrite.byName.hullMotion?.access, "write");
+
+  // Optional write requirement that degrades to fallback (hostResource: null) does not block another writer.
+  const hostWithoutScene = fullHost.filter(item => item.capability !== "view.scene");
+  const fallbackThenWrite = selectRoomPluginV2Capabilities(
+    [
+      {
+        name: "hullView",
+        capability: "view.scene",
+        version: 1,
+        access: "write",
+        required: false,
+        resource: "ship.hull",
+        fallback: { mode: "instruments-only" }
+      },
+      { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true }
+    ],
+    hostWithoutScene,
+    [{ logicalName: "hullMotion", hostResource: "ship.hull", grantedAccess: "write" }]
+  );
+  assert.equal(fallbackThenWrite.byName.hullView?.status, "fallback");
+  assert.equal(fallbackThenWrite.byName.hullView?.hostResource, null);
+  assert.equal(fallbackThenWrite.byName.hullMotion?.status, "enabled");
+  assert.equal(fallbackThenWrite.byName.hullMotion?.hostResource, "ship.hull");
+
+  // Distinct resolved host resources for two writers succeed.
+  const twoHullHost: readonly RoomPluginV2HostCapability[] = [
+    ...fullHost.filter(item => item.capability !== "view.scene"),
+    {
+      capability: "view.scene",
+      versions: [1],
+      access: "write",
+      resources: [
+        { name: "ship.hull.left", access: "write" },
+        { name: "ship.hull.right", access: "write" }
+      ]
+    }
+  ];
+  const distinctWriters = selectRoomPluginV2Capabilities(
+    [
+      { name: "hullLeft", capability: "view.scene", version: 1, access: "write", required: true, resource: "left" },
+      { name: "hullRight", capability: "motion.bind", version: 1, access: "write", required: true, resource: "right" }
+    ],
+    twoHullHost,
+    [
+      { logicalName: "hullLeft", hostResource: "ship.hull.left", grantedAccess: "write" },
+      { logicalName: "hullRight", hostResource: "ship.hull.right", grantedAccess: "write" }
+    ]
+  );
+  assert.equal(distinctWriters.byName.hullLeft?.hostResource, "ship.hull.left");
+  assert.equal(distinctWriters.byName.hullRight?.hostResource, "ship.hull.right");
+});
