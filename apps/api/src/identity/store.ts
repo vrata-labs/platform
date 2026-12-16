@@ -120,9 +120,11 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
       assertIdentityScope(input);
       if (typeof input.displayName !== "string" || input.displayName.length > 80
         || (input.inviteTokenHash !== undefined && (!validId(input.inviteTokenHash) || input.inviteTokenHash.length > 200))) fail("invalid_identity_input");
-      return persistence.transact(input, { inviteTokenHash: input.inviteTokenHash, admissionCount: true }, state => {
+      return persistence.transact(input, { inviteTokenHash: input.inviteTokenHash, admissionCount: true,
+        admitPublicGuest: input.inviteTokenHash === undefined }, state => {
         if (state.minimumProtocol < 2) fail("identity_forbidden");
         assertRoomActive(state);
+        if (state.sharedDemo && (!state.sharedDemo.canAdmit || state.sharedDemo.initialUntilMs === undefined)) fail("identity_forbidden");
         const invitation = state.invite;
         if (input.inviteTokenHash) {
           if (!invitation || invitation.roomId !== state.room.roomId || invitation.tokenHash !== input.inviteTokenHash
@@ -132,13 +134,13 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
           if (invitation.protocolVersion !== 2) fail("identity_forbidden");
           if (invitation.waitingRoomEnabled) fail("waiting_room_pending");
           if (!["guest", "member", "host", "presenter"].includes(invitation.role)) fail("identity_forbidden");
-        } else if (!allowsAnonymousRoomAdmission(state.room)) {
+        } else if (!state.sharedDemo && !allowsAnonymousRoomAdmission(state.room)) {
           fail("identity_forbidden");
         }
         const canClaimInitialHost = invitation?.role === "host" && state.room.roomType !== "personal"
           && !state.room.sessionControl?.hostParticipantId && hostSlotIsPristine(state);
         if (state.authority.lifecycle.lockedAt && !canClaimInitialHost) fail("room_blocked");
-        if (!roomIdentityCapacityAvailable(state.identityCount)) fail("identity_capacity_reached");
+        if (!state.sharedDemo && !roomIdentityCapacityAvailable(state.identityCount)) fail("identity_capacity_reached");
         const role = invitation?.role ?? "guest";
         const provenance: IdentityProvenance = invitation
           ? { kind: "invite", inviteId: invitation.inviteId, role: role as "guest" | "member" | "presenter" | "host" }

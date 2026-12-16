@@ -1954,6 +1954,7 @@ function stopRoomSession(mediaReason: string, commandReason: string): void {
   roomPluginTokenBound.clear();
   try { roomPluginRuntime.stop(); if (roomPluginAuthorReady) roomPluginAuthor.stop(); } catch { /* Plugin cleanup must not prevent the core session block. */ }
   sessionControlPoller.stop();
+  stopApiPresenceHeartbeat();
   sessionControlBlocked = true;
   meetingDeparture.invalidate();
   disposeRoomMirror();
@@ -2011,6 +2012,7 @@ async function leaveSpace(destination?: string): Promise<void> {
   // be left: the way back works, there is just no session to stop.
   if (spaceLeaving || !roomEntered) return;
   spaceLeaving = true;
+  stopApiPresenceHeartbeat();
   meetingDeparture.invalidate();
   sessionUpgradeUi.endAdmission();
   clearNotesSession();
@@ -2077,6 +2079,7 @@ const sessionControlPoller = createSessionControlPoller({ intervalMs: SESSION_CO
   refresh: () => refreshSessionControl() });
 window.addEventListener("pagehide", event => {
   roomPageSuspended = true;
+  stopApiPresenceHeartbeat();
   if (event.isTrusted && !sessionControlBlocked && roomStateAccessToken) {
     void removePresence(apiBaseUrl, roomId, participantId, roomStateAccessToken, presenceConnection).catch(() => undefined);
   }
@@ -2107,6 +2110,7 @@ window.addEventListener("pageshow", event => {
     openPersonalRoomButton.disabled = !runtimeFlags.personalRoomsEnabled;
     if (roomStateRefreshOnRestore && roomStateConnected
       && roomStateRefreshOnRestore.socket.readyState === WebSocket.OPEN) replaceRoomStateSocket(roomStateRefreshOnRestore);
+    if (roomStateAccessToken) startApiPresenceHeartbeat();
     sessionControlPoller.start(); roomPluginRuntime.start(activeIdentityProtocolVersion);
   }
   roomStateRefreshOnRestore = null;
@@ -7049,8 +7053,25 @@ function updateMovement(delta: number, frameContext: RuntimeFrameContext): void 
   }, createFrameLocomotionHandlers(frameContext));
 }
 
+let apiPresenceHeartbeat: number | undefined;
+
+function startApiPresenceHeartbeat(): void {
+  if (apiPresenceHeartbeat !== undefined) return;
+  // The HTTP presence lease must outlive slow scene loading or paused rendering.
+  apiPresenceHeartbeat = window.setInterval(() => {
+    if (apiPresenceSyncInFlight || Date.now() - lastApiPresenceSyncAtMs < API_PRESENCE_SYNC_INTERVAL_MS) return;
+    void syncPresence(latestMode, Boolean(livekitRoom && microphoneEnabled));
+  }, API_PRESENCE_SYNC_INTERVAL_MS);
+}
+
+function stopApiPresenceHeartbeat(): void {
+  if (apiPresenceHeartbeat === undefined) return;
+  window.clearInterval(apiPresenceHeartbeat);
+  apiPresenceHeartbeat = undefined;
+}
+
 async function syncPresence(mode: PresenceState["mode"], audioActive: boolean): Promise<void> {
-  if (spaceLeaving) return;
+  if (spaceLeaving || roomPageSuspended || sessionControlBlocked || !roomStateAccessToken) return;
   const pose = localPoseController.getPose();
   const useTrackedHead = renderer.xr.isPresenting && !presenceXrMockEnabled;
   const worldPosition = useTrackedHead ? camera.getWorldPosition(new THREE.Vector3()) : resolveNonXrHeadWorldPosition(pose);
@@ -8821,6 +8842,7 @@ async function main(): Promise<void> {
   roomTitleEl.textContent = boot.templateLabel ?? boot.roomId;
   latestMode = presenceXrMockEnabled ? "vr" : boot.joinMode;
   refreshClientCompatibility();
+  startApiPresenceHeartbeat();
   await syncPresence(boot.joinMode, false);
   await refreshSessionControl(true);
   if (sessionControlBlocked) return;
@@ -9191,6 +9213,7 @@ meetingNavigation = createMeetingNavigationRuntime({
 });
 
 void main().catch((error: unknown) => {
+  stopApiPresenceHeartbeat();
   if (error instanceof SessionUpgradeError || runtimeSessionGate.reason) return;
   console.error(error);
   if (error instanceof RuntimeAccessError) {

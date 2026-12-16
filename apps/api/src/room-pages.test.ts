@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -21,6 +22,8 @@ import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
 import { ROOM_SCENE_FILES_ROUTE, serveRoomSceneFile } from "./room-scene-files.js";
+import { runBuiltInRoomPageCommand } from "./builtin-room-page-cli.js";
+import { MediaBoundaryChanged } from "./identity/effect-write-guard.js";
 import { PostgresStorage } from "./storage.js";
 import { createStoredZip } from "./stored-zip.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
@@ -202,6 +205,93 @@ test("room page controls share settings, invitations, waiting decisions and iden
   assert.equal((await view(await tokenFor(delegate))).capabilities.roster, true);
 });
 
+test("a permanent demo enforces an optional guest limit across replicas and releases places on leave or expiry", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
+}, async t => {
+  const { storage, pool, start } = await postgresFixture(t);
+  const catalogId = "personal-workspace";
+  const roomId = `shared-demo-${catalogId}`;
+  const binding = { catalogId, templateId: "personal-room-basic", templateVersion: "2.0.0" };
+  const config = { VRATA_SHARED_DEMO_ROOMS: JSON.stringify([{ ...binding, guestLimit: 1 }]) };
+  // Production already has the foreign keys between templates and their current versions.
+  await storage.init();
+  const api = await start(config);
+  const replica = await start(config);
+  assert.equal((await apiRequest(api, "/api/tokens/state", "POST", { roomId, participantId: "old-client" })).status, 426);
+  await storage.identityProtocol.raise(2);
+  await storage.identityProtocol.raiseMediaCodec(3);
+
+  const admit = (server: ApiProcess, identityCredential?: string) =>
+    apiRequest(server, "/api/tokens/state", "POST", { roomId, identityProtocolVersion: 2, displayName: "Visitor", identityCredential });
+  const status = async (count: number, available: boolean, capacity: number | null = 1) => {
+    const response = await apiRequest(replica, `/api/v1/demo-rooms/${catalogId}`, "GET");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { roomId, sceneReleaseId: "personal-workspace-v1@0.4.2", count, capacity, available });
+  };
+  const [first, second] = await Promise.all([admit(api), admit(replica)]);
+  assert.deepEqual([first.status, second.status].sort(), [200, 429]);
+  const visitor = await (first.ok ? first : second).json();
+  assert.equal((await (first.ok ? second : first).json()).reason, "capacity_full");
+  await status(0, false);
+  const resumed = await admit(replica, visitor.identityCredential);
+  assert.equal(resumed.status, 200);
+  assert.equal((await resumed.json()).participantId, visitor.participantId);
+  const manifest = await apiRequest(api, `/api/rooms/${roomId}/manifest`, "GET", undefined, visitor.token);
+  assert.equal(manifest.status, 200);
+  const scene = await manifest.json();
+  assert.equal(scene.roomType, "standard");
+  assert.equal(scene.templateSnapshot.assetLock.sceneReleaseId, "personal-workspace-v1@0.4.2");
+  assert.equal((await storage.getTemplateVersion("personal-room-basic", "2.0.0"))?.defaults?.guestAllowed, false);
+
+  const heartbeat = (server: ApiProcess, method: "PUT" | "DELETE", tab: string) =>
+    apiRequest(server, `/api/rooms/${roomId}/presence/${visitor.participantId}?connection=${tab}`, method,
+      method === "PUT" ? { displayName: "Visitor", rootTransform: { x: 0, y: 0, z: 0 } } : undefined, visitor.token);
+  const tabA = "1234567890abcdef", tabB = "fedcba0987654321";
+  assert.equal((await heartbeat(api, "PUT", tabA)).status, 200);
+  assert.equal((await heartbeat(replica, "PUT", tabB)).status, 200);
+  assert.equal((await heartbeat(api, "DELETE", tabA)).status, 200);
+  await status(1, false);
+  assert.equal((await heartbeat(replica, "DELETE", tabB)).status, 200);
+  await status(0, true);
+  assert.equal((await heartbeat(api, "PUT", tabA)).status, 409);
+  assert.equal((await (await admit(replica, visitor.identityCredential)).json()).reason, "shared_demo_visit_ended");
+
+  const next = await admit(replica);
+  assert.equal(next.status, 200, replica.logs());
+  assert.notEqual((await next.json()).participantId, visitor.participantId);
+  await pool.query(`update shared_demo_visits set expires_at=statement_timestamp() where room_id=$1`, [roomId]);
+  await status(0, true);
+  const current = await admit(api);
+  assert.equal(current.status, 200);
+  const currentVisitor = await current.json();
+  const { rows } = await pool.query(`select
+    (select count(*)::integer from shared_demo_visits where room_id=$1) as visits,
+    (select count(*)::integer from room_identities_v2 where room_id=$1) as identities`, [roomId]);
+  assert.deepEqual(rows, [{ visits: 1, identities: 0 }]);
+
+  const limitedRoom = (await storage.getRoom(roomId))!;
+  await start({ VRATA_SHARED_DEMO_ROOMS: JSON.stringify([binding]) });
+  const unlimitedRoom = (await storage.getRoom(roomId))!;
+  assert.equal(unlimitedRoom.sharedDemo?.capacity, null);
+  assert.notEqual(unlimitedRoom.sharedDemo?.mediaEpoch, limitedRoom.sharedDemo?.mediaEpoch);
+  const mediaBoundary = (await storage.identityProtocol.mediaBoundary())!;
+  const incarnation = (await storage.roomIdentities.mediaIncarnation(limitedRoom))!;
+  const pin = { codec: 3 as const, namespace: mediaBoundary.namespace, incarnation };
+  await assert.rejects(storage.releaseMediaGrant(limitedRoom, { ...pin, accessEpoch: limitedRoom.sharedDemo!.mediaEpoch }, () => {
+    assert.fail("A credential for the previous media room must not be released");
+  }), MediaBoundaryChanged);
+  await storage.releaseMediaGrant(unlimitedRoom, { ...pin, accessEpoch: unlimitedRoom.sharedDemo!.mediaEpoch }, () => undefined);
+  const sameVisitor = await admit(api, currentVisitor.identityCredential);
+  assert.equal(sameVisitor.status, 200);
+  assert.equal((await sameVisitor.json()).participantId, currentVisitor.participantId);
+  assert.equal((await admit(replica)).status, 200);
+  await status(0, true, null);
+  await start(config);
+  assert.equal((await admit(api)).status, 429);
+  await status(0, false);
+});
+
 test("presence summary projects only published fields, shares leases across replicas and ignores revoked identities", {
   skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
 }, async t => {
@@ -353,6 +443,44 @@ test("presence summary projects only published fields, shares leases across repl
   await flags(true, true);
   assert.equal((await heartbeat(api, disconnected)).ok, false);
   await project({ count: 0, names: [] });
+});
+
+test("operator publishes a built-in public card atomically without changing room access", { skip: !postgresUrl }, async t => {
+  const { pool, storage, start } = await postgresFixture(t);
+  const api = await start();
+  const roomId = "demo-room";
+  const original = await storage.getRoom(roomId);
+  const imageSha = "a".repeat(40);
+  const operatorEnv = { POSTGRES_URL: pool.options.connectionString, VRATA_DEPLOY_SHA: imageSha };
+  const screenshot = await sharp({ create: { width: 20, height: 12, channels: 3, background: "blue" } }).png().toBuffer();
+  const description = "Public demo room";
+  const publish = (room = roomId, revision = "0", text = description, image = screenshot) =>
+    runBuiltInRoomPageCommand(["publish", tenantId, room, imageSha, revision, text, "image/png"], Readable.from([image]), operatorEnv);
+
+  await assert.rejects(publish(roomId, "0", description, Buffer.from("invalid")), /invalid_room_page_image/);
+  assert.equal((await storage.readRoomPageSource(roomId))?.settings, null);
+  await assert.rejects(publish("avatar-fitting-room"), /builtin_room_is_not_public/);
+  await create(api, "other-public-room");
+  await assert.rejects(publish("other-public-room"), /not_a_builtin_room/);
+  const receipt = await publish();
+  assert.deepEqual(receipt, { action: "updated", tenantId, roomId, imageSha, revision: 1, imageCount: 1,
+    description, visibility: "public", showCount: true, showNames: false });
+  assert.deepEqual(await publish(), { ...receipt, action: "unchanged" });
+  await assert.rejects(publish(roomId, "0", "Different description"), /builtin_room_page_conflict/);
+  assert.deepEqual(await storage.getRoom(roomId), original);
+
+  const card = await page(api, roomId);
+  assert.equal(card.status, 200);
+  const payload = card.body as { description: string; joinUrl: string; images: { url: string }[]; presence: object };
+  assert.equal(payload.description, description);
+  assert.equal(payload.joinUrl, `/rooms/${roomId}`);
+  assert.ok(payload.presence);
+  assert.ok(!("names" in payload.presence));
+  assert.equal(payload.images.length, 1);
+  const thumbnail = await fetch(`${api.baseUrl}${payload.images[0]?.url}`);
+  assert.equal(thumbnail.status, 200);
+  assert.equal(thumbnail.headers.get("content-type"), "image/webp");
+  assert.equal((await sharp(Buffer.from(await thumbnail.arrayBuffer())).metadata()).width, 20);
 });
 
 test("gallery writes and thumbnails share the live room policy and revision across PostgreSQL replicas", {

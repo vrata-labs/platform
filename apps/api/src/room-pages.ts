@@ -22,7 +22,7 @@ import { bindRoomScene } from "./room-page-scene-binding.js";
 import { canUseRoomReadKeys, entryStatus, roomMonitor, type ExternalRead, type PageObservation } from "./room-monitor.js";
 import type { RoomPageSettingsPatch, RoomPageSource, Storage } from "./storage-contracts.js";
 import { MAX_READ_KEY_LIFETIME_SECONDS, type ReadKeyCommand } from "./storage-room-read-keys.js";
-import { canEditRoomPage, canPublishRoomPage, canReadRoomCard, currentPageSettings, MAX_PAGE_DESCRIPTION_LENGTH } from "./storage-room-page-settings.js";
+import { canEditRoomPage, canPublishRoomPage, canReadRoomCard, currentPageSettings, validRoomPageDescription } from "./storage-room-page-settings.js";
 
 export const ROOM_PAGE_ROUTE = /^\/api\/v1\/rooms\/([^/]+)\/(page|presence-summary|monitor|page-session|page-login|page-entry|admin|admin\/controls|admin\/page|admin\/page\/images|page\/images\/([^/]+)|admin\/read-keys(?:\/([^/]+))?|admin\/scene-versions|admin\/scene-binding)$/;
 const ROOM_NOT_FOUND = { error: "room_not_found" };
@@ -147,8 +147,7 @@ async function readSettingsPatch(request: IncomingMessage): Promise<RoomPageSett
       case "expectedRevision":
         break;
       case "description":
-        if (typeof value !== "string" || value.length > MAX_PAGE_DESCRIPTION_LENGTH
-          || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\p{Surrogate}]/u.test(value)) return null;
+        if (!validRoomPageDescription(value)) return null;
         patch.description = value;
         break;
       case "visibility":
