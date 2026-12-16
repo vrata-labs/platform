@@ -137,8 +137,12 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
         const value = await requirePackage(tx, input.packageId);
         if (value.state !== "ready" || !value.uploadSettled) throw new RoomPluginStorageError("plugin_package_not_ready");
         if (value.pluginId !== pluginId || value.version !== input.version || value.artifactSha256 !== input.artifactSha256 ||
-          capabilities.some(capability => !value.manifest.requestedCapabilities.includes(capability))) throw new RoomPluginStorageError("plugin_invalid_binding");
-        const config = validateRoomPluginConfig(value.manifest.configSchema, input.config);
+          value.manifest.schemaVersion !== 1) throw new RoomPluginStorageError("plugin_invalid_binding");
+        const manifest = value.manifest;
+        if (capabilities.some(capability => !manifest.requestedCapabilities.includes(capability))) {
+          throw new RoomPluginStorageError("plugin_invalid_binding");
+        }
+        const config = validateRoomPluginConfig(manifest.configSchema, input.config);
         assertRoomPluginPersistedText(config);
         const previous = await tx.getBinding(pluginId);
         const gained = previous && capabilities.some(capability => !previous.approvedCapabilities.includes(capability));

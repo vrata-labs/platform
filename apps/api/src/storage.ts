@@ -349,7 +349,9 @@ export class MemoryStorage implements Storage {
       (roomId, command) => this.roomReadKeys.manage(roomId, command),
       (roomId, change) => this.roomMonitorChanges.set(roomId, change), this);
     this.pluginAdapter = createMemoryRoomPlugins(roomId => this.rooms.get(roomId), {
-      minimum: () => this.identityPolicy.current(), now: identityNow,
+      minimum: () => this.identityPolicy.current(),
+      pluginSchemaVersion: () => this.identityPolicy.currentRoomPluginSchemaVersion(),
+      now: identityNow,
       recordPageChange: (roomId, change) => this.roomMonitorChanges.set(roomId, change),
       check: (actor, author) => {
         const scope = actor.actorType === "room-session" ? actor.proof : actor.scope;

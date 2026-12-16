@@ -1,5 +1,5 @@
 import { ROOM_PLUGIN_LIMITS, parseRoomPluginJson, validateRoomPluginCapabilities,
-  validateRoomPluginData, type RoomPluginConfig, type RoomPluginManifest } from "@vrata/room-plugin-sdk";
+  validateRoomPluginData, type AnyRoomPluginManifest, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import { validateRoomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
 import type { RoomPluginAuthorLibrary, RoomPluginRuntimeSnapshot } from "./access-contracts.js";
 import { RoomPluginStorageError, type RoomPluginBindingInput, type RoomPluginPackage, type StoredRoomPluginBinding } from "./contracts.js";
@@ -48,7 +48,8 @@ export function parseRoomPluginUnbindHttpBody(bytes: Uint8Array): number {
   fields(body, ["expectedRevision"]); return revision(body.expectedRevision);
 }
 
-function manifestDto(value: RoomPluginManifest) {
+function manifestDto(value: AnyRoomPluginManifest) {
+  if (value.schemaVersion !== 1) throw new RoomPluginStorageError("plugin_invalid_binding");
   return { schemaVersion: value.schemaVersion, sdkApiVersion: value.sdkApiVersion, id: value.id,
     version: value.version, displayName: value.displayName, requestedCapabilities: [...value.requestedCapabilities],
     configSchema: structuredClone(value.configSchema), entrySha256: value.entrySha256 };

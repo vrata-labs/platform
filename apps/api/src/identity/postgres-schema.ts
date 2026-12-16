@@ -86,6 +86,10 @@ const guards = [
     IF NEW.media_codec < OLD.media_codec THEN RAISE EXCEPTION 'media_codec_downgrade_forbidden' USING ERRCODE = '23514'; END IF;
     RETURN NEW;
   END;` },
+  { table: "room_identity_protocol_policy", name: "vrata_identity_room_plugin_schema_monotonic", body: `BEGIN
+    IF NEW.room_plugin_schema_version < OLD.room_plugin_schema_version THEN RAISE EXCEPTION 'room_plugin_schema_downgrade_forbidden' USING ERRCODE = '23514'; END IF;
+    RETURN NEW;
+  END;` },
   { table: "rooms", name: "vrata_room_media_incarnation_immutable", body: `BEGIN
     IF NEW.media_incarnation IS DISTINCT FROM OLD.media_incarnation
     THEN RAISE EXCEPTION 'immutable_room_media_incarnation' USING ERRCODE = '23514'; END IF;
@@ -134,6 +138,7 @@ const constraints = [
   ["room_identity_protocol_policy", "identity_protocol_singleton", "CHECK (singleton)"],
   ["room_identity_protocol_policy", "identity_protocol_minimum", "CHECK ((minimum_protocol >= 1))"],
   ["room_identity_protocol_policy", "identity_protocol_media_codec", "CHECK (((media_codec = ANY (ARRAY[2, 3])) AND ((media_codec = 2) OR (minimum_protocol >= 2))))"],
+  ["room_identity_protocol_policy", "identity_protocol_room_plugin_schema_version", "CHECK (((room_plugin_schema_version = ANY (ARRAY[1, 2])) AND ((room_plugin_schema_version = 1) OR (minimum_protocol >= 2))))"],
   ["rooms", "rooms_media_incarnation", "CHECK ((media_incarnation ~ '^[a-f0-9]{32}$'::text))"],
   ["room_identity_protocol_policy", "identity_protocol_namespace", "CHECK ((((minimum_protocol = 1) AND (media_namespace IS NULL)) OR ((minimum_protocol >= 2) AND (media_namespace ~ '^[a-f0-9]{32}$'::text))))"],
   ["room_identity_admission_buckets_v2", "identity_admission_bucket_pk", "PRIMARY KEY (origin_hash, kind, window_ms, window_start_ms)"],
@@ -190,6 +195,7 @@ const columns = [
   ["room_identity_protocol_policy", "minimum_protocol", "integer", true],
   ["room_identity_protocol_policy", "media_namespace", "text", false],
   ["room_identity_protocol_policy", "media_codec", "integer", true],
+  ["room_identity_protocol_policy", "room_plugin_schema_version", "integer", true],
   ["room_identity_protocol_policy", "rotated_media_namespace", "text", false],
   ["room_identity_protocol_policy", "retired_media_namespaces", "text[]", true],
   ["room_identity_protocol_policy", "previous_media_namespaces", "text[]", true],
@@ -278,11 +284,17 @@ export async function installRoomIdentitySchema(client: PoolClient): Promise<voi
     alter table room_identity_protocol_policy add column if not exists rotated_media_namespace text;
     alter table room_identity_protocol_policy add column if not exists retired_media_namespaces text[] not null default '{}';
     alter table room_identity_protocol_policy add column if not exists previous_media_namespaces text[] not null default '{}';
+    -- Room plugin format threshold: starts at v1 (1); raised irreversibly only after compatible readers are deployed.
+    alter table room_identity_protocol_policy add column if not exists room_plugin_schema_version integer not null default 1;
     do $media$
     begin
       if not exists (select 1 from pg_constraint where conrelid='room_identity_protocol_policy'::regclass and conname='identity_protocol_media_codec') then
         alter table room_identity_protocol_policy add constraint identity_protocol_media_codec
           check (media_codec in (2,3) and (media_codec = 2 or minimum_protocol >= 2));
+      end if;
+      if not exists (select 1 from pg_constraint where conrelid='room_identity_protocol_policy'::regclass and conname='identity_protocol_room_plugin_schema_version') then
+        alter table room_identity_protocol_policy add constraint identity_protocol_room_plugin_schema_version
+          check (room_plugin_schema_version in (1,2) and (room_plugin_schema_version = 1 or minimum_protocol >= 2));
       end if;
       if not exists (select 1 from pg_constraint where conrelid='rooms'::regclass and conname='rooms_media_incarnation') then
         alter table rooms add constraint rooms_media_incarnation check (media_incarnation ~ '^[a-f0-9]{32}$');

@@ -1,5 +1,8 @@
+import type { RoomPluginSchemaVersion } from "@vrata/room-plugin-sdk";
 import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginRoomState, type RoomPluginScope,
   type RoomPluginRepository, type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
+import { assertValidPackageTransition, assertValidPluginSchemaThreshold,
+  validatePersistedRoomPluginBinding, validatePersistedRoomPluginPackage } from "./format.js";
 import { createRoomPluginStorage } from "./storage.js";
 import { createRoomPluginAccess } from "./access.js";
 import { assertPluginIdentityFloor } from "./access-policy.js";
@@ -13,7 +16,7 @@ interface MemoryRoomPlugins extends RoomPluginRoomState {
 interface MemoryRoomLock { tail: Promise<void>; readers: Set<Promise<void>>; writers: number }
 
 export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId: string } | undefined,
-  access?: { minimum(): number; check(actor: RoomPluginAuthorActor, author: boolean): string | void; now(): number;
+  access?: { minimum(): number; pluginSchemaVersion?(): RoomPluginSchemaVersion; check(actor: RoomPluginAuthorActor, author: boolean): string | void; now(): number;
     recordPageChange?(roomId: string, change: RoomMonitorChange): void }) {
   const rooms = new Map<string, MemoryRoomPlugins>();
   const locks = new Map<string, MemoryRoomLock>();
@@ -33,9 +36,12 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
       else { lock.writers++; lock.tail = previous.then(() => held); }
       await previous;
       try {
+        let pluginSchemaVersion: RoomPluginSchemaVersion | undefined;
         const checkAccess = () => {
           if (!options?.access) return;
-          assertPluginIdentityFloor(access?.minimum() ?? 1);
+          const minimum = access?.minimum() ?? 1;
+          assertPluginIdentityFloor(minimum);
+          pluginSchemaVersion = assertValidPluginSchemaThreshold(access?.pluginSchemaVersion?.() ?? 1, minimum);
           if (options.access.actor) {
             if (!access) throw new Error("plugin_access_not_configured");
             return access.check(options.access.actor, options.access.author === true);
@@ -50,6 +56,7 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         let pageChange: RoomMonitorChange | undefined;
         const tx: RoomPluginTransaction = {
           state: data,
+          ...(pluginSchemaVersion !== undefined ? { pluginSchemaVersion } : {}),
           actorId: actorId ?? undefined,
           ...((options?.access?.actor?.actorType === "page-session" || options?.pageDeletion) && access?.recordPageChange ? {
             async recordPageChange(result) {
@@ -61,14 +68,51 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
           async saveState() { writing(); },
           async findVersion(pluginId, version) { return [...data.packages.values()].find(value => value.pluginId === pluginId && value.version === version) ?? null; },
           async getPackage(packageId) { return data.packages.get(packageId) ?? null; },
-          async listPackages(includeDeleted = false) { return [...data.packages.values()].filter(value => includeDeleted || value.state !== "deleted").sort((a, b) => a.packageId.localeCompare(b.packageId)); },
+          async listPackages(includeDeleted = false) {
+            return [...data.packages.values()]
+              .filter(value => includeDeleted || value.state !== "deleted")
+              .sort((a, b) => a.packageId < b.packageId ? -1 : a.packageId > b.packageId ? 1 : 0);
+          },
           async quota() { const values = [...data.packages.values()].filter(value => value.state !== "deleted"); return { count: values.length, bytes: values.reduce((sum, value) => sum + value.byteLength, 0), lifetimeCount: data.packages.size }; },
-          async insertPackage(value) { writing(); data.packages.set(value.packageId, value); },
-          async setPackageState(packageId, state) { writing(); data.packages.get(packageId)!.state = state; },
-          async setUploadSettled(packageId) { writing(); data.packages.get(packageId)!.uploadSettled = true; },
+          async insertPackage(value) {
+            writing();
+            const normalized = validatePersistedRoomPluginPackage(value);
+            if (normalized.tenantId !== scope.tenantId || normalized.roomId !== scope.roomId) {
+              throw new RoomPluginStorageError("plugin_invalid_binding");
+            }
+            if (data.packages.has(normalized.packageId)
+              || [...data.packages.values()].some(existing => existing.pluginId === normalized.pluginId && existing.version === normalized.version)) {
+              throw new RoomPluginStorageError("plugin_version_conflict");
+            }
+            const storageKeyTaken = [...data.packages.values()].some(existing => existing.storageKey === normalized.storageKey)
+              || [...rooms.entries()].some(([roomKey, roomData]) => roomKey !== id
+                && [...roomData.packages.values()].some(existing => existing.storageKey === normalized.storageKey));
+            if (storageKeyTaken) throw new RoomPluginStorageError("plugin_version_conflict");
+            data.packages.set(normalized.packageId, structuredClone(normalized));
+          },
+          async setPackageState(packageId, state) {
+            writing();
+            const current = data.packages.get(packageId);
+            if (!current) throw new RoomPluginStorageError("plugin_package_not_found");
+            assertValidPackageTransition(current, { state });
+            current.state = state;
+          },
+          async setUploadSettled(packageId) {
+            writing();
+            const current = data.packages.get(packageId);
+            if (!current) throw new RoomPluginStorageError("plugin_package_not_found");
+            assertValidPackageTransition(current, { uploadSettled: true });
+            current.uploadSettled = true;
+          },
           async listBindings() { return [...data.bindings.values()].sort((a, b) => a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0); },
           async getBinding(pluginId) { return data.bindings.get(pluginId) ?? null; },
-          async saveBinding(value) { writing(); data.bindings.set(value.pluginId, value); },
+          async saveBinding(value) {
+            writing();
+            const pkg = data.packages.get(value.packageId);
+            if (!pkg) throw new RoomPluginStorageError("plugin_invalid_binding");
+            const normalized = validatePersistedRoomPluginBinding(value, pkg);
+            data.bindings.set(normalized.pluginId, structuredClone(normalized));
+          },
           async deleteBinding(pluginId) { writing(); if (pluginId === undefined) data.bindings.clear(); else data.bindings.delete(pluginId); }
         };
         const result = await operation(tx);
@@ -88,6 +132,7 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
   return {
     storage: createRoomPluginStorage(repository),
     access: createRoomPluginAccess(repository, access?.now),
+    repository,
     countEnabled(scope: RoomPluginScope): number {
       const data = rooms.get(key(scope));
       if (!data) return 0;

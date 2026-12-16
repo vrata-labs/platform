@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { activatedIdentityRoomGuard, legacyIdentityRoomGuard } from "./protocol-guard.js";
 
 export type MediaCodec = 2 | 3;
+export type RoomPluginSchemaThreshold = 1 | 2;
 /** The floor-two media address space: the current namespace, the monotonic codec that new grants use and the
  * namespaces this database owned and retired; every native room of a retired namespace is deleted. */
 export interface MediaBoundary { namespace: string; codec: MediaCodec; retired: readonly string[] }
@@ -16,6 +17,8 @@ export interface IdentityProtocolPolicy {
   mediaNamespace(): Promise<string | null>;
   /** Null below floor two. Codec 3 retires every codec-2 grant; it is never lowered. */
   mediaBoundary(): Promise<MediaBoundary | null>;
+  /** Separate monotonic threshold for room plugin schema versions; starts at 1. */
+  roomPluginSchemaVersion(): Promise<RoomPluginSchemaThreshold>;
   raise(minimum: 1 | 2): Promise<number>;
   raiseMediaCodec(codec: MediaCodec): Promise<MediaCodec>;
   /** Replaces the current media namespace with a fresh one that was never used; irreversible. Grants prepared for the
@@ -66,19 +69,27 @@ function boundaryRow(row: { minimum_protocol: number; media_namespace: unknown; 
   throw new Error("identity_protocol_namespace_invalid");
 }
 
-export function createMemoryIdentityProtocol(): IdentityProtocolPolicy & { current(): number; currentMediaCodec(): MediaCodec; currentMediaNamespace(): string | null } {
+export function createMemoryIdentityProtocol(): IdentityProtocolPolicy & {
+  current(): number;
+  currentMediaCodec(): MediaCodec;
+  currentMediaNamespace(): string | null;
+  currentRoomPluginSchemaVersion(): RoomPluginSchemaThreshold;
+} {
   let minimum = 1;
   let namespace: string | null = null;
   let mediaCodec: MediaCodec = 2;
+  const roomPluginSchemaVersion: RoomPluginSchemaThreshold = 1;
   let retired: string[] = [];
   const previousNamespaces: string[] = [];
   return {
     current() { return minimum; },
     currentMediaCodec() { return mediaCodec; },
     currentMediaNamespace() { return namespace; },
+    currentRoomPluginSchemaVersion() { return roomPluginSchemaVersion; },
     async minimum() { return minimum; },
     async mediaNamespace() { return namespace; },
     async mediaBoundary() { return namespace === null ? null : { namespace, codec: mediaCodec, retired: [...retired] }; },
+    async roomPluginSchemaVersion() { return roomPluginSchemaVersion; },
     async rotateMediaNamespace(previous, alsoRetire = []) {
       assertPrevious(previous);
       if (minimum < 2 || namespace === null) throw new Error("media_namespace_requires_identity_v2");
@@ -128,6 +139,15 @@ export function createPostgresIdentityProtocol(pool: Pool): IdentityProtocolPoli
       }
       if (row.media_codec !== 2 && row.media_codec !== 3) throw new Error("identity_protocol_namespace_invalid");
       return { namespace: boundary.namespace, codec: row.media_codec, retired: boundary.retired };
+    },
+    async roomPluginSchemaVersion() {
+      const row = (await pool.query("select minimum_protocol, room_plugin_schema_version from room_identity_protocol_policy where singleton=true")).rows[0];
+      if (!row) throw new Error("identity_protocol_policy_missing");
+      const value = row.room_plugin_schema_version;
+      if ((value !== 1 && value !== 2) || (value >= 2 && (!Number.isInteger(row.minimum_protocol) || row.minimum_protocol < 2))) {
+        throw new Error("room_plugin_schema_version_invalid");
+      }
+      return value;
     },
     async rotateMediaNamespace(previous, alsoRetire = []) {
       assertPrevious(previous);

@@ -1,0 +1,960 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { Pool } from "pg";
+import { RoomPluginValidationError } from "@vrata/room-plugin-sdk";
+import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { MemoryStorage, PostgresStorage } from "../storage.js";
+import {
+  ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
+  RoomPluginStorageError,
+  type RoomPluginBindingDescriptorV2,
+  type RoomPluginScope,
+  type StoredRoomPluginBinding
+} from "./contracts.js";
+import {
+  assertValidPackageTransition,
+  assertValidPluginSchemaThreshold,
+  validatePersistedRoomPluginBinding,
+  validatePersistedRoomPluginManifest,
+  validatePersistedRoomPluginPackage,
+  validateRoomPluginBindingDescriptor
+} from "./format.js";
+import { createMemoryRoomPlugins } from "./memory.js";
+import { createPostgresRoomPluginAdapter } from "./postgres.js";
+import {
+  RW_FIXTURE_BACKEND_FINGERPRINT,
+  RW_FIXTURE_POLICY_FINGERPRINT,
+  RW_FIXTURE_ROOM_MARKERS,
+  createMixedLibraryFixture,
+  seedMixedLibraryFixture
+} from "./rw-storage-fixture.test-helper.js";
+
+const skipPostgres = !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI;
+
+function hasStorageError(code: string) {
+  return (error: unknown) => {
+    assert.ok(error instanceof RoomPluginStorageError, `expected RoomPluginStorageError(${code}), got ${String(error)}`);
+    assert.equal(error.code, code);
+    return true;
+  };
+}
+
+function hasPgCode(code: string, constraint?: string, message?: string) {
+  return (error: unknown) => {
+    assert.ok(error && typeof error === "object", `expected pg error ${code}`);
+    const pgError = error as { code?: unknown; constraint?: unknown; message?: unknown };
+    assert.equal(pgError.code, code, `expected SQLSTATE ${code}, got ${String(pgError.code)} (${String(pgError.message)})`);
+    if (constraint !== undefined) assert.equal(pgError.constraint, constraint);
+    if (message !== undefined) assert.equal(pgError.message, message);
+    return true;
+  };
+}
+
+function sortBindings(bindings: readonly StoredRoomPluginBinding[]): StoredRoomPluginBinding[] {
+  return [...bindings].sort((a, b) => (a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0));
+}
+
+async function createIsolatedPostgres(onCleanup: (fn: () => Promise<void>) => void) {
+  assert.ok(process.env.VRATA_TEST_POSTGRES_URL, "VRATA_TEST_POSTGRES_URL must be set");
+  const schema = `rw_plugin_${randomUUID().replaceAll("-", "")}`;
+  const root = new Pool({ connectionString: process.env.VRATA_TEST_POSTGRES_URL });
+  await root.query(`create schema "${schema}"`);
+  const connection = new URL(process.env.VRATA_TEST_POSTGRES_URL);
+  connection.searchParams.set("options", `-c search_path=${schema},public`);
+  const pool = new Pool({ connectionString: connection.href });
+  onCleanup(async () => {
+    await pool.end();
+    await root.query(`drop schema "${schema}" cascade`);
+    await root.end();
+  });
+  return { schema, pool, connectionHref: connection.href };
+}
+
+async function stripTask4Schema(pool: Pool): Promise<void> {
+  await pool.query(`
+    drop trigger if exists vrata_identity_room_plugin_schema_monotonic on room_identity_protocol_policy;
+    drop function if exists vrata_identity_room_plugin_schema_monotonic();
+    alter table room_identity_protocol_policy drop constraint if exists identity_protocol_room_plugin_schema_version;
+    alter table room_identity_protocol_policy drop column if exists room_plugin_schema_version;
+    alter table room_plugin_bindings drop constraint if exists room_plugin_binding_descriptor_v2;
+    alter table room_plugin_bindings drop column if exists descriptor;
+    alter table room_plugin_packages drop constraint if exists room_plugin_package_manifest_format;
+  `);
+}
+
+async function snapshotCatalog(pool: Pool) {
+  const tables = ["room_identity_protocol_policy", "room_plugin_state", "room_plugin_packages", "room_plugin_bindings"];
+  const columns = (await pool.query<{ table_name: string; column_name: string; data_type: string; not_null: boolean }>(`
+    select c.relname as table_name, a.attname as column_name, format_type(a.atttypid, a.atttypmod) as data_type, a.attnotnull as not_null
+    from pg_attribute a
+    join pg_class c on c.oid = a.attrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = current_schema() and c.relname = any($1::text[]) and a.attnum > 0 and not a.attisdropped
+    order by c.relname, a.attname
+  `, [tables])).rows;
+  const constraints = (await pool.query<{ table_name: string; name: string; contype: string; validated: boolean; definition: string }>(`
+    select c.relname as table_name, con.conname as name, con.contype::text as contype, con.convalidated as validated, pg_get_constraintdef(con.oid) as definition
+    from pg_constraint con
+    join pg_class c on c.oid = con.conrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = current_schema() and c.relname = any($1::text[])
+    order by c.relname, con.conname
+  `, [tables])).rows;
+  const triggers = (await pool.query<{ table_name: string; name: string; enabled: string; function_name: string; prosrc: string }>(`
+    select c.relname as table_name, t.tgname as name, t.tgenabled::text as enabled, p.proname as function_name, p.prosrc as prosrc
+    from pg_trigger t
+    join pg_class c on c.oid = t.tgrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    join pg_proc p on p.oid = t.tgfoid
+    where n.nspname = current_schema() and c.relname = any($1::text[]) and not t.tgisinternal
+    order by c.relname, t.tgname
+  `, [tables])).rows;
+  return { columns, constraints, triggers };
+}
+
+test("R-fixture covers all W record kinds without leaking room source or secrets into persisted metadata", () => {
+  const scope: RoomPluginScope = { tenantId: "demo-tenant", roomId: "fixture-room" };
+  const fixture = createMixedLibraryFixture(scope);
+  assert.equal(fixture.packages.length, 12);
+  assert.equal(fixture.packages.filter(item => item.record.state !== "deleted").length, 10);
+  assert.equal(fixture.packages.filter(item => item.record.state === "deleted").length, 2);
+  assert.equal(fixture.bindings.length, 6);
+
+  const states = new Set(fixture.packages.map(item => `${item.record.state}:${item.record.uploadSettled}`));
+  assert.deepEqual(states, new Set([
+    "ready:true",
+    "reserved:false",
+    "reserved:true",
+    "cleanup-pending:true",
+    "deleted:true"
+  ]));
+  assert.equal(fixture.packages.some(item => item.record.backendFingerprint === null), true);
+
+  const owners = new Set(
+    fixture.bindings
+      .filter(binding => binding.descriptor !== undefined)
+      .map(binding => {
+        assert.equal(binding.descriptor!.descriptorVersion, ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION);
+        return binding.descriptor!.owner;
+      })
+  );
+  assert.deepEqual(owners, new Set(["client", "room", "external", "mixed"]));
+  assert.equal(fixture.bindings.some(binding => binding.descriptor === undefined), true);
+
+  const markerValues = Object.values(RW_FIXTURE_ROOM_MARKERS);
+  for (const item of fixture.packages) {
+    const validated = validatePersistedRoomPluginPackage(item.record);
+    assert.deepEqual(validated, item.record);
+    assert.equal(Object.getPrototypeOf(validated.manifest), Object.prototype);
+    const manifestJson = JSON.stringify(validated.manifest);
+    for (const marker of markerValues) assert.equal(manifestJson.includes(marker), false);
+    for (const forbidden of ["entry", "client", "room", "secret", "token", "password"]) {
+      assert.equal(Object.hasOwn(validated.manifest, forbidden), false);
+    }
+  }
+  const byPackageId = new Map(fixture.packages.map(item => [item.record.packageId, item.record]));
+  for (const binding of fixture.bindings) {
+    const pkg = byPackageId.get(binding.packageId)!;
+    const validated = validatePersistedRoomPluginBinding(binding, pkg);
+    assert.deepEqual(validated, binding);
+    const bindingJson = JSON.stringify(validated);
+    for (const marker of markerValues) assert.equal(bindingJson.includes(marker), false);
+  }
+});
+
+test("R/W format validation rejects secrets, source fields, malformed descriptors, invalid transitions and bad thresholds", () => {
+  const scope: RoomPluginScope = { tenantId: "demo-tenant", roomId: "validate-room" };
+  const fixture = createMixedLibraryFixture(scope);
+  const v1Pkg = fixture.byKey.legacyWelcome.record;
+  const v2RoomPkg = fixture.byKey.v2RoomChess.record;
+  const v2ExternalPkg = fixture.byKey.v2ExternalSim.record;
+  const v2LocalBinding = fixture.bindings.find(item => item.pluginId === "v2-local-trainer")!;
+  const v2RoomBinding = fixture.bindings.find(item => item.pluginId === "v2-room-chess")!;
+  const v2ExternalBinding = fixture.bindings.find(item => item.pluginId === "v2-external-sim")!;
+
+  for (const extra of [
+    { secret: "shh" },
+    { token: "bearer-123" },
+    { entry: "export function init() {}" },
+    { client: "export function mount() {}" },
+    { room: "export function decide() {}" }
+  ]) {
+    assert.throws(() => validatePersistedRoomPluginManifest({ ...v2RoomPkg.manifest, ...extra }), RoomPluginValidationError);
+  }
+  assert.throws(() => validatePersistedRoomPluginManifest({ ...v2RoomPkg.manifest, schemaVersion: 3 }), RoomPluginValidationError);
+  assert.throws(
+    () => validatePersistedRoomPluginManifest(v2RoomPkg.manifest, { pluginId: "other-plugin", version: v2RoomPkg.version }),
+    hasStorageError("plugin_invalid_binding")
+  );
+  assert.throws(
+    () => validatePersistedRoomPluginManifest({ ...v1Pkg.manifest, displayName: "bad\u0000name" }),
+    (error: unknown) => error instanceof RoomPluginValidationError || (error instanceof RoomPluginStorageError && error.code === "plugin_invalid_persisted_text")
+  );
+
+  const validLocalDesc = v2LocalBinding.descriptor!;
+  const validRoomDesc = v2RoomBinding.descriptor!;
+  const validExternalDesc = v2ExternalBinding.descriptor!;
+
+  // Version / shape / unknown fields / role checks
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validLocalDesc, descriptorVersion: 1 }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validLocalDesc, descriptorVersion: 3 }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validLocalDesc, secret: "nope" }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validLocalDesc, readRoles: ["superadmin"] }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validLocalDesc, readRoles: ["host", "host"] }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validLocalDesc, policyFingerprint: "not-hex" }), hasStorageError("plugin_invalid_binding"));
+
+  // Scene pin & resource ownership/access checks
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validLocalDesc, scene: null }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(
+    () => validateRoomPluginBindingDescriptor({
+      ...validLocalDesc,
+      resources: [
+        { logicalName: "valve.a", capability: "view.scene", hostResource: "node:valve_a", property: "rotation", access: "write" },
+        { logicalName: "valve.b", capability: "view.scene", hostResource: "node:valve_a", property: "rotation", access: "write" }
+      ]
+    }),
+    hasStorageError("plugin_invalid_binding")
+  );
+  assert.throws(
+    () => validateRoomPluginBindingDescriptor({
+      ...validLocalDesc,
+      resources: [{ logicalName: "valve.pick", capability: "input.scene", hostResource: "node:valve_a", access: "write" }]
+    }),
+    hasStorageError("plugin_invalid_binding")
+  );
+
+  // Catalog ref URL & access checks
+  assert.throws(
+    () => validateRoomPluginBindingDescriptor({
+      ...validLocalDesc,
+      catalogRefs: [{
+        logicalName: "quotes",
+        catalogId: "https://example.com/quotes",
+        kind: "public-data",
+        protocolVersion: 1,
+        targetFingerprint: RW_FIXTURE_POLICY_FINGERPRINT,
+        access: "read"
+      }]
+    }),
+    hasStorageError("plugin_invalid_binding")
+  );
+  assert.throws(
+    () => validateRoomPluginBindingDescriptor({
+      ...validLocalDesc,
+      catalogRefs: [{
+        logicalName: "quotes",
+        catalogId: "catalog:public:quotes",
+        kind: "public-data",
+        protocolVersion: 1,
+        targetFingerprint: RW_FIXTURE_POLICY_FINGERPRINT,
+        access: "write"
+      }]
+    }),
+    hasStorageError("plugin_invalid_binding")
+  );
+  assert.throws(
+    () => validateRoomPluginBindingDescriptor({
+      ...validExternalDesc,
+      catalogRefs: [{ ...validExternalDesc.catalogRefs[0]!, access: "read" }]
+    }),
+    hasStorageError("plugin_invalid_binding")
+  );
+
+  // Owner / stateVersion / channels / manifest cross-checks
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validLocalDesc, stateVersion: 1 }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validRoomDesc, stateVersion: 0 }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...validRoomDesc, owner: "mixed" }), hasStorageError("plugin_invalid_binding"));
+  assert.throws(
+    () => validateRoomPluginBindingDescriptor(
+      {
+        ...validRoomDesc,
+        channels: [{
+          ...validRoomDesc.channels[0]!,
+          permissions: { readRoles: ["host"], operationRoles: { undeclared: ["host"] } }
+        }]
+      },
+      v2RoomPkg.manifest.schemaVersion === 2 ? v2RoomPkg.manifest : undefined
+    ),
+    hasStorageError("plugin_invalid_binding")
+  );
+  assert.throws(
+    () => validateRoomPluginBindingDescriptor(validRoomDesc, v2ExternalPkg.manifest.schemaVersion === 2 ? v2ExternalPkg.manifest : undefined),
+    hasStorageError("plugin_invalid_binding")
+  );
+
+  // v1 vs v2 binding boundary
+  const v1Binding = fixture.bindings.find(item => item.pluginId === "legacy-welcome")!;
+  assert.throws(
+    () => validatePersistedRoomPluginBinding({ ...v1Binding, descriptor: validLocalDesc }, v1Pkg),
+    hasStorageError("plugin_invalid_binding")
+  );
+  assert.throws(
+    () => validatePersistedRoomPluginBinding({ ...v2RoomBinding, descriptor: undefined }, v2RoomPkg),
+    hasStorageError("plugin_invalid_binding")
+  );
+  assert.throws(
+    () => validatePersistedRoomPluginBinding({ ...v2RoomBinding, approvedCapabilities: ["status.set"] }, v2RoomPkg),
+    hasStorageError("plugin_invalid_binding")
+  );
+
+  // Package transitions & schema threshold
+  assert.throws(() => assertValidPackageTransition({ state: "reserved", uploadSettled: false }, { state: "ready" }), hasStorageError("plugin_invalid_transition"));
+  assert.throws(() => assertValidPackageTransition({ state: "ready", uploadSettled: true }, { state: "deleted" }), hasStorageError("plugin_invalid_transition"));
+  assert.throws(() => assertValidPackageTransition({ state: "deleted", uploadSettled: true }, { state: "ready" }), hasStorageError("plugin_invalid_transition"));
+  assert.throws(() => assertValidPackageTransition({ state: "ready", uploadSettled: true }, { uploadSettled: false }), hasStorageError("plugin_invalid_transition"));
+
+  assert.equal(assertValidPluginSchemaThreshold(1, 1), 1);
+  assert.equal(assertValidPluginSchemaThreshold(1, 2), 1);
+  assert.equal(assertValidPluginSchemaThreshold(2, 2), 2);
+  assert.throws(() => assertValidPluginSchemaThreshold(2, 1), /room_plugin_schema_version_invalid/);
+  assert.throws(() => assertValidPluginSchemaThreshold(0, 2), /room_plugin_schema_version_invalid/);
+  assert.throws(() => assertValidPluginSchemaThreshold(3, 2), /room_plugin_schema_version_invalid/);
+});
+
+test("Memory policy exposes separate plugin schema threshold starting at v1", async () => {
+  const storage = new MemoryStorage();
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  await storage.identityProtocol.raise(2);
+  assert.equal(await storage.identityProtocol.minimum(), 2);
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+
+  let floor = 2;
+  let pluginThreshold: 1 | 2 = 1;
+  const scope: RoomPluginScope = { tenantId: "demo-tenant", roomId: "threshold-room" };
+  const adapter = createMemoryRoomPlugins(
+    id => (id === scope.roomId ? { tenantId: scope.tenantId } : undefined),
+    { minimum: () => floor, pluginSchemaVersion: () => pluginThreshold, check: () => undefined, now: Date.now }
+  );
+  assert.equal(
+    await adapter.repository.transaction(scope, async tx => tx.pluginSchemaVersion, { readOnly: true, access: {} }),
+    1
+  );
+  pluginThreshold = 2;
+  assert.equal(
+    await adapter.repository.transaction(scope, async tx => tx.pluginSchemaVersion, { readOnly: true, access: {} }),
+    2
+  );
+  floor = 1;
+  await assert.rejects(
+    adapter.repository.transaction(scope, async tx => tx.pluginSchemaVersion, { readOnly: true, access: {} }),
+    /plugin_identity_not_active/
+  );
+});
+
+test("PostgreSQL catalog and constraints before and after two schema installs preserve old v1 rows and trigger", {
+  skip: skipPostgres,
+  timeout: 60_000
+}, async t => {
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+
+  const room = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Pre-Task-4 Room" });
+  const scope: RoomPluginScope = { tenantId: room.tenantId, roomId: room.roomId };
+
+  // Simulate an existing pre-Task-4 database before applying the R/W migration.
+  await stripTask4Schema(pool);
+
+  const oldV1 = createRoomPluginArtifact(
+    {
+      schemaVersion: 1,
+      sdkApiVersion: 1,
+      id: "pre-task4-status",
+      version: "1.0.0",
+      displayName: "Pre-Task-4 Status",
+      requestedCapabilities: ["status.set"],
+      configSchema: { label: { type: "string", required: true, minLength: 1, maxLength: 32 } }
+    },
+    "export function init(ctx) { ctx.setStatus('legacy'); }"
+  );
+  const oldNullBackend = createRoomPluginArtifact(
+    {
+      schemaVersion: 1,
+      sdkApiVersion: 1,
+      id: "pre-task4-null-backend",
+      version: "1.0.0",
+      displayName: "Pre-Task-4 Null Backend",
+      requestedCapabilities: [],
+      configSchema: {}
+    },
+    "export function init() {}"
+  );
+  const oldPackageId = randomUUID();
+  const oldNullPackageId = randomUUID();
+  const oldBindingId = randomUUID();
+  const oldCreatedAt = "2026-10-01T00:00:00.000Z";
+
+  await pool.query("insert into room_plugin_state(tenant_id, room_id, revision) values($1, $2, 1)", [scope.tenantId, scope.roomId]);
+  await pool.query(`
+    insert into room_plugin_packages(
+      tenant_id, room_id, package_id, plugin_id, version, artifact_sha256, byte_length,
+      manifest, storage_key, backend_fingerprint, state, upload_settled, created_at
+    ) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,'ready',true,$11)
+  `, [
+    scope.tenantId, scope.roomId, oldPackageId, "pre-task4-status", "1.0.0", oldV1.artifactSha256, oldV1.byteLength,
+    JSON.stringify(oldV1.artifact.manifest), `room-plugins/old/${oldPackageId}.json`, RW_FIXTURE_BACKEND_FINGERPRINT, oldCreatedAt
+  ]);
+  await pool.query(`
+    insert into room_plugin_packages(
+      tenant_id, room_id, package_id, plugin_id, version, artifact_sha256, byte_length,
+      manifest, storage_key, backend_fingerprint, state, upload_settled, created_at
+    ) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,null,'ready',true,$10)
+  `, [
+    scope.tenantId, scope.roomId, oldNullPackageId, "pre-task4-null-backend", "1.0.0", oldNullBackend.artifactSha256, oldNullBackend.byteLength,
+    JSON.stringify(oldNullBackend.artifact.manifest), `room-plugins/old/${oldNullPackageId}.json`, oldCreatedAt
+  ]);
+  await pool.query(`
+    insert into room_plugin_bindings(
+      tenant_id, room_id, plugin_id, package_id, version, artifact_sha256, binding_id,
+      generation, binding_revision, enabled, approved_capabilities, config
+    ) values ($1,$2,$3,$4,$5,$6,$7,1,1,true,$8::jsonb,$9::jsonb)
+  `, [
+    scope.tenantId, scope.roomId, "pre-task4-status", oldPackageId, "1.0.0", oldV1.artifactSha256, oldBindingId,
+    JSON.stringify(["status.set"]), JSON.stringify({ label: "old-row" })
+  ]);
+
+  const before = await snapshotCatalog(pool);
+  assert.equal(before.columns.some(col => col.table_name === "room_identity_protocol_policy" && col.column_name === "room_plugin_schema_version"), false);
+  assert.equal(before.columns.some(col => col.table_name === "room_plugin_bindings" && col.column_name === "descriptor"), false);
+  assert.equal(before.constraints.some(con => con.name === "room_plugin_package_manifest_format"), false);
+  assert.equal(before.constraints.some(con => con.name === "room_plugin_binding_descriptor_v2"), false);
+  assert.equal(before.constraints.some(con => con.name === "identity_protocol_room_plugin_schema_version"), false);
+  const triggerBefore = before.triggers.find(tr => tr.table_name === "room_plugin_packages" && tr.name === "room_plugin_package_immutable");
+  assert.ok(triggerBefore);
+
+  // First schema install on top of pre-Task-4 schema + existing v1 rows.
+  await storage.init();
+  const afterFirst = await snapshotCatalog(pool);
+  assert.deepEqual(
+    afterFirst.columns.find(col => col.table_name === "room_identity_protocol_policy" && col.column_name === "room_plugin_schema_version"),
+    { table_name: "room_identity_protocol_policy", column_name: "room_plugin_schema_version", data_type: "integer", not_null: true }
+  );
+  assert.deepEqual(
+    afterFirst.columns.find(col => col.table_name === "room_plugin_bindings" && col.column_name === "descriptor"),
+    { table_name: "room_plugin_bindings", column_name: "descriptor", data_type: "jsonb", not_null: false }
+  );
+  for (const [table, name] of [
+    ["room_identity_protocol_policy", "identity_protocol_room_plugin_schema_version"],
+    ["room_plugin_packages", "room_plugin_backend_hash"],
+    ["room_plugin_packages", "room_plugin_package_manifest_format"],
+    ["room_plugin_bindings", "room_plugin_binding_descriptor_v2"]
+  ] as const) {
+    const found = afterFirst.constraints.find(con => con.table_name === table && con.name === name);
+    assert.ok(found, `missing constraint ${table}.${name}`);
+    assert.equal(found.contype, "c");
+    assert.equal(found.validated, true);
+  }
+  const triggerAfterFirst = afterFirst.triggers.find(tr => tr.table_name === "room_plugin_packages" && tr.name === "room_plugin_package_immutable");
+  assert.deepEqual(triggerAfterFirst, triggerBefore, "room_plugin_package_immutable trigger and function must remain unchanged");
+  assert.ok(afterFirst.triggers.find(tr => tr.table_name === "room_identity_protocol_policy" && tr.name === "vrata_identity_room_plugin_schema_monotonic" && tr.enabled === "O"));
+
+  // Existing old v1 rows remain intact with SQL NULL descriptor and exact hashes.
+  const rawBinding = (await pool.query("select descriptor from room_plugin_bindings where tenant_id=$1 and room_id=$2 and plugin_id='pre-task4-status'", [scope.tenantId, scope.roomId])).rows[0];
+  assert.equal(rawBinding.descriptor, null);
+  const readBack = await storage.roomPlugins.readBindings(scope);
+  assert.equal(readBack.revision, 1);
+  assert.equal(readBack.bindings.length, 1);
+  assert.equal(Object.hasOwn(readBack.bindings[0]!, "descriptor"), false);
+  assert.equal(readBack.bindings[0]!.artifactSha256, oldV1.artifactSha256);
+  assert.deepEqual(readBack.bindings[0]!.config, { label: "old-row" });
+  const oldPkg = await storage.roomPlugins.getPackage(scope, oldPackageId);
+  assert.equal(oldPkg?.artifactSha256, oldV1.artifactSha256);
+  assert.equal(oldPkg?.backendFingerprint, RW_FIXTURE_BACKEND_FINGERPRINT);
+  const oldNullPkg = await storage.roomPlugins.getPackage(scope, oldNullPackageId);
+  assert.equal(oldNullPkg?.artifactSha256, oldNullBackend.artifactSha256);
+  assert.equal(oldNullPkg?.backendFingerprint, null);
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+
+  // Second schema install is idempotent across catalog, constraints, triggers and data.
+  await storage.init();
+  const afterSecond = await snapshotCatalog(pool);
+  assert.deepEqual(afterSecond, afterFirst);
+  assert.deepEqual(await storage.roomPlugins.readBindings(scope), readBack);
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+});
+
+test("PostgreSQL policy threshold room_plugin_schema_version starts at v1, enforces floor-2 and monotonic guard", {
+  skip: skipPostgres,
+  timeout: 60_000
+}, async t => {
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+  const adapter = createPostgresRoomPluginAdapter(pool);
+  const room = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Policy Room" });
+  const scope: RoomPluginScope = { tenantId: room.tenantId, roomId: room.roomId };
+
+  assert.equal(await storage.identityProtocol.minimum(), 1);
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+
+  await assert.rejects(
+    pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 2 where singleton = true"),
+    hasPgCode("23514", "identity_protocol_room_plugin_schema_version")
+  );
+  // BEFORE UPDATE monotonic guard runs before CHECK constraints when lowering 1 -> 0.
+  await assert.rejects(
+    pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 0 where singleton = true"),
+    hasPgCode("23514", undefined, "room_plugin_schema_downgrade_forbidden")
+  );
+  // CHECK constraint independently rejects 0 (evaluated before PK on INSERT, with no BEFORE INSERT trigger).
+  await assert.rejects(
+    pool.query("insert into room_identity_protocol_policy (singleton, minimum_protocol, room_plugin_schema_version) values (true, 1, 0)"),
+    hasPgCode("23514", "identity_protocol_room_plugin_schema_version")
+  );
+  await assert.rejects(
+    pool.query("update room_identity_protocol_policy set room_plugin_schema_version = null where singleton = true"),
+    hasPgCode("23502")
+  );
+  await assert.rejects(
+    pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 3 where singleton = true"),
+    hasPgCode("23514", "identity_protocol_room_plugin_schema_version")
+  );
+
+  // Raising identity protocol to 2 leaves the separate plugin threshold at v1.
+  await storage.identityProtocol.raise(2);
+  assert.equal(await storage.identityProtocol.minimum(), 2);
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  assert.equal(
+    await adapter.repository.transaction(scope, async tx => tx.pluginSchemaVersion, { readOnly: true, access: {} }),
+    1
+  );
+
+  // At floor 2, threshold 2 is valid, readable by R, monotonic and survives re-init.
+  await pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 2 where singleton = true");
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 2);
+  assert.equal(
+    await adapter.repository.transaction(scope, async tx => tx.pluginSchemaVersion, { readOnly: true, access: {} }),
+    2
+  );
+  await assert.rejects(
+    pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 1 where singleton = true"),
+    hasPgCode("23514", undefined, "room_plugin_schema_downgrade_forbidden")
+  );
+  await assert.rejects(
+    pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 0 where singleton = true"),
+    hasPgCode("23514", undefined, "room_plugin_schema_downgrade_forbidden")
+  );
+  await assert.rejects(
+    pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 3 where singleton = true"),
+    hasPgCode("23514", "identity_protocol_room_plugin_schema_version")
+  );
+  await storage.init();
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 2);
+});
+
+test("PostgreSQL lock timeout rolls back schema installation and runtime plugin transactions atomically", {
+  skip: skipPostgres,
+  timeout: 60_000
+}, async t => {
+  const { pool, connectionHref } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+
+  await t.test("schema install rolls back both policy and plugin DDL on lock timeout and releases init advisory lock", async () => {
+    await stripTask4Schema(pool);
+    const before = await snapshotCatalog(pool);
+
+    const blocker = await pool.connect();
+    const timedPool = new Pool({ connectionString: connectionHref, lock_timeout: 150, max: 1 });
+    try {
+      await blocker.query("begin");
+      await blocker.query("lock table room_plugin_bindings in access share mode");
+      await assert.rejects(new PostgresStorage(timedPool).init(), hasPgCode("55P03"));
+    } finally {
+      await blocker.query("rollback").catch(() => undefined);
+      blocker.release();
+      await timedPool.end();
+    }
+
+    // Nothing from installRoomIdentitySchema or installRoomPluginSchema leaked past ROLLBACK.
+    const afterFailed = await snapshotCatalog(pool);
+    assert.deepEqual(afterFailed, before);
+
+    // Init advisory lock was released in finally.
+    const probe = await pool.connect();
+    try {
+      const lockResult = await probe.query<{ acquired: boolean }>(
+        "select pg_try_advisory_lock(hashtextextended('vrata:postgres-storage-init:v1', 0)) as acquired"
+      );
+      assert.equal(lockResult.rows[0]?.acquired, true);
+      await probe.query("select pg_advisory_unlock(hashtextextended('vrata:postgres-storage-init:v1', 0))");
+    } finally {
+      probe.release();
+    }
+
+    // Subsequent clean install succeeds.
+    await storage.init();
+    assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  });
+
+  await t.test("runtime plugin transaction respects rooms -> policy lock order and rolls back on lock timeout", async () => {
+    await storage.identityProtocol.raise(2);
+    const adapter = createPostgresRoomPluginAdapter(pool);
+    const room = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Lock Timeout Room" });
+    const scope: RoomPluginScope = { tenantId: room.tenantId, roomId: room.roomId };
+
+    // Case 1: contention on parent rooms row.
+    const roomBlocker = await pool.connect();
+    try {
+      await roomBlocker.query("begin");
+      await roomBlocker.query("select 1 from rooms where tenant_id=$1 and room_id=$2 for update", [scope.tenantId, scope.roomId]);
+      await assert.rejects(
+        adapter.repository.transaction(scope, async tx => {
+          tx.state.revision = 9;
+          await tx.saveState();
+        }, { lockTimeoutMs: 100 }),
+        hasPgCode("55P03")
+      );
+    } finally {
+      await roomBlocker.query("rollback").catch(() => undefined);
+      roomBlocker.release();
+    }
+    assert.equal(await adapter.repository.readRevision!(scope), 0);
+
+    // Case 2: rooms acquired, then contention on room_identity_protocol_policy FOR SHARE.
+    const policyBlocker = await pool.connect();
+    try {
+      await policyBlocker.query("begin");
+      await policyBlocker.query("lock table room_identity_protocol_policy in exclusive mode");
+      await assert.rejects(
+        adapter.repository.transaction(scope, async tx => {
+          tx.state.revision = 5;
+          await tx.saveState();
+        }, { access: {}, lockTimeoutMs: 100 }),
+        hasPgCode("55P03")
+      );
+    } finally {
+      await policyBlocker.query("rollback").catch(() => undefined);
+      policyBlocker.release();
+    }
+    assert.equal(await adapter.repository.readRevision!(scope), 0);
+    assert.equal((await pool.query("select count(*)::int as c from room_plugin_state where tenant_id=$1 and room_id=$2", [scope.tenantId, scope.roomId])).rows[0].c, 0);
+  });
+});
+
+test("PostgreSQL preserves hashes, enforces DB CHECK constraints and trigger immutability on mixed R-fixture", {
+  skip: skipPostgres,
+  timeout: 60_000
+}, async t => {
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+  const adapter = createPostgresRoomPluginAdapter(pool);
+  const room = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Mixed Constraint Room" });
+  const scope: RoomPluginScope = { tenantId: room.tenantId, roomId: room.roomId };
+  const fixture = await seedMixedLibraryFixture(adapter.repository, scope);
+
+  // Every seeded package keeps its exact artifact hash, manifest and null/non-null backend_fingerprint.
+  const allPackages = await adapter.repository.transaction(scope, tx => tx.listPackages(true), { readOnly: true });
+  assert.deepEqual(allPackages, fixture.packages.map(item => item.record));
+
+  // Existing trigger room_plugin_package_immutable keeps hashes and manifests immutable for v2 rows too.
+  const v2RoomPkg = fixture.byKey.v2RoomChess.record;
+  await assert.rejects(
+    pool.query("update room_plugin_packages set artifact_sha256=$1 where tenant_id=$2 and room_id=$3 and package_id=$4", [
+      "9".repeat(64), scope.tenantId, scope.roomId, v2RoomPkg.packageId
+    ]),
+    hasPgCode("23514", undefined, "plugin_package_immutable")
+  );
+  await assert.rejects(
+    pool.query("update room_plugin_packages set manifest=manifest || '{\"displayName\":\"Tampered\"}'::jsonb where tenant_id=$1 and room_id=$2 and package_id=$3", [
+      scope.tenantId, scope.roomId, v2RoomPkg.packageId
+    ]),
+    hasPgCode("23514", undefined, "plugin_package_immutable")
+  );
+  await assert.rejects(
+    pool.query("update room_plugin_packages set state='ready' where tenant_id=$1 and room_id=$2 and package_id=$3", [
+      scope.tenantId, scope.roomId, fixture.byKey.v2Deleted.record.packageId
+    ]),
+    hasPgCode("23514", undefined, "plugin_invalid_transition")
+  );
+  assert.equal((await storage.roomPlugins.getPackage(scope, v2RoomPkg.packageId))?.artifactSha256, v2RoomPkg.artifactSha256);
+
+  // DB CHECK room_plugin_package_manifest_format blocks secrets, embedded source, bad versions and mismatches even on direct SQL.
+  const invalidManifestCases: Array<{ version: string; manifest: unknown }> = [
+    { version: "9.0.0", manifest: { ...v2RoomPkg.manifest, version: "9.0.0", secret: "leaked" } },
+    { version: "9.0.1", manifest: { ...v2RoomPkg.manifest, version: "9.0.1", client: "export function mount() {}" } },
+    { version: "9.0.2", manifest: { ...v2RoomPkg.manifest, version: "9.0.2", room: "export function decide() {}" } },
+    { version: "9.0.3", manifest: { ...v2RoomPkg.manifest, version: "9.0.3", schemaVersion: 3 } },
+    { version: "9.0.4", manifest: { ...v2RoomPkg.manifest, version: "9.0.4", id: "mismatched-plugin-id" } },
+    { version: "9.0.5", manifest: { ...v2RoomPkg.manifest, version: "9.9.9" } },
+    { version: "9.0.6", manifest: { ...v2RoomPkg.manifest, version: "9.0.6", roomSha256: v2RoomPkg.manifest.schemaVersion === 2 ? v2RoomPkg.manifest.clientSha256 : "1".repeat(64) } },
+    { version: "9.0.7", manifest: { ...v2RoomPkg.manifest, version: "9.0.7", channels: [] } }
+  ];
+  for (const testCase of invalidManifestCases) {
+    const pkgId = randomUUID();
+    await assert.rejects(
+      pool.query(`
+        insert into room_plugin_packages(
+          tenant_id, room_id, package_id, plugin_id, version, artifact_sha256, byte_length,
+          manifest, storage_key, backend_fingerprint, state, upload_settled, created_at
+        ) values ($1,$2,$3,$4,$5,$6,64,$7::jsonb,$8,$9,'reserved',false,now())
+      `, [
+        scope.tenantId, scope.roomId, pkgId, v2RoomPkg.pluginId, testCase.version,
+        "1".repeat(64), JSON.stringify(testCase.manifest), `room-plugins/bad/${pkgId}.json`, RW_FIXTURE_BACKEND_FINGERPRINT
+      ]),
+      hasPgCode("23514", "room_plugin_package_manifest_format")
+    );
+  }
+
+  // DB CHECK room_plugin_binding_descriptor_v2 blocks JSON null, empty objects (NULL check bypass), secret keys,
+  // non-empty v1 capabilities on v2 rows, and invalid owner/stateVersion/channels combinations.
+  const v2LocalBinding = fixture.bindings.find(item => item.pluginId === "v2-local-trainer")!;
+  const validDesc = v2LocalBinding.descriptor!;
+  const invalidDescriptors: Array<{ approvedCapabilities?: string[]; descriptor: unknown }> = [
+    { descriptor: null }, // JSONB 'null'::jsonb, NOT SQL NULL
+    { descriptor: {} },
+    { descriptor: { ...validDesc, descriptorVersion: 1 } },
+    { descriptor: { ...validDesc, secret: "forbidden" } },
+    { approvedCapabilities: ["status.set"], descriptor: validDesc },
+    { descriptor: { ...validDesc, owner: "client", stateVersion: 1 } },
+    { descriptor: { ...validDesc, owner: "room", stateVersion: 0, channels: [] } },
+    { descriptor: { ...validDesc, owner: "room", stateVersion: 1, channels: [] } },
+    { descriptor: { ...validDesc, owner: "client", stateVersion: "0" } },
+    { descriptor: { ...validDesc, owner: "client", stateVersion: 1.5 } },
+    { descriptor: { ...validDesc, scene: { version: "" } } },
+    { descriptor: { ...validDesc, scene: 123 } }
+  ];
+  for (const testCase of invalidDescriptors) {
+    await assert.rejects(
+      pool.query(
+        "update room_plugin_bindings set approved_capabilities=$1::jsonb, descriptor=$2::jsonb where tenant_id=$3 and room_id=$4 and plugin_id=$5",
+        [
+          JSON.stringify(testCase.approvedCapabilities ?? []),
+          JSON.stringify(testCase.descriptor),
+          scope.tenantId,
+          scope.roomId,
+          v2LocalBinding.pluginId
+        ]
+      ),
+      hasPgCode("23514", "room_plugin_binding_descriptor_v2")
+    );
+  }
+
+  // Strict v1 storage API rejects v2 uploads and v2 bindings, while still mutating v1 bindings cleanly in the mixed room.
+  await assert.rejects(
+    storage.roomPlugins.reservePackage(scope, fixture.byKey.v2LocalTrainer.artifact.bytes, RW_FIXTURE_BACKEND_FINGERPRINT),
+    RoomPluginValidationError
+  );
+  await assert.rejects(
+    storage.roomPlugins.putBinding(
+      scope,
+      v2LocalBinding.pluginId,
+      {
+        packageId: v2LocalBinding.packageId,
+        version: v2LocalBinding.version,
+        artifactSha256: v2LocalBinding.artifactSha256,
+        enabled: false,
+        config: { difficulty: "basic" },
+        approvedCapabilities: []
+      },
+      fixture.revision
+    ),
+    hasStorageError("plugin_invalid_binding")
+  );
+  const v1Pkg = fixture.byKey.legacyWelcome.record;
+  const updated = await storage.roomPlugins.putBinding(
+    scope,
+    v1Pkg.pluginId,
+    {
+      packageId: v1Pkg.packageId,
+      version: v1Pkg.version,
+      artifactSha256: v1Pkg.artifactSha256,
+      enabled: true,
+      config: { greeting: "Updated v1 inside mixed room" },
+      approvedCapabilities: ["status.set"]
+    },
+    fixture.revision
+  );
+  assert.equal(updated.revision, fixture.revision + 1);
+  const updatedV1 = updated.bindings.find(item => item.pluginId === v1Pkg.pluginId)!;
+  assert.equal(Object.hasOwn(updatedV1, "descriptor"), false);
+  assert.deepEqual(updatedV1.config, { greeting: "Updated v1 inside mixed room" });
+  const survivingV2 = updated.bindings.find(item => item.pluginId === v2LocalBinding.pluginId)!;
+  assert.deepEqual(survivingV2.descriptor, validDesc);
+});
+
+test("PostgreSQL cleans up dependent mixed v1/v2 data safely while preserving hashes through tombstones and isolating other rooms", {
+  skip: skipPostgres,
+  timeout: 60_000
+}, async t => {
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+  const adapter = createPostgresRoomPluginAdapter(pool);
+
+  const targetRoom = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Target Cleanup Room" });
+  const neighborRoom = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Neighbor Intact Room" });
+  const targetScope: RoomPluginScope = { tenantId: targetRoom.tenantId, roomId: targetRoom.roomId };
+  const neighborScope: RoomPluginScope = { tenantId: neighborRoom.tenantId, roomId: neighborRoom.roomId };
+
+  const targetFixture = await seedMixedLibraryFixture(adapter.repository, targetScope);
+  const neighborFixture = await seedMixedLibraryFixture(adapter.repository, neighborScope);
+
+  // Active packages and bindings block room deletion and premature package deletion.
+  await assert.rejects(storage.deleteRoom(targetScope.roomId), hasStorageError("room_plugin_cleanup_pending"));
+  await assert.rejects(
+    storage.deleteRoom(targetScope.roomId, { tenantId: targetScope.tenantId, deletionId: randomUUID() }),
+    hasStorageError("room_plugin_cleanup_pending")
+  );
+  await assert.rejects(
+    storage.roomPlugins.beginPackageDeletion(targetScope, targetFixture.byKey.v2RoomChess.record.packageId),
+    hasStorageError("plugin_package_bound")
+  );
+  await assert.rejects(
+    storage.roomPlugins.beginPackageDeletion(targetScope, targetFixture.byKey.v2ReservedUnsettled.record.packageId),
+    hasStorageError("plugin_upload_pending")
+  );
+
+  // Room deletion removes all v1/v2 bindings, moves ready & settled reservations to cleanup-pending, and leaves unsettled reservation intact.
+  const intent = await storage.roomPlugins.beginRoomDeletion(targetScope);
+  assert.equal(intent.packages.length, 10);
+  const afterBeginBindings = await storage.roomPlugins.readBindings(targetScope);
+  assert.deepEqual(afterBeginBindings.bindings, []);
+  assert.equal(afterBeginBindings.revision, targetFixture.revision + 1);
+
+  const unsettledId = targetFixture.byKey.v2ReservedUnsettled.record.packageId;
+  const settledId = targetFixture.byKey.v2ReservedSettled.record.packageId;
+  assert.equal(intent.packages.find(pkg => pkg.packageId === unsettledId)?.state, "reserved");
+  assert.equal(intent.packages.find(pkg => pkg.packageId === settledId)?.state, "cleanup-pending");
+  await assert.rejects(
+    storage.deleteRoom(targetScope.roomId, { tenantId: targetScope.tenantId, deletionId: intent.deletionId }),
+    hasStorageError("room_plugin_cleanup_pending")
+  );
+
+  // Settle the unsettled v2 upload and confirm deletion of every active package while verifying hashes remain intact on tombstones.
+  await storage.roomPlugins.failPackageUpload(targetScope, unsettledId);
+  for (const pkg of intent.packages) {
+    await storage.roomPlugins.confirmPackageDeletion(targetScope, pkg.packageId);
+    const tombstone = await storage.roomPlugins.getPackage(targetScope, pkg.packageId);
+    assert.equal(tombstone?.state, "deleted");
+    assert.equal(tombstone?.artifactSha256, pkg.artifactSha256);
+    assert.deepEqual(tombstone?.manifest, pkg.manifest);
+  }
+
+  // Final room deletion removes room, plugin state, packages and bindings completely.
+  assert.equal(await storage.deleteRoom(targetScope.roomId, { tenantId: targetScope.tenantId, deletionId: intent.deletionId }), true);
+  for (const table of ["rooms", "room_plugin_state", "room_plugin_packages", "room_plugin_bindings"]) {
+    const count = (await pool.query<{ c: number }>(`select count(*)::int as c from ${table} where tenant_id=$1 and room_id=$2`, [targetScope.tenantId, targetScope.roomId])).rows[0].c;
+    assert.equal(count, 0, `${table} must have zero rows after room cleanup`);
+  }
+
+  // Neighbor room's mixed v1/v2 library is untouched.
+  const neighborPackages = await adapter.repository.transaction(neighborScope, tx => tx.listPackages(true), { readOnly: true });
+  assert.deepEqual(neighborPackages, neighborFixture.packages.map(item => item.record));
+  const neighborBindings = await storage.roomPlugins.readBindings(neighborScope);
+  assert.deepEqual(neighborBindings, { revision: neighborFixture.revision, bindings: sortBindings(neighborFixture.bindings) });
+});
+
+test("PostgreSQL and Memory adapters match identically on the full mixed R-fixture, errors and cleanup", {
+  skip: skipPostgres,
+  timeout: 60_000
+}, async t => {
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  const pgStorage = new PostgresStorage(pool);
+  await pgStorage.init();
+  await pgStorage.identityProtocol.raise(2);
+
+  const room = await pgStorage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Parity Room" });
+  const scope: RoomPluginScope = { tenantId: room.tenantId, roomId: room.roomId };
+  let memExists = true;
+  const pgAdapter = createPostgresRoomPluginAdapter(pool);
+  const memAdapter = createMemoryRoomPlugins(
+    id => (memExists && id === scope.roomId ? { tenantId: scope.tenantId } : undefined),
+    { minimum: () => 2, pluginSchemaVersion: () => 1, check: () => undefined, now: Date.now }
+  );
+
+  const fixture = await seedMixedLibraryFixture(pgAdapter.repository, scope);
+  await seedMixedLibraryFixture(memAdapter.repository, scope);
+
+  // Full read parity: active packages, full package history, individual lookups, quota, bindings, revision and policy threshold.
+  assert.deepEqual(
+    await pgAdapter.storage.listPackages(scope),
+    await memAdapter.storage.listPackages(scope)
+  );
+  assert.deepEqual(
+    await pgAdapter.repository.transaction(scope, tx => tx.listPackages(true), { readOnly: true }),
+    await memAdapter.repository.transaction(scope, tx => tx.listPackages(true), { readOnly: true })
+  );
+  for (const { record } of fixture.packages) {
+    assert.deepEqual(
+      await pgAdapter.storage.getPackage(scope, record.packageId),
+      await memAdapter.storage.getPackage(scope, record.packageId)
+    );
+  }
+  assert.deepEqual(
+    await pgAdapter.repository.transaction(scope, tx => tx.quota(), { readOnly: true }),
+    await memAdapter.repository.transaction(scope, tx => tx.quota(), { readOnly: true })
+  );
+  assert.deepEqual(
+    await pgAdapter.storage.readBindings(scope),
+    await memAdapter.storage.readBindings(scope)
+  );
+  assert.equal(
+    await pgAdapter.storage.readRevision(scope),
+    await memAdapter.storage.readRevision(scope)
+  );
+  assert.equal(
+    await pgAdapter.repository.transaction(scope, async tx => tx.pluginSchemaVersion, { readOnly: true, access: {} }),
+    await memAdapter.repository.transaction(scope, async tx => tx.pluginSchemaVersion, { readOnly: true, access: {} })
+  );
+
+  // Error parity on invalid package insert, invalid transition, missing package and invalid v2 binding.
+  const duplicatePkg = fixture.byKey.v2RoomChess.record;
+  for (const adapter of [pgAdapter, memAdapter]) {
+    await assert.rejects(
+      adapter.repository.transaction(scope, tx => tx.insertPackage({ ...duplicatePkg, state: "reserved", uploadSettled: false })),
+      hasStorageError("plugin_version_conflict")
+    );
+    await assert.rejects(
+      adapter.repository.transaction(scope, tx => tx.setPackageState(fixture.byKey.v2Deleted.record.packageId, "ready")),
+      hasStorageError("plugin_invalid_transition")
+    );
+    await assert.rejects(
+      adapter.repository.transaction(scope, tx => tx.setPackageState(fixture.byKey.v2ReservedUnsettled.record.packageId, "ready")),
+      hasStorageError("plugin_invalid_transition")
+    );
+    await assert.rejects(
+      adapter.repository.transaction(scope, tx => tx.setPackageState(randomUUID(), "ready")),
+      hasStorageError("plugin_package_not_found")
+    );
+    const badBinding: StoredRoomPluginBinding = {
+      ...fixture.bindings.find(item => item.pluginId === "v2-local-trainer")!,
+      descriptor: {
+        ...(fixture.bindings.find(item => item.pluginId === "v2-local-trainer")!.descriptor as RoomPluginBindingDescriptorV2),
+        scene: null
+      }
+    };
+    await assert.rejects(
+      adapter.repository.transaction(scope, tx => tx.saveBinding(badBinding)),
+      hasStorageError("plugin_invalid_binding")
+    );
+  }
+
+  // Cleanup parity: beginRoomDeletion -> failPackageUpload -> confirmPackageDeletion -> room delete guard.
+  const pgIntent = await pgAdapter.storage.beginRoomDeletion(scope);
+  const memIntent = await memAdapter.storage.beginRoomDeletion(scope);
+  assert.deepEqual(pgIntent.packages, memIntent.packages);
+  assert.deepEqual(await pgAdapter.storage.readBindings(scope), await memAdapter.storage.readBindings(scope));
+
+  const unsettledId = fixture.byKey.v2ReservedUnsettled.record.packageId;
+  assert.deepEqual(
+    await pgAdapter.storage.failPackageUpload(scope, unsettledId),
+    await memAdapter.storage.failPackageUpload(scope, unsettledId)
+  );
+  for (const pkg of pgIntent.packages) {
+    await pgAdapter.storage.confirmPackageDeletion(scope, pkg.packageId);
+    await memAdapter.storage.confirmPackageDeletion(scope, pkg.packageId);
+  }
+  assert.deepEqual(
+    await pgAdapter.repository.transaction(scope, tx => tx.listPackages(true), { readOnly: true }),
+    await memAdapter.repository.transaction(scope, tx => tx.listPackages(true), { readOnly: true })
+  );
+
+  assert.equal(await pgStorage.deleteRoom(scope.roomId, { tenantId: scope.tenantId, deletionId: pgIntent.deletionId }), true);
+  memAdapter.assertRoomDeletable(scope, memIntent.deletionId);
+  memExists = false;
+  await assert.rejects(pgAdapter.storage.listPackages(scope), hasStorageError("room_not_found"));
+  await assert.rejects(memAdapter.storage.listPackages(scope), hasStorageError("room_not_found"));
+});
