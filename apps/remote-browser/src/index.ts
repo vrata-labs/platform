@@ -12,6 +12,11 @@ import {
   remoteBrowserDisplayUrl, type RemoteBrowserPublicHttpsBinding, type SurfaceInputEvent
 } from "@vrata/shared-types";
 
+import {
+  createRemoteBrowserDisplayHealthChecker,
+  resolveRemoteBrowserHeadless,
+  type RemoteBrowserDisplayHealthChecker
+} from "./display-health.js";
 import { admitRemoteBrowserFrameSocket, type RemoteBrowserFrameAdmission } from "./frame-token.js";
 import type { FrameMediaPeerNegotiation } from "./frame-media-peer.js";
 import { attachFrameSocketLifetime, type FrameSocketLifetime } from "./frame-socket-lifetime.js";
@@ -612,7 +617,7 @@ async function getBrowser(): Promise<Browser> {
     process.env.REMOTE_BROWSER_CHROMIUM_PATH ||
     process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
     undefined;
-  const headless = process.env.REMOTE_BROWSER_HEADLESS === "true" || (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY);
+  const headless = resolveRemoteBrowserHeadless(process.env);
   browserPromise ??= chromium.launch({
     executablePath,
     headless,
@@ -1661,7 +1666,11 @@ function requestInputFrameCapture(session: RemoteBrowserSession): void {
 }
 
 async function handleRequest(
-  request: IncomingMessage, response: ServerResponse, env: NodeJS.ProcessEnv, publicHttps: PublicHttpsSessions | undefined
+  request: IncomingMessage,
+  response: ServerResponse,
+  env: NodeJS.ProcessEnv,
+  publicHttps: PublicHttpsSessions | undefined,
+  checkDisplayHealth: RemoteBrowserDisplayHealthChecker
 ): Promise<void> {
   const id = requestId(request);
   response.setHeader("x-request-id", id);
@@ -1674,11 +1683,36 @@ async function handleRequest(
     return;
   }
   if (request.method === "GET" && url.pathname === "/health/ready") {
-    json(response, configured ? 200 : 503, { status: configured ? "ready" : "not_ready", service: "remote-browser", enabled: policy.enabled, experimental: true, configured, sessions: sessions.size, limits: { maxSessions: policy.maxSessions, sessionTtlMs: policy.sessionTtlMs, viewport: policy.viewport }, timestamp: new Date().toISOString() });
+    const display = await checkDisplayHealth(env, policy);
+    const ready = configured && display.ready;
+    json(response, ready ? 200 : 503, {
+      status: ready ? "ready" : "not_ready",
+      service: "remote-browser",
+      enabled: policy.enabled,
+      experimental: true,
+      configured,
+      displayReady: display.ready,
+      ...(display.ready ? {} : { displayReason: display.reason }),
+      sessions: sessions.size,
+      limits: { maxSessions: policy.maxSessions, sessionTtlMs: policy.sessionTtlMs, viewport: policy.viewport },
+      timestamp: new Date().toISOString()
+    });
     return;
   }
   if (request.method === "GET" && url.pathname === "/health") {
-    json(response, 200, { status: "ok", service: "remote-browser", enabled: policy.enabled, experimental: true, configured, sessions: sessions.size, limits: { maxSessions: policy.maxSessions, sessionTtlMs: policy.sessionTtlMs, viewport: policy.viewport }, timestamp: new Date().toISOString() });
+    const display = await checkDisplayHealth(env, policy);
+    json(response, display.ready ? 200 : 503, {
+      status: display.ready ? "ok" : "unhealthy",
+      service: "remote-browser",
+      enabled: policy.enabled,
+      experimental: true,
+      configured,
+      displayReady: display.ready,
+      ...(display.ready ? {} : { displayReason: display.reason }),
+      sessions: sessions.size,
+      limits: { maxSessions: policy.maxSessions, sessionTtlMs: policy.sessionTtlMs, viewport: policy.viewport },
+      timestamp: new Date().toISOString()
+    });
     return;
   }
   if (request.method === "GET" && url.pathname === "/metrics") {
@@ -1859,11 +1893,17 @@ async function requestPublicHttpsMediaCredentials(binding: RemoteBrowserPublicHt
   return { token: result.token, livekitUrl: url.href };
 }
 
-export function startRemoteBrowserService(listenPort = port, env: NodeJS.ProcessEnv = process.env, publicHttpsRuntime: PublicHttpsRuntime | undefined = createPublicHttpsRuntime({
-  env,
-  requestCredentials: (binding, signal) => requestPublicHttpsMediaCredentials(binding, signal, env),
-  patch: (binding, patch, signal) => patchRemoteBrowserExecutorState(publicHttpsSessionRef(binding), patch, env, signal)
-})) {
+export function startRemoteBrowserService(
+  listenPort = port,
+  env: NodeJS.ProcessEnv = process.env,
+  publicHttpsRuntime: PublicHttpsRuntime | undefined = createPublicHttpsRuntime({
+    env,
+    requestCredentials: (binding, signal) => requestPublicHttpsMediaCredentials(binding, signal, env),
+    patch: (binding, patch, signal) => patchRemoteBrowserExecutorState(publicHttpsSessionRef(binding), patch, env, signal)
+  }),
+  options: { checkDisplayHealth?: RemoteBrowserDisplayHealthChecker } = {}
+) {
+  const checkDisplayHealth = options.checkDisplayHealth ?? createRemoteBrowserDisplayHealthChecker();
   const publicHttps = publicHttpsRuntime && new PublicHttpsSessions({
     runtime: publicHttpsRuntime,
     async retirePredecessor(binding) {
@@ -1902,7 +1942,7 @@ export function startRemoteBrowserService(listenPort = port, env: NodeJS.Process
   });
   activeListenPort = listenPort;
   const server = createServer((request, response) => {
-    handleRequest(request, response, env, publicHttps).catch(() => {
+    handleRequest(request, response, env, publicHttps, checkDisplayHealth).catch(() => {
       metrics.requestFailuresTotal += 1;
       const id = requestId(request);
       const path = (request.url ?? "").split("?", 1)[0];

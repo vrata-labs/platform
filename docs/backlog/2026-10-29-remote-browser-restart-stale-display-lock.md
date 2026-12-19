@@ -3,9 +3,10 @@ name: remote-browser-restart-stale-display-lock
 date: 2026-10-29
 source: сессия 2026-10-29, приёмка T01a на новом стенде (канарейка Rutube)
 area: infra
-status: new
+status: promoted
 jira: не заведена
-worth: "soon"
+worth: "yes"
+triaged: 2026-12-19
 ---
 
 # После перезапуска контейнера remote-browser не открывает страницы, а healthcheck зелёный
@@ -36,3 +37,8 @@ Deploy 40892003049 (вторая попытка) упала с `executor_crashed
 ## Оценка актуальности
 Подтверждено на стенде 2026-10-29: после `docker restart` нет Xvfb, есть лок от предыдущего старта, сессии падают;
 после пересоздания контейнера Xvfb и pulseaudio запущены.
+
+## Исправление
+- `apps/remote-browser/start.sh` переведён с фиксированного `:99` на `Xvfb -displayfd` (без удаления чужих локов в `/tmp`), ждёт валидный номер дисплея и проверяет готовность `DISPLAY` через `xdpyinfo` в пределах ограниченного таймаута; при раннем выходе или таймауте останавливает только собственный `Xvfb` и завершается с ошибкой, не запуская Node.
+- `apps/remote-browser/src/display-health.ts` и `apps/remote-browser/src/index.ts`: `/health` и `/health/ready` проверяют доступность X11-дисплея через `xdpyinfo`, когда сервис включён и работает в headed X11-режиме (возвращают `503` и `displayReady: false` при потере дисплея, а `/health/live` остаётся `200`). Docker `HEALTHCHECK` и compose-конфигурации уже опрашивают `/health` и теперь отражают потерю дисплея.
+- Покрыто unit/integration тестами `apps/remote-browser/src/start-script.test.ts`, `apps/remote-browser/src/display-health.test.ts` и `apps/remote-browser/src/index.test.ts`. Повторный запуск контейнера (`docker restart`) и открытие реальной сессии на стенде проверяются при штатной поставке.
