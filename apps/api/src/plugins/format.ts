@@ -323,16 +323,11 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
         ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
       }))
     }));
-    // The policy keys both modes by requirement name, not by the author's
-    // resource hint. Let the selected offering supply its own protocol version.
-    const bindings = availability
-      ? requirements.filter(req => req.resource !== undefined || available.some(ref =>
-        ref.logicalName === req.name && (ref.capability === req.capability || ref.capability === req.fallback?.capability)
-      )).map(req => ({ logicalName: req.name, hostResource: req.name, grantedAccess: req.access }))
-      : bound.map(ref => ({
-        logicalName: ref.logicalName, hostResource: ref.logicalName, grantedAccess: ref.access,
-        ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
-      }));
+    // Keep the lookup keyed by requirement even without a grant. Otherwise the
+    // SDK can resolve the resource hint to another requirement's saved alias.
+    const bindings = requirements.filter(req => req.resource !== undefined || available.some(ref =>
+      ref.logicalName === req.name && (ref.capability === req.capability || ref.capability === req.fallback?.capability)
+    )).map(req => ({ logicalName: req.name, hostResource: req.name, grantedAccess: req.access }));
     selection = selectRoomPluginV2Capabilities(requirements, host, bindings);
   } catch {
     invalidBinding();

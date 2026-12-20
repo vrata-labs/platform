@@ -148,6 +148,57 @@ test("Policy resolves the requirement alias before comparing primary, active and
   }
 });
 
+async function exercisePassiveAlias(repository: RoomPluginRepository, scope: RoomPluginScope) {
+  const fixture = createMixedLibraryFixture(scope);
+  const trainer = fixture.bindings.find(item => item.packageId === fixture.byKey.v2LocalTrainer.record.packageId)!;
+  const base = trainer.descriptor!;
+  const writer = { name: "ship.hull", capability: "view.scene", version: 1, access: "write", required: true } as const;
+  const optional = { ...writer, name: "hullView", resource: writer.name, required: false, fallback: { mode: "hidden" } };
+  const target = { ...base.resources[1], logicalName: writer.name };
+  const hidden: RoomPluginBindingDescriptorV2 = {
+    ...base, capabilities: ["view.scene"], resources: [target], fallbackModes: ["hidden"]
+  };
+  let policy = trustedPolicy(hidden);
+  const access = isolatedBindingWriter(repository, () => policy);
+  const author = access.author({ actorType: "administrator", scope });
+  const reader = createRoomPluginStorage(repository);
+  let revision = 0;
+  for (const capabilities of [[writer, optional], [optional, writer]]) {
+    const artifact = createRoomPluginV2Artifact({
+      schemaVersion: 2, sdkApiVersion: 2, id: trainer.pluginId, version: `2.0.${revision}`,
+      displayName: "Hull", configSchema: {}, capabilities
+    }, "export function mount() {}");
+    const ticket = await author.reservePackage(artifact.bytes, RW_FIXTURE_BACKEND_FINGERPRINT);
+    await access.continuation.settleUpload(ticket, "acked");
+    const { packageId, version, artifactSha256 } = await author.publishPackage(ticket);
+    const put = () => author.putBinding(trainer.pluginId, {
+      schemaVersion: 2, packageId, version, artifactSha256, approvedCapabilities: [], config: {}, enabled: true,
+      bindingApproval: { artifactSha256, descriptorSha256: bindingDescriptorSha256(policy.descriptor) }
+    }, revision);
+
+    const second = { ...target, logicalName: optional.name };
+    policy = trustedPolicy({ ...hidden, fallbackModes: [], resources: [target, second] });
+    await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+    policy = { ...trustedPolicy(hidden), availableResources: [{ ...target, access: "read" }] };
+    await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+    policy = trustedPolicy(hidden);
+    const saved = await put();
+    assert.deepEqual(saved.bindings[0].descriptor, hidden);
+    revision = saved.revision;
+    const snapshot = await reader.readBindings(scope);
+    assert.equal(snapshot.bindings[0].packageId, packageId);
+    assert.deepEqual(snapshot.bindings[0].descriptor, hidden);
+  }
+}
+
+test("Memory keeps a passive resource hint separate from another writer in either order", async () => {
+  const scope = { tenantId: "tenant", roomId: "passive-alias" };
+  const adapter = createMemoryRoomPlugins(() => scope, {
+    minimum: () => 2, pluginSchemaVersion: () => 2, check: () => undefined, now: Date.now
+  });
+  await exercisePassiveAlias(adapter.repository, scope);
+});
+
 test("Memory binds only available requirements and the author's declared replacement", async () => {
   const scope = { tenantId: "tenant", roomId: "requirements" };
   const adapter = createMemoryRoomPlugins(() => scope, {
@@ -174,11 +225,16 @@ test("PostgreSQL upgrades the old manifest CHECK once and reads negotiated W bin
     const { tenantId, roomId } = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Requirements" });
     const repository = createPostgresRoomPluginAdapter(pool).repository;
     await exerciseCapabilityAdmission(repository, { tenantId, roomId });
+    const aliases = await storage.createRoom({ tenantId, templateId: "meeting-room-basic", name: "Passive alias" });
+    const aliasScope = { tenantId, roomId: aliases.roomId };
+    await exercisePassiveAlias(repository, aliasScope);
     const reader = createRoomPluginStorage(repository);
     const snapshot = await reader.readBindings({ tenantId, roomId });
+    const aliasSnapshot = await reader.readBindings(aliasScope);
     await storage.init();
     assert.equal(await constraint(), upgraded);
     assert.deepEqual(await reader.readBindings({ tenantId, roomId }), snapshot);
+    assert.deepEqual(await reader.readBindings(aliasScope), aliasSnapshot);
   });
 
 async function exerciseBindingRace(repository: RoomPluginRepository, scope: RoomPluginScope) {
