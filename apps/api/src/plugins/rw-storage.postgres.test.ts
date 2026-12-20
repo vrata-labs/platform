@@ -5,7 +5,7 @@ import { Pool } from "pg";
 import { RoomPluginValidationError } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { createRoomPluginAccess } from "./access.js";
-import { allowsPluginChannel, bindingDescriptorSha256, type RoomPluginBindingPolicy } from "./access-policy.js";
+import { allowsPluginChannel, bindingDescriptorSha256, resolvePluginBinding, type RoomPluginBindingPolicy } from "./access-policy.js";
 import { parseRoomPluginBindingHttpBody } from "./http-dto.js";
 import { createRoomPluginStorage } from "./storage.js";
 import { MemoryStorage, PostgresStorage } from "../storage.js";
@@ -110,6 +110,43 @@ async function exerciseCapabilityAdmission(repository: RoomPluginRepository, sco
   const primary = await put(saved.revision);
   assert.deepEqual(primary.bindings.find(item => item.pluginId === chart.pluginId)?.descriptor, policy.descriptor);
 }
+
+test("Policy resolves the requirement alias before comparing primary, active and passive grants", () => {
+  const fixture = createMixedLibraryFixture({ tenantId: "tenant", roomId: "resource-alias" });
+  const pkg = fixture.byKey.v2LocalTrainer.record;
+  assert.ok(pkg.manifest.schemaVersion === 2);
+  const base = fixture.bindings.find(item => item.packageId === pkg.packageId)!.descriptor!;
+  const input = { name: "controls", capability: "input.ui", version: 1, access: "read", required: true } as const;
+  const hull = { name: "hullView", resource: "ship.hull", capability: "view.scene", version: 1,
+    access: "write", required: false } as const;
+  const active = { ...pkg.manifest, capabilities: [input, { ...hull,
+    fallback: { mode: "panel", capability: "view.ui", capabilityVersion: 1 } }] };
+  const passive = { ...pkg.manifest, capabilities: [input, { ...hull, fallback: { mode: "hidden" } }] };
+  const node = { ...base.resources[1], logicalName: hull.name };
+  const panel = { ...node, capability: "view.ui" as const, hostResource: "panel:hull", protocolVersion: 2 };
+  const primary: RoomPluginBindingDescriptorV2 = { ...base, capabilities: ["input.ui", "view.scene"], resources: [node] };
+  const replacement: RoomPluginBindingDescriptorV2 = { ...base, capabilities: ["input.ui", "view.ui"],
+    resources: [panel], fallbackModes: ["panel"] };
+  const hidden: RoomPluginBindingDescriptorV2 = { ...base, capabilities: ["input.ui"], resources: [], fallbackModes: ["hidden"] };
+  const admit = (manifest: typeof pkg.manifest, descriptor: RoomPluginBindingDescriptorV2,
+    availableResources: RoomPluginBindingDescriptorV2["resources"]) => resolvePluginBinding(() => ({
+      ...trustedPolicy(descriptor), availableResources,
+      availableCapabilities: trustedPolicy(base).availableCapabilities
+    }), { ...pkg, manifest });
+
+  assert.deepEqual(admit(active, primary, [node, panel]), primary);
+  assert.deepEqual(admit(active, replacement, [panel]), replacement);
+  assert.deepEqual(admit(passive, hidden, []), hidden);
+  assert.deepEqual(validateRoomPluginBindingDescriptor(hidden, passive), hidden);
+  assert.deepEqual(validateRoomPluginBindingDescriptor(replacement, active), replacement);
+  assert.throws(() => admit(passive, hidden, [node]), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => admit(active, replacement, [node, panel]), hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => admit(active, { ...replacement, resources: [] }, [panel]), hasStorageError("plugin_invalid_binding"));
+  for (const changed of [{ ...node, protocolVersion: 2 }, { ...node, hostResource: "node:other" },
+    { ...node, access: "read" as const }]) {
+    assert.throws(() => admit(active, primary, [changed]), hasStorageError("plugin_invalid_binding"));
+  }
+});
 
 test("Memory binds only available requirements and the author's declared replacement", async () => {
   const scope = { tenantId: "tenant", roomId: "requirements" };

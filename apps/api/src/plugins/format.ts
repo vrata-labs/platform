@@ -323,10 +323,16 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
         ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
       }))
     }));
-    const bindings = bound.map(ref => ({
-      logicalName: ref.logicalName, hostResource: ref.logicalName, grantedAccess: ref.access,
-      ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
-    }));
+    // The policy keys both modes by requirement name, not by the author's
+    // resource hint. Let the selected offering supply its own protocol version.
+    const bindings = availability
+      ? requirements.filter(req => req.resource !== undefined || available.some(ref =>
+        ref.logicalName === req.name && (ref.capability === req.capability || ref.capability === req.fallback?.capability)
+      )).map(req => ({ logicalName: req.name, hostResource: req.name, grantedAccess: req.access }))
+      : bound.map(ref => ({
+        logicalName: ref.logicalName, hostResource: ref.logicalName, grantedAccess: ref.access,
+        ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
+      }));
     selection = selectRoomPluginV2Capabilities(requirements, host, bindings);
   } catch {
     invalidBinding();
@@ -336,12 +342,17 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
     || selection.enabledCapabilities.some(id => !descriptor.capabilities.includes(id))
     || selection.activeFallbackModes.length !== modes.length
     || selection.activeFallbackModes.some(mode => !modes.includes(mode))) invalidBinding();
+  const grants = new Map(bound.map(ref => [ref.logicalName, ref]));
+  if (grants.size !== bound.length) invalidBinding();
   for (const entry of selection.capabilities) {
-    const ref = bound.find(item => item.logicalName === entry.name);
-    if (ref && (ref.capability !== entry.capability || ref.access !== entry.access)) invalidBinding();
+    const ref = grants.get(entry.name);
+    if (ref && (ref.capability !== entry.capability || ref.access !== entry.access
+      || entry.hostResource !== ref.logicalName || entry.protocolVersion !== (ref.protocolVersion ?? null))) invalidBinding();
+    grants.delete(entry.name);
     if (!ref && (entry.hostResource !== null || (entry.capability !== null
       && (SCENE_CAPABILITIES.has(entry.capability) || entry.capability === "data.public.read")))) invalidBinding();
   }
+  if (grants.size !== 0) invalidBinding();
 }
 
 /** Validates a versioned v2 binding JSONB descriptor and optionally cross-checks it against its v2 manifest. */
