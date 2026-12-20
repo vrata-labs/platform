@@ -12,9 +12,12 @@ import {
   main} from "./backup-restore.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+const pgMount = { Type: "volume", Source: "physical-data", Target: "/var/lib/postgresql/data" };
+const pgBind = `${pgMount.Source}:${pgMount.Target}`;
 
 function rollbackFixture(t, { overrideTag, stateTag, stateFormats = "1,2", external = false, legacy = false, reader = "2",
-  database = "db", volume = "physical-data", candidateVolume = volume, actualFloor, multiple = false, nested = false } = {}) {
+  database = "db", volume = "physical-data", candidateVolume = volume, actualFloor, multiple = false, nested = false,
+  specs = [pgMount], binds = null } = {}) {
   const root = createTempBackupDir();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const envFile = join(root, "current.env");
@@ -25,7 +28,7 @@ function rollbackFixture(t, { overrideTag, stateTag, stateFormats = "1,2", exter
   writeFileSync(envFile, original);
   const calls = [];
   const id = "b".repeat(64);
-  const directory = "/var/lib/postgresql/data";
+  const directory = pgMount.Target;
   function scalar(sql) {
     if (sql === ROOM_PLUGIN_READER_SQL) return reader;
     if (sql === ROOM_RECORD_SCHEMA_SQL) return "true";
@@ -48,10 +51,11 @@ function rollbackFixture(t, { overrideTag, stateTag, stateFormats = "1,2", exter
         return JSON.stringify({ "io.vrata.room-plugin-formats": args[4].includes("/state:") ? stateFormats : "1,2" });
       }
       if (args[0] === "container") {
-        assert.deepEqual(args.slice(1), ["inspect", "--format", "{{json .Mounts}}", id]);
+        assert.deepEqual(args.slice(1), ["inspect", "--format",
+          '[{{json .Mounts}},{{json (index .HostConfig "Mounts")}},{{json (index .HostConfig "Binds")}}]', id]);
         const mounts = [{ Type: "volume", Name: "physical-data", Destination: directory, RW: true }];
         if (nested) mounts.push({ Type: "bind", Destination: `${directory}/base` });
-        return JSON.stringify(mounts);
+        return JSON.stringify([mounts, specs, binds]);
       }
       if (args[0] === "exec") {
         assert.equal(args[1], id);
@@ -131,8 +135,32 @@ test("rollback binds the floor to the running database and physical volume befor
   }
 });
 
+test("rollback rejects a subpath or ambiguous HostConfig even with identical effective mounts", async t => {
+  for (const options of [
+    { specs: [{ ...pgMount, VolumeOptions: { Subpath: "other-cluster" } }] },
+    { specs: [{ ...pgMount, VolumeOptions: { Subpath: null } }] },
+    { specs: [{ ...pgMount, Source: "other" }] },
+    { specs: null },
+    { specs: [pgMount, pgMount] },
+    { binds: [`${pgBind}:rw`] },
+    { specs: null, binds: [`other:${pgMount.Target}:rw`] },
+    { specs: [], binds: [pgBind, pgBind] },
+    { specs: [], binds: [`${pgBind}:unknown`] }
+  ]) {
+    const fixture = rollbackFixture(t, options);
+    await assert.rejects(fixture.run(), { message: "identity_rollout_requires_matching_bundled_database" });
+    fixture.unchanged();
+    assert.deepEqual(fixture.calls, []);
+  }
+});
+
 test("rollback checks merged images once and starts the whole stack without pulling them again", async t => {
-  for (const options of [{}, { reader: "1", stateFormats: "1" }, { legacy: true }]) {
+  for (const options of [
+    {}, { reader: "1", stateFormats: "1" }, { legacy: true },
+    { specs: [{ ...pgMount, VolumeOptions: { Subpath: "" } }], binds: ["/opt/init:/docker-entrypoint-initdb.d:ro"] },
+    { specs: null, binds: [`${pgBind}:rw`] },
+    { specs: [], binds: [pgBind] }
+  ]) {
     const { run, calls, tag } = rollbackFixture(t, options);
     await run();
     assert.deepEqual(calls, [

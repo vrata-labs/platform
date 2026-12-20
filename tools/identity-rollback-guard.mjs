@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
@@ -67,6 +67,47 @@ function dataVolume(model) {
   return { name, directory };
 }
 
+function checkRunningVolume(run, id, { name, directory }) {
+  // The effective mount does not distinguish clusters in different subpaths.
+  // Docker may omit HostConfig.Mounts when Compose uses only Binds.
+  const format = '[{{json .Mounts}},{{json (index .HostConfig "Mounts")}},{{json (index .HostConfig "Binds")}}]';
+  let inspection;
+  try { inspection = JSON.parse(run(["container", "inspect", "--format", format, id])); }
+  catch { throw new Error(databaseMismatch); }
+  if (!Array.isArray(inspection) || inspection.length !== 3) throw new Error(databaseMismatch);
+  const [mounts, specs, binds] = inspection;
+  if (!Array.isArray(mounts) || !Array.isArray(specs ?? []) || !Array.isArray(binds ?? [])) {
+    throw new Error(databaseMismatch);
+  }
+  function overlaps(target) {
+    if (typeof target !== "string" || !target.startsWith("/")) throw new Error(databaseMismatch);
+    const path = posix.resolve(target);
+    return path === "/" || path === directory || path.startsWith(`${directory}/`) || directory.startsWith(`${path}/`);
+  }
+  const data = mounts.filter(m => overlaps(m?.Destination));
+  if (data.length !== 1 || data[0].Destination !== directory ||
+      data[0].Type !== "volume" || data[0].Name !== name || data[0].RW !== true) throw new Error(databaseMismatch);
+
+  const declarations = (specs ?? []).filter(m => overlaps(m?.Target));
+  for (const bind of binds ?? []) {
+    if (typeof bind !== "string") throw new Error(databaseMismatch);
+    const parts = bind.split(":");
+    const [source, target, mode] = parts;
+    if (parts.length > 3 || !source) throw new Error(databaseMismatch);
+    if (!overlaps(target)) continue;
+    if (mode !== undefined && !mode.split(",").every(option => ["rw", "nocopy", "z", "Z"].includes(option))) {
+      throw new Error(databaseMismatch);
+    }
+    declarations.push({ Type: "volume", Source: source, Target: target });
+  }
+  const [mount] = declarations;
+  if (declarations.length !== 1 || mount.Type !== "volume" || mount.Source !== name ||
+      mount.Target !== directory || mount.ReadOnly) throw new Error(databaseMismatch);
+  const options = mount.VolumeOptions;
+  if (options != null && (typeof options !== "object" || Array.isArray(options) ||
+      (Object.hasOwn(options, "Subpath") && options.Subpath !== ""))) throw new Error(databaseMismatch);
+}
+
 function rollbackDatabase(run, compose, current) {
   const volume = dataVolume(current);
   const { POSTGRES_USER: role, POSTGRES_DB: database } = current.services.postgres.environment;
@@ -75,13 +116,7 @@ function rollbackDatabase(run, compose, current) {
   // psql accepts connection strings as -d; only a literal database name is valid here.
   if (!/^[a-f0-9]{64}$/.test(id) || !role || !database || database.includes("=") ||
       /^postgres(ql)?:\/\//i.test(database)) throw new Error(databaseMismatch);
-  let mounts;
-  try { mounts = JSON.parse(run(["container", "inspect", "--format", "{{json .Mounts}}", id])); }
-  catch { throw new Error(databaseMismatch); }
-  if (!Array.isArray(mounts) || mounts.some(m => typeof m?.Destination !== "string")) throw new Error(databaseMismatch);
-  const data = mounts.filter(m => m.Destination === volume.directory || m.Destination.startsWith(`${volume.directory}/`));
-  if (data.length !== 1 || data[0].Destination !== volume.directory ||
-      data[0].Type !== "volume" || data[0].Name !== volume.name || data[0].RW !== true) throw new Error(databaseMismatch);
+  checkRunningVolume(run, id, volume);
 
   // Pin exec to the inspected container. Check the connection in the same
   // statement as each scalar, including the legacy table-existence probes.
