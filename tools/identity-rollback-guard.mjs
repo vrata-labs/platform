@@ -46,6 +46,63 @@ function checkPluginReader(run, image, service, required) {
   }
 }
 
+const databaseMismatch = "identity_rollout_requires_matching_bundled_database";
+
+function dataVolume(model) {
+  const service = model.services?.postgres;
+  // Default PGDATA of the bundled postgres:16 image; an explicit override
+  // must also agree with the running server and its mount.
+  const directory = service?.environment?.PGDATA ?? "/var/lib/postgresql/data";
+  if (typeof directory !== "string" || !directory.startsWith("/") || !Array.isArray(service?.volumes)) {
+    throw new Error(databaseMismatch);
+  }
+  if (service.volumes.some(m => typeof m?.target !== "string")) throw new Error(databaseMismatch);
+  const mounts = service.volumes.filter(({ target }) =>
+    target === directory || target.startsWith(`${directory}/`) || directory.startsWith(`${target}/`));
+  const mount = mounts[0];
+  if (mounts.length !== 1 || mount.type !== "volume" || mount.target !== directory ||
+      !mount.source || mount.volume?.subpath || mount.read_only) throw new Error(databaseMismatch);
+  const name = model.volumes?.[mount.source]?.name;
+  if (typeof name !== "string" || !name.trim()) throw new Error(databaseMismatch);
+  return { name, directory };
+}
+
+function rollbackDatabase(run, compose, current) {
+  const volume = dataVolume(current);
+  const { POSTGRES_USER: role, POSTGRES_DB: database } = current.services.postgres.environment;
+  const containerId = () => run([...compose, "ps", "--status", "running", "--no-trunc", "-q", "postgres"]).trim();
+  const id = containerId();
+  // psql accepts connection strings as -d; only a literal database name is valid here.
+  if (!/^[a-f0-9]{64}$/.test(id) || !role || !database || database.includes("=") ||
+      /^postgres(ql)?:\/\//i.test(database)) throw new Error(databaseMismatch);
+  let mounts;
+  try { mounts = JSON.parse(run(["container", "inspect", "--format", "{{json .Mounts}}", id])); }
+  catch { throw new Error(databaseMismatch); }
+  if (!Array.isArray(mounts) || mounts.some(m => typeof m?.Destination !== "string")) throw new Error(databaseMismatch);
+  const data = mounts.filter(m => m.Destination === volume.directory || m.Destination.startsWith(`${volume.directory}/`));
+  if (data.length !== 1 || data[0].Destination !== volume.directory ||
+      data[0].Type !== "volume" || data[0].Name !== volume.name || data[0].RW !== true) throw new Error(databaseMismatch);
+
+  // Pin exec to the inspected container. Check the connection in the same
+  // statement as each scalar, including the legacy table-existence probes.
+  function sql(text) {
+    const query = `select json_build_array(current_database(), current_user, current_setting('data_directory'), (${text})::text)`;
+    let row;
+    try {
+      row = JSON.parse(run(["exec", id, "sh", "-ec",
+        'test "$POSTGRES_USER" = "$1" && test "$POSTGRES_DB" = "$2" && test "$PGDATA" = "$3" || exit 1; ' +
+        'unset PGOPTIONS PGSERVICE PGSERVICEFILE PGHOSTADDR; ' +
+        'exec psql -XAt -v ON_ERROR_STOP=1 -h /var/run/postgresql -p 5432 -U "$1" -d "$2" -c "$4"',
+        "sh", role, database, volume.directory, query]));
+    } catch { throw new Error(databaseMismatch); }
+    if (!Array.isArray(row) || row.length !== 4 || row[0] !== database || row[1] !== role ||
+        row[2] !== volume.directory || typeof row[3] !== "string") throw new Error(databaseMismatch);
+    // PostgreSQL casts booleans to "true"/"false", unlike psql's scalar output.
+    return row[3] === "true" ? "t" : row[3] === "false" ? "f" : row[3];
+  }
+  return { sql, matches: model => isDeepStrictEqual(dataVolume(model), volume) && containerId() === id };
+}
+
 /** Runs before a production/self-host rollback edits its env file or services. */
 export function assertIdentityRollbackTarget({ envFile, composeFile, composeFiles = [composeFile], imageTag, candidateEnvFile }, run = docker) {
   if (typeof imageTag !== "string" || imageTag === "latest" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(imageTag)) throw new Error("invalid_image_tag");
@@ -64,8 +121,9 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, composeFile
       && !["PGHOST", "PGHOSTADDR", "PGPORT", "PGOPTIONS", "PGSERVICE", "PGSERVICEFILE"].some(key => postgres[key]);
   } catch { /* Credentials and arbitrary URL values must not reach the error. */ }
   if (!matches) throw new Error("identity_rollout_requires_matching_bundled_database");
-  const sql = text => run([...compose, "exec", "-T", "postgres", "sh", "-c",
-    'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", text]);
+  const live = candidateEnvFile ? rollbackDatabase(run, compose, current) : undefined;
+  const sql = live?.sql ?? (text => run([...compose, "exec", "-T", "postgres", "sh", "-c",
+    'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", text]));
   const exists = (table, code = "identity_rollout_invalid_policy") => {
     const result = sql(`select to_regclass('${table}') is not null`);
     if (result !== "t" && result !== "f") throw new Error(code);
@@ -130,7 +188,8 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, composeFile
   if (candidateEnvFile && (model.name !== current.name
     || model.services?.api?.environment?.POSTGRES_URL !== api.POSTGRES_URL
     || model.services.api.environment.PGOPTIONS
-    || !isDeepStrictEqual(model.services.postgres, current.services.postgres))) {
+    || !isDeepStrictEqual(model.services.postgres, current.services.postgres)
+    || !live.matches(model))) {
     throw new Error("identity_rollout_requires_matching_bundled_database");
   }
   const readers = candidateEnvFile || boundary || packages ? ["api", "room-state"] : ["api"];
