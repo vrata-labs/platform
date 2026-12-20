@@ -15,7 +15,8 @@ const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const pgMount = { Type: "volume", Source: "physical-data", Target: "/var/lib/postgresql/data" };
 const pgBind = `${pgMount.Source}:${pgMount.Target}`;
 
-function rollbackFixture(t, { overrideTag, stateTag, stateFormats = "1,2", external = false, legacy = false, reader = "2",
+function rollbackFixture(t, { overrideTag, stateTag, apiFormats = "1,2", stateFormats = "1,2", external = false, legacy = false, reader = "2",
+  tag = legacy ? "previous" : "a".repeat(40),
   database = "db", volume = "physical-data", candidateVolume = volume, actualFloor, multiple = false, nested = false,
   specs = [pgMount], binds = null } = {}) {
   const root = createTempBackupDir();
@@ -24,7 +25,6 @@ function rollbackFixture(t, { overrideTag, stateTag, stateFormats = "1,2", exter
   const backup = join(root, "saved");
   const files = [join(root, "base.yml"), join(root, "override.yml")];
   const original = "IMAGE_TAG=current\nVRATA_APP_BASE_URL=http://fixture.invalid\n";
-  const tag = legacy ? "previous" : "a".repeat(40);
   writeFileSync(envFile, original);
   const calls = [];
   const id = "b".repeat(64);
@@ -48,7 +48,7 @@ function rollbackFixture(t, { overrideTag, stateTag, stateFormats = "1,2", exter
       if (args[0] === "image") {
         assert.equal(args[3], "{{json .Config.Labels}}");
         calls.push(["inspect", args[4]]);
-        return JSON.stringify({ "io.vrata.room-plugin-formats": args[4].includes("/state:") ? stateFormats : "1,2" });
+        return JSON.stringify({ "io.vrata.room-plugin-formats": args[4].includes("/state:") ? stateFormats : apiFormats });
       }
       if (args[0] === "container") {
         assert.deepEqual(args.slice(1), ["inspect", "--format",
@@ -109,6 +109,10 @@ function rollbackFixture(t, { overrideTag, stateTag, stateFormats = "1,2", exter
 
 test("rollback rejects effective overrides and incompatible readers before saving or changing env", async t => {
   for (const [options, error] of [
+    [{ tag: "0.1.0", reader: "1", apiFormats: "2" }, /room_plugin_rollback_incompatible:api/],
+    [{ tag: "0.1.0", reader: "1", stateFormats: "2" }, /room_plugin_rollback_incompatible:room-state/],
+    [{ tag: "latest", reader: "1" }, /invalid_image_tag/],
+    [{ tag: "0.1.0", reader: "2" }, /identity_rollback_requires_immutable_sha/],
     [{ external: true }, /requires_matching_bundled_database/],
     [{ overrideTag: "current" }, /image_tag_mismatch/],
     [{ stateTag: "other" }, /image_tag_mismatch/],
@@ -157,6 +161,7 @@ test("rollback rejects a subpath or ambiguous HostConfig even with identical eff
 test("rollback checks merged images once and starts the whole stack without pulling them again", async t => {
   for (const options of [
     {}, { reader: "1", stateFormats: "1" }, { legacy: true },
+    { tag: "0.1.0", reader: "1", apiFormats: "1", stateFormats: "1" },
     { specs: [{ ...pgMount, VolumeOptions: { Subpath: "" } }], binds: ["/opt/init:/docker-entrypoint-initdb.d:ro"] },
     { specs: null, binds: [`${pgBind}:rw`] },
     { specs: [], binds: [pgBind] }

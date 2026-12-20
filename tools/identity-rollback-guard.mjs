@@ -139,6 +139,13 @@ function rollbackDatabase(run, compose, current) {
 }
 
 /** Runs before a production/self-host rollback edits its env file or services. */
+function isSemVerImageTag(tag) {
+  // Docker tags cannot contain SemVer build metadata (+).
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([A-Za-z0-9.-]+))?$/.exec(tag);
+  if (!match) return false;
+  return !match[4] || match[4].split(".").every(id => id !== "" && !/^0\d+$/.test(id));
+}
+
 export function assertIdentityRollbackTarget({ envFile, composeFile, composeFiles = [composeFile], imageTag, candidateEnvFile }, run = docker) {
   if (typeof imageTag !== "string" || imageTag === "latest" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(imageTag)) throw new Error("invalid_image_tag");
   const command = file => ["compose", "--env-file", file, ...composeFiles.flatMap(path => ["-f", path])];
@@ -207,9 +214,11 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, composeFile
   if (packages !== policy) throw new Error("room_plugin_rollout_invalid_schema");
   const pluginReader = packages ? sql(ROOM_PLUGIN_READER_SQL) : undefined;
   if (packages && pluginReader !== "1" && pluginReader !== "2") throw new Error("room_plugin_rollout_invalid_format");
-  const guarded = boundary || reader || packages;
-  if (!guarded && !candidateEnvFile) return;
-  if (guarded && !/^[a-f0-9]{40}$/.test(imageTag)) throw new Error("identity_rollback_requires_immutable_sha");
+  if (!boundary && !reader && !packages && !candidateEnvFile) return;
+  const requiresSha = boundary || reader || pluginReader === "2";
+  if (!/^[a-f0-9]{40}$/.test(imageTag) && (requiresSha || (packages && !isSemVerImageTag(imageTag)))) {
+    throw new Error("identity_rollback_requires_immutable_sha");
+  }
   // File-based rollback must see the same interpolation as up, including shell
   // overrides. The standalone probe still simulates the requested tag.
   const candidate = command(candidateEnvFile || envFile);
