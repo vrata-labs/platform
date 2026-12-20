@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 function docker(args, env = process.env) {
   try {
@@ -46,9 +47,10 @@ function checkPluginReader(run, image, service, required) {
 }
 
 /** Runs before a production/self-host rollback edits its env file or services. */
-export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag }, run = docker) {
+export function assertIdentityRollbackTarget({ envFile, composeFile, composeFiles = [composeFile], imageTag, candidateEnvFile }, run = docker) {
   if (typeof imageTag !== "string" || imageTag === "latest" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(imageTag)) throw new Error("invalid_image_tag");
-  const compose = ["compose", "--env-file", envFile, "-f", composeFile];
+  const command = file => ["compose", "--env-file", file, ...composeFiles.flatMap(path => ["-f", path])];
+  const compose = command(envFile);
   let current;
   try { current = JSON.parse(run([...compose, "config", "--format", "json"])); }
   catch { throw new Error("identity_rollout_invalid_compose_model"); }
@@ -112,15 +114,32 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
   if (packages !== policy) throw new Error("room_plugin_rollout_invalid_schema");
   const pluginReader = packages ? sql(ROOM_PLUGIN_READER_SQL) : undefined;
   if (packages && pluginReader !== "1" && pluginReader !== "2") throw new Error("room_plugin_rollout_invalid_format");
-  if (!boundary && !reader && !packages) return;
-  if (!/^[a-f0-9]{40}$/.test(imageTag)) throw new Error("identity_rollback_requires_immutable_sha");
-  // Shell environment overrides the file only for rendering this candidate.
+  const guarded = boundary || reader || packages;
+  if (!guarded && !candidateEnvFile) return;
+  if (guarded && !/^[a-f0-9]{40}$/.test(imageTag)) throw new Error("identity_rollback_requires_immutable_sha");
+  // File-based rollback must see the same interpolation as up, including shell
+  // overrides. The standalone probe still simulates the requested tag.
+  const candidate = command(candidateEnvFile || envFile);
+  if (candidateEnvFile) {
+    const tags = run([...candidate, "config", "--environment"]).split(/\r?\n/).filter(line => line.startsWith("IMAGE_TAG="));
+    if (tags.length !== 1 || tags[0] !== `IMAGE_TAG=${imageTag}`) throw new Error("identity_rollout_image_tag_mismatch");
+  }
   let model;
-  try { model = JSON.parse(run([...compose, "config", "--format", "json"], { ...process.env, IMAGE_TAG: imageTag })); }
+  try { model = JSON.parse(run([...candidate, "config", "--format", "json"], candidateEnvFile ? undefined : { ...process.env, IMAGE_TAG: imageTag })); }
   catch { throw new Error("identity_rollout_invalid_compose_model"); }
-  for (const service of boundary || packages ? ["api", "room-state"] : ["api"]) {
+  if (candidateEnvFile && (model.name !== current.name
+    || model.services?.api?.environment?.POSTGRES_URL !== api.POSTGRES_URL
+    || model.services.api.environment.PGOPTIONS
+    || !isDeepStrictEqual(model.services.postgres, current.services.postgres))) {
+    throw new Error("identity_rollout_requires_matching_bundled_database");
+  }
+  const readers = candidateEnvFile || boundary || packages ? ["api", "room-state"] : ["api"];
+  for (const service of readers) {
     const image = model.services?.[service]?.image;
     if (typeof image !== "string" || !image.endsWith(`:${imageTag}`)) throw new Error("identity_rollout_image_tag_mismatch");
+  }
+  for (const service of readers) {
+    const image = model.services[service].image;
     run(["pull", image]);
     if (boundary) {
       const label = run(["image", "inspect", "--format", '{{ index .Config.Labels "io.vrata.identity-protocol-floor-guard" }}', image]);
@@ -135,12 +154,12 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
     for (const service of ["api", "room-state"]) checkPluginReader(run, model.services[service].image, service, pluginReader);
   }
   // Frame-token v2 follows the identity boundary; checked last so boundary/reader failures keep their codes.
-  if (!boundary) return;
+  if (!boundary && !candidateEnvFile) return;
   const frameCodec = (service, image) => {
     const value = run(["image", "inspect", "--format", '{{ index .Config.Labels "io.vrata.frame-token-codec" }}', image]);
     if (value !== "2") throw new Error(`frame_rollback_requires_codec2:${service}`);
   };
-  frameCodec("api", model.services.api.image);
+  if (boundary) frameCodec("api", model.services.api.image);
   // The API image also contains the paired runtime that resolves scoped media identities.
   if (minimum >= 2) {
     const value = run(["image", "inspect", "--format", '{{ index .Config.Labels "io.vrata.media-identity-codec" }}', model.services.api.image]);
@@ -160,10 +179,11 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
   }
   // compose.demo-local.yml resets the optional browser; an absent consumer verifies no frame tokens.
   const browser = model.services?.["remote-browser"];
-  if (browser == null) return;
+  if (browser == null) return model;
   if (typeof browser.image !== "string" || !browser.image.endsWith(`:${imageTag}`)) throw new Error("frame_rollback_requires_codec2:remote-browser");
   run(["pull", browser.image]);
-  frameCodec("remote-browser", browser.image);
+  if (boundary) frameCodec("remote-browser", browser.image);
+  return model;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

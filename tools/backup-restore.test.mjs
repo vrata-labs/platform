@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dirname, join, resolve, sep } from "node:path";
 import test from "node:test";
+import { ROOM_PLUGIN_READER_SQL, ROOM_RECORD_SCHEMA_SQL, OWNERLESS_REFERENCE_PERSONAL_SQL } from "./identity-rollback-guard.mjs";
 
 import {
   createBackupManifest,
@@ -11,6 +12,101 @@ import {
   main} from "./backup-restore.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+
+function rollbackFixture(t, { overrideTag, stateTag, stateFormats = "1,2", external = false, legacy = false, reader = "2" } = {}) {
+  const root = createTempBackupDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const envFile = join(root, "current.env");
+  const backup = join(root, "saved");
+  const files = [join(root, "base.yml"), join(root, "override.yml")];
+  const original = "IMAGE_TAG=current\nVRATA_APP_BASE_URL=http://fixture.invalid\n";
+  const tag = legacy ? "previous" : "a".repeat(40);
+  writeFileSync(envFile, original);
+  const calls = [];
+  const operations = {
+    docker(args, env) {
+      assert.equal(readFileSync(envFile, "utf8"), original);
+      if (args[0] === "pull") {
+        calls.push(args);
+        return "";
+      }
+      if (args[0] === "image") {
+        assert.equal(args[3], "{{json .Config.Labels}}");
+        calls.push(["inspect", args[4]]);
+        return JSON.stringify({ "io.vrata.room-plugin-formats": args[4].includes("/state:") ? stateFormats : "1,2" });
+      }
+      assert.deepEqual(args.slice(3, 7), ["-f", files[0], "-f", files[1]]);
+      if (args.includes("exec")) {
+        assert.equal(args[2], envFile);
+        const sql = args.at(-1);
+        if (sql === ROOM_PLUGIN_READER_SQL) return reader;
+        if (sql === ROOM_RECORD_SCHEMA_SQL) return "t";
+        if (sql === OWNERLESS_REFERENCE_PERSONAL_SQL) return "f";
+        if (sql.startsWith("select minimum_protocol")) return "1";
+        if (sql.startsWith("select exists(select 1 from pg_attribute")) return "f";
+        if (sql.startsWith("select to_regclass(")) return legacy || sql.includes("room_identity_authority_v2") ? "f" : "t";
+        throw new Error("unexpected_sql");
+      }
+      assert.equal(args[7], "config");
+      const effective = env?.IMAGE_TAG ?? overrideTag ?? readFileSync(args[2], "utf8").match(/^IMAGE_TAG=(.*)$/m)[1];
+      if (args.includes("--environment")) return `IMAGE_TAG=${effective}\n`;
+      return JSON.stringify({ services: {
+        api: { image: `custom/api:${effective}`, environment: {
+          POSTGRES_URL: external && args[2] === envFile ? "postgres://user@other/db" : "postgres://user@postgres/db"
+        } },
+        "room-state": { image: `custom/state:${stateTag ?? effective}`, pull_policy: "always" },
+        "remote-browser": { image: `custom/browser:${effective}` },
+        postgres: { image: "postgres:16", environment: { POSTGRES_USER: "user", POSTGRES_DB: "db" } },
+        proxy: { image: "proxy:1", pull_policy: "always" },
+        worker: { image: `custom/api:${effective}` }
+      } });
+    },
+    runCompose(compose, args) {
+      assert.deepEqual(compose.composeFiles, files);
+      assert.equal(readFileSync(compose.envFile, "utf8"), original.replace("current", tag));
+      if (args[0] === "up") assert.equal(compose.envFile, envFile);
+      calls.push(args);
+    },
+    smoke() { calls.push(["smoke"]); }
+  };
+  return {
+    calls, tag,
+    run: () => main(["rollback", "--confirm-rollback", "--previous-image-tag", tag, "--env-file", envFile,
+      "--rollback-env-dir", backup, ...files.flatMap(file => ["--compose-file", file])], operations),
+    unchanged() {
+      assert.equal(readFileSync(envFile, "utf8"), original);
+      assert.equal(existsSync(backup), false);
+      assert.ok(calls.every(([command]) => ["pull", "inspect"].includes(command)));
+    }
+  };
+}
+
+test("rollback rejects effective overrides and incompatible readers before saving or changing env", async t => {
+  for (const [options, error] of [
+    [{ external: true }, /requires_matching_bundled_database/],
+    [{ overrideTag: "current" }, /image_tag_mismatch/],
+    [{ stateTag: "other" }, /image_tag_mismatch/],
+    [{ stateFormats: "1" }, /room_plugin_rollback_incompatible:room-state/]
+  ]) {
+    const fixture = rollbackFixture(t, options);
+    await assert.rejects(fixture.run(), error);
+    fixture.unchanged();
+  }
+});
+
+test("rollback checks merged images once and starts the whole stack without pulling them again", async t => {
+  for (const options of [{}, { reader: "1", stateFormats: "1" }, { legacy: true }]) {
+    const { run, calls, tag } = rollbackFixture(t, options);
+    await run();
+    assert.deepEqual(calls, [
+      ["pull", `custom/api:${tag}`], ["pull", `custom/state:${tag}`],
+      ...(options.legacy ? [] : [["inspect", `custom/api:${tag}`], ["inspect", `custom/state:${tag}`]]),
+      ["pull", `custom/browser:${tag}`], ["pull", "--policy", "missing", "postgres"], ["pull", "proxy"],
+      ["up", "-d", "--no-build", "--pull", "never"], ["smoke"]
+    ]);
+  }
+});
+
 const pluginBytes = Buffer.from('{"manifest":{"id":"fixture"},"source":"export default {}"}\n');
 const pluginKey = `room-plugins/74656e616e74/726f6f6d/00000000-0000-4000-8000-000000000001/${hash(pluginBytes)}.vrata-plugin.json`;
 const publicKey = "scenes/demo/scene.json";
