@@ -34,6 +34,34 @@ const fullHost: readonly RoomPluginV2HostCapability[] = [
   { capability: "motion.bind", versions: [1], access: "write" }
 ];
 
+test("Named assignments apply to the offered mode, not the whole requirement", () => {
+  const policy = { requiredFor: new Set(["view.scene", "data.public.read"] as const) };
+  const select = (req: RoomPluginV2CapabilityRequirement, host = fullHost) =>
+    selectRoomPluginV2Capabilities([req], host, undefined, policy).capabilities[0]!;
+  const hull = { name: "hullView", capability: "view.scene", access: "write", version: 1, required: true } as const;
+  const panel = { mode: "panel", capability: "view.ui", capabilityVersion: 1 };
+  error(() => select(hull), "unsupported_capability");
+  for (const req of [hull, { ...hull, resource: "ship.hull" }]) {
+    const active = select({ ...req, required: false, fallback: panel });
+    assert.equal(active.capability, "view.ui");
+    assert.equal(active.hostResource, null);
+    const passive = select({ ...req, required: false, fallback: { mode: "hidden" } });
+    assert.equal(passive.capability, null);
+    assert.equal(passive.hostResource, null);
+  }
+  const input = { name: "market.quotes", capability: "input.ui", version: 1, access: "read", required: false,
+    fallback: { mode: "feed", capability: "data.public.read", capabilityVersion: 1 } } as const;
+  const primary = select(input);
+  assert.equal(primary.status, "enabled");
+  assert.equal(primary.hostResource, null);
+  const withoutUI = fullHost.filter(item => item.capability !== "input.ui");
+  const feed = select(input, withoutUI);
+  assert.equal(feed.status, "fallback");
+  assert.equal(feed.hostResource, input.name);
+  assert.equal(feed.protocolVersion, 1);
+  error(() => select({ ...input, name: "missing" }, withoutUI), "unsupported_capability");
+});
+
 test("selectRoomPluginV2Capabilities negotiates required capabilities, installer bindings and independent versions", () => {
   const requirements: readonly RoomPluginV2CapabilityRequirement[] = [
     { name: "controls", capability: "input.ui", version: 1, access: "read", required: true },

@@ -322,6 +322,10 @@ export function validateRoomPluginV2ResourceBindings(value: unknown): readonly R
   return raw as unknown as readonly RoomPluginV2ResourceBinding[];
 }
 
+interface NamedAssignments {
+  readonly requiredFor: ReadonlySet<RoomPluginV2CapabilityId>;
+}
+
 interface ResolvedCapabilityMode {
   readonly entry: RoomPluginV2SelectedCapability;
   readonly capability: RoomPluginV2CapabilityId;
@@ -332,6 +336,7 @@ function resolveCapabilityMode(params: {
   req: RoomPluginV2CapabilityRequirement;
   reqPath: string;
   binding: RoomPluginV2ResourceBinding | undefined;
+  namedAssignments?: NamedAssignments;
   offering: RoomPluginV2HostCapability;
   version: number;
   status: "enabled" | "fallback";
@@ -381,23 +386,23 @@ function resolveCapabilityMode(params: {
       hostResource = binding.hostResource;
       protocolVersion = binding.protocolVersion ?? null;
     }
+  } else if (params.namedAssignments || (req.resource !== undefined && offering.resources !== undefined)) {
+    resourcePath = roomPluginDataPath(reqPath, "resource");
+    const name = params.namedAssignments ? req.name : req.resource;
+    const hostRes = offering.resources?.find(item => item.name === name);
+    // In a named inventory, only the primary owns the author's hint.
+    const required = !params.namedAssignments || params.namedAssignments.requiredFor.has(offering.capability)
+      || (status === "enabled" && req.resource !== undefined);
+    if (!hostRes && required) {
+      if (!allowMissingResource) fail("unsupported_capability", resourcePath);
+      return null;
+    }
+    if (effectiveAccess === "write" && hostRes?.access === "read") fail("write_not_allowed", resourcePath);
+    hostResource = hostRes?.name ?? null;
+    protocolVersion = hostRes?.protocolVersion ?? null;
   } else if (req.resource !== undefined) {
     resourcePath = roomPluginDataPath(reqPath, "resource");
-    if (offering.resources !== undefined) {
-      const hostRes = offering.resources.find(item => item.name === req.resource);
-      if (!hostRes) {
-        if (!allowMissingResource) fail("unsupported_capability", resourcePath);
-        return null;
-      }
-      if (effectiveAccess === "write" && hostRes.access === "read") {
-        fail("write_not_allowed", resourcePath);
-      }
-      hostResource = hostRes.name;
-      protocolVersion = hostRes.protocolVersion ?? null;
-    } else {
-      hostResource = req.resource;
-      protocolVersion = null;
-    }
+    hostResource = req.resource;
   }
 
   // When the author declared a resource that the installer binding redirected to a
@@ -428,17 +433,21 @@ function resolveCapabilityMode(params: {
  * - Unknown required capabilities and hidden-hand personal snapshots fail explicitly.
  * - Optional capabilities activate only their declared fallback mode/capability without escalating read to write.
  * - Active primary and fallback modes apply the same resource, access, version and single-writer ownership checks.
+ * - With namedAssignments, host resources are installer assignments keyed by requirement name,
+ *   instead of explicit bindings or direct lookup by the author's resource hint.
  * - Fallback modes without a host capability never receive a resource.
  * - Read permissions never satisfy write requirements.
  */
 export function selectRoomPluginV2Capabilities(
   requirementsInput: unknown,
   hostCapabilitiesInput: unknown,
-  resourceBindingsInput?: unknown
+  resourceBindingsInput?: unknown,
+  namedAssignments?: NamedAssignments
 ): RoomPluginV2CapabilitySelection {
   const requirements = validateRoomPluginV2CapabilityRequirements(requirementsInput);
   const hostCapabilities = validateRoomPluginV2HostCapabilities(hostCapabilitiesInput);
   const resourceBindings = resourceBindingsInput === undefined ? [] : validateRoomPluginV2ResourceBindings(resourceBindingsInput);
+  if (namedAssignments && resourceBindings.length) fail("invalid_data", "$.resourceBindings");
 
   const requirementNames = new Set(requirements.map(req => req.name));
   const bindingByName = new Map<string, RoomPluginV2ResourceBinding>();
@@ -497,6 +506,7 @@ export function selectRoomPluginV2Capabilities(
           req,
           reqPath: path,
           binding,
+          namedAssignments,
           offering,
           version: req.version,
           status: "enabled",
@@ -545,6 +555,7 @@ export function selectRoomPluginV2Capabilities(
       req,
       reqPath: path,
       binding,
+      namedAssignments,
       offering: fbOffering,
       version: fallback.capabilityVersion!,
       status: "fallback",

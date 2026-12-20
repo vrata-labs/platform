@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test, { after, before, describe } from "node:test";
 import { Pool } from "pg";
-import { RoomPluginValidationError } from "@vrata/room-plugin-sdk";
+import { RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { createRoomPluginAccess } from "./access.js";
 import { allowsPluginChannel, bindingDescriptorSha256, resolvePluginBinding, type RoomPluginBindingPolicy } from "./access-policy.js";
@@ -136,6 +136,9 @@ test("Policy resolves the requirement alias before comparing primary, active and
 
   assert.deepEqual(admit(active, primary, [node, panel]), primary);
   assert.deepEqual(admit(active, replacement, [panel]), replacement);
+  const unboundPanel = { ...replacement, resources: [] };
+  assert.deepEqual(admit(active, unboundPanel, []), unboundPanel);
+  assert.deepEqual(validateRoomPluginBindingDescriptor(unboundPanel, active), unboundPanel);
   assert.deepEqual(admit(passive, hidden, []), hidden);
   assert.deepEqual(validateRoomPluginBindingDescriptor(hidden, passive), hidden);
   assert.deepEqual(validateRoomPluginBindingDescriptor(replacement, active), replacement);
@@ -153,7 +156,7 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
   const trainer = fixture.bindings.find(item => item.packageId === fixture.byKey.v2LocalTrainer.record.packageId)!;
   const base = trainer.descriptor!;
   const writer = { name: "ship.hull", capability: "view.scene", version: 1, access: "write", required: true } as const;
-  const optional = { ...writer, name: "hullView", resource: writer.name, required: false, fallback: { mode: "hidden" } };
+  const optional = { ...writer, name: "hullView", required: false, fallback: { mode: "hidden" } };
   const target = { ...base.resources[1], logicalName: writer.name };
   const hidden: RoomPluginBindingDescriptorV2 = {
     ...base, capabilities: ["view.scene"], resources: [target], fallbackModes: ["hidden"]
@@ -163,12 +166,12 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
   const author = access.author({ actorType: "administrator", scope });
   const reader = createRoomPluginStorage(repository);
   let revision = 0;
-  for (const capabilities of [[writer, optional], [optional, writer]]) {
-    const artifact = createRoomPluginV2Artifact({
+  async function publish(capabilities: RoomPluginV2CapabilityRequirement[]) {
+    const { bytes, artifact } = createRoomPluginV2Artifact({
       schemaVersion: 2, sdkApiVersion: 2, id: trainer.pluginId, version: `2.0.${revision}`,
       displayName: "Hull", configSchema: {}, capabilities
     }, "export function mount() {}");
-    const ticket = await author.reservePackage(artifact.bytes, RW_FIXTURE_BACKEND_FINGERPRINT);
+    const ticket = await author.reservePackage(bytes, RW_FIXTURE_BACKEND_FINGERPRINT);
     await access.continuation.settleUpload(ticket, "acked");
     const { packageId, version, artifactSha256 } = await author.publishPackage(ticket);
     const put = () => author.putBinding(trainer.pluginId, {
@@ -176,22 +179,77 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
       bindingApproval: { artifactSha256, descriptorSha256: bindingDescriptorSha256(policy.descriptor) }
     }, revision);
 
-    const second = { ...target, logicalName: optional.name };
-    policy = trustedPolicy({ ...hidden, fallbackModes: [], resources: [target, second] });
-    await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
-    policy = { ...trustedPolicy(hidden), availableResources: [{ ...target, access: "read" }] };
-    await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
-    policy = trustedPolicy(hidden);
-    const saved = await put();
-    assert.deepEqual(saved.bindings[0].descriptor, hidden);
-    revision = saved.revision;
-    const snapshot = await reader.readBindings(scope);
-    assert.equal(snapshot.bindings[0].packageId, packageId);
-    assert.deepEqual(snapshot.bindings[0].descriptor, hidden);
+    return {
+      async rejectDescriptor(descriptor: RoomPluginBindingDescriptorV2) {
+        policy = trustedPolicy(descriptor);
+        await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+        assert.throws(() => validateRoomPluginBindingDescriptor(descriptor, artifact.manifest),
+          hasStorageError("plugin_invalid_binding"));
+      },
+      async reject(candidate: typeof policy) {
+        policy = candidate;
+        await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+      },
+      async accept(candidate: typeof policy) {
+        policy = candidate;
+        const saved = await put();
+        assert.deepEqual(saved.bindings[0].descriptor, candidate.descriptor);
+        revision = saved.revision;
+        const snapshot = await reader.readBindings(scope);
+        assert.equal(snapshot.bindings[0].packageId, packageId);
+        assert.deepEqual(snapshot.bindings[0].descriptor, candidate.descriptor);
+      }
+    };
   }
+
+  for (const alias of [optional, { ...optional, resource: writer.name }]) {
+    for (const capabilities of [[writer, alias], [alias, writer]]) {
+      const binding = await publish(capabilities);
+      const second = { ...target, logicalName: optional.name };
+      await binding.rejectDescriptor({ ...hidden, fallbackModes: [], resources: [target, second] });
+      await binding.reject({ ...trustedPolicy(hidden), availableResources: [{ ...target, access: "read" }] });
+      await binding.rejectDescriptor({ ...hidden, resources: [] });
+      await binding.accept(trustedPolicy(hidden));
+    }
+  }
+
+  const chart = fixture.bindings.find(item => item.packageId === fixture.byKey.v2PublicChart.record.packageId)!;
+  const source = chart.descriptor!.catalogRefs[0];
+  const quotes = { name: source.logicalName, capability: "data.public.read", access: "read", version: 1, required: true } as const;
+  const panel = { mode: "panel", capability: "view.ui", capabilityVersion: 1 };
+  const manual = { mode: "manual", capability: "input.ui", capabilityVersion: 1 };
+  const extra = { ...source, logicalName: "extra" };
+  const backup = { ...source, logicalName: "backup" };
+  const mixed = await publish([
+    writer, quotes,
+    { ...optional, resource: writer.name, fallback: panel },
+    { ...quotes, name: extra.logicalName, required: false, fallback: manual },
+    { ...quotes, name: backup.logicalName, required: false, fallback: { mode: "hidden" } }
+  ]);
+  const reduced: RoomPluginBindingDescriptorV2 = { ...hidden,
+    capabilities: ["view.scene", "data.public.read", "view.ui", "input.ui"],
+    catalogRefs: [source], fallbackModes: ["panel", "manual", "hidden"] };
+  await mixed.rejectDescriptor({ ...reduced, catalogRefs: [] });
+  await mixed.reject({ ...trustedPolicy(reduced), availableCatalogRefs: [{ ...source, protocolVersion: 2 }] });
+  await mixed.reject({ ...trustedPolicy(reduced), availableCatalogRefs: [source, extra] });
+  await mixed.accept(trustedPolicy(reduced));
+  await mixed.accept(trustedPolicy({ ...reduced, capabilities: ["view.scene", "data.public.read"],
+    catalogRefs: [source, extra, backup], fallbackModes: [],
+    resources: [target, { ...target, logicalName: optional.name, hostResource: "node:other" }] }));
+
+  const reverse = await publish([{ ...quotes, name: extra.logicalName, capability: "input.ui", required: false,
+    fallback: { mode: "feed", capability: quotes.capability, capabilityVersion: 1 } }]);
+  const feed: RoomPluginBindingDescriptorV2 = { ...reduced, resources: [], capabilities: ["data.public.read"],
+    catalogRefs: [extra], fallbackModes: ["feed"] };
+  const controls: RoomPluginBindingDescriptorV2 = { ...feed, capabilities: ["input.ui"], catalogRefs: [], fallbackModes: [] };
+  const both = [...trustedPolicy(controls).availableCapabilities, ...trustedPolicy(feed).availableCapabilities];
+  await reverse.rejectDescriptor({ ...feed, catalogRefs: [] });
+  await reverse.reject({ ...trustedPolicy(feed), availableCapabilities: both });
+  await reverse.accept({ ...trustedPolicy(controls), availableCapabilities: both, availableCatalogRefs: [extra] });
+  await reverse.accept(trustedPolicy(feed));
 }
 
-test("Memory keeps a passive resource hint separate from another writer in either order", async () => {
+test("Memory replays named scene and public assignments independently for primary and fallback modes", async () => {
   const scope = { tenantId: "tenant", roomId: "passive-alias" };
   const adapter = createMemoryRoomPlugins(() => scope, {
     minimum: () => 2, pluginSchemaVersion: () => 2, check: () => undefined, now: Date.now

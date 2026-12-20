@@ -45,6 +45,7 @@ import {
 
 const PACKAGE_STATES = new Set<RoomPluginPackageState>(["reserved", "ready", "cleanup-pending", "deleted"]);
 export const SCENE_CAPABILITIES: ReadonlySet<RoomPluginV2CapabilityId> = new Set<RoomPluginV2CapabilityId>(["view.scene", "input.scene", "motion.bind"]);
+const ASSIGNMENT_REQUIRED = new Set<RoomPluginV2CapabilityId>([...SCENE_CAPABILITIES, "data.public.read"]);
 const CATALOG_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 const DESCRIPTOR_REQUIRED_FIELDS = Object.freeze([
@@ -323,12 +324,7 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
         ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
       }))
     }));
-    // Keep the lookup keyed by requirement even without a grant. Otherwise the
-    // SDK can resolve the resource hint to another requirement's saved alias.
-    const bindings = requirements.filter(req => req.resource !== undefined || available.some(ref =>
-      ref.logicalName === req.name && (ref.capability === req.capability || ref.capability === req.fallback?.capability)
-    )).map(req => ({ logicalName: req.name, hostResource: req.name, grantedAccess: req.access }));
-    selection = selectRoomPluginV2Capabilities(requirements, host, bindings);
+    selection = selectRoomPluginV2Capabilities(requirements, host, undefined, { requiredFor: ASSIGNMENT_REQUIRED });
   } catch {
     invalidBinding();
   }
@@ -344,8 +340,9 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
     if (ref && (ref.capability !== entry.capability || ref.access !== entry.access
       || entry.hostResource !== ref.logicalName || entry.protocolVersion !== (ref.protocolVersion ?? null))) invalidBinding();
     grants.delete(entry.name);
-    if (!ref && (entry.hostResource !== null || (entry.capability !== null
-      && (SCENE_CAPABILITIES.has(entry.capability) || entry.capability === "data.public.read")))) invalidBinding();
+    if (!ref && (entry.hostResource !== null || (entry.capability !== null && ASSIGNMENT_REQUIRED.has(entry.capability)))) {
+      invalidBinding();
+    }
   }
   if (grants.size !== 0) invalidBinding();
 }
