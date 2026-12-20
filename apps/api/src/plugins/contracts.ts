@@ -89,7 +89,8 @@ export interface RoomPluginBindingChannelDescriptor {
 export interface RoomPluginBindingDescriptorV2 {
   readonly descriptorVersion: typeof ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION;
   readonly readRoles: readonly RoomPluginAccessRole[];
-  readonly operationRoles: Readonly<Record<string, readonly RoomPluginAccessRole[]>>;
+  /** Channel name -> command name -> roles. Both names may contain dots. */
+  readonly operationRoles: Readonly<Record<string, RoomPluginBindingChannelPermissions["operationRoles"]>>;
   readonly capabilities: readonly RoomPluginV2CapabilityId[];
   readonly fallbackModes?: readonly string[];
   readonly scene: RoomPluginBindingScenePin | null;

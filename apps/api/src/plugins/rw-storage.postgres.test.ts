@@ -5,7 +5,7 @@ import { Pool } from "pg";
 import { RoomPluginValidationError } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { createRoomPluginAccess } from "./access.js";
-import { bindingDescriptorSha256, type RoomPluginBindingPolicy } from "./access-policy.js";
+import { allowsPluginChannel, bindingDescriptorSha256, type RoomPluginBindingPolicy } from "./access-policy.js";
 import { parseRoomPluginBindingHttpBody } from "./http-dto.js";
 import { createRoomPluginStorage } from "./storage.js";
 import { MemoryStorage, PostgresStorage } from "../storage.js";
@@ -34,6 +34,8 @@ import {
   RW_FIXTURE_BACKEND_FINGERPRINT,
   RW_FIXTURE_POLICY_FINGERPRINT,
   RW_FIXTURE_ROOM_MARKERS,
+  RW_MAX_CHANNEL,
+  RW_MAX_OPERATION,
   createMixedLibraryFixture,
   seedMixedLibraryFixture
 } from "./rw-storage-fixture.test-helper.js";
@@ -150,7 +152,9 @@ test("Binding consent pins policy, targets and resources; current session roles 
   await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
   policy = { ...trustedPolicy(descriptor), currentScene: { version: "changed" } };
   await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
-  policy = trustedPolicy({ ...descriptor, operationRoles: { ...descriptor.operationRoles, "board.move": ["guest", "member"] } });
+  policy = trustedPolicy({ ...descriptor, operationRoles: {
+    ...descriptor.operationRoles, board: { ...descriptor.operationRoles.board, move: ["guest", "member"] }
+  } });
   await assert.rejects(put(), hasStorageError("plugin_capability_approval_required"));
   const external = fixture.bindings.find(item => item.packageId === fixture.byKey.v2ExternalSim.record.packageId)!;
   const target = external.descriptor!;
@@ -165,12 +169,16 @@ test("Binding consent pins policy, targets and resources; current session roles 
     operation ? { kind: "command", operation, channel } : { kind: "read", channel });
   assert.equal(await allowed(), true);
   assert.equal(await allowed("move"), true);
+  assert.equal(await allowed("piece.move"), true);
+  assert.equal(await allowed("move", "board.piece"), false);
   assert.equal(await allowed("reset"), false);
   assert.equal(await allowed("other"), false);
   assert.equal(await allowed(undefined, "other"), false);
   role = "guest";
   assert.equal(await allowed("move"), false);
   role = "host";
+  assert.equal(await allowed("piece.move"), false);
+  assert.equal(await allowed("move", "board.piece"), true);
   assert.equal(await allowed("reset"), true);
   policy = trustedPolicy({ ...descriptor, policyFingerprint: "2".repeat(64) });
   assert.equal(await allowed(), false);
@@ -324,6 +332,30 @@ test("R-fixture covers all W record kinds without leaking room source or secrets
   }
 });
 
+test("Binding command grants require separately valid names and a command declared on that channel", () => {
+  const fixture = createMixedLibraryFixture({ tenantId: "tenant", roomId: "command-policy" });
+  const { manifest } = fixture.byKey.v2RoomChess.record;
+  assert.ok(manifest.schemaVersion === 2);
+  const binding = fixture.bindings.find(item => item.pluginId === manifest.id)!;
+  const descriptor = binding.descriptor!;
+  const validate = (operationRoles: unknown) => validateRoomPluginBindingDescriptor({ ...descriptor, operationRoles }, manifest);
+  for (const invalid of [
+    undefined, { "board.move": ["member"] }, { "": { move: ["member"] } }, { board: { "": ["member"] } },
+    { other: { move: ["member"] } }, { board: { unknown: [] } }, { "board.piece": { reset: ["host"] } },
+    { [`${RW_MAX_CHANNEL}c`]: { move: ["member"] } }, { board: { [`${RW_MAX_OPERATION}o`]: ["member"] } }
+  ]) {
+    assert.throws(() => validate(invalid), hasStorageError("plugin_invalid_binding"));
+  }
+  const action = { kind: "command" as const, channel: "board", operation: "piece.move" };
+  for (const grants of [{}, { board: {} }, { board: { "piece.move": [] } }, { board: { "piece.move": ["owner"] } }]) {
+    assert.equal(allowsPluginChannel({ ...binding, descriptor: validate(grants) }, ["member", "owner"], action), false);
+  }
+  for (const name of ["", "unknown", "toString"]) {
+    assert.equal(allowsPluginChannel(binding, ["member"], { ...action, channel: name }), false);
+    assert.equal(allowsPluginChannel(binding, ["member"], { ...action, operation: name }), false);
+  }
+});
+
 test("R/W format validation rejects secrets, source fields, malformed descriptors, invalid transitions and bad thresholds", () => {
   const scope: RoomPluginScope = { tenantId: "demo-tenant", roomId: "validate-room" };
   const fixture = createMixedLibraryFixture(scope);
@@ -433,7 +465,7 @@ test("R/W format validation rejects secrets, source fields, malformed descriptor
         channels: [{
           ...validRoomDesc.channels[0]!,
           permissions: { readRoles: ["host"], operationRoles: { undeclared: ["host"] } }
-        }]
+        }, ...validRoomDesc.channels.slice(1)]
       },
       v2RoomPkg.manifest.schemaVersion === 2 ? v2RoomPkg.manifest : undefined
     ),
@@ -497,6 +529,13 @@ async function assertIndependentReads(repository: RoomPluginRepository, scope: R
     ]) {
       assert.ok(snapshot?.descriptor);
       assert.deepEqual(snapshot, binding);
+      assert.equal(bindingDescriptorSha256(snapshot.descriptor), bindingDescriptorSha256(binding.descriptor!));
+      const command = (channel: string, operation: string) => ({ kind: "command" as const, channel, operation });
+      assert.equal(allowsPluginChannel(snapshot, ["member"], command("board", "piece.move")), true);
+      assert.equal(allowsPluginChannel(snapshot, ["member"], command("board.piece", "move")), false);
+      assert.equal(allowsPluginChannel(snapshot, ["host"], command("board", "piece.move")), false);
+      assert.equal(allowsPluginChannel(snapshot, ["host"], command("board.piece", "move")), true);
+      assert.equal(allowsPluginChannel(snapshot, ["owner"], command(RW_MAX_CHANNEL, RW_MAX_OPERATION)), true);
       Object.assign(snapshot.config, { localEdit: true });
       Object.assign(snapshot.descriptor.channels[0]!, { stateVersion: 999 });
       assert.deepEqual(await tx.getBinding(pkg.pluginId), binding);

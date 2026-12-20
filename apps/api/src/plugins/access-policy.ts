@@ -66,10 +66,11 @@ export function allowsPluginChannel(binding: StoredRoomPluginBinding, roles: rea
   }
   if (action.kind !== "command" || typeof action.operation !== "string"
     || !descriptor.capabilities.includes("shared.command.send")) return false;
-  const qualified = `${channel.name}.${action.operation}`;
-  if (!Object.hasOwn(permissions.operationRoles, action.operation) || !Object.hasOwn(descriptor.operationRoles, qualified)) return false;
+  if (!Object.hasOwn(descriptor.operationRoles, channel.name)) return false;
+  const bindingRoles = descriptor.operationRoles[channel.name];
+  if (!Object.hasOwn(bindingRoles, action.operation) || !Object.hasOwn(permissions.operationRoles, action.operation)) return false;
   return roles.some(role => permissions.operationRoles[action.operation].includes(role)
-    && descriptor.operationRoles[qualified].includes(role));
+    && bindingRoles[action.operation].includes(role));
 }
 
 export function assertPluginIdentityFloor(minimum: number): void {

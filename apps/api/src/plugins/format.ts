@@ -303,7 +303,15 @@ export function validateRoomPluginBindingDescriptor(
   if (record.descriptorVersion !== ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION) invalidBinding();
 
   const readRoles = expectRoleList(record.readRoles);
-  const operationRoles = expectOperationRoles(record.operationRoles);
+  const operationRoles: Record<string, RoomPluginBindingChannelPermissions["operationRoles"]> = {};
+  let commandCount = 0;
+  for (const [channel, commands] of Object.entries(expectPlainRecord(record.operationRoles))) {
+    const name = expectLogicalName(channel);
+    const roles = expectOperationRoles(commands);
+    commandCount += Object.keys(roles).length;
+    if (commandCount > ROOM_PLUGIN_V2_LIMITS.messageDefinitions) invalidBinding();
+    operationRoles[name] = roles;
+  }
   const capabilities = expectCapabilityList(record.capabilities);
   let fallbackModes: string[] | undefined;
   if (Object.hasOwn(record, "fallbackModes")) {
@@ -377,6 +385,10 @@ export function validateRoomPluginBindingDescriptor(
     });
   }
 
+  for (const name of Object.keys(operationRoles)) {
+    if (!seenChannels.has(name)) invalidBinding();
+  }
+
   if (owner === "client") {
     if (stateVersion !== 0 || channels.length !== 0) invalidBinding();
   } else if (owner === "room") {
@@ -404,6 +416,11 @@ export function validateRoomPluginBindingDescriptor(
         }
       }
       const declaredCommands = new Set(declared.commands.map(cmd => cmd.name));
+      if (Object.hasOwn(operationRoles, channel.name)) {
+        for (const operation of Object.keys(operationRoles[channel.name])) {
+          if (!declaredCommands.has(operation)) invalidBinding();
+        }
+      }
       for (const operation of Object.keys(channel.permissions.operationRoles)) {
         if (!declaredCommands.has(operation)) invalidBinding();
       }

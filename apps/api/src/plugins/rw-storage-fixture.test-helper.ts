@@ -21,6 +21,8 @@ export const RW_FIXTURE_POLICY_FINGERPRINT = "c".repeat(64);
 export const RW_FIXTURE_SCENE_HASH = "d".repeat(64);
 export const RW_FIXTURE_PUBLIC_CATALOG_FINGERPRINT = "e".repeat(64);
 export const RW_FIXTURE_EXTERNAL_CATALOG_FINGERPRINT = "f".repeat(64);
+export const RW_MAX_CHANNEL = `${"c".repeat(32)}.${"c".repeat(31)}`;
+export const RW_MAX_OPERATION = `${"o".repeat(32)}.${"o".repeat(31)}`;
 
 export const RW_FIXTURE_ROOM_MARKERS = Object.freeze({
   chess: "VRATA_ROOM_ONLY_MARKER_CHESS_9f21",
@@ -199,6 +201,11 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
               name: "reset",
               schemaVersion: 1,
               payloadSchema: { type: "object", properties: {} }
+            },
+            {
+              name: "piece.move",
+              schemaVersion: 1,
+              payloadSchema: { type: "object", properties: {} }
             }
           ],
           publicSnapshot: {
@@ -213,7 +220,14 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
               required: ["turn", "ply"]
             }
           }
-        }
+        },
+        ...[["board.piece", "move"], [RW_MAX_CHANNEL, RW_MAX_OPERATION]].map(([name, operation]) => ({
+          name,
+          owner: "room" as const,
+          stateVersion: 1,
+          commands: [{ name: operation, schemaVersion: 1, payloadSchema: { type: "object" as const, properties: {} } }],
+          publicSnapshot: { schemaVersion: 1, schema: { type: "object" as const, properties: {} } }
+        }))
       ]
     },
     "export function mount() { return 'chess-client'; }",
@@ -471,7 +485,7 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
   const localTrainerDescriptor: RoomPluginBindingDescriptorV2 = {
     descriptorVersion: ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
     readRoles: ["guest", "member", "presenter", "host", "owner", "administrator"],
-    operationRoles: { "valve.select": ["member", "presenter", "host", "owner"] },
+    operationRoles: {},
     capabilities: ["input.ui", "input.scene", "view.ui", "view.scene"],
     scene: { version: "trainer-scene@1.0.0", contentHash: RW_FIXTURE_SCENE_HASH },
     resources: [
@@ -512,7 +526,11 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
   const roomChessDescriptor: RoomPluginBindingDescriptorV2 = {
     descriptorVersion: ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
     readRoles: ["guest", "member", "presenter", "host", "owner", "administrator"],
-    operationRoles: { "board.move": ["member", "presenter", "host", "owner"], "board.reset": ["host", "owner", "administrator"] },
+    operationRoles: {
+      board: { move: ["member", "presenter", "host", "owner"], reset: ["host", "owner", "administrator"], "piece.move": ["member"] },
+      "board.piece": { move: ["host"] },
+      [RW_MAX_CHANNEL]: { [RW_MAX_OPERATION]: ["owner"] }
+    },
     capabilities: ["input.ui", "input.scene", "view.ui", "view.scene", "shared.snapshot.read", "shared.command.send", "room.execute"],
     scene: { version: "chess-hall@2.1.0", contentHash: RW_FIXTURE_SCENE_HASH },
     resources: [
@@ -533,9 +551,24 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
           readRoles: ["guest", "member", "presenter", "host", "owner", "administrator"],
           operationRoles: {
             move: ["member", "presenter", "host", "owner"],
+            "piece.move": ["member", "host"],
             reset: ["host", "owner", "administrator"]
           }
         }
+      },
+      {
+        name: "board.piece",
+        owner: "room",
+        stateVersion: 1,
+        snapshotSchemaVersion: 1,
+        permissions: { readRoles: ["member", "host"], operationRoles: { move: ["member", "host"] } }
+      },
+      {
+        name: RW_MAX_CHANNEL,
+        owner: "room",
+        stateVersion: 1,
+        snapshotSchemaVersion: 1,
+        permissions: { readRoles: ["owner"], operationRoles: { [RW_MAX_OPERATION]: ["owner"] } }
       }
     ]
   };
@@ -543,7 +576,7 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
   const externalSimDescriptor: RoomPluginBindingDescriptorV2 = {
     descriptorVersion: ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
     readRoles: ["member", "presenter", "host", "owner"],
-    operationRoles: { "sim.impulse": ["presenter", "host", "owner"] },
+    operationRoles: { sim: { impulse: ["presenter", "host", "owner"] } },
     capabilities: ["view.ui", "motion.stream.read", "motion.bind", "shared.snapshot.read", "shared.command.send"],
     scene: { version: "lab-rig@3.0.0" },
     resources: [
@@ -583,7 +616,7 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
   const hybridAppDescriptor: RoomPluginBindingDescriptorV2 = {
     descriptorVersion: ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
     readRoles: ["guest", "member", "presenter", "host", "owner"],
-    operationRoles: { "table.select": ["host", "owner"] },
+    operationRoles: { table: { select: ["host", "owner"] } },
     capabilities: ["view.ui", "view.series", "shared.snapshot.read", "shared.command.send", "room.execute"],
     scene: null,
     resources: [],
