@@ -82,7 +82,8 @@ export function boundedPositiveInt(value: number | undefined, hardMax: number, d
 export function copyRoomPluginData(
   value: unknown,
   limits: RoomPluginDataLimits = {},
-  codes: RoomPluginDataErrorCodes = {}
+  codes: RoomPluginDataErrorCodes = {},
+  numberMode: "preserve" | "json" = "preserve"
 ): RoomPluginJson {
   const maximum = limits.maxBytes ?? ROOM_PLUGIN_LIMITS.messageBytes;
   const depthLimit = limits.maxDepth ?? ROOM_PLUGIN_LIMITS.dataDepth;
@@ -105,7 +106,7 @@ export function copyRoomPluginData(
     if (typeof input === "number") {
       if (!Number.isFinite(input)) fail(invalidNumber, path);
       add(JSON.stringify(input).length);
-      return input;
+      return numberMode === "json" && input === 0 ? 0 : input;
     }
     if (typeof input === "string") { add(stringBytes(input)); return input; }
     if (typeof input !== "object") fail(invalidData, path);

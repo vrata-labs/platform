@@ -28,13 +28,10 @@ export function resolvePluginBinding(policy: RoomPluginBindingPolicy, pkg: RoomP
   const current = policy({ tenantId, roomId, pluginId, packageId, artifactSha256 });
   if (!current || manifest.schemaVersion !== 2) throw new RoomPluginStorageError("plugin_invalid_binding");
   const descriptor = validateRoomPluginBindingDescriptor(current.descriptor, manifest, current);
-  const { scene, resources, catalogRefs, channels, capabilities } = descriptor;
+  const { scene, resources, catalogRefs } = descriptor;
   if ((scene && !isDeepStrictEqual(scene, current.currentScene))
     || resources.some(ref => !current.availableResources.some(item => isDeepStrictEqual(item, ref)))
-    || catalogRefs.some(ref => !current.availableCatalogRefs.some(item => isDeepStrictEqual(item, ref)))
-    || capabilities.includes("data.public.read") !== catalogRefs.some(ref => ref.kind === "public-data")
-    || catalogRefs.some(ref => ref.kind === "external-api" && !channels.some(channel => channel.catalogRef === ref.logicalName))
-    || channels.some(channel => channel.owner === "room" && !capabilities.includes("room.execute"))) {
+    || catalogRefs.some(ref => !current.availableCatalogRefs.some(item => isDeepStrictEqual(item, ref)))) {
     throw new RoomPluginStorageError("plugin_invalid_binding");
   }
   return descriptor;

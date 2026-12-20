@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test, { after, before, describe } from "node:test";
 import { Pool } from "pg";
 import { RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
-import { createRoomPluginAccess } from "./access.js";
+import { clientModuleReader, createRoomPluginAccess, roomModuleReader } from "./access.js";
+import type { RoomPluginSessionActor } from "./access-contracts.js";
 import { allowsPluginChannel, bindingDescriptorSha256, resolvePluginBinding, type RoomPluginBindingPolicy } from "./access-policy.js";
 import { parseRoomPluginBindingHttpBody } from "./http-dto.js";
 import { createRoomPluginStorage } from "./storage.js";
@@ -249,6 +250,88 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
   await reverse.accept(trustedPolicy(feed));
 }
 
+async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: RoomPluginScope,
+  proof: RoomPluginSessionActor["proof"]) {
+  const fixture = createMixedLibraryFixture(scope);
+  const chess = fixture.byKey.v2RoomChess;
+  const { manifest } = chess.record;
+  assert.ok(manifest.schemaVersion === 2);
+  const base = fixture.bindings.find(item => item.packageId === chess.record.packageId)!.descriptor!;
+  const external = fixture.bindings.find(item => item.descriptor?.owner === "external")!.descriptor!;
+  const chart = fixture.bindings.find(item => item.descriptor?.capabilities.includes("data.public.read"))!.descriptor!;
+  const capabilities = manifest.capabilities!.map(req => req.capability === "room.execute"
+    ? { ...req, required: false, fallback: { mode: "hidden" } } : req);
+  const expected = { ...manifest, capabilities };
+  const raw = JSON.stringify({ ...chess.artifact.artifact, manifest: expected }).replace('"minimum":0', '"minimum":-0');
+  assert.match(raw, /"minimum":-0/);
+  const bytes = new TextEncoder().encode(raw);
+  let descriptor = base;
+  const policy = () => trustedPolicy(descriptor);
+  const access = isolatedBindingWriter(repository, policy);
+  const author = access.author({ actorType: "administrator", scope });
+  const ticket = await author.reservePackage(bytes, RW_FIXTURE_BACKEND_FINGERPRINT);
+  await access.continuation.settleUpload(ticket, "acked");
+  const pkg = await author.publishPackage(ticket);
+  const { packageId, artifactSha256, version, pluginId } = pkg;
+  assert.equal(artifactSha256, createHash("sha256").update(raw).digest("hex"));
+  assert.deepEqual(pkg.manifest, expected);
+  const put = (revision: number) => author.putBinding(pluginId, {
+    schemaVersion: 2, packageId, artifactSha256, version, enabled: true, config: {}, approvedCapabilities: [],
+    bindingApproval: { artifactSha256, descriptorSha256: bindingDescriptorSha256(descriptor) }
+  }, revision);
+  const initial = await put(0);
+  const binding = (await createRoomPluginStorage(repository).readBindings(scope)).bindings[0];
+  assert.deepEqual(binding.descriptor, base);
+  const invalid: RoomPluginBindingDescriptorV2[] = [
+    { ...base, capabilities: base.capabilities.filter(id => id !== "room.execute"), fallbackModes: ["hidden"] },
+    { ...base, catalogRefs: external.catalogRefs },
+    { ...base, catalogRefs: chart.catalogRefs },
+    { ...base, capabilities: [...base.capabilities, "data.public.read"] }
+  ];
+  for (const candidate of invalid) {
+    descriptor = candidate;
+    await assert.rejects(put(initial.revision), hasStorageError("plugin_invalid_binding"));
+    assert.throws(() => validateRoomPluginBindingDescriptor(candidate), hasStorageError("plugin_invalid_binding"));
+    assert.throws(() => validatePersistedRoomPluginBinding({ ...binding, descriptor }, pkg),
+      hasStorageError("plugin_invalid_binding"));
+    await assert.rejects(repository.transaction(scope, tx => tx.saveBinding({ ...binding, descriptor })),
+      hasStorageError("plugin_invalid_binding"));
+  }
+  descriptor = base;
+  const client = clientModuleReader(repository, policy, binding, {
+    actorType: "room-session", proof, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60
+  });
+  const room = roomModuleReader(repository, policy, binding, () => true);
+  const clientTicket = await client.prepareBoundContent(packageId);
+  const roomTicket = await room.prepareBoundContent(packageId);
+  assert.deepEqual(roomTicket.package.manifest, expected);
+  const delivered: string[] = [];
+  await client.releaseBoundContent(clientTicket, bytes, part => {
+    assert.equal(part.sourceArtifactSha256, artifactSha256);
+    const payload = JSON.parse(new TextDecoder().decode(part.bytes));
+    assert.deepEqual(payload.manifest, expected);
+    assert.equal(Object.hasOwn(payload, "room"), false);
+    delivered.push(payload.client);
+  });
+  await room.releaseBoundContent(roomTicket, bytes, part => {
+    assert.equal(part.roomSha256, manifest.roomSha256);
+    delivered.push(new TextDecoder().decode(part.bytes));
+  });
+  assert.match(delivered[0], /chess-client/);
+  assert.match(delivered[1], /export function decide/);
+  assert.deepEqual(bytes, new TextEncoder().encode(raw));
+}
+
+test("Memory validates room grants and delivers both modules for raw negative-zero metadata", async () => {
+  const scope = { tenantId: "tenant", roomId: "room-metadata" };
+  const proof = { ...scope, identityId: "identity", participantId: "participant", authEpoch: 1 };
+  const adapter = createMemoryRoomPlugins(() => scope, {
+    minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check: () => ({ identity: proof, role: "guest" as const, permissions: [], isOwner: false })
+  });
+  await exerciseRoomMetadata(adapter.repository, scope, proof);
+});
+
 test("Memory replays named scene and public assignments independently for primary and fallback modes", async () => {
   const scope = { tenantId: "tenant", roomId: "passive-alias" };
   const adapter = createMemoryRoomPlugins(() => scope, {
@@ -286,6 +369,10 @@ test("PostgreSQL upgrades the old manifest CHECK once and reads negotiated W bin
     const aliases = await storage.createRoom({ tenantId, templateId: "meeting-room-basic", name: "Passive alias" });
     const aliasScope = { tenantId, roomId: aliases.roomId };
     await exercisePassiveAlias(repository, aliasScope);
+    const metadata = await storage.createRoom({ tenantId, templateId: "meeting-room-basic", name: "Room metadata" });
+    const metadataScope = { tenantId, roomId: metadata.roomId };
+    const guest = await storage.roomIdentities.admit({ ...metadataScope, displayName: "Guest" });
+    await exerciseRoomMetadata(repository, metadataScope, guest);
     const reader = createRoomPluginStorage(repository);
     const snapshot = await reader.readBindings({ tenantId, roomId });
     const aliasSnapshot = await reader.readBindings(aliasScope);

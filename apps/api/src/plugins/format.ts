@@ -450,6 +450,12 @@ export function validateRoomPluginBindingDescriptor(
     });
   }
 
+  if (hasRoomOwner && !capabilities.includes("room.execute")) invalidBinding();
+  if (capabilities.includes("data.public.read") !== catalogRefs.some(ref => ref.kind === "public-data")) invalidBinding();
+  if (catalogRefs.some(ref => ref.kind === "external-api" && !channels.some(channel => channel.catalogRef === ref.logicalName))) {
+    invalidBinding();
+  }
+
   for (const name of Object.keys(operationRoles)) {
     if (!seenChannels.has(name)) invalidBinding();
   }

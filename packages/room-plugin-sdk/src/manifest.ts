@@ -16,6 +16,7 @@ import {
 import { validateRoomPluginLogicalName, validateRoomPluginPositiveVersion, validateRoomPluginV2CapabilityRequirements } from "./capabilities.js";
 import { validateRoomPluginCapabilities, validateRoomPluginConfigSchema } from "./config.js";
 import {
+  copyRoomPluginData,
   parseRoomPluginJson,
   roomPluginDataPath,
   roomPluginFields,
@@ -130,11 +131,12 @@ function validateV2ManifestRecord(manifest: Record<string, RoomPluginJson>): Roo
   if (Object.hasOwn(manifest, "schemaVersion") && manifest.schemaVersion !== ROOM_PLUGIN_V2_SCHEMA_VERSION) {
     fail("unsupported_schema_version", "$.manifest.schemaVersion");
   }
-  validateRoomPluginData(manifest, {
+  // JSON and JSONB persist -0 as 0. Normalize only the v2 metadata copy, never the hashed bytes.
+  const normalized = copyRoomPluginData(manifest, {
     maxBytes: ROOM_PLUGIN_V2_LIMITS.manifestBytes,
     maxDepth: ROOM_PLUGIN_V2_LIMITS.artifactDepth,
     sizeError: "artifact_too_large"
-  });
+  }, {}, "json");
   roomPluginFields(
     manifest,
     ["schemaVersion", "sdkApiVersion", "id", "version", "displayName", "configSchema", "clientSha256"],
@@ -156,7 +158,7 @@ function validateV2ManifestRecord(manifest: Record<string, RoomPluginJson>): Roo
   } else if (hasRoomSha256) {
     fail("missing_field", "$.manifest.channels");
   }
-  return manifest as unknown as RoomPluginV2Manifest;
+  return normalized as unknown as RoomPluginV2Manifest;
 }
 
 export function validateRoomPluginManifest(value: unknown): RoomPluginManifest {
@@ -273,8 +275,7 @@ function parseV2EnvelopeRecord(envelope: Record<string, RoomPluginJson>, bytes: 
     fail("unsupported_schema_version", "$.manifest.schemaVersion");
   }
   roomPluginFields(envelope, ["manifest", "client"], ["room"], "$");
-  const manifest = roomPluginRecord(envelope.manifest, "$.manifest", "invalid_manifest");
-  validateV2ManifestRecord(manifest);
+  const manifest = validateV2ManifestRecord(roomPluginRecord(envelope.manifest, "$.manifest", "invalid_manifest"));
   if (typeof envelope.client !== "string" || !envelope.client.trim()) fail("invalid_module", "$.client");
   roomPluginUtf8ByteLength(envelope.client, ROOM_PLUGIN_LIMITS.artifactBytes, "artifact_too_large");
   const clientBytes = new TextEncoder().encode(envelope.client);
@@ -295,7 +296,7 @@ function parseV2EnvelopeRecord(envelope: Record<string, RoomPluginJson>, bytes: 
 
   return Object.freeze({
     schemaVersion: ROOM_PLUGIN_V2_SCHEMA_VERSION,
-    artifact: envelope as unknown as RoomPluginV2Artifact,
+    artifact: Object.freeze(Object.assign(Object.create(null), envelope, { manifest })) as RoomPluginV2Artifact,
     bytes,
     clientBytes,
     roomBytes,
@@ -311,8 +312,7 @@ function parseV2ClientEnvelopeRecord(envelope: Record<string, RoomPluginJson>, b
     fail("unsupported_schema_version", "$.manifest.schemaVersion");
   }
   roomPluginFields(envelope, ["manifest", "client", "sourceArtifactSha256"], [], "$");
-  const manifest = roomPluginRecord(envelope.manifest, "$.manifest", "invalid_manifest");
-  validateV2ManifestRecord(manifest);
+  const manifest = validateV2ManifestRecord(roomPluginRecord(envelope.manifest, "$.manifest", "invalid_manifest"));
   validateRoomPluginSha256(envelope.sourceArtifactSha256, "$.sourceArtifactSha256");
   if (typeof envelope.client !== "string" || !envelope.client.trim()) fail("invalid_module", "$.client");
   roomPluginUtf8ByteLength(envelope.client, ROOM_PLUGIN_LIMITS.artifactBytes, "artifact_too_large");
@@ -325,7 +325,7 @@ function parseV2ClientEnvelopeRecord(envelope: Record<string, RoomPluginJson>, b
   );
   return Object.freeze({
     schemaVersion: ROOM_PLUGIN_V2_SCHEMA_VERSION,
-    artifact: envelope as unknown as RoomPluginV2ClientArtifact,
+    artifact: Object.freeze(Object.assign(Object.create(null), envelope, { manifest })) as RoomPluginV2ClientArtifact,
     bytes,
     clientBytes,
     byteLength: bytes.byteLength,

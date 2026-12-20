@@ -402,6 +402,35 @@ const externalModelChannel: RoomPluginV2Channel = {
   }
 };
 
+test("v2 normalizes negative zero in manifest copies without rewriting the hashed bytes or v1 metadata", () => {
+  const configSchema = { limit: { type: "number", minimum: 0, maximum: 10, required: false } } as const;
+  const packed = createRoomPluginV2Artifact({ ...v2Manifest, configSchema, channels: [roomBoardChannel] },
+    v2Client, "export function decide() {}");
+  const raw = new TextDecoder().decode(packed.bytes).replaceAll('"minimum":0', '"minimum":-0');
+  const bytes = new TextEncoder().encode(raw);
+  assert.notEqual(sha(bytes), packed.artifactSha256);
+  const parsed = validateRoomPluginV2Artifact(bytes, sha(raw));
+  assert.deepEqual(parsed.bytes, new TextEncoder().encode(raw));
+  assert.deepEqual(parsed.artifact.manifest, packed.artifact.manifest);
+  const input = JSON.parse(raw).manifest;
+  assert.deepEqual(validateRoomPluginV2Manifest(input), packed.artifact.manifest);
+  assert.deepEqual(validateAnyRoomPluginManifest(input), packed.artifact.manifest);
+  assert.equal(input.configSchema.limit.minimum, -0);
+  const part = extractRoomPluginV2ClientArtifact(bytes, sha(raw));
+  assert.equal(part.sourceArtifactSha256, sha(raw));
+  assert.deepEqual(part.artifact.manifest, packed.artifact.manifest);
+  const clientRaw = new TextDecoder().decode(part.bytes).replaceAll('"minimum":0', '"minimum":-0');
+  const client = parseRoomPluginV2ClientArtifactEnvelope(clientRaw);
+  assert.deepEqual(client.artifact.manifest, packed.artifact.manifest);
+  assert.equal(sha(client.bytes), sha(clientRaw));
+
+  const legacy = JSON.stringify({ manifest: { ...manifest, configSchema, entrySha256: sha(entry) }, entry })
+    .replace('"minimum":0', '"minimum":-0');
+  const v1 = validateAnyRoomPluginArtifact(legacy);
+  assert.equal(v1.schemaVersion, 1);
+  assert.deepEqual(structuredClone(v1.artifact.manifest.configSchema.limit), { ...configSchema.limit, minimum: -0 });
+});
+
 test("v2 two-part artifact validates room module, per-part hashes, channel contracts and extracts verifiable client part without room source", () => {
   const serverMarker = "SERVER_ONLY_CHESS_SECRET_MARKER_8812";
   const roomSource = `const marker = "${serverMarker}";\nexport function decide(state) { return { state, publicView: { turn: "white", plies: 0 }, marker }; }\n`;
