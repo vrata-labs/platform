@@ -597,13 +597,28 @@ test("R/W format validation rejects secrets, source fields, malformed descriptor
   assert.throws(() => assertValidPluginSchemaThreshold(3, 2), /room_plugin_schema_version_invalid/);
 });
 
+const invalidChartConfigs: StoredRoomPluginBinding["config"][] = [{}, { symbol: 42 }];
+
 async function assertIndependentReads(repository: RoomPluginRepository, scope: RoomPluginScope) {
   const fixture = await seedMixedLibraryFixture(repository, scope);
+  const chart = fixture.byKey.v2PublicChart.record;
+  const chartBinding = fixture.bindings.find(item => item.packageId === chart.packageId)!;
+  for (const config of [...invalidChartConfigs, { symbol: "BTC\0USD" }]) {
+    await assert.rejects(repository.transaction(scope, tx => tx.saveBinding({ ...chartBinding, config })),
+      hasStorageError("plugin_invalid_binding"));
+  }
   const pkg = fixture.byKey.v2RoomChess.record;
   const binding = fixture.bindings.find(item => item.packageId === pkg.packageId)!;
   const metadata: RoomPluginRoomState = { revision: fixture.revision, deleting: false, deletionId: null, cleanupPackageIds: [] };
   await repository.transaction(scope, async tx => {
     assert.deepEqual(tx.state, metadata);
+    const savedChart = await tx.getBinding(chart.pluginId);
+    assert.ok(savedChart);
+    assert.deepEqual(savedChart.config, { symbol: "BTCUSD" });
+    for (const config of invalidChartConfigs) {
+      assert.throws(() => validatePersistedRoomPluginBinding({ ...savedChart, config }, chart),
+        hasStorageError("plugin_invalid_binding"));
+    }
     for (const snapshot of [
       await tx.getPackage(pkg.packageId),
       await tx.findVersion(pkg.pluginId, pkg.version),
@@ -643,7 +658,7 @@ async function assertIndependentReads(repository: RoomPluginRepository, scope: R
   }, { readOnly: true });
 }
 
-test("Memory returns independent snapshots in writable transactions", async () => {
+test("Memory validates v2 settings against the package and returns independent snapshots", async () => {
   const scope = { tenantId: "demo-tenant", roomId: "snapshot-room" };
   await assertIndependentReads(createMemoryRoomPlugins(() => scope).repository, scope);
 });
@@ -991,7 +1006,7 @@ describe("PostgreSQL mixed libraries", { skip: skipPostgres, concurrency: false 
 
   test("PostgreSQL preserves hashes, enforces DB CHECK constraints and trigger immutability on mixed R-fixture",
     options, () => checkMixedConstraints(pool, storage));
-  test("PostgreSQL returns independent snapshots and rejects mismatched or missing v2 descriptors on both reads",
+  test("PostgreSQL returns independent snapshots and rejects invalid v2 settings and descriptors on both reads",
     options, () => checkMixedSnapshots(pool, storage));
   test("PostgreSQL cleans up dependent mixed v1/v2 data safely while preserving hashes through tombstones and isolating other rooms",
     options, () => checkMixedCleanup(pool, storage));
@@ -1145,6 +1160,20 @@ async function checkMixedSnapshots(pool: Pool, storage: PostgresStorage) {
   const { repository } = createPostgresRoomPluginAdapter(pool);
   await assertIndependentReads(repository, scope);
   const { bindings } = await storage.roomPlugins.readBindings(scope);
+  const chart = bindings.find(item => item.pluginId === "v2-public-chart")!;
+  const setChartConfig = async (config: StoredRoomPluginBinding["config"]) => {
+    const result = await pool.query(`update room_plugin_bindings set config=$1::jsonb
+      where tenant_id=$2 and room_id=$3 and plugin_id=$4`, [JSON.stringify(config), scope.tenantId, scope.roomId, chart.pluginId]);
+    assert.equal(result.rowCount, 1);
+  };
+  for (const config of invalidChartConfigs) {
+    await setChartConfig(config);
+    await assert.rejects(repository.transaction(scope, tx => tx.getBinding(chart.pluginId), { readOnly: true }),
+      hasStorageError("plugin_invalid_binding"));
+    await assert.rejects(storage.roomPlugins.readBindings(scope), hasStorageError("plugin_invalid_binding"));
+  }
+  await setChartConfig(chart.config);
+  assert.deepEqual((await storage.roomPlugins.readBindings(scope)).bindings, bindings);
   const target = bindings.find(item => item.pluginId === "v2-room-chess")!;
   const other = bindings.find(item => item.pluginId === "v2-external-sim")!;
   assert.ok(other.descriptor);

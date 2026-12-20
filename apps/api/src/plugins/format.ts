@@ -10,6 +10,7 @@ import {
   selectRoomPluginV2Capabilities,
   validateAnyRoomPluginManifest,
   validateRoomPluginCapabilities,
+  validateRoomPluginConfig,
   validateRoomPluginData,
   validateRoomPluginLogicalName,
   validateRoomPluginPositiveVersion,
@@ -562,12 +563,17 @@ export function validatePersistedRoomPluginBinding(
   const bindingRevision = expectNonnegativeSafeInt(value.bindingRevision);
   let configCopy: unknown;
   try {
-    configCopy = validateRoomPluginData(value.config, { maxBytes: ROOM_PLUGIN_LIMITS.configBytes });
+    if (pkg.manifest.schemaVersion === 2) {
+      configCopy = validateRoomPluginConfig(pkg.manifest.configSchema, value.config);
+      assertPersistedJsonNoNul(configCopy, ROOM_PLUGIN_LIMITS.dataDepth);
+    } else {
+      configCopy = validateRoomPluginData(value.config, { maxBytes: ROOM_PLUGIN_LIMITS.configBytes });
+    }
   } catch {
     invalidBinding();
   }
   if (configCopy === null || typeof configCopy !== "object" || Array.isArray(configCopy)) invalidBinding();
-  assertPersistedJsonNoNul(configCopy, ROOM_PLUGIN_LIMITS.dataDepth);
+  if (pkg.manifest.schemaVersion === 1) assertPersistedJsonNoNul(configCopy, ROOM_PLUGIN_LIMITS.dataDepth);
   const config = toPlainJson(configCopy) as StoredRoomPluginBinding["config"];
 
   if (pkg.manifest.schemaVersion === 1) {

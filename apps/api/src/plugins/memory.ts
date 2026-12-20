@@ -60,6 +60,11 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         const state: RoomPluginRoomState = { revision: data.revision, deleting: data.deleting,
           deletionId: data.deletionId, cleanupPackageIds: [...data.cleanupPackageIds] };
         const writing = () => { checkAccess(); if (options?.readOnly) throw new Error("plugin_read_only_transaction"); };
+        const validateBinding = (value: StoredRoomPluginBinding) => {
+          const pkg = data.packages.get(value.packageId);
+          if (!pkg) throw new RoomPluginStorageError("plugin_invalid_binding");
+          return validatePersistedRoomPluginBinding(value, pkg);
+        };
         let pageChange: RoomMonitorChange | undefined;
         const tx: RoomPluginTransaction = {
           state,
@@ -122,14 +127,16 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
             current.uploadSettled = true;
           },
           async listBindings() {
-            return structuredClone([...data.bindings.values()].sort((a, b) => a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0));
+            return [...data.bindings.values()].map(validateBinding)
+              .sort((a, b) => a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0);
           },
-          async getBinding(pluginId) { return structuredClone(data.bindings.get(pluginId) ?? null); },
+          async getBinding(pluginId) {
+            const value = data.bindings.get(pluginId);
+            return value ? validateBinding(value) : null;
+          },
           async saveBinding(value) {
             writing();
-            const pkg = data.packages.get(value.packageId);
-            if (!pkg) throw new RoomPluginStorageError("plugin_invalid_binding");
-            const normalized = validatePersistedRoomPluginBinding(value, pkg);
+            const normalized = validateBinding(value);
             data.bindings.set(normalized.pluginId, structuredClone(normalized));
           },
           async deleteBinding(pluginId) { writing(); if (pluginId === undefined) data.bindings.clear(); else data.bindings.delete(pluginId); }
