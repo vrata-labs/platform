@@ -20,7 +20,7 @@
 - [При четырёх одновременных входах авторассадка иногда оставляет участника без места](2026-10-27-auto-seat-simultaneous-entry-unseated.md) — new — P2 — у одного из четырёх currentSeatId остаётся null 60 с; при повторе job проходит. Повторился 2026-10-27 в CI #149.
 - [Запрос теста portal-managed-grants к API иногда обрывается с socket hang up](2026-10-27-portal-managed-grants-socket-hang-up.md) — new — P2 — сервер фикстуры закрыл соединение без ответа; при повторе job проходит.
 - [Срок загрузки WASM плагинов истекает во время первого кадра сцены](2026-11-15-auto-seat-pending-sticky-wasm-retry.md) — new — P2 — первый кадр сцены на программной отрисовке занимает 3,7–4,8 с, 3-секундный срок WASM срабатывает раньше обработки полученных байтов; Staging Extended красный, на слабых устройствах плагины стартуют позже или отказывают до перезагрузки.
-- [После перезапуска контейнера remote-browser не открывает страницы, а healthcheck зелёный](2026-10-29-remote-browser-restart-stale-display-lock.md) — new — P2 — устаревший `/tmp/.X99-lock` не даёт Xvfb стартовать, сессии падают с `executor_crashed`
+- [После перезапуска контейнера remote-browser не открывает страницы, а healthcheck зелёный](2026-10-29-remote-browser-restart-stale-display-lock.md) — promoted — P2 — `start.sh` переведён на `Xvfb -displayfd` с проверкой `xdpyinfo`, а `/health` и `/health/ready` проверяют доступность X11-дисплея.
 
 ## P3
 
