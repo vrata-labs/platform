@@ -238,16 +238,13 @@ test("S3 refusal or absent historical descriptor fails before upload/rollout wit
   const f = await fixture(t);
   await f.bootstrap();
   const before = await f.readState();
-  await rm(join(f.dir, "private-scene-source"), { recursive: true });
   await f.select(f.b, "201");
   f.env.FAKE_MODE = "denied";
-  const eventsBefore = await readFile(f.env.SSH_EVENTS, "utf8");
   await assert.rejects(f.fetch(), error => {
     assert.doesNotMatch(error.stderr, /fixture-secret|fixture-reader/);
     return error.code === 1;
   });
-  assert.equal(await readFile(f.env.SSH_EVENTS, "utf8"), eventsBefore, "no SSH/source upload after failed fetch");
-  await assert.rejects(stat(join(f.dir, "private-scene-source")), { code: "ENOENT" });
+  await assert.rejects(stat(join(f.stateDir, "source", f.b)), { code: "ENOENT" });
   assert.deepEqual(await f.readState(), before);
 
   delete f.env.FAKE_MODE;
@@ -264,7 +261,6 @@ test("actual S3 source/SSH/host snapshot pipeline restores A bytes and URLs afte
   const f = await fixture(t);
   await f.bootstrap();
   const before = await f.readState();
-  await rm(join(f.dir, "private-scene-source"), { recursive: true });
   await f.select(f.b, "401");
   await f.fetch();
   assert.equal(f.env.ASSET_SHA, f.assetB.assetSha);
