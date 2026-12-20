@@ -128,6 +128,23 @@ test("v1 packaging stays byte-for-byte identical and is accepted by strict v1 an
   assert.equal(anyEnvelope.entryByteLength, reproduced.entryByteLength);
 });
 
+test("v2 packages preserve SDK requirements and bind the declared fallback to the artifact hash", () => {
+  const chart = { name: "chart", capability: "view.series", version: 1, access: "write",
+    required: false, fallback: { mode: "table_only", capability: "view.ui", capabilityVersion: 1 } } as const;
+  const capabilities = [{ name: "quotes", capability: "data.public.read", access: "read",
+    resource: "market.quotes", version: 1, required: true }, chart] as const;
+  const packed = createRoomPluginV2Artifact({ ...v2Manifest, capabilities }, v2Client);
+  const parsed = validateRoomPluginV2Artifact(packed.bytes, packed.artifactSha256);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.artifact.manifest.capabilities)), capabilities);
+  const alternate = createRoomPluginV2Artifact({ ...v2Manifest, capabilities: [capabilities[0],
+    { ...chart, fallback: { mode: "hidden" } }] }, v2Client);
+  assert.notEqual(alternate.artifactSha256, packed.artifactSha256);
+  error(() => createRoomPluginV2Artifact({ ...v2Manifest, capabilities: [chart, chart] }, v2Client), "name_conflict");
+  invalidV2(v => { v.manifest.capabilities = [{ ...chart, required: true }]; }, "invalid_capability_fallback");
+  invalidV2(v => { v.manifest.capabilities = [{ ...chart, snapshotScope: "personal" }]; }, "unsupported_personal_snapshots");
+  invalid(v => { v.manifest.capabilities = capabilities; }, "unknown_field");
+});
+
 test("v2 packaging and validation check client module, config schema, hashes and preserve exact bytes", () => {
   const packed = createRoomPluginV2Artifact(v2Manifest, v2Client);
   const packedAgain = createRoomPluginV2Artifact(v2Manifest, v2Client);

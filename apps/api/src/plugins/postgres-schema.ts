@@ -37,6 +37,12 @@ export async function installRoomPluginSchema(client: PoolClient): Promise<void>
         alter table room_plugin_packages add constraint room_plugin_backend_hash check (backend_fingerprint is null or backend_fingerprint ~ '^[a-f0-9]{64}$');
       end if;
       -- Immutable v1/v2 manifest envelope without source modules or secrets.
+      -- Upgrade the pre-requirements CHECK once, under the existing schema transaction.
+      if exists (select 1 from pg_constraint where conrelid='room_plugin_packages'::regclass
+        and conname='room_plugin_package_manifest_format'
+        and strpos(pg_get_constraintdef(oid), '''capabilities''') = 0) then
+        alter table room_plugin_packages drop constraint room_plugin_package_manifest_format;
+      end if;
       if not exists (select 1 from pg_constraint where conrelid='room_plugin_packages'::regclass and conname='room_plugin_package_manifest_format') then
         alter table room_plugin_packages add constraint room_plugin_package_manifest_format check (
           case
@@ -61,7 +67,8 @@ export async function installRoomPluginSchema(client: PoolClient): Promise<void>
                 or (
                   (manifest->'schemaVersion') = '2'::jsonb
                   and (manifest->'sdkApiVersion') = '2'::jsonb
-                  and (manifest - array['schemaVersion','sdkApiVersion','id','version','displayName','configSchema','clientSha256','roomSha256','channels']) = '{}'::jsonb
+                  and (manifest - array['schemaVersion','sdkApiVersion','id','version','displayName','configSchema','clientSha256','roomSha256','channels','capabilities']) = '{}'::jsonb
+                  and (not (manifest ? 'capabilities') or jsonb_typeof(manifest->'capabilities') = 'array')
                   and jsonb_typeof(manifest->'clientSha256') = 'string'
                   and (manifest->>'clientSha256') ~ '^[a-f0-9]{64}$'
                   and (

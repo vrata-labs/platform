@@ -162,6 +162,8 @@ export interface RoomPluginV2Manifest {
   clientSha256: string;
   /** Optional lowercase hex SHA-256 of the UTF-8 bytes of decoded room module, without normalization. */
   roomSha256?: string;
+  /** Author requirements, not grants. Omission requests no capabilities. */
+  capabilities?: readonly import("./capabilities.js").RoomPluginV2CapabilityRequirement[];
   /** Optional shared-state channel declarations. Required with at least one room-owned channel when roomSha256 is present. */
   channels?: readonly RoomPluginV2Channel[];
 }

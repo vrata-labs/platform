@@ -6,15 +6,13 @@ import type { RoomRecord } from "../storage-contracts.js";
 import { RoomPluginAccessError, type RoomPluginAuthorActor, type RoomPluginSessionActor } from "./access-contracts.js";
 import { RoomPluginStorageError, type RoomPluginAccessRole, type RoomPluginBindingDescriptor,
   type RoomPluginPackage, type StoredRoomPluginBinding } from "./contracts.js";
-import { SCENE_CAPABILITIES, validateRoomPluginBindingDescriptor } from "./format.js";
+import { type BindingAvailability, validateRoomPluginBindingDescriptor } from "./format.js";
 
 /** Synchronous server-side lookup under the room fence. No request fields are policy inputs. */
-export type RoomPluginBindingPolicy = (key: Pick<RoomPluginPackage, "tenantId" | "roomId" | "pluginId" | "packageId" | "artifactSha256">) => {
+export type RoomPluginBindingPolicy = (key: Pick<RoomPluginPackage, "tenantId" | "roomId" | "pluginId" | "packageId" | "artifactSha256">) => (BindingAvailability & {
   descriptor: RoomPluginBindingDescriptor;
   currentScene: RoomPluginBindingDescriptor["scene"];
-  availableResources: RoomPluginBindingDescriptor["resources"];
-  availableCatalogRefs: RoomPluginBindingDescriptor["catalogRefs"];
-} | null;
+}) | null;
 
 /** JSONB may reorder object keys. Arrays retain the exact order presented for approval. */
 export function bindingDescriptorSha256(descriptor: RoomPluginBindingDescriptor): string {
@@ -29,13 +27,11 @@ export function resolvePluginBinding(policy: RoomPluginBindingPolicy, pkg: RoomP
   const { tenantId, roomId, pluginId, packageId, artifactSha256, manifest } = pkg;
   const current = policy({ tenantId, roomId, pluginId, packageId, artifactSha256 });
   if (!current || manifest.schemaVersion !== 2) throw new RoomPluginStorageError("plugin_invalid_binding");
-  const descriptor = validateRoomPluginBindingDescriptor(current.descriptor, manifest);
+  const descriptor = validateRoomPluginBindingDescriptor(current.descriptor, manifest, current);
   const { scene, resources, catalogRefs, channels, capabilities } = descriptor;
   if ((scene && !isDeepStrictEqual(scene, current.currentScene))
     || resources.some(ref => !current.availableResources.some(item => isDeepStrictEqual(item, ref)))
     || catalogRefs.some(ref => !current.availableCatalogRefs.some(item => isDeepStrictEqual(item, ref)))
-    || capabilities.some(id => SCENE_CAPABILITIES.has(id)
-      && !resources.some(resource => resource.capability === id))
     || capabilities.includes("data.public.read") !== catalogRefs.some(ref => ref.kind === "public-data")
     || catalogRefs.some(ref => ref.kind === "external-api" && !channels.some(channel => channel.catalogRef === ref.logicalName))
     || channels.some(channel => channel.owner === "room" && !capabilities.includes("room.execute"))) {

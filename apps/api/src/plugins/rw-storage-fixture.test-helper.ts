@@ -1,3 +1,4 @@
+import { ROOM_PLUGIN_V2_CAPABILITY_SPECS, type RoomPluginV2CapabilityId } from "@vrata/room-plugin-sdk";
 import {
   createRoomPluginArtifact,
   createRoomPluginV2Artifact,
@@ -17,6 +18,17 @@ import { validatePersistedRoomPluginManifest } from "./format.js";
 import { roomPluginPrefix } from "./storage.js";
 
 export const RW_FIXTURE_BACKEND_FINGERPRINT = "a".repeat(64);
+
+function required(capability: RoomPluginV2CapabilityId, resource?: string) {
+  return { name: resource ?? capability, capability, version: 1, required: true,
+    access: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].access, ...(resource ? { resource } : {}) };
+}
+
+export function fixturePolicy(descriptor: RoomPluginBindingDescriptorV2) {
+  return { descriptor, currentScene: descriptor.scene, availableResources: descriptor.resources,
+    availableCatalogRefs: descriptor.catalogRefs,
+    availableCapabilities: descriptor.capabilities.map(capability => ({ capability, versions: [1] })) };
+}
 export const RW_FIXTURE_POLICY_FINGERPRINT = "c".repeat(64);
 export const RW_FIXTURE_SCENE_HASH = "d".repeat(64);
 export const RW_FIXTURE_PUBLIC_CATALOG_FINGERPRINT = "e".repeat(64);
@@ -143,6 +155,8 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
       id: "v2-local-trainer",
       version: "2.0.0",
       displayName: "Local Valve Trainer",
+      capabilities: [required("input.ui"), required("input.scene", "valve.pick"),
+        required("view.ui"), required("view.scene", "valve.pose")],
       configSchema: {
         difficulty: { type: "enum", required: true, values: ["basic", "advanced"] }
       }
@@ -157,6 +171,9 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
       id: "v2-public-chart",
       version: "2.0.0",
       displayName: "Public Quotes Chart",
+      capabilities: [required("input.ui"), required("data.public.read", "market.quotes"),
+        { name: "chart", capability: "view.series", version: 1, access: "write", required: false,
+          fallback: { mode: "table_only", capability: "view.ui", capabilityVersion: 1 } }],
       configSchema: {
         symbol: { type: "string", required: true, minLength: 1, maxLength: 16 }
       }
@@ -171,6 +188,9 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
       id: "v2-room-chess",
       version: "2.1.0",
       displayName: "Room Chess",
+      capabilities: [required("input.ui"), required("input.scene", "board.pick"), required("view.ui"),
+        required("view.scene", "pieces.pose"), required("shared.snapshot.read"),
+        required("shared.command.send"), required("room.execute")],
       configSchema: {
         rated: { type: "boolean", required: false }
       },
@@ -241,6 +261,8 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
       id: "v2-external-sim",
       version: "2.0.0",
       displayName: "External Motion Sim",
+      capabilities: [required("view.ui"), required("motion.stream.read"), required("motion.bind", "rig.arm"),
+        required("shared.snapshot.read"), required("shared.command.send")],
       configSchema: {},
       channels: [
         {
@@ -281,6 +303,8 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
       id: "v2-hybrid-app",
       version: "2.2.0",
       displayName: "Hybrid Room + External",
+      capabilities: [required("view.ui"), required("view.series"), required("shared.snapshot.read"),
+        required("shared.command.send"), required("room.execute")],
       configSchema: {},
       channels: [
         {
@@ -503,7 +527,7 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
     descriptorVersion: ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
     readRoles: ["guest", "member", "presenter", "host", "owner"],
     operationRoles: {},
-    capabilities: ["input.ui", "view.ui", "view.series", "data.public.read"],
+    capabilities: ["input.ui", "view.ui", "data.public.read"],
     fallbackModes: ["table_only"],
     scene: null,
     resources: [],

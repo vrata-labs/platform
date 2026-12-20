@@ -4,7 +4,7 @@ import { createRoomPluginArtifact, validateRoomPluginV2ClientArtifact } from "@v
 import { clientModuleReader, roomModuleReader } from "./access.js";
 import { releasePackagePart } from "./package-http-service.js";
 import { createMemoryRoomPlugins } from "./memory.js";
-import { seedMixedLibraryFixture } from "./rw-storage-fixture.test-helper.js";
+import { fixturePolicy, seedMixedLibraryFixture } from "./rw-storage-fixture.test-helper.js";
 import { RoomPluginAccessError } from "./access-contracts.js";
 import { pluginHttpFixture, pluginHttpRequest, pluginHttpResponse } from "./http-test-helper.js";
 import { handleRoomPluginHttp } from "./http.js";
@@ -153,8 +153,7 @@ async function contentFixture() {
   const chess = fixture.byKey.v2RoomChess;
   const binding = fixture.bindings.find(item => item.packageId === chess.record.packageId)!;
   const descriptor = binding.descriptor!;
-  const policy = () => ({ descriptor, currentScene: descriptor.scene,
-    availableResources: descriptor.resources, availableCatalogRefs: descriptor.catalogRefs });
+  const policy = () => fixturePolicy(descriptor);
   const actor = { actorType: "room-session" as const, proof: identity, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 };
   const client = clientModuleReader(adapter.repository, policy, binding, actor);
   let active = true;

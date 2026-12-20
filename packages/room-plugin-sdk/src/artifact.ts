@@ -284,7 +284,7 @@ export function createRoomPluginV2Artifact(
   if (Object.hasOwn(manifest, "schemaVersion") && manifest.schemaVersion !== ROOM_PLUGIN_V2_SCHEMA_VERSION) {
     fail("unsupported_schema_version", "$.manifest.schemaVersion");
   }
-  roomPluginFields(manifest, ["schemaVersion", "sdkApiVersion", "id", "version", "displayName", "configSchema"], ["channels"], "$.manifest");
+  roomPluginFields(manifest, ["schemaVersion", "sdkApiVersion", "id", "version", "displayName", "configSchema"], ["channels", "capabilities"], "$.manifest");
   if (typeof client !== "string") fail("invalid_module", "$.client");
   roomPluginUtf8ByteLength(client, ROOM_PLUGIN_LIMITS.artifactBytes, "artifact_too_large");
   const clientSha256 = roomPluginSha256(new TextEncoder().encode(client));

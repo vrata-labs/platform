@@ -13,7 +13,7 @@ import {
   type RoomPluginV2ClientArtifact,
   type RoomPluginV2Manifest
 } from "./contracts.js";
-import { validateRoomPluginLogicalName, validateRoomPluginPositiveVersion } from "./capabilities.js";
+import { validateRoomPluginLogicalName, validateRoomPluginPositiveVersion, validateRoomPluginV2CapabilityRequirements } from "./capabilities.js";
 import { validateRoomPluginCapabilities, validateRoomPluginConfigSchema } from "./config.js";
 import {
   parseRoomPluginJson,
@@ -138,13 +138,14 @@ function validateV2ManifestRecord(manifest: Record<string, RoomPluginJson>): Roo
   roomPluginFields(
     manifest,
     ["schemaVersion", "sdkApiVersion", "id", "version", "displayName", "configSchema", "clientSha256"],
-    ["roomSha256", "channels"],
+    ["roomSha256", "channels", "capabilities"],
     "$.manifest"
   );
   if (manifest.sdkApiVersion !== ROOM_PLUGIN_V2_SDK_API_VERSION) fail("unsupported_sdk_api_version", "$.manifest.sdkApiVersion");
   validateCommonManifestFields(manifest);
   validateRoomPluginConfigSchema(manifest.configSchema);
   validateRoomPluginSha256(manifest.clientSha256, "$.manifest.clientSha256");
+  if (Object.hasOwn(manifest, "capabilities")) validateRoomPluginV2CapabilityRequirements(manifest.capabilities);
   const hasRoomSha256 = Object.hasOwn(manifest, "roomSha256");
   if (hasRoomSha256) {
     validateRoomPluginSha256(manifest.roomSha256, "$.manifest.roomSha256");

@@ -7,6 +7,7 @@ import {
   ROOM_PLUGIN_V2_LIMITS,
   isRoomPluginPlainText,
   roomPluginUtf8ByteLength,
+  selectRoomPluginV2Capabilities,
   validateAnyRoomPluginManifest,
   validateRoomPluginCapabilities,
   validateRoomPluginData,
@@ -18,6 +19,7 @@ import {
   type RoomPluginV2CapabilityAccess,
   type RoomPluginV2CapabilityId,
   type RoomPluginV2ChannelOwner,
+  type RoomPluginV2HostCapability,
   type RoomPluginV2Manifest
 } from "@vrata/room-plugin-sdk";
 import {
@@ -283,10 +285,69 @@ export function validatePersistedRoomPluginManifest(
   return toPlainJson(validated);
 }
 
+export interface BindingAvailability {
+  availableCapabilities: readonly Pick<RoomPluginV2HostCapability, "capability" | "versions">[];
+  availableResources: RoomPluginBindingDescriptorV2["resources"];
+  availableCatalogRefs: RoomPluginBindingDescriptorV2["catalogRefs"];
+}
+
+function capabilityResources(resources: BindingAvailability["availableResources"], refs: BindingAvailability["availableCatalogRefs"]) {
+  // Public inputs are pinned catalog targets, never generic host resources.
+  if (resources.some(ref => ref.capability === "data.public.read")) invalidBinding();
+  return [
+    ...resources,
+    ...refs.filter(ref => ref.kind === "public-data").map(ref => ({ ...ref, capability: "data.public.read" as const }))
+  ];
+}
+
+function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: RoomPluginBindingDescriptorV2,
+  availability?: BindingAvailability): void {
+  const requirements = manifest.capabilities ?? [];
+  const bound = capabilityResources(descriptor.resources, descriptor.catalogRefs);
+  // On read, replay only the recorded grants. Admission instead uses the independent
+  // host inventory, including primary modes that the proposed descriptor omitted.
+  const available = availability
+    ? capabilityResources(availability.availableResources, availability.availableCatalogRefs) : bound;
+  const offers = availability ? availability.availableCapabilities : descriptor.capabilities.map(capability => ({
+    capability, versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions
+  }));
+  let selection;
+  try {
+    // SDK resource names are logical aliases. Physical node/property and catalog
+    // identities are checked separately against the exact trusted records.
+    const host = offers.map(({ capability, versions }) => ({
+      capability, versions, access: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].access,
+      resources: available.filter(ref => ref.capability === capability).map(ref => ({
+        name: ref.logicalName, access: ref.access,
+        ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
+      }))
+    }));
+    const bindings = bound.map(ref => ({
+      logicalName: ref.logicalName, hostResource: ref.logicalName, grantedAccess: ref.access,
+      ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
+    }));
+    selection = selectRoomPluginV2Capabilities(requirements, host, bindings);
+  } catch {
+    invalidBinding();
+  }
+  const modes = descriptor.fallbackModes ?? [];
+  if (selection.enabledCapabilities.length !== descriptor.capabilities.length
+    || selection.enabledCapabilities.some(id => !descriptor.capabilities.includes(id))
+    || selection.activeFallbackModes.length !== modes.length
+    || selection.activeFallbackModes.some(mode => !modes.includes(mode))) invalidBinding();
+  for (const entry of selection.capabilities) {
+    const ref = bound.find(item => item.logicalName === entry.name);
+    if (ref && (ref.capability !== entry.capability || ref.access !== entry.access)) invalidBinding();
+    if (!ref && (entry.hostResource !== null || (entry.capability !== null
+      && (SCENE_CAPABILITIES.has(entry.capability) || entry.capability === "data.public.read")))) invalidBinding();
+  }
+}
+
 /** Validates a versioned v2 binding JSONB descriptor and optionally cross-checks it against its v2 manifest. */
 export function validateRoomPluginBindingDescriptor(
   raw: unknown,
-  manifest?: RoomPluginV2Manifest
+  manifest?: RoomPluginV2Manifest,
+  availability?: BindingAvailability
 ): RoomPluginBindingDescriptorV2 {
   let copied: unknown;
   try {
@@ -429,7 +490,7 @@ export function validateRoomPluginBindingDescriptor(
     if (manifest.roomSha256 === undefined && hasRoomOwner) invalidBinding();
   }
 
-  return toPlainJson<RoomPluginBindingDescriptorV2>({
+  const descriptor = toPlainJson<RoomPluginBindingDescriptorV2>({
     descriptorVersion: ROOM_PLUGIN_BINDING_DESCRIPTOR_VERSION,
     readRoles,
     operationRoles,
@@ -443,6 +504,8 @@ export function validateRoomPluginBindingDescriptor(
     stateVersion,
     channels
   });
+  if (manifest) checkCapabilitySelection(manifest, descriptor, availability);
+  return descriptor;
 }
 
 /** Validates a complete room_plugin_packages record identically in Postgres and Memory adapters. */

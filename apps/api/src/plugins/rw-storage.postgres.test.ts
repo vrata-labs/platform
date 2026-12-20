@@ -37,6 +37,7 @@ import {
   RW_MAX_CHANNEL,
   RW_MAX_OPERATION,
   createMixedLibraryFixture,
+  fixturePolicy as trustedPolicy,
   seedMixedLibraryFixture
 } from "./rw-storage-fixture.test-helper.js";
 
@@ -49,9 +50,99 @@ function isolatedBindingWriter(repository: RoomPluginRepository, policy: RoomPlu
   }, policy);
 }
 
-function trustedPolicy(descriptor: RoomPluginBindingDescriptorV2) {
-  return { descriptor, currentScene: descriptor.scene, availableResources: descriptor.resources, availableCatalogRefs: descriptor.catalogRefs };
+async function exerciseCapabilityAdmission(repository: RoomPluginRepository, scope: RoomPluginScope) {
+  const fixture = await seedMixedLibraryFixture(repository, scope);
+  const chart = fixture.bindings.find(item => item.packageId === fixture.byKey.v2PublicChart.record.packageId)!;
+  const descriptor = chart.descriptor!;
+  const current = trustedPolicy(descriptor);
+  const { manifest } = fixture.byKey.v2PublicChart.record;
+  assert.ok(manifest.schemaVersion === 2);
+  const hidden = { ...manifest, capabilities: manifest.capabilities!.map(req =>
+    req.name === "chart" ? { ...req, fallback: { mode: "hidden" } } : req) };
+  const withoutChart = { ...descriptor, capabilities: ["input.ui", "data.public.read"], fallbackModes: ["hidden"] };
+  assert.deepEqual(validateRoomPluginBindingDescriptor(withoutChart, hidden), withoutChart);
+  assert.throws(() => validateRoomPluginBindingDescriptor({ ...descriptor, fallbackModes: ["hidden"] }, hidden),
+    hasStorageError("plugin_invalid_binding"));
+  assert.throws(() => validateRoomPluginBindingDescriptor(descriptor, { ...manifest, capabilities: [] }),
+    hasStorageError("plugin_invalid_binding"));
+  let policy = current;
+  const author = isolatedBindingWriter(repository, () => policy).author({ actorType: "administrator", scope });
+  // Free one of the two active slots without changing the v1 binding.
+  const chess = fixture.bindings.find(item => item.packageId === fixture.byKey.v2RoomChess.record.packageId)!;
+  const { revision } = await author.putBinding(chess.pluginId, {
+    schemaVersion: 2, packageId: chess.packageId, version: chess.version, artifactSha256: chess.artifactSha256,
+    approvedCapabilities: [], config: chess.config, enabled: false
+  }, fixture.revision);
+  const put = (expected = revision) => author.putBinding(chart.pluginId, {
+    schemaVersion: 2, packageId: chart.packageId, version: chart.version, artifactSha256: chart.artifactSha256,
+    approvedCapabilities: [], config: chart.config, enabled: true,
+    bindingApproval: { artifactSha256: chart.artifactSha256, descriptorSha256: bindingDescriptorSha256(policy.descriptor) }
+  }, expected);
+  for (const unavailable of ["input.ui", "view.ui"]) {
+    policy = { ...current, availableCapabilities: current.availableCapabilities.filter(item => item.capability !== unavailable) };
+    await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+  }
+  policy = { ...current, availableCatalogRefs: [] };
+  await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+  policy = { ...current, availableCapabilities: current.availableCapabilities.map(item =>
+    item.capability === "input.ui" ? { ...item, versions: [2] } : item) };
+  await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+  policy = { ...current, availableCapabilities: [...current.availableCapabilities, { capability: "view.series", versions: [1] }] };
+  await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+  for (const candidate of [
+    trustedPolicy({ ...descriptor, fallbackModes: ["not_declared"] }),
+    trustedPolicy({ ...descriptor, fallbackModes: [] }),
+    trustedPolicy({ ...descriptor, capabilities: ["input.ui", "data.public.read", "motion.stream.read"] }),
+    trustedPolicy({ ...descriptor, capabilities: [...descriptor.capabilities, "motion.stream.read"] }),
+    trustedPolicy({ ...descriptor, catalogRefs: [{ ...descriptor.catalogRefs[0], logicalName: "other" }] })
+  ]) {
+    policy = candidate;
+    await assert.rejects(put(), hasStorageError("plugin_invalid_binding"));
+    await assert.rejects(repository.transaction(scope, tx => tx.saveBinding({ ...chart, descriptor: candidate.descriptor })),
+      hasStorageError("plugin_invalid_binding"));
+  }
+  policy = current;
+  await put();
+  const saved = await createRoomPluginStorage(repository).readBindings(scope);
+  assert.equal(saved.revision, revision + 1);
+  assert.deepEqual(saved.bindings.find(item => item.pluginId === chart.pluginId)?.descriptor, descriptor);
+  policy = trustedPolicy({ ...descriptor, capabilities: ["input.ui", "view.series", "data.public.read"], fallbackModes: [] });
+  const primary = await put(saved.revision);
+  assert.deepEqual(primary.bindings.find(item => item.pluginId === chart.pluginId)?.descriptor, policy.descriptor);
 }
+
+test("Memory binds only available requirements and the author's declared replacement", async () => {
+  const scope = { tenantId: "tenant", roomId: "requirements" };
+  const adapter = createMemoryRoomPlugins(() => scope, {
+    minimum: () => 2, pluginSchemaVersion: () => 2, check: () => undefined, now: Date.now
+  });
+  await exerciseCapabilityAdmission(adapter.repository, scope);
+});
+
+test("PostgreSQL upgrades the old manifest CHECK once and reads negotiated W bindings after reinstall",
+  { skip: skipPostgres, timeout: 60_000 }, async t => {
+    const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+    const storage = new PostgresStorage(pool);
+    await storage.init();
+    await pool.query(`alter table room_plugin_packages drop constraint room_plugin_package_manifest_format,
+      add constraint room_plugin_package_manifest_format check (
+        (manifest - array['schemaVersion','sdkApiVersion','id','version','displayName','configSchema',
+          'clientSha256','roomSha256','channels','requestedCapabilities','entrySha256']) = '{}'::jsonb)`);
+    await storage.init();
+    const constraint = async () => (await pool.query(`select oid from pg_constraint
+      where conrelid='room_plugin_packages'::regclass and conname='room_plugin_package_manifest_format'`)).rows[0].oid;
+    const upgraded = await constraint();
+    await storage.identityProtocol.raise(2);
+    await pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 2 where singleton = true");
+    const { tenantId, roomId } = await storage.createRoom({ tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Requirements" });
+    const repository = createPostgresRoomPluginAdapter(pool).repository;
+    await exerciseCapabilityAdmission(repository, { tenantId, roomId });
+    const reader = createRoomPluginStorage(repository);
+    const snapshot = await reader.readBindings({ tenantId, roomId });
+    await storage.init();
+    assert.equal(await constraint(), upgraded);
+    assert.deepEqual(await reader.readBindings({ tenantId, roomId }), snapshot);
+  });
 
 async function exerciseBindingRace(repository: RoomPluginRepository, scope: RoomPluginScope) {
   const fixture = createMixedLibraryFixture(scope);
@@ -72,7 +163,8 @@ async function exerciseBindingRace(repository: RoomPluginRepository, scope: Room
   const original = await publish(first.artifact.bytes);
   const upgraded = await publish(createRoomPluginV2Artifact({
     schemaVersion: manifest.schemaVersion, sdkApiVersion: manifest.sdkApiVersion, id: manifest.id,
-    displayName: manifest.displayName, version: "2.1.1", configSchema: manifest.configSchema, channels: manifest.channels
+    displayName: manifest.displayName, version: "2.1.1", configSchema: manifest.configSchema, channels: manifest.channels,
+    capabilities: manifest.capabilities
   }, "export function mount() {}", "export function decide() {}").bytes);
   const put = (input: RoomPluginBindingInput, revision: number) => author.putBinding(manifest.id, input, revision);
   const initial = (await put(original, 0)).bindings[0];
@@ -946,7 +1038,8 @@ async function checkMixedConstraints(pool: Pool, storage: PostgresStorage) {
     { version: "9.0.4", manifest: { ...v2RoomPkg.manifest, version: "9.0.4", id: "mismatched-plugin-id" } },
     { version: "9.0.5", manifest: { ...v2RoomPkg.manifest, version: "9.9.9" } },
     { version: "9.0.6", manifest: { ...v2RoomPkg.manifest, version: "9.0.6", roomSha256: v2RoomPkg.manifest.schemaVersion === 2 ? v2RoomPkg.manifest.clientSha256 : "1".repeat(64) } },
-    { version: "9.0.7", manifest: { ...v2RoomPkg.manifest, version: "9.0.7", channels: [] } }
+    { version: "9.0.7", manifest: { ...v2RoomPkg.manifest, version: "9.0.7", channels: [] } },
+    { version: "9.0.8", manifest: { ...v2RoomPkg.manifest, version: "9.0.8", capabilities: {} } }
   ];
   for (const testCase of invalidManifestCases) {
     const pkgId = randomUUID();
