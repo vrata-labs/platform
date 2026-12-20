@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { bindingDescriptorSha256, resolvePluginBinding, type RoomPluginBindingPolicy } from "./access-policy.js";
-import { ROOM_PLUGIN_LIMITS, validateRoomPluginCapabilities, validateRoomPluginConfig, validateRoomPluginData } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, validateRoomPluginCapabilities, validateRoomPluginData } from "@vrata/room-plugin-sdk";
 import { validateRoomPluginArtifact, validateRoomPluginSha256, type ValidatedRoomPluginArtifact,
   type ValidatedRoomPluginV2Artifact } from "@vrata/room-plugin-sdk/artifact";
-import { validatePersistedRoomPluginManifest } from "./format.js";
+import { validateBindingConfig, validatePersistedRoomPluginManifest } from "./format.js";
 import { RoomPluginStorageError, type RoomPluginBindingDescriptor, type RoomPluginBindingInput, type RoomPluginRepository, type RoomPluginScope,
   type RoomPluginStorage, type RoomPluginTransaction, type RoomPluginPackage } from "./contracts.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
@@ -169,7 +169,7 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
         if (manifest.schemaVersion === 1 && capabilities.some(capability => !manifest.requestedCapabilities.includes(capability))) {
           throw new RoomPluginStorageError("plugin_invalid_binding");
         }
-        const config = validateRoomPluginConfig(manifest.configSchema, input.config);
+        const config = validateBindingConfig(manifest, input.config);
         assertRoomPluginPersistedText(config);
         const bindings = await tx.listBindings();
         const previous = bindings.find(binding => binding.pluginId === pluginId);
@@ -181,7 +181,7 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
           const approval = input.bindingApproval;
           // Revocation must still work when the scene or operator target has disappeared.
           if (!input.enabled && approval === undefined && previous?.descriptor && previous.packageId === value.packageId
-            && isDeepStrictEqual(previous.config, structuredClone(config))) {
+            && isDeepStrictEqual(previous.config, config)) {
             descriptor = previous.descriptor;
           } else {
             descriptor = resolvePluginBinding(options.bindingPolicy, value);

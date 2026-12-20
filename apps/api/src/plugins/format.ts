@@ -556,6 +556,18 @@ export function validatePersistedRoomPluginPackage(value: RoomPluginPackage): Ro
   };
 }
 
+export function validateBindingConfig(manifest: AnyRoomPluginManifest, value: unknown) {
+  const config = validateRoomPluginConfig(manifest.configSchema, value);
+  if (manifest.schemaVersion === 1) return config;
+
+  // Match JSONB before comparing a disable request with the stored binding.
+  const normalized = { ...config };
+  for (const key of Object.keys(normalized)) {
+    if (Object.is(normalized[key], -0)) normalized[key] = 0;
+  }
+  return normalized;
+}
+
 /** Validates a room_plugin_bindings record against its target package (v1 => NULL descriptor, v2 => v2 descriptor). */
 export function validatePersistedRoomPluginBinding(
   value: StoredRoomPluginBinding,
@@ -573,7 +585,7 @@ export function validatePersistedRoomPluginBinding(
   let configCopy: unknown;
   try {
     if (pkg.manifest.schemaVersion === 2) {
-      configCopy = validateRoomPluginConfig(pkg.manifest.configSchema, value.config);
+      configCopy = validateBindingConfig(pkg.manifest, value.config);
       assertPersistedJsonNoNul(configCopy, ROOM_PLUGIN_LIMITS.dataDepth);
     } else {
       configCopy = validateRoomPluginData(value.config, { maxBytes: ROOM_PLUGIN_LIMITS.configBytes });

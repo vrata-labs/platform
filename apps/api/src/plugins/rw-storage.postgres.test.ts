@@ -261,7 +261,9 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
   const chart = fixture.bindings.find(item => item.descriptor?.capabilities.includes("data.public.read"))!.descriptor!;
   const capabilities = manifest.capabilities!.map(req => req.capability === "room.execute"
     ? { ...req, required: false, fallback: { mode: "hidden" } } : req);
-  const expected = { ...manifest, capabilities };
+  const expected = { ...manifest, capabilities, configSchema: {
+    ...manifest.configSchema, offset: { type: "number" as const, required: false, minimum: -1, maximum: 1 }
+  } };
   const raw = JSON.stringify({ ...chess.artifact.artifact, manifest: expected }).replace('"minimum":0', '"minimum":-0');
   assert.match(raw, /"minimum":-0/);
   const bytes = new TextEncoder().encode(raw);
@@ -319,6 +321,34 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
   });
   assert.match(delivered[0], /chess-client/);
   assert.match(delivered[1], /export function decide/);
+
+  const missingResource = isolatedBindingWriter(repository, () => ({ ...policy(), availableResources: [] }))
+    .author({ actorType: "administrator", scope });
+  const reader = createRoomPluginStorage(repository);
+  let revision = initial.revision;
+  for (const [before, after] of [[-0, 0], [0, -0]] as const) {
+    const config = { offset: before };
+    const input = { schemaVersion: 2 as const, packageId, artifactSha256, version, approvedCapabilities: [] };
+    const enabled = await author.putBinding(pluginId, {
+      ...input, enabled: true, config,
+      bindingApproval: { artifactSha256, descriptorSha256: bindingDescriptorSha256(base) }
+    }, revision);
+    assert.equal(config.offset, before);
+    assert.deepEqual(enabled.bindings[0].config, { offset: 0 });
+    const saved = (await reader.readBindings(scope)).bindings[0];
+    assert.deepEqual(saved.config, { offset: 0 });
+    assert.deepEqual(validatePersistedRoomPluginBinding({ ...saved, config }, pkg).config, { offset: 0 });
+
+    const disable = (offset: number) => missingResource.putBinding(pluginId,
+      { ...input, enabled: false, config: { offset } }, enabled.revision);
+    await assert.rejects(disable(1), hasStorageError("plugin_invalid_binding"));
+    const disabled = await disable(after);
+    const stored = (await reader.readBindings(scope)).bindings[0];
+    assert.equal(stored.enabled, false);
+    assert.deepEqual(stored.config, { offset: 0 });
+    assert.deepEqual(stored.descriptor, base);
+    revision = disabled.revision;
+  }
   assert.deepEqual(bytes, new TextEncoder().encode(raw));
 }
 
