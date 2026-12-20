@@ -489,6 +489,45 @@ test("CLI rejects identical client and room modules in bundle and pack", () => t
   assert.equal(existsSync(join(directory, "dist/same-c.mjs")), false);
   assert.equal(existsSync(join(directory, "dist/same-r.mjs")), false);
 
+  const client = join(directory, "src/client.ts");
+  const room = join(directory, "src/room.ts");
+  linkSync(client, join(directory, "src/alias-c.ts"));
+  linkSync(room, join(directory, "src/alias-r.ts"));
+  function rejectAliases(clientPath: string, roomPath: string): void {
+    const result = call(directory, [
+      "bundle",
+      "--client", clientPath,
+      "--client-out", "dist/alias-c.mjs",
+      "--room", roomPath,
+      "--room-out", "dist/alias-r.mjs"
+    ], 3);
+    assert.deepEqual(result.error, { code: "module_import_forbidden" });
+    assert.equal(JSON.stringify(result).includes("VRATA_SAME_MODULE_MARKER"), false);
+    assert.equal(existsSync(join(directory, "dist/alias-c.mjs")), false);
+    assert.equal(existsSync(join(directory, "dist/alias-r.mjs")), false);
+  }
+  rejectAliases("src/client.ts", "src/alias-c.ts");
+  rejectAliases("src/alias-r.ts", "src/room.ts");
+
+  // Keep the entries distinct and import the opposite entry through its hard link.
+  for (const [entry, imported] of [[client, "alias-r"], [room, "alias-c"]] as const) {
+    const original = readFileSync(entry, "utf8");
+    writeFileSync(entry, `import * as opposite from './${imported}.js';\nexport { opposite };\n${original}`);
+    rejectAliases("src/client.ts", "src/room.ts");
+    writeFileSync(entry, original);
+  }
+
+  // Each entry may use its own alias and both may import shared.ts.
+  call(directory, [
+    "bundle",
+    "--client", "src/alias-c.ts",
+    "--client-out", "dist/client.mjs",
+    "--room", "src/alias-r.ts",
+    "--room-out", "dist/room.mjs"
+  ]);
+  assert.equal(readFileSync(join(directory, "dist/client.mjs"), "utf8").includes("VRATA_SAME_MODULE_MARKER"), false);
+  assert.equal(readFileSync(join(directory, "dist/room.mjs"), "utf8").includes("VRATA_SAME_MODULE_MARKER"), true);
+
   // Distinct source files compiling to identical bundled JS -> rejected before emitting bundles.
   writeFileSync(join(directory, "src/dup-client.ts"), "export { BOARD_CHANNEL, formatMove } from './shared.js';\n");
   writeFileSync(join(directory, "src/dup-room.ts"), "export { BOARD_CHANNEL, formatMove } from './shared.js';\n");

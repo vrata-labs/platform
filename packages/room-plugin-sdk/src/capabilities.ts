@@ -183,7 +183,6 @@ export function validateRoomPluginV2CapabilityRequirements(value: unknown): read
   const raw = copyCapabilityInput(value);
   if (!Array.isArray(raw) || raw.length > ROOM_PLUGIN_V2_LIMITS.capabilities) fail("invalid_data", "$.capabilities");
   const seenNames = new Set<string>();
-  const seenWriteResources = new Set<string>();
   for (let i = 0; i < raw.length; i++) {
     const path = `$.capabilities[${i}]`;
     const record = roomPluginRecord(raw[i], path, "invalid_data");
@@ -203,11 +202,7 @@ export function validateRoomPluginV2CapabilityRequirements(value: unknown): read
     if (typeof record.required !== "boolean") fail("invalid_data", roomPluginDataPath(path, "required"));
 
     if (Object.hasOwn(record, "resource")) {
-      const resource = validateRoomPluginLogicalName(record.resource, roomPluginDataPath(path, "resource"));
-      if (access === "write") {
-        if (seenWriteResources.has(resource)) fail("name_conflict", roomPluginDataPath(path, "resource"));
-        seenWriteResources.add(resource);
-      }
+      validateRoomPluginLogicalName(record.resource, roomPluginDataPath(path, "resource"));
     }
 
     if (Object.hasOwn(record, "snapshotScope")) {
@@ -310,7 +305,6 @@ export function validateRoomPluginV2ResourceBindings(value: unknown): readonly R
   const raw = copyCapabilityInput(value);
   if (!Array.isArray(raw) || raw.length > ROOM_PLUGIN_V2_LIMITS.capabilities) fail("invalid_data", "$.resourceBindings");
   const seenLogicalNames = new Set<string>();
-  const seenWriteTargets = new Set<string>();
   for (let i = 0; i < raw.length; i++) {
     const path = `$.resourceBindings[${i}]`;
     const record = roomPluginRecord(raw[i], path, "invalid_data");
@@ -319,12 +313,8 @@ export function validateRoomPluginV2ResourceBindings(value: unknown): readonly R
     if (seenLogicalNames.has(logicalName)) fail("name_conflict", roomPluginDataPath(path, "logicalName"));
     seenLogicalNames.add(logicalName);
 
-    const hostResource = validateRoomPluginLogicalName(record.hostResource, roomPluginDataPath(path, "hostResource"));
+    validateRoomPluginLogicalName(record.hostResource, roomPluginDataPath(path, "hostResource"));
     const grantedAccess = validateAccessValue(record.grantedAccess, roomPluginDataPath(path, "grantedAccess"));
-    if (grantedAccess === "write") {
-      if (seenWriteTargets.has(hostResource)) fail("name_conflict", roomPluginDataPath(path, "hostResource"));
-      seenWriteTargets.add(hostResource);
-    }
     if (Object.hasOwn(record, "protocolVersion")) {
       validateRoomPluginPositiveVersion(record.protocolVersion, roomPluginDataPath(path, "protocolVersion"));
     }
@@ -408,6 +398,13 @@ function resolveCapabilityMode(params: {
       hostResource = req.resource;
       protocolVersion = null;
     }
+  }
+
+  // When the author declared a resource that the installer binding redirected to a
+  // different host resource, ownership conflicts are reported at the declared
+  // requirement resource rather than at the binding that resolved it.
+  if (binding !== undefined && req.resource !== undefined && hostResource !== null && req.resource !== hostResource) {
+    resourcePath = roomPluginDataPath(reqPath, "resource");
   }
 
   return {

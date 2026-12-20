@@ -56,7 +56,7 @@ interface ResolvedOutputTarget {
   fileId: string | null;
 }
 
-function fileIdFromStats(stats: { dev: bigint; ino: bigint }): string | null {
+export function fileIdFromStats(stats: { dev: bigint; ino: bigint }): string | null {
   return stats.dev !== 0n || stats.ino !== 0n ? `${stats.dev}:${stats.ino}` : null;
 }
 

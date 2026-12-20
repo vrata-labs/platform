@@ -292,8 +292,7 @@ export function createRoomPluginV2Artifact(
   if (room !== undefined) {
     if (typeof room !== "string") fail("invalid_module", "$.room");
     roomPluginUtf8ByteLength(room, ROOM_PLUGIN_LIMITS.artifactBytes, "artifact_too_large");
-    const roomSha256 = roomPluginSha256(new TextEncoder().encode(room));
-    withChecksum = { ...withChecksum, roomSha256 };
+    withChecksum = { ...withChecksum, roomSha256: roomPluginSha256(new TextEncoder().encode(room)) };
   }
   validateRoomPluginV2Manifest(withChecksum);
   if (!client.trim()) fail("invalid_module", "$.client");
