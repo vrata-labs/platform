@@ -173,32 +173,133 @@ jobs:
         run: git fetch --no-tags --depth=1 origin "$SHA" && git checkout --detach FETCH_HEAD
       - name: Install pinned scene S3 client
         run: |
-          python3 -m venv "$RUNNER_TEMP/vrata-scenes-aws"
-          "$RUNNER_TEMP/vrata-scenes-aws/bin/pip" install --disable-pip-version-check awscli==1.46.0 certifi==2026.10.23
+          # Install awscli on the staging host inside Selectel so private scene archives do not traverse foreign CI networks.
+          # shellcheck disable=SC2029
+          ssh "$STAGING_SSH_USER@$STAGING_SSH_HOST" "sudo bash -euo pipefail -s -- '${STAGING_APP_DIR}-stage-state/vrata-scenes-aws'" <<'REMOTE'
+          VENV_DIR="$1"
+          mkdir -p "$(dirname "$VENV_DIR")"
+          if [ ! -x "$VENV_DIR/bin/python3" ]; then
+            if ! python3 -m venv "$VENV_DIR"; then
+              apt-get update
+              apt-get install -y --no-install-recommends python3-venv
+              rm -rf "$VENV_DIR"
+              python3 -m venv "$VENV_DIR"
+            fi
+          fi
+          AWS_VER="$("$VENV_DIR/bin/pip" show awscli 2>/dev/null | awk '/^Version: /{print $2}' || true)"
+          CERTIFI_VER="$("$VENV_DIR/bin/pip" show certifi 2>/dev/null | awk '/^Version: /{print $2}' || true)"
+          if [ "$AWS_VER" != "1.46.0" ] || [ "$CERTIFI_VER" != "2026.10.23" ]; then
+            "$VENV_DIR/bin/pip" install --disable-pip-version-check awscli==1.46.0 certifi==2026.10.23
+          fi
+          REMOTE
       - name: Fetch pinned private scene release
         env:
+          SHA: ${{ steps.deploy.outputs.deploy_sha }}
           BOUND_ASSET_SHA: ${{ steps.previous.outputs.asset_sha }}
           AWS_ACCESS_KEY_ID: ${{ secrets.PRIVATE_SCENES_S3_READER_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.PRIVATE_SCENES_S3_READER_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          export PATH="$RUNNER_TEMP/vrata-scenes-aws/bin:$PATH"
+          # Fetch directly on the staging host inside Selectel to avoid external timeouts to s3.ru-3.storage.selcloud.ru.
           # A saved image binding wins even if the target has no helper or lock.
           # Missing historical bytes must fail, never fall back to the candidate lock.
-          if [ -n "$BOUND_ASSET_SHA" ]; then
-            IDENTITY=(--asset-sha "$BOUND_ASSET_SHA")
-          else
-            IDENTITY=(--lock infra/docker/private-scene-release.lock.json)
-          fi
-          python3 -B "$RUNNER_TEMP/vrata-private-scene-release/private-scene-release.py" fetch \
-            "${IDENTITY[@]}" --catalog "$RUNNER_TEMP/vrata-private-scene-release/staging-scene-catalog.json" \
-            --output "$RUNNER_TEMP/private-scene-source" --timeout 300 --addressing-style path \
-            > "$RUNNER_TEMP/private-scene-fetch.json"
+          # Credentials travel only over SSH stdin into the child process env and are never passed in ssh env or args.
+          FETCH_WRAPPER_B64="$(base64 -w0 <<'PY'
+          import json, os, re, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+
+          payload = json.load(sys.stdin)
+          app_dir = payload["appDir"]
+          sha = payload["sha"]
+          bound = payload["boundAssetSha"]
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              sys.stderr.write("invalid_deploy_sha\n")
+              sys.exit(1)
+          if bound and not re.fullmatch(r"[0-9a-f]{40}", bound):
+              sys.stderr.write("invalid_bound_asset_sha\n")
+              sys.exit(1)
+          state_dir = Path(f"{app_dir}-stage-state")
+          state_dir.mkdir(parents=True, exist_ok=True)
+          with tempfile.TemporaryDirectory(prefix="private-scene-fetch-", dir=state_dir) as tmp:
+              tmp_path = Path(tmp)
+              helper = tmp_path / "private-scene-release.py"
+              catalog = tmp_path / "staging-scene-catalog.json"
+              output_dir = tmp_path / "source"
+              helper.write_text(payload["helperPy"], encoding="utf-8")
+              catalog.write_text(payload["catalogJson"], encoding="utf-8")
+              if bound:
+                  identity = ["--asset-sha", bound]
+              else:
+                  lock_file = tmp_path / "private-scene-release.lock.json"
+                  lock_file.write_text(payload["lockJson"], encoding="utf-8")
+                  identity = ["--lock", str(lock_file)]
+              env = dict(os.environ)
+              venv_bin = state_dir / "vrata-scenes-aws" / "bin"
+              if venv_bin.is_dir():
+                  env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
+              env["VRATA_SCENES_S3_ENDPOINT"] = payload["endpoint"]
+              env["VRATA_SCENES_S3_REGION"] = payload["region"]
+              env["VRATA_SCENES_S3_BUCKET"] = payload["bucket"]
+              env["AWS_ACCESS_KEY_ID"] = payload["accessKeyId"]
+              env["AWS_SECRET_ACCESS_KEY"] = payload["secretAccessKey"]
+              proc = subprocess.run(
+                  [
+                      sys.executable, "-B", str(helper), "fetch",
+                      *identity, "--catalog", str(catalog),
+                      "--output", str(output_dir),
+                      "--timeout", "300", "--addressing-style", "path",
+                  ],
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  sys.stderr.write(proc.stderr)
+                  sys.exit(proc.returncode)
+              result = json.loads(proc.stdout)
+              asset_sha = result.get("assetSha", "")
+              if not re.fullmatch(r"[0-9a-f]{40}", asset_sha):
+                  sys.stderr.write("invalid_fetched_asset_sha\n")
+                  sys.exit(1)
+              assets_src = output_dir / "assets"
+              if not (assets_src / "manifest.json").is_file():
+                  sys.stderr.write("missing_fetched_manifest\n")
+                  sys.exit(1)
+              target = state_dir / "source" / sha / asset_sha
+              target.parent.mkdir(parents=True, exist_ok=True)
+              if target.exists():
+                  shutil.rmtree(target)
+              shutil.move(str(assets_src), str(target))
+              sys.stdout.write(json.dumps({"assetSha": asset_sha}) + "\n")
+          PY
+          )"
+          # shellcheck disable=SC2029
+          node - <<'NODE' | env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN ssh "$STAGING_SSH_USER@$STAGING_SSH_HOST" "sudo python3 -B -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' '$FETCH_WRAPPER_B64'" > "$RUNNER_TEMP/private-scene-fetch.json"
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const boundAssetSha = process.env.BOUND_ASSET_SHA || '';
+          const payload = {
+            appDir: process.env.STAGING_APP_DIR,
+            sha: process.env.SHA,
+            boundAssetSha,
+            endpoint: process.env.VRATA_SCENES_S3_ENDPOINT,
+            region: process.env.VRATA_SCENES_S3_REGION,
+            bucket: process.env.VRATA_SCENES_S3_BUCKET,
+            accessKeyId: process.env.AWS_ACCESS_KEY_ID || '',
+            secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || '',
+            helperPy: fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'vrata-private-scene-release', 'private-scene-release.py'), 'utf8'),
+            catalogJson: fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'vrata-private-scene-release', 'staging-scene-catalog.json'), 'utf8'),
+            lockJson: boundAssetSha ? '' : fs.readFileSync('infra/docker/private-scene-release.lock.json', 'utf8'),
+          };
+          process.stdout.write(JSON.stringify(payload));
+          NODE
           node - "$RUNNER_TEMP/private-scene-fetch.json" <<'NODE'
           const fs = require('node:fs');
           const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
           if (!/^[0-9a-f]{40}$/.test(data.assetSha)) throw new Error('invalid_fetched_asset_sha');
           fs.appendFileSync(process.env.GITHUB_ENV, `ASSET_SHA=${data.assetSha}\n`);
+          fs.appendFileSync(process.env.GITHUB_ENV, `REMOTE_SOURCE=${process.env.STAGING_APP_DIR}-stage-state/source/${process.env.SHA}/${data.assetSha}\n`);
           NODE
       - run: pnpm install --frozen-lockfile
 
@@ -206,10 +307,9 @@ jobs:
         env:
           SHA: ${{ steps.deploy.outputs.deploy_sha }}
         run: |
-          test -f "$RUNNER_TEMP/private-scene-source/assets/manifest.json"
-          echo "REMOTE_SOURCE=${STAGING_APP_DIR}-stage-state/source/$SHA/$ASSET_SHA" >> "$GITHUB_ENV"
+          # Candidate assets were fetched directly into REMOTE_SOURCE on the staging host.
           # shellcheck disable=SC2029
-          tar -C "$RUNNER_TEMP/private-scene-source/assets" -czf - . | ssh "$STAGING_SSH_USER@$STAGING_SSH_HOST" "sudo mkdir -p '${STAGING_APP_DIR}-stage-state/source/$SHA/$ASSET_SHA' && sudo tar -xzf - -C '${STAGING_APP_DIR}-stage-state/source/$SHA/$ASSET_SHA'"
+          ssh "$STAGING_SSH_USER@$STAGING_SSH_HOST" "sudo test -f '$REMOTE_SOURCE/manifest.json'"
       - name: Capture pre-rollout scene URLs
         if: steps.previous.outputs.previous_sha != ''
         timeout-minutes: 5
