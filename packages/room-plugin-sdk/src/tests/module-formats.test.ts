@@ -119,7 +119,7 @@ test("capability selection, bounded data schemas and v2 messages match across ES
   );
   assert.throws(
     () => cjs.selectRoomPluginV2Capabilities(
-      [...fallbackReqs, { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }],
+      [...fallbackReqs, { name: "ship.hull", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }],
       fallbackHost,
       fallbackBindings
     ),
@@ -127,7 +127,7 @@ test("capability selection, bounded data schemas and v2 messages match across ES
   );
   assert.throws(
     () => esm.selectRoomPluginV2Capabilities(
-      [...fallbackReqs, { name: "hullMotion", capability: "motion.bind", version: 1, access: "write" as const, required: true, resource: "ship.hull" }],
+      [...fallbackReqs, { name: "ship.hull", capability: "motion.bind", version: 1, access: "write" as const, required: true, resource: "ship.hull" }],
       fallbackHost,
       fallbackBindings
     ),

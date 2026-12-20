@@ -5,6 +5,7 @@ import {
   ROOM_PLUGIN_V2_CAPABILITY_SPECS,
   ROOM_PLUGIN_V2_CHANNEL_OWNERS,
   ROOM_PLUGIN_V2_LIMITS,
+  ROOM_PLUGIN_V2_SCENE_CAPABILITIES,
   isRoomPluginPlainText,
   roomPluginUtf8ByteLength,
   selectRoomPluginV2Capabilities,
@@ -44,8 +45,7 @@ import {
 } from "./contracts.js";
 
 const PACKAGE_STATES = new Set<RoomPluginPackageState>(["reserved", "ready", "cleanup-pending", "deleted"]);
-export const SCENE_CAPABILITIES: ReadonlySet<RoomPluginV2CapabilityId> = new Set<RoomPluginV2CapabilityId>(["view.scene", "input.scene", "motion.bind"]);
-const ASSIGNMENT_REQUIRED = new Set<RoomPluginV2CapabilityId>([...SCENE_CAPABILITIES, "data.public.read"]);
+export const SCENE_CAPABILITIES: ReadonlySet<RoomPluginV2CapabilityId> = new Set(ROOM_PLUGIN_V2_SCENE_CAPABILITIES);
 const CATALOG_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 const DESCRIPTOR_REQUIRED_FIELDS = Object.freeze([
@@ -324,7 +324,7 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
         ...(ref.protocolVersion !== undefined ? { protocolVersion: ref.protocolVersion } : {})
       }))
     }));
-    selection = selectRoomPluginV2Capabilities(requirements, host, undefined, { requiredFor: ASSIGNMENT_REQUIRED });
+    selection = selectRoomPluginV2Capabilities(requirements, host);
   } catch {
     invalidBinding();
   }
@@ -340,9 +340,7 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
     if (ref && (ref.capability !== entry.capability || ref.access !== entry.access
       || entry.hostResource !== ref.logicalName || entry.protocolVersion !== (ref.protocolVersion ?? null))) invalidBinding();
     grants.delete(entry.name);
-    if (!ref && (entry.hostResource !== null || (entry.capability !== null && ASSIGNMENT_REQUIRED.has(entry.capability)))) {
-      invalidBinding();
-    }
+    if (!ref && entry.hostResource !== null) invalidBinding();
   }
   if (grants.size !== 0) invalidBinding();
 }

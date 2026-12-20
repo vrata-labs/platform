@@ -22,7 +22,7 @@ function error(action: () => unknown, code: RoomPluginValidationErrorCode, path?
 
 const fullHost: readonly RoomPluginV2HostCapability[] = [
   { capability: "input.ui", versions: [1], access: "read" },
-  { capability: "input.scene", versions: [1], access: "read" },
+  { capability: "input.scene", versions: [1], access: "read", resources: [{ name: "ship.hull", access: "read" }] },
   { capability: "view.ui", versions: [1], access: "write" },
   { capability: "view.series", versions: [1], access: "write" },
   { capability: "view.scene", versions: [1], access: "write", resources: [{ name: "ship.hull", access: "write" }] },
@@ -33,6 +33,57 @@ const fullHost: readonly RoomPluginV2HostCapability[] = [
   { capability: "motion.stream.read", versions: [1], access: "read", resources: [{ name: "ship.pose", access: "read", protocolVersion: 2 }] },
   { capability: "motion.bind", versions: [1], access: "write" }
 ];
+
+test("scene and public modes require assignments even without an inventory or a resource hint", () => {
+  for (const capability of ["input.scene", "view.scene", "motion.bind", "data.public.read"] as const) {
+    const access = fullHost.find(item => item.capability === capability)!.access;
+    const offer = { capability, access, versions: [1] };
+    const request = { name: "target", capability, access, version: 1, required: true };
+    for (const host of [[offer], [{ ...offer, resources: [] }]]) {
+      for (const req of [request, { ...request, resource: "target" }]) {
+        error(() => selectRoomPluginV2Capabilities([req], host), "unsupported_capability");
+        const passive = selectRoomPluginV2Capabilities([
+          { ...req, required: false, fallback: { mode: "hidden" } }
+        ], host).byName.target!;
+        assert.equal(passive.fallbackMode, "hidden");
+        assert.equal(passive.capability, null);
+        assert.equal(passive.hostResource, null);
+      }
+    }
+    const assigned = { ...offer, resources: [{ name: request.name, access, protocolVersion: 2 }] };
+    const active = selectRoomPluginV2Capabilities([request], [assigned]).byName.target!;
+    assert.equal(active.hostResource, request.name);
+    assert.equal(active.protocolVersion, 2);
+  }
+});
+
+test("only the primary mode requires its hint; aliases never borrow another assignment", () => {
+  const writer = { name: "ship.hull", capability: "view.scene", access: "write", version: 1, required: true };
+  const alias = { ...writer, name: "hullView", resource: writer.name, required: false,
+    fallback: { mode: "panel", capability: "view.ui", capabilityVersion: 1 } };
+  for (const resources of [[], [{ name: writer.name, access: "write", protocolVersion: 1 }]]) {
+    const panel = selectRoomPluginV2Capabilities([alias], [
+      { capability: "view.scene", versions: [1], access: "write", resources: [] },
+      { capability: "view.ui", versions: [1], access: "write", resources }
+    ]).byName.hullView!;
+    assert.equal(panel.capability, "view.ui");
+    assert.equal(panel.hostResource, null);
+    assert.equal(panel.protocolVersion, null);
+  }
+  for (const requirements of [[writer, alias], [alias, writer]]) {
+    const selected = selectRoomPluginV2Capabilities(requirements, fullHost);
+    assert.equal(selected.byName[writer.name]?.hostResource, writer.name);
+    assert.equal(selected.byName.hullView?.capability, "view.ui");
+    assert.equal(selected.byName.hullView?.hostResource, null);
+    assert.equal(selected.byName.hullView?.protocolVersion, null);
+  }
+  const reverse = { ...alias, capability: "view.ui",
+    fallback: { mode: "scene", capability: "view.scene", capabilityVersion: 1 } };
+  error(() => selectRoomPluginV2Capabilities([reverse], fullHost), "unsupported_capability");
+  const scene = selectRoomPluginV2Capabilities([{ ...reverse, name: writer.name }], fullHost);
+  assert.equal(scene.byName[writer.name]?.fallbackMode, "scene");
+  assert.equal(scene.byName[writer.name]?.hostResource, writer.name);
+});
 
 test("Named assignments apply to the offered mode, not the whole requirement", () => {
   const policy = { requiredFor: new Set(["view.scene", "data.public.read"] as const) };
@@ -346,7 +397,7 @@ test("a resource has at most one write owner after resolving all bindings", () =
   // Direct requirement resource collides with an installer resource binding targeting the same host resource.
   error(() => selectRoomPluginV2Capabilities(
     [
-      { name: "hullView", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" },
+      { name: "ship.hull", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" },
       { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true }
     ],
     fullHost,
@@ -357,7 +408,7 @@ test("a resource has at most one write owner after resolving all bindings", () =
   error(() => selectRoomPluginV2Capabilities(
     [
       { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true },
-      { name: "hullView", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" }
+      { name: "ship.hull", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" }
     ],
     fullHost,
     [{ logicalName: "hullMotion", hostResource: "ship.hull", grantedAccess: "write" }]
@@ -367,16 +418,17 @@ test("a resource has at most one write owner after resolving all bindings", () =
   error(() => selectRoomPluginV2Capabilities(
     [
       { name: "hullView", capability: "view.scene", version: 1, access: "write", required: true, resource: "logical.hull" },
-      { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }
+      { name: "ship.hull", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }
     ],
-    fullHost,
+    fullHost.map(item => item.capability === "motion.bind"
+      ? { ...item, resources: [{ name: "ship.hull", access: "write" }] } : item),
     [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write" }]
   ), "owner_conflict", "$.capabilities[1].resource");
 
   // Two requirements using the same write capability cannot share one resolved host resource.
   error(() => selectRoomPluginV2Capabilities(
     [
-      { name: "hullA", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" },
+      { name: "ship.hull", capability: "view.scene", version: 1, access: "write", required: true, resource: "ship.hull" },
       { name: "hullB", capability: "view.scene", version: 1, access: "write", required: true }
     ],
     fullHost,
@@ -386,14 +438,14 @@ test("a resource has at most one write owner after resolving all bindings", () =
   // One reader and one writer resolving to the same host resource (mixed direct + bound) remain allowed.
   const readAndWrite = selectRoomPluginV2Capabilities(
     [
-      { name: "hullPick", capability: "input.scene", version: 1, access: "read", required: true, resource: "ship.hull" },
+      { name: "ship.hull", capability: "input.scene", version: 1, access: "read", required: true, resource: "ship.hull" },
       { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true }
     ],
     fullHost,
     [{ logicalName: "hullMotion", hostResource: "ship.hull", grantedAccess: "write" }]
   );
-  assert.equal(readAndWrite.byName.hullPick?.hostResource, "ship.hull");
-  assert.equal(readAndWrite.byName.hullPick?.access, "read");
+  assert.equal(readAndWrite.byName["ship.hull"]?.hostResource, "ship.hull");
+  assert.equal(readAndWrite.byName["ship.hull"]?.access, "read");
   assert.equal(readAndWrite.byName.hullMotion?.hostResource, "ship.hull");
   assert.equal(readAndWrite.byName.hullMotion?.access, "write");
 
@@ -545,7 +597,7 @@ test("active fallback modes enforce the same resource, access, version and singl
 
   error(() => selectRoomPluginV2Capabilities(
     [{
-      name: "hullView",
+      name: "ship.readonly",
       capability: "view.scene",
       version: 1,
       access: "write",
@@ -600,7 +652,7 @@ test("active fallback modes enforce the same resource, access, version and singl
     [
       { name: "seriesWriter", capability: "view.series", version: 1, access: "write", required: true },
       {
-        name: "hullView",
+        name: "ship.hull",
         capability: "view.scene",
         version: 1,
         access: "write",
@@ -616,7 +668,7 @@ test("active fallback modes enforce the same resource, access, version and singl
   error(() => selectRoomPluginV2Capabilities(
     [
       {
-        name: "hullView",
+        name: "ship.hull",
         capability: "view.scene",
         version: 1,
         access: "write",
@@ -633,7 +685,7 @@ test("active fallback modes enforce the same resource, access, version and singl
   error(() => selectRoomPluginV2Capabilities(
     [
       {
-        name: "hullView",
+        name: "ship.hull",
         capability: "view.scene",
         version: 1,
         access: "write",
@@ -676,7 +728,10 @@ test("active fallback modes enforce the same resource, access, version and singl
       }
     ],
     fallbackHost,
-    [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write", protocolVersion: 2 }]
+    [
+      { logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write", protocolVersion: 2 },
+      { logicalName: "panelView", hostResource: "panel.main", grantedAccess: "write", protocolVersion: 1 }
+    ]
   );
   assert.equal(boundFallback.byName.hullView?.status, "fallback");
   assert.equal(boundFallback.byName.hullView?.capability, "motion.bind");
@@ -698,20 +753,20 @@ test("active fallback modes enforce the same resource, access, version and singl
   ];
   const degradedByMissingResource = selectRoomPluginV2Capabilities(
     [{
-      name: "hullView",
+      name: "ship.hull",
       capability: "view.scene",
       version: 1,
       access: "write",
       required: false,
-      resource: "ship.hull",
+      resource: "primary.mesh",
       fallback: { mode: "motion-alt", capability: "motion.bind", capabilityVersion: 1 }
     }],
     hostWithDifferentSceneResource
   );
-  assert.equal(degradedByMissingResource.byName.hullView?.status, "fallback");
-  assert.equal(degradedByMissingResource.byName.hullView?.capability, "motion.bind");
-  assert.equal(degradedByMissingResource.byName.hullView?.hostResource, "ship.hull");
-  assert.equal(degradedByMissingResource.byName.hullView?.protocolVersion, 2);
+  assert.equal(degradedByMissingResource.byName["ship.hull"]?.status, "fallback");
+  assert.equal(degradedByMissingResource.byName["ship.hull"]?.capability, "motion.bind");
+  assert.equal(degradedByMissingResource.byName["ship.hull"]?.hostResource, "ship.hull");
+  assert.equal(degradedByMissingResource.byName["ship.hull"]?.protocolVersion, 2);
 
   // Positive: write requirement degrading to an active read-only fallback accepts read binding and coexists with a single writer.
   const readOnlyFallback = selectRoomPluginV2Capabilities(
@@ -727,7 +782,10 @@ test("active fallback modes enforce the same resource, access, version and singl
       { name: "boardWriter", capability: "view.series", version: 1, access: "write", required: true, resource: "chess.board" }
     ],
     fallbackHost,
-    [{ logicalName: "boardAccess", hostResource: "chess.board", grantedAccess: "read", protocolVersion: 1 }]
+    [
+      { logicalName: "boardAccess", hostResource: "chess.board", grantedAccess: "read", protocolVersion: 1 },
+      { logicalName: "boardWriter", hostResource: "chess.board", grantedAccess: "write" }
+    ]
   );
   assert.equal(readOnlyFallback.byName.boardAccess?.status, "fallback");
   assert.equal(readOnlyFallback.byName.boardAccess?.capability, "shared.snapshot.read");
@@ -762,7 +820,7 @@ test("fallback mode without a capability never receives a resource even when a r
         resource: "logical.hull",
         fallback: { mode: "instruments-only" }
       },
-      { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }
+      { name: "ship.hull", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" }
     ],
     hostWithoutScene,
     [{ logicalName: "hullView", hostResource: "ship.hull", grantedAccess: "write", protocolVersion: 2 }]
@@ -773,9 +831,9 @@ test("fallback mode without a capability never receives a resource even when a r
   assert.equal(passiveWithBinding.byName.hullView?.fallbackMode, "instruments-only");
   assert.equal(passiveWithBinding.byName.hullView?.hostResource, null);
   assert.equal(passiveWithBinding.byName.hullView?.protocolVersion, null);
-  assert.equal(passiveWithBinding.byName.hullMotion?.status, "enabled");
-  assert.equal(passiveWithBinding.byName.hullMotion?.hostResource, "ship.hull");
-  assert.equal(passiveWithBinding.byName.hullMotion?.protocolVersion, 2);
+  assert.equal(passiveWithBinding.byName["ship.hull"]?.status, "enabled");
+  assert.equal(passiveWithBinding.byName["ship.hull"]?.hostResource, "ship.hull");
+  assert.equal(passiveWithBinding.byName["ship.hull"]?.protocolVersion, 2);
   error(() => assertRoomPluginV2CapabilityAccess(passiveWithBinding, "hullView", "read"), "unsupported_capability");
   error(() => assertRoomPluginV2CapabilityAccess(passiveWithBinding, "hullView", "write"), "unsupported_capability");
 
@@ -823,14 +881,15 @@ test("fallback mode without a capability never receives a resource even when a r
 test("owner conflict is checked by resolved destinations, not declared bindings; passive fallback never reserves", () => {
   const direct = [
     { name: "hullMotion", capability: "motion.bind", version: 1, access: "write", required: true, resource: "ship.hull" },
-    { name: "hullView", capability: "view.scene", version: 1, access: "write", required: false, resource: "ship.hull",
+    { name: "ship.hull", capability: "view.scene", version: 1, access: "write", required: false, resource: "ship.hull",
       fallback: { mode: "instruments-only" } }
   ];
-  const passive = selectRoomPluginV2Capabilities(direct, fullHost.filter(item => item.capability !== "view.scene"));
+  const bindings = [{ logicalName: "hullMotion", hostResource: "ship.hull", grantedAccess: "write" }];
+  const passive = selectRoomPluginV2Capabilities(direct, fullHost.filter(item => item.capability !== "view.scene"), bindings);
   assert.equal(passive.byName.hullMotion?.hostResource, "ship.hull");
-  assert.equal(passive.byName.hullView?.status, "fallback");
-  assert.equal(passive.byName.hullView?.hostResource, null);
-  error(() => selectRoomPluginV2Capabilities(direct, fullHost), "owner_conflict", "$.capabilities[1].resource");
+  assert.equal(passive.byName["ship.hull"]?.status, "fallback");
+  assert.equal(passive.byName["ship.hull"]?.hostResource, null);
+  error(() => selectRoomPluginV2Capabilities(direct, fullHost, bindings), "owner_conflict", "$.capabilities[1].resource");
 
   // Two requirements binding to the same logicalName resource but resolving to different host resources are allowed.
   const distinctBindings = selectRoomPluginV2Capabilities(

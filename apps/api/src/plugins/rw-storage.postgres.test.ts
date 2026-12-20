@@ -248,6 +248,16 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
   await reverse.reject({ ...trustedPolicy(feed), availableCapabilities: both });
   await reverse.accept({ ...trustedPolicy(controls), availableCapabilities: both, availableCatalogRefs: [extra] });
   await reverse.accept(trustedPolicy(feed));
+
+  const sceneFallback = await publish([{ ...writer, capability: "view.ui", required: false, resource: "panel.main",
+    fallback: { mode: "scene", capability: writer.capability, capabilityVersion: 1 } }]);
+  const scene: RoomPluginBindingDescriptorV2 = { ...hidden, fallbackModes: ["scene"] };
+  const inventory = trustedPolicy(scene);
+  const withPanel = { ...inventory,
+    availableCapabilities: [...inventory.availableCapabilities, { capability: "view.ui" as const, versions: [1] }] };
+  await sceneFallback.rejectDescriptor({ ...scene, resources: [] });
+  await sceneFallback.reject({ ...withPanel, availableResources: [{ ...target, logicalName: "panel.main" }] });
+  await sceneFallback.accept(withPanel);
 }
 
 async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: RoomPluginScope,

@@ -39,6 +39,9 @@ export const ROOM_PLUGIN_V2_CAPABILITIES = Object.freeze([
 ] as const);
 export type RoomPluginV2CapabilityId = (typeof ROOM_PLUGIN_V2_CAPABILITIES)[number];
 
+export const ROOM_PLUGIN_V2_SCENE_CAPABILITIES: readonly RoomPluginV2CapabilityId[] =
+  Object.freeze(["view.scene", "input.scene", "motion.bind"] as const);
+
 /** Explicitly out-of-scope v2 capabilities that must never be advertised or enabled. */
 export const ROOM_PLUGIN_V2_REJECTED_CAPABILITIES = Object.freeze([
   "shared.personalSnapshots"
@@ -386,12 +389,12 @@ function resolveCapabilityMode(params: {
       hostResource = binding.hostResource;
       protocolVersion = binding.protocolVersion ?? null;
     }
-  } else if (params.namedAssignments || (req.resource !== undefined && offering.resources !== undefined)) {
+  } else {
     resourcePath = roomPluginDataPath(reqPath, "resource");
-    const name = params.namedAssignments ? req.name : req.resource;
-    const hostRes = offering.resources?.find(item => item.name === name);
-    // In a named inventory, only the primary owns the author's hint.
-    const required = !params.namedAssignments || params.namedAssignments.requiredFor.has(offering.capability)
+    const hostRes = offering.resources?.find(item => item.name === req.name);
+    const required = ROOM_PLUGIN_V2_SCENE_CAPABILITIES.includes(offering.capability)
+      || offering.capability === "data.public.read"
+      || params.namedAssignments?.requiredFor.has(offering.capability)
       || (status === "enabled" && req.resource !== undefined);
     if (!hostRes && required) {
       if (!allowMissingResource) fail("unsupported_capability", resourcePath);
@@ -400,15 +403,12 @@ function resolveCapabilityMode(params: {
     if (effectiveAccess === "write" && hostRes?.access === "read") fail("write_not_allowed", resourcePath);
     hostResource = hostRes?.name ?? null;
     protocolVersion = hostRes?.protocolVersion ?? null;
-  } else if (req.resource !== undefined) {
-    resourcePath = roomPluginDataPath(reqPath, "resource");
-    hostResource = req.resource;
   }
 
   // When the author declared a resource that the installer binding redirected to a
   // different host resource, ownership conflicts are reported at the declared
   // requirement resource rather than at the binding that resolved it.
-  if (binding !== undefined && req.resource !== undefined && hostResource !== null && req.resource !== hostResource) {
+  if (status === "enabled" && binding !== undefined && req.resource !== undefined && hostResource !== null && req.resource !== hostResource) {
     resourcePath = roomPluginDataPath(reqPath, "resource");
   }
 
@@ -433,8 +433,9 @@ function resolveCapabilityMode(params: {
  * - Unknown required capabilities and hidden-hand personal snapshots fail explicitly.
  * - Optional capabilities activate only their declared fallback mode/capability without escalating read to write.
  * - Active primary and fallback modes apply the same resource, access, version and single-writer ownership checks.
- * - With namedAssignments, host resources are installer assignments keyed by requirement name,
- *   instead of explicit bindings or direct lookup by the author's resource hint.
+ * - Without an explicit binding, host assignments are keyed by capability and requirement name.
+ *   Scene and public data modes require one. namedAssignments can add further requirements.
+ *   The author's resource hint requires an assignment only for the primary mode.
  * - Fallback modes without a host capability never receive a resource.
  * - Read permissions never satisfy write requirements.
  */
