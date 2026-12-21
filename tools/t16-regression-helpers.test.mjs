@@ -13,7 +13,11 @@ function loadHelper(relative, overrides = {}, append = "", globals = {}) {
   const filename = resolve(root, relative), module = { exports: {} };
   const localRequire = name => {
     if (Object.hasOwn(overrides, name)) return overrides[name];
-    if (name.startsWith("./")) return loadHelper(resolve(dirname(filename), `${name.replace(/\.js$/, "")}.ts`), overrides, "", globals);
+    if (name.startsWith("./") || name.startsWith("../")) {
+      const source = resolve(dirname(filename), name.replace(/\.(?:js|ts)$/, "") + ".ts");
+      // Identity and plugins each own a different ./contracts.js.
+      return loadHelper(source, dirname(source) === dirname(filename) ? overrides : {}, "", globals);
+    }
     return createRequire(filename)(name);
   };
   // ESM imports are hoisted even when the source places them below a constant;

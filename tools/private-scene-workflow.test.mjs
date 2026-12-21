@@ -31,19 +31,59 @@ function script(name) {
 // The real host protocol, with only external Docker/database boundaries replaced.
 // Git is the platform fixture repository; no Git scene checkout exists at rollout.
 const hostFixture = `
-import importlib.util,json,sys
+import importlib.util,json,os,sys
 from pathlib import Path
 spec=importlib.util.spec_from_file_location("remote",sys.argv[1])
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+class FixtureCatalog(m.ReleaseCatalog):
+    def run(self,args,optional=False):
+        if args[0]=="git":
+            return super().run(args,optional)
+        running=self.host.state.directory/"running-image"
+        if args==self.compose+["config","--format","json"]:
+            return json.dumps({"volumes":{"postgres-data":{"name":"fixture-data"}},"services":{
+                "api":{"environment":{"POSTGRES_URL":"postgres://fixture@postgres/fixture"}},
+                "postgres":{"environment":{"POSTGRES_USER":"fixture","POSTGRES_DB":"fixture"}}}})
+        if args==["docker","volume","ls","--format","{{.Name}}"]:
+            return "fixture-data"
+        if args in (self.compose+["ps","-a","-q","postgres"], self.compose+["ps","-q","postgres"]):
+            return "postgres"
+        if args==self.compose+["ps","-q","api"]:
+            return "api"
+        if args==["docker","inspect","--format","{{.Config.Image}}","api"]:
+            return "registry.invalid/api:"+running.read_text()
+        if args[:3]==["docker","exec","api"] and args[3:5]==["test","-f"]:
+            return ""
+        if args[:2]==["docker","exec"] and args[-2:]==["apps/api/dist/template-catalog-cli.js","status"]:
+            return json.dumps({"imageSha":running.read_text(),"state":"wave2"})
+        if args[:-1]==["docker","pull"]:
+            return ""
+        if args[:-1]==["docker","image","inspect","--format","{{json .Config.Labels}}"]:
+            formats="1" if args[-1]==os.environ.get("FIXTURE_V1_IMAGE") else "1,2"
+            return json.dumps({"io.vrata.room-plugin-formats":formats})
+        if args[:len(self.compose)+3]==self.compose+["exec","-T","postgres"]:
+            sql=args[-1]
+            if sql.startswith("select json_build_object('relations'"):
+                return json.dumps({"relations":2 if running.exists() else 0,
+                                   "templates":running.exists(),"rooms":running.exists()})
+            if sql.startswith("select json_build_object('state'"):
+                return json.dumps({"state":"wave2","referenceRoomCount":0})
+            if sql==m.ROOM_PLUGIN_READER_SQL:
+                return "2"
+            if sql==m.catalog.CATALOG_STATE_SQL:
+                return "wave2"
+            if sql in (m.catalog.ROOM_RECORD_SCHEMA_SQL,"select to_regclass('rooms') is not null",
+                       "select to_regclass('room_identity_protocol_policy') is not null"):
+                return "t"
+            if sql.startswith("select minimum_protocol "):
+                return "1"
+            if sql in (m.catalog.OWNERLESS_REFERENCE_PERSONAL_SQL,"select to_regclass('room_identity_authority_v2') is not null") or sql.startswith("select exists(select 1 from pg_attribute "):
+                return "f"
+        raise AssertionError("unexpected fixture command: "+args[0])
+m.ReleaseCatalog=FixtureCatalog
 class FixtureHost(m.ReleaseHost):
-    def __init__(self,root):
-        super().__init__(root)
-        self.catalog.prepare=lambda image:None
-        self.catalog.guard_accepted=lambda image:None
-        self.catalog.schema_state=lambda:{"schema":"empty"}
-        self.catalog.verify_wave2=lambda image,proof:None
-        self.catalog.record_wave2=lambda image,proof:None
     def raw_rollout(self,image):
+        assert self.catalog.checked_images[image]=={service:"registry.invalid/"+service+":"+image for service in ("api","room-state")}
         (self.state.directory/"running-image").write_text(image)
     def running_images(self,image):
         assert (self.state.directory/"running-image").read_text()==image
@@ -51,7 +91,7 @@ class FixtureHost(m.ReleaseHost):
         return {n:"registry.invalid/"+n+"@sha256:"+"d"*64 for n in m.accepted.FOUNDATIONS}
 m.ReleaseHost=FixtureHost
 sys.argv=sys.argv[1:]
-m.main()
+m.run_cli()
 `;
 
 const sshFixture = `#!/usr/bin/env python3
@@ -130,6 +170,7 @@ Path(sys.argv[2]).write_text(m.FAKE_AWS)
 Path(sys.argv[2]).chmod(0o700)
 `, join(root, "tools/private-scene-release.test.py"), join(bin, "aws")], { env });
   await writeFile(join(bin, "ssh"), sshFixture, { mode: 0o700 });
+  await writeFile(join(bin, "docker"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
   await writeFile(join(dir, "host-fixture.py"), hostFixture);
 
   const origin = join(dir, "platform-origin");
@@ -137,6 +178,9 @@ Path(sys.argv[2]).chmod(0o700)
   await git(origin, "init", "-q");
   await writeFile(join(origin, "infra/docker/compose.staging.yml"), "# VRATA_STAGING_SCENE_ROOT\nservices: {}\n");
   await writeFile(join(origin, "infra/docker/staging-scene-catalog.json"), JSON.stringify(catalog));
+  await writeFile(join(origin, "infra/docker/template-rollout.json"), JSON.stringify({
+    schemaVersion: 1, templateSchema: 2, referenceTemplateVersions: ["1.0.0", "2.0.0"], roomPagesPolicy: 1
+  }));
   await writeFile(join(origin, ".gitignore"), "infra/docker/.env.staging\n");
   await mkdir(join(origin, "tools"));
   await copyFile(join(root, "tools/patch-staging-scene-bundles.mjs"), join(origin, "tools/patch-staging-scene-bundles.mjs"));
@@ -152,7 +196,10 @@ Path(sys.argv[2]).chmod(0o700)
   const host = join(dir, "host");
   for (const destination of [runner, host]) await exec("git", ["clone", "-q", origin, destination], { env });
   const stateDir = `${host}-stage-state`;
-  await writeFile(join(host, "infra/docker/.env.staging"), "LIVEKIT_NODE_IP=203.0.113.10\nVRATA_STAGING_PUBLIC_IP=203.0.113.10\n");
+  await writeFile(join(host, "infra/docker/.env.staging"), [
+    "LIVEKIT_NODE_IP=203.0.113.10", "VRATA_STAGING_PUBLIC_IP=203.0.113.10",
+    "API_IMAGE_REPO=registry.invalid/api", "ROOM_STATE_IMAGE_REPO=registry.invalid/room-state", ""
+  ].join("\n"));
   const accepted = (...args) => exec("python3", ["-B", join(root, "tools/staging-accepted-release.py"),
     ...args, "--root", host], { env });
   await accepted("designate", "--public-ip", "203.0.113.10");
@@ -228,7 +275,7 @@ Path(sys.argv[2]).chmod(0o700)
     await run("Roll out staging images"); await run("Verification gate");
     await run("Publish accepted release and finalize catalog");
     env.BOOTSTRAP = "false";
-    await writeFile(join(host, "infra/docker/.template-wave2-rollback-sha"), a);
+    assert.equal((await readFile(join(host, "infra/docker/.template-wave2-rollback-sha"), "utf8")).trim(), a);
   };
   return { dir, runner, host, stateDir, env, a, b, old, assetA, assetB, run, select, fetch, bootstrap, readState,
     rooms, httpEvents, accepted, git };
@@ -257,6 +304,24 @@ test("S3 refusal or absent historical descriptor fails before upload/rollout wit
   const events = (await readFile(join(f.dir, "s3/events.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
   assert.equal(events.at(-1).key, `private-scenes/releases/${"f".repeat(40)}/release.json`);
   assert(!events.some(event => event.key === f.assetB.archive.key));
+  assert.deepEqual(await f.readState(), before);
+});
+
+test("incompatible candidate reader leaves the accepted S3 snapshot and checkout untouched", async t => {
+  const f = await fixture(t);
+  await f.bootstrap();
+  const before = await f.readState();
+  await rm(join(f.dir, "private-scene-source"), { recursive: true });
+  await f.select(f.b, "301");
+  await f.fetch();
+  await f.run("Upload candidate source without replacing accepted files");
+  f.env.FIXTURE_V1_IMAGE = `registry.invalid/room-state:${f.b}`;
+  await assert.rejects(f.run("Roll out staging images"), error => {
+    assert.match(error.stderr, /staging_room_plugin_incompatible:room-state/);
+    return error.code === 1;
+  });
+  assert.equal(await f.git(f.host, "rev-parse", "HEAD"), f.a);
+  await assert.rejects(stat(join(f.stateDir, "attempts/301-1/previous.json")), { code: "ENOENT" });
   assert.deepEqual(await f.readState(), before);
 });
 
