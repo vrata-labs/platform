@@ -99,9 +99,11 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
     // Runtime and source bytes require an actual session, never an administrator author override.
     const runtimeRoute = route === "runtime" || packageRoute?.[2] === "/content";
     if (runtimeRoute && actor.actorType !== "room-session") throw new RoomPluginHttpError(401, "identity_required");
-    // Only metadata GETs negotiate a representation. No claims or credentials in URLs.
+    // Upload and cleanup opt into v2 independently of metadata reads.
     const requestedFormat = (): 1 | 2 => {
       if (!url.search) return 1;
+      if (request.method === "POST" && route === "packages" && url.search === "?schemaVersion=2") return 2;
+      if (request.method === "DELETE" && packageRoute && !packageRoute[2] && url.search === "?schemaVersion=2") return 2;
       if (request.method === "GET" && (route === "packages" || route === "runtime")) {
         if (url.search === "?schemaVersion=1") return 1;
         if (url.search === "?schemaVersion=2") return 2;
@@ -149,13 +151,13 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
     } else if (route === "packages" && request.method === "POST") {
       auditAction("upload");
       const bytes = await readRoomPluginRequestBytes(request, ROOM_PLUGIN_LIMITS.artifactBytes);
-      const value = await service.savePackage(author, bytes);
+      const value = await service.savePackage(author, bytes, format);
       logMutation("recorded", value.version, value.artifactSha256);
       await ack(201, { package: roomPluginPackageHttpDto(value) });
     } else if (packageRoute && !packageRoute[2] && request.method === "DELETE") {
       auditAction("delete-package");
       const packageId = segment(packageRoute[1], "package");
-      const value = await service.deletePackage(author, packageId);
+      const value = await service.deletePackage(author, packageId, format);
       logMutation("deleted", value.version, value.artifactSha256);
       await ack(200, { deleted: true, packageId });
     } else if (bindingRoute && request.method === "PUT") {

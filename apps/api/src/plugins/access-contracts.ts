@@ -62,7 +62,7 @@ export interface RoomPluginAuthorAccess {
   removeBinding(pluginId: string, expectedRevision: number): Promise<RoomPluginBindings & {
     previous?: Pick<StoredRoomPluginBinding, "version" | "artifactSha256">;
   }>;
-  beginPackageDeletion(packageId: string): Promise<RoomPluginCleanupTicket>;
+  beginPackageDeletion(packageId: string, format?: 1 | 2): Promise<RoomPluginCleanupTicket>;
   releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined): Promise<void>;
 }
 export interface RoomPluginContentAccess<T> {

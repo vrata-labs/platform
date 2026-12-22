@@ -1,4 +1,5 @@
-import { validateRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { RoomPluginValidationError } from "@vrata/room-plugin-sdk";
+import { roomPluginSha256, validateRoomPluginArtifact, validateRoomPluginV2Artifact } from "@vrata/room-plugin-sdk/artifact";
 import { setTimeout as delay } from "node:timers/promises";
 import { IdentityStorageError } from "../identity/contracts.js";
 import { IdentityBoundaryError } from "../identity/legacy-boundary.js";
@@ -6,7 +7,7 @@ import { identityFenceUnavailable, uncertainRoomCommit } from "../identity/fence
 import { RoomPluginAccessError, type RoomPluginAccessFactory, type RoomPluginAuthorAccess,
   type RoomPluginCleanupTicket, type RoomPluginContentAccess, type RoomPluginRuntimeAccess, type RoomPluginUploadTicket } from "./access-contracts.js";
 import { RoomPluginBlobConfigurationError, RoomPluginBlobIoError } from "./blob-errors.js";
-import { RoomPluginBlobWriteUncertain, type RoomPluginBlobStorage } from "./blob-storage.js";
+import { isUnrecoverableBlobRead, RoomPluginBlobWriteUncertain, type RoomPluginBlobStorage } from "./blob-storage.js";
 import { RoomPluginStorageError, type RoomPluginPackage } from "./contracts.js";
 
 /** Causes are for local diagnostics only. The HTTP projection never includes tickets or causes. */
@@ -45,8 +46,20 @@ export async function releasePackagePart<T>(reader: RoomPluginContentAccess<T>, 
 
 export function createRoomPluginHttpPackageService(access: RoomPluginAccessFactory, getBlobs: () => RoomPluginBlobStorage) {
   const validate = access.uploadPolicy?.validate ?? validateRoomPluginArtifact;
-  async function verifyStored(value: Readonly<RoomPluginPackage>, blobs: RoomPluginBlobStorage) {
-    const stored = validate(await blobs.read(scope(value), value.storageKey), value.artifactSha256);
+  async function verifyStored(ticket: RoomPluginUploadTicket, blobs: RoomPluginBlobStorage) {
+    const value = ticket.package;
+    let bytes: Uint8Array;
+    try { bytes = await blobs.read(scope(value), value.storageKey); }
+    catch (error) {
+      if (value.manifest.schemaVersion !== 2 || !isUnrecoverableBlobRead(error)) throw error;
+      return compensate(error, blobs, () => access.continuation.abandonUnpublished(ticket));
+    }
+    // Check raw bytes first: corruption can also make the envelope impossible to parse.
+    if (value.manifest.schemaVersion === 2 && roomPluginSha256(bytes) !== value.artifactSha256) {
+      return compensate(new RoomPluginValidationError("artifact_checksum_mismatch"), blobs,
+        () => access.continuation.abandonUnpublished(ticket));
+    }
+    const stored = validate(bytes, value.artifactSha256);
     if (stored.byteLength !== value.byteLength) throw new RoomPluginStorageError("plugin_package_not_ready");
   }
   async function settleUpload(ticket: RoomPluginUploadTicket, outcome: "acked" | "rejected"): Promise<RoomPluginCleanupTicket | null> {
@@ -93,9 +106,10 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
     }
   }
   return {
-    async savePackage(author: RoomPluginAuthorAccess, input: Uint8Array): Promise<RoomPluginPackage> {
+    async savePackage(author: RoomPluginAuthorAccess, input: Uint8Array, format: 1 | 2 = 1): Promise<RoomPluginPackage> {
       await author.authorize();
-      const validated = validate(input);
+      const parse = format === 2 ? validateRoomPluginV2Artifact : validateRoomPluginArtifact;
+      const validated = parse(input);
       const blobs = getBlobs();
       const ticket = await author.reservePackage(validated.bytes, blobs.backendFingerprint);
       const value = ticket.package;
@@ -107,7 +121,7 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
       if (ticket.disposition === "resume") {
         if (value.state !== "reserved" || !value.uploadSettled) throw new RoomPluginStorageError("plugin_upload_pending");
         // A matching GET proves bytes, never the termination of an unknown original PUT.
-        await verifyStored(value, blobs);
+        await verifyStored(ticket, blobs);
         return publish(author, ticket, blobs);
       }
       if (ticket.disposition !== "write" || value.state !== "reserved" || value.uploadSettled) {
@@ -127,12 +141,12 @@ export function createRoomPluginHttpPackageService(access: RoomPluginAccessFacto
           throw new RoomPluginStorageError("room_plugin_cleanup_pending");
         }
       } catch (error) { throw new RoomPluginHttpOperationPending(error); }
-      if (value.manifest.schemaVersion === 2) await verifyStored(value, blobs);
+      if (value.manifest.schemaVersion === 2) await verifyStored(ticket, blobs);
       return publish(author, ticket, blobs);
     },
-    async deletePackage(author: RoomPluginAuthorAccess, packageId: string): Promise<Readonly<RoomPluginPackage>> {
+    async deletePackage(author: RoomPluginAuthorAccess, packageId: string, format: 1 | 2 = 1): Promise<Readonly<RoomPluginPackage>> {
       await author.authorize();
-      const ticket = await author.beginPackageDeletion(packageId);
+      const ticket = await author.beginPackageDeletion(packageId, format);
       try { await cleanup(ticket); }
       catch (error) { throw new RoomPluginHttpOperationPending(error); }
       return ticket.package;

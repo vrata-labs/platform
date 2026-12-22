@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import test, { after, before, describe } from "node:test";
-import { Pool } from "pg";
-import { RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import fs, { mkdtemp, rm, stat, truncate } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import test, { after, before, describe, type TestContext } from "node:test";
+import { deleteDocumentBytes, readDocumentBytes } from "../document-storage.js";
+import { Client, Pool } from "pg";
+import { ROOM_PLUGIN_LIMITS, RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { clientModuleReader, createRoomPluginAccess, roomModuleReader } from "./access.js";
 import type { RoomPluginSessionActor } from "./access-contracts.js";
@@ -31,6 +39,12 @@ import {
 import { createMemoryRoomPlugins } from "./memory.js";
 import { roomPluginLibraryHttpDto } from "./http-dto.js";
 import { createPostgresRoomPluginAdapter } from "./postgres.js";
+import { activateRoomPluginsV2 } from "./activate-v2.js";
+import { pluginHttpFixture } from "./http-test-helper.js";
+import { createRoomPluginHttpPackageService, RoomPluginHttpOperationPending } from "./package-http-service.js";
+import { RoomPluginBlobIoError } from "./blob-errors.js";
+import { createRoomPluginBlobStorage, isUnrecoverableBlobRead } from "./blob-storage.js";
+import { IdentityStorageError } from "../identity/contracts.js";
 import {
   RW_FIXTURE_BACKEND_FINGERPRINT,
   RW_FIXTURE_POLICY_FINGERPRINT,
@@ -1104,6 +1118,21 @@ test("PostgreSQL catalog and constraints before and after two schema installs pr
   assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
 });
 
+async function releaseFixture(t: TestContext, pool: Pool) {
+  const database = (await pool.query(`select system_identifier::text || ':' || oid::text as identity
+    from pg_control_system(), pg_database where datname=current_database()`)).rows[0].identity;
+  const release = { attempt: "12-1", candidate: "b".repeat(40), rollback: "a".repeat(40) };
+  const path = "/run/vrata-plugin-activation.json";
+  const read = fs.readFile;
+  t.mock.method(fs, "readFile", async (...args: Parameters<typeof read>) => {
+    if (args[0] === "/proc/self/mountinfo") return `1 2 0:1 /grant ${path} ro - ext4 /dev/test rw`;
+    if (args[0] === path) return JSON.stringify({ database, ...release, bootstrap: false, formats: "1,2" });
+    return read(...args);
+  });
+  return (target = pool, overrides = {}) =>
+    activateRoomPluginsV2(target, false, database, undefined, { ...release, ...overrides });
+}
+
 test("PostgreSQL policy threshold room_plugin_schema_version starts at v1, enforces floor-2 and monotonic guard", {
   skip: skipPostgres,
   timeout: 60_000
@@ -1117,6 +1146,8 @@ test("PostgreSQL policy threshold room_plugin_schema_version starts at v1, enfor
 
   assert.equal(await storage.identityProtocol.minimum(), 1);
   assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  const activate = await releaseFixture(t, pool);
+  await assert.rejects(activate(), /room_plugin_activation_requires_identity_v2/);
 
   await assert.rejects(
     pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 2 where singleton = true"),
@@ -1152,7 +1183,17 @@ test("PostgreSQL policy threshold room_plugin_schema_version starts at v1, enfor
 
   // At floor 2, threshold 2 is valid, readable by R, monotonic and survives re-init.
   assert.equal(await requiredPluginReader(pool), 1);
-  await pool.query("update room_identity_protocol_policy set room_plugin_schema_version = 2 where singleton = true");
+  const database = (await pool.query(`select system_identifier::text || ':' || oid::text as identity
+    from pg_control_system(), pg_database where datname=current_database()`)).rows[0].identity;
+  await assert.rejects(activateRoomPluginsV2(pool, false, "0:0"), /room_plugin_activation_database_mismatch/);
+  assert.deepEqual(await activateRoomPluginsV2(pool, true, database), { before: 1, after: 1, raised: false, dryRun: true });
+  await assert.rejects(activateRoomPluginsV2(pool, false, database), /release_required/);
+  for (const mismatch of [{ attempt: "12-2" }, { candidate: "c".repeat(40) }, { rollback: "d".repeat(40) }]) {
+    await assert.rejects(activate(pool, mismatch), /release_mismatch/);
+  }
+  const results = await Promise.all([activate(), activate()]);
+  assert.deepEqual(results.map(r => r.before).sort(), [1, 2]);
+  assert.equal(results.filter(r => r.raised).length, 1);
   assert.equal(await requiredPluginReader(pool), 2);
   assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 2);
   assert.equal(
@@ -1175,6 +1216,694 @@ test("PostgreSQL policy threshold room_plugin_schema_version starts at v1, enfor
   assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 2);
   assert.equal(await requiredPluginReader(pool), 2);
   assert.equal((await pool.query("select count(*)::int as total from room_plugin_packages")).rows[0].total, 0);
+});
+
+async function exerciseV2Compensation(repository: RoomPluginRepository, scope: RoomPluginScope,
+  block: (blocked: boolean) => Promise<void>) {
+  const access = createRoomPluginAccess(repository);
+  const author = access.author({ actorType: "administrator", scope });
+  const { v2PublicChart, v2RoomChess, v2LocalTrainer, v2ExternalSim, v2HybridApp } = createMixedLibraryFixture(scope).byKey;
+  const cases = [v2PublicChart, v2RoomChess, v2LocalTrainer, v2ExternalSim];
+  for (const [index, item] of cases.entries()) {
+    const f = pluginHttpFixture();
+    const put = f.blobs.put;
+    f.blobs.put = async (...args) => {
+      if (!index) throw new RoomPluginBlobIoError("put", new Error("rejected"));
+      await put(...args);
+      if (item !== v2ExternalSim) await block(true);
+    };
+    const service = createRoomPluginHttpPackageService(access, f.deps.getBlobs);
+    if (item === v2LocalTrainer || item === v2ExternalSim) {
+      if (item === v2ExternalSim) f.blobs.read = async () => Buffer.from("corrupt");
+      const remove = f.blobs.delete;
+      f.blobs.delete = async () => {
+        f.blobs.delete = remove;
+        throw new RoomPluginBlobIoError("delete", new Error("temporary"));
+      };
+      await assert.rejects(service.savePackage(author, item.artifact.bytes, 2), /plugin_operation_pending/);
+      const pending = await repository.transaction(scope, async tx => {
+        assert.deepEqual(await tx.quota(), { count: 1, bytes: item.artifact.bytes.byteLength, lifetimeCount: index + 1 });
+        return tx.findVersion(item.record.pluginId, item.record.version);
+      }, { readOnly: true });
+      assert.equal(pending?.state, "cleanup-pending");
+      assert.ok(pending?.uploadSettled);
+      // Recreate the service and its ticket maps, retaining only persisted metadata and bytes.
+      const restarted = createRoomPluginAccess(repository);
+      const retry = createRoomPluginHttpPackageService(restarted, f.deps.getBlobs);
+      const caller = restarted.author({ actorType: "administrator", scope });
+      if (item === v2ExternalSim) await block(true);
+      await assert.rejects(retry.deletePackage(caller, pending.packageId, 2), /room_blocked/);
+      await block(false);
+      await assert.rejects(retry.deletePackage(caller, pending.packageId), /plugin_package_not_found/);
+      assert.ok(f.objects.has(pending.storageKey));
+      await retry.deletePackage(caller, pending.packageId, 2);
+    } else {
+      await assert.rejects(service.savePackage(author, item.artifact.bytes, 2), index ? /room_blocked/ : /plugin_blob_put_failed/);
+      await block(false);
+    }
+    assert.equal(f.calls.filter(call => call === "delete").length, 1);
+    assert.equal(f.objects.size, 0);
+    await repository.transaction(scope, async tx => {
+      assert.deepEqual(await tx.quota(), { count: 0, bytes: 0, lifetimeCount: index + 1 });
+      assert.equal((await tx.findVersion(item.record.pluginId, item.record.version))?.state, "deleted");
+    }, { readOnly: true });
+  }
+
+  const root = await mkdtemp(join(tmpdir(), "plugin-compensation-"));
+  try {
+    const blobs = createRoomPluginBlobStorage({ type: "local", provider: "minio-default", root, publicBaseUrl: "" });
+    const { artifact, record } = v2HybridApp;
+    const service = createRoomPluginHttpPackageService(access, () => ({
+      ...blobs,
+      async put(target, key, bytes) {
+        await blobs.put(target, key, bytes);
+        await truncate(join(root, key), ROOM_PLUGIN_LIMITS.artifactBytes + 1);
+      },
+      async delete() { throw new RoomPluginBlobIoError("delete", new Error("temporary")); }
+    }));
+    await assert.rejects(service.savePackage(author, artifact.bytes, 2), /plugin_operation_pending/);
+    const lifetimeCount = cases.length + 1;
+    const pending = await repository.transaction(scope, async tx => {
+      assert.deepEqual(await tx.quota(), { count: 1, bytes: artifact.bytes.byteLength, lifetimeCount });
+      return tx.findVersion(record.pluginId, record.version);
+    }, { readOnly: true });
+    assert.equal(pending?.state, "cleanup-pending");
+    assert.ok(pending?.uploadSettled);
+    const file = join(root, pending.storageKey);
+    assert.equal((await stat(file)).size, ROOM_PLUGIN_LIMITS.artifactBytes + 1);
+    const restarted = createRoomPluginAccess(repository);
+    const retry = createRoomPluginHttpPackageService(restarted, () => blobs);
+    await retry.deletePackage(restarted.author({ actorType: "administrator", scope }), pending.packageId, 2);
+    await assert.rejects(stat(file), { code: "ENOENT" });
+    await repository.transaction(scope, async tx => {
+      assert.deepEqual(await tx.quota(), { count: 0, bytes: 0, lifetimeCount });
+      assert.equal((await tx.findVersion(record.pluginId, record.version))?.state, "deleted");
+    }, { readOnly: true });
+
+    const lost = createMixedLibraryFixture(scope).byKey.v2ReservedSettled;
+    const interrupted = createRoomPluginHttpPackageService(access, () => ({
+      ...blobs,
+      async read() { throw new RoomPluginBlobIoError("read", new Error("temporary")); }
+    }));
+    await assert.rejects(interrupted.savePackage(author, lost.artifact.bytes, 2), /plugin_blob_read_failed/);
+    const reserved = await repository.transaction(scope, tx => tx.findVersion(lost.record.pluginId, lost.record.version),
+      { readOnly: true });
+    assert.equal(reserved?.state, "reserved");
+    assert.ok(reserved?.uploadSettled);
+    await rm(join(root, reserved.storageKey));
+    const recovered = createRoomPluginAccess(repository);
+    const resumed = createRoomPluginHttpPackageService(recovered, () => blobs);
+    const caller = recovered.author({ actorType: "administrator", scope });
+    await assert.rejects(resumed.savePackage(caller, lost.artifact.bytes, 2), /plugin_blob_read_failed/);
+    await repository.transaction(scope, async tx => {
+      assert.deepEqual(await tx.quota(), { count: 0, bytes: 0, lifetimeCount: lifetimeCount + 1 });
+      assert.equal((await tx.getPackage(reserved.packageId))?.state, "deleted");
+    }, { readOnly: true });
+  } finally { await rm(root, { recursive: true, force: true }); }
+  await exerciseS3Retries(repository, scope, block);
+}
+
+test("open 404 bodies cannot block legacy documents or confirm a missing plugin", { timeout: 6000 }, async () => {
+  const legacy: string[] = [];
+  const closed: Promise<unknown>[] = [];
+  const server = createServer((req, res) => {
+    if (req.url === "/legacy/document") {
+      legacy.push(req.method!);
+      return req.method === "GET" ? res.end("old") : res.writeHead(204).end();
+    }
+    closed.push(once(res, "close"));
+    res.writeHead(404).write("<Error><Code>NoSuchKey</Code></Error>");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const current = { type: "s3", provider: "minio-default", endpoint: `http://127.0.0.1:${address.port}`,
+      bucket: "plugins", region: "test", accessKeyId: "test", secretAccessKey: "test" } as const;
+    const stores = { current, legacy: { ...current, bucket: "legacy" } };
+    assert.deepEqual(await readDocumentBytes(stores, "document", 3), { bytes: Buffer.from("old"), legacy: true });
+    await deleteDocumentBytes(stores, "document");
+    assert.deepEqual(legacy, ["GET", "DELETE"]);
+    const scope = { tenantId: "test", roomId: randomUUID() };
+    const key = createMixedLibraryFixture(scope).byKey.v2CleanupPending.record.storageKey;
+    const blobs = createRoomPluginBlobStorage(current);
+    await Promise.all([assert.rejects(blobs.read(scope, key), error => error instanceof RoomPluginBlobIoError
+      && !isUnrecoverableBlobRead(error)), assert.rejects(blobs.delete(scope, key), RoomPluginBlobIoError)]);
+    assert.equal(closed.length, 4);
+    await Promise.all(closed);
+  } finally { server.closeAllConnections(); server.close(); }
+});
+
+async function exerciseS3Retries(repository: RoomPluginRepository, scope: RoomPluginScope,
+  block: (blocked: boolean) => Promise<void>) {
+  const { legacyWelcome, v2Deleted, v2CleanupPending, v2ReservedUnsettled } = createMixedLibraryFixture(scope).byKey;
+  const objects = new Map<string, Buffer>();
+  const requests: string[] = [];
+  let putStatus = 200;
+  const delayed: Array<() => void> = [];
+  let getStatus = 200;
+  let deleteStatus = 503;
+  let errorBody = "";
+  const server = createServer(async (req, res) => {
+    const key = req.url!;
+    requests.push(req.method!);
+    if (key === "/error") return res.writeHead(200).end("<html>Proxy error</html>");
+    if (req.method === "PUT") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      if (putStatus !== 200) {
+        delayed.push(() => { objects.set(key, Buffer.concat(chunks)); });
+        return res.writeHead(putStatus, putStatus === 303 ? { location: "/error" } : {}).end(errorBody);
+      }
+      objects.set(key, Buffer.concat(chunks));
+      return res.writeHead(200).end();
+    }
+    if (req.method === "DELETE") {
+      if (deleteStatus === 204) objects.delete(key);
+      return res.writeHead(deleteStatus).end(errorBody);
+    }
+    if (getStatus === 302) return res.writeHead(302, { location: "/error" }).end();
+    const bytes = objects.get(key);
+    if (!bytes) return res.writeHead(404).end("<Error><Code>NoSuchKey</Code></Error>");
+    if (getStatus === 404) return res.writeHead(404).end(errorBody);
+    res.writeHead(getStatus).end(getStatus === 206 ? bytes.subarray(0, 10) : bytes);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const blobs = createRoomPluginBlobStorage({ type: "s3", provider: "minio-default",
+      endpoint: `http://127.0.0.1:${address.port}`, bucket: "plugins", region: "test",
+      accessKeyId: "test", secretAccessKey: "test" });
+    const actor = { actorType: "administrator", scope } as const;
+    const access = createRoomPluginAccess(repository);
+    const service = createRoomPluginHttpPackageService(access, () => ({
+      ...blobs, async put(...args) { await blobs.put(...args); await block(true); }
+    }));
+    const { artifact, record } = v2CleanupPending;
+    await assert.rejects(service.savePackage(access.author(actor), artifact.bytes, 2), /plugin_operation_pending/);
+    await block(false);
+    const pending = await repository.transaction(scope, tx => tx.findVersion(record.pluginId, record.version), { readOnly: true });
+    assert.equal(pending?.state, "cleanup-pending");
+    const restarted = createRoomPluginAccess(repository);
+    const retry = createRoomPluginHttpPackageService(restarted, () => blobs);
+    const author = restarted.author(actor);
+    deleteStatus = 404;
+    const ambiguous = [
+      "Proxy error", "<Error><Code>NoSuchBucket</Code></Error>",
+      "<Error><Code>NoSuchKey</Code></Error><Error><Code>NoSuchBucket</Code></Error>",
+      "<Error><Code>NoSuchKey</Code><Key>other</Key></Error>",
+      "<Error><Code>NoSuchKey</Code><BucketName>other</BucketName></Error>",
+      "<Error><Code>NoSuchKey</Code><Code>NoSuchBucket</Code></Error>"
+    ];
+    for (errorBody of ambiguous) {
+      await assert.rejects(retry.deletePackage(author, pending.packageId, 2), /plugin_operation_pending/);
+      assert.equal(objects.size, 1);
+      await repository.transaction(scope, async tx => {
+        assert.equal((await tx.getPackage(pending.packageId))?.state, "cleanup-pending");
+        assert.equal((await tx.quota()).bytes, artifact.bytes.byteLength);
+      }, { readOnly: true });
+    }
+    deleteStatus = 204;
+    await retry.deletePackage(author, pending.packageId, 2);
+    assert.equal(objects.size, 0);
+    await repository.transaction(scope, async tx => {
+      assert.equal((await tx.getPackage(pending.packageId))?.state, "deleted");
+      assert.equal((await tx.quota()).bytes, 0);
+    }, { readOnly: true });
+
+    deleteStatus = 404;
+    errorBody = `<Error><Code>NoSuchKey</Code><Key>${pending.storageKey}</Key><BucketName>plugins</BucketName></Error>`;
+    await blobs.delete(scope, pending.storageKey);
+
+    putStatus = 403;
+    errorBody = "<Error><Code>RequestTimeTooSkewed</Code></Error>";
+    for (const { artifact, record } of [legacyWelcome, v2Deleted]) {
+      deleteStatus = 403;
+      requests.length = 0;
+      const format = record.manifest.schemaVersion;
+      await assert.rejects(retry.savePackage(author, artifact.bytes, format), /plugin_operation_pending/);
+      assert.deepEqual(requests, ["PUT", "DELETE"]);
+      const rejected = await repository.transaction(scope, async tx => {
+        assert.equal((await tx.quota()).bytes, artifact.bytes.byteLength);
+        return tx.findVersion(record.pluginId, record.version);
+      }, { readOnly: true });
+      assert.equal(rejected?.state, "cleanup-pending");
+      assert.equal(rejected.uploadSettled, true);
+      // After clock correction a new service can complete the signed DELETE.
+      deleteStatus = 204;
+      const recovered = createRoomPluginAccess(repository);
+      await createRoomPluginHttpPackageService(recovered, () => blobs)
+        .deletePackage(recovered.author(actor), rejected.packageId, format);
+      await repository.transaction(scope, async tx => {
+        assert.equal((await tx.getPackage(rejected.packageId))?.state, "deleted");
+        const quota = await tx.quota();
+        assert.equal(quota.count, 0);
+        assert.equal(quota.bytes, 0);
+      }, { readOnly: true });
+    }
+    putStatus = 200;
+    requests.length = 0;
+    const save = () => retry.savePackage(author, v2ReservedUnsettled.artifact.bytes, 2);
+    for (getStatus of [206, 302]) {
+      await assert.rejects(save(), /plugin_blob_read_failed/);
+      assert.equal(objects.size, 1);
+    }
+    getStatus = 404;
+    for (errorBody of ambiguous) await assert.rejects(save(), /plugin_blob_read_failed/);
+    getStatus = 200;
+    assert.equal((await save()).state, "ready");
+    assert.deepEqual(requests, ["PUT", "GET", "GET", ...ambiguous.map(() => "GET"), "GET"]);
+
+    let quotaBytes = v2ReservedUnsettled.artifact.bytes.byteLength;
+    errorBody = "<Error><Code>AccessDenied</Code></Error>";
+    putStatus = 403;
+    await assert.rejects(blobs.put(scope, pending.storageKey, artifact.bytes), /plugin_blob_put_failed/);
+    for (errorBody of [
+      "<Error><Code>RequestTimeTooSkewed</Code><Key>other</Key></Error>",
+      "<Error><Code>RequestTimeTooSkewed</Code><Code>AccessDenied</Code></Error>"
+    ]) await assert.rejects(blobs.put(scope, pending.storageKey, artifact.bytes), /plugin_blob_write_unconfirmed/);
+    delayed.length = 0;
+    for (putStatus of [202, 303, 499, 403]) {
+      if (putStatus === 403) errorBody = "Proxy error";
+      requests.length = 0;
+      const id = `late-put-${putStatus}`;
+      const { bytes } = createRoomPluginV2Artifact({
+        schemaVersion: 2, sdkApiVersion: 2, id, version: "2.0.0", displayName: id, configSchema: {}
+      }, "export function mount() {}");
+      const upload = () => retry.savePackage(author, bytes, 2);
+      await assert.rejects(upload(), /plugin_operation_pending/);
+      const count: number = objects.size;
+      const completePut = delayed.shift();
+      assert.ok(completePut);
+      completePut();
+      assert.equal(objects.size, count + 1);
+      await assert.rejects(upload(), /plugin_upload_pending/);
+      assert.deepEqual(requests, ["PUT"]);
+      quotaBytes += bytes.byteLength;
+      await repository.transaction(scope, async tx => {
+        const late = await tx.findVersion(id, "2.0.0");
+        assert.equal(late?.state, "reserved");
+        assert.equal(late.uploadSettled, false);
+        assert.equal((await tx.quota()).bytes, quotaBytes);
+      }, { readOnly: true });
+    }
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+test("Memory releases v2 quota only after confirmed cleanup and retries ambiguous S3 responses", async () => {
+  const scope = { tenantId: "demo-tenant", roomId: "compensation" };
+  let blocked = false;
+  const adapter = createMemoryRoomPlugins(() => scope, {
+    minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check() { if (blocked) throw new IdentityStorageError("room_blocked"); }
+  });
+  await exerciseV2Compensation(adapter.repository, scope, async value => { blocked = value; });
+});
+
+test("PostgreSQL releases v2 quota only after confirmed cleanup and retries ambiguous S3 responses", {
+  skip: skipPostgres, timeout: 60_000
+}, async t => {
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+  await storage.identityProtocol.raise(2);
+  const activate = await releaseFixture(t, pool);
+  await activate();
+  const { tenantId, roomId } = await storage.createRoom({
+    tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Compensation"
+  });
+  await exerciseV2Compensation(createPostgresRoomPluginAdapter(pool).repository, { tenantId, roomId }, async blocked => {
+    await pool.query("update rooms set disabled_at=case when $3 then now() end where tenant_id=$1 and room_id=$2",
+      [tenantId, roomId, blocked]);
+  });
+});
+
+test("PostgreSQL policy restore fences v2 settlement and compensation before publication", {
+  skip: skipPostgres, timeout: 60_000
+}, async t => {
+  const { pool, schema, connectionHref } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+  await storage.identityProtocol.raise(2);
+  const url = new URL(connectionHref);
+  const env = { ...process.env, PGHOST: url.hostname, PGPORT: url.port, PGUSER: decodeURIComponent(url.username),
+    PGPASSWORD: decodeURIComponent(url.password), PGDATABASE: decodeURIComponent(url.pathname.slice(1)) };
+  const dump = execFileSync("pg_dump", ["--table", `${schema}.room_identity_protocol_policy`,
+    "--clean", "--no-owner", "--no-privileges"], { env, stdio: "pipe" });
+  const restore = () => execFileSync("psql", ["-Xq", "-v", "ON_ERROR_STOP=1"], { env, input: dump, stdio: "pipe" });
+  const activate = await releaseFixture(t, pool);
+  await activate();
+  const { tenantId, roomId } = await storage.createRoom({
+    tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Policy restore"
+  });
+  const scope = { tenantId, roomId };
+  const access = storage.roomPluginAccess;
+  const author = access.author({ actorType: "administrator", scope });
+  const { bytes } = createMixedLibraryFixture(scope).byKey.v2RoomChess.artifact;
+  const f = pluginHttpFixture();
+  const ticket = await author.reservePackage(bytes, f.blobs.backendFingerprint);
+  await f.blobs.put(scope, ticket.package.storageKey, bytes);
+  restore();
+  await assert.rejects(access.continuation.settleUpload(ticket, "acked"), hasStorageError("plugin_invalid_transition"));
+  assert.deepEqual(await storage.roomPlugins.listPackages(scope), [ticket.package]);
+  await activate();
+  assert.equal(await access.continuation.settleUpload(ticket, "acked"), null);
+
+  const read = f.blobs.read;
+  const service = createRoomPluginHttpPackageService(access, () => ({
+    ...f.blobs,
+    async read(target, key) {
+      const stored = await read(target, key);
+      restore();
+      await pool.query("update rooms set disabled_at=now() where tenant_id=$1 and room_id=$2", [tenantId, roomId]);
+      return stored;
+    }
+  }));
+  await assert.rejects(service.savePackage(author, bytes, 2), error => {
+    assert.ok(error instanceof RoomPluginHttpOperationPending);
+    assert.ok(error.cause instanceof IdentityStorageError && error.cause.code === "room_blocked");
+    return hasStorageError("plugin_invalid_transition")(error.cleanupCause);
+  });
+  assert.deepEqual(await storage.roomPlugins.listPackages(scope), [{ ...ticket.package, uploadSettled: true }]);
+  assert.ok(f.objects.has(ticket.package.storageKey));
+  assert.ok(!f.calls.includes("delete"));
+  await pool.query("update rooms set disabled_at=null where tenant_id=$1 and room_id=$2", [tenantId, roomId]);
+  await assert.rejects(author.publishPackage(ticket), hasStorageError("plugin_invalid_transition"));
+  await activate();
+  const retry = createRoomPluginHttpPackageService(access, f.deps.getBlobs);
+  assert.equal((await retry.savePackage(author, bytes, 2)).state, "ready");
+  assert.equal(f.calls.filter(call => call === "put").length, 1);
+
+  const next = await author.reservePackage(createMixedLibraryFixture(scope).byKey.v2LocalTrainer.artifact.bytes,
+    f.blobs.backendFingerprint);
+  restore();
+  await storage.roomPlugins.beginRoomDeletion(scope);
+  const cleanup = await access.continuation.settleUpload(next, "rejected");
+  assert.ok(cleanup);
+  await access.continuation.confirmDeletion(cleanup);
+  assert.equal((await storage.roomPlugins.getPackage(scope, next.package.packageId))?.state, "deleted");
+});
+
+test("PostgreSQL bootstrap requires its original installation even after restore into the same database", {
+  skip: skipPostgres, timeout: 60_000
+}, async t => {
+  // The installer checks every user schema, so unrelated fixtures must live in another database.
+  const url = new URL(process.env.VRATA_TEST_POSTGRES_URL!);
+  const root = new Pool({ connectionString: url.href });
+  const name = `bootstrap_${randomUUID().replaceAll("-", "")}`;
+  url.pathname = `/${name}`;
+  const connectionHref = url.href;
+  const pool = new Pool({ connectionString: connectionHref });
+  let created = false;
+  t.after(async () => {
+    try {
+      await pool.end();
+      if (created) await root.query(`drop database "${name}"`);
+    } finally { await root.end(); }
+  });
+  await root.query(`create database "${name}" template template0`);
+  created = true;
+  const storage = new PostgresStorage(pool);
+  const database = (await pool.query(`select system_identifier::text || ':' || oid::text as identity
+    from pg_control_system(), pg_database where datname=current_database()`)).rows[0].identity;
+  const command = (...args: string[]) => runCommand([], args);
+  const runCommand = (options: string[], args: string[]) => JSON.parse(execFileSync(process.execPath, [
+    ...options,
+    fileURLToPath(new URL("./activate-v2.js", import.meta.url)), ...args
+  ], { env: { ...process.env, POSTGRES_URL: connectionHref, STATE_TOKEN_SECRET: randomUUID() }, encoding: "utf8", stdio: "pipe" }));
+  const fresh = ["--activate-fresh-with-identity-v2", "--database", database];
+  const candidate = "b".repeat(40);
+  const args = [...fresh, "--release", "12-1", candidate];
+  const bootstrap = (overrides = {}) => {
+    const grant = { bootstrap: true, database, attempt: "12-1", candidate, rollback: null, formats: "1,2", ...overrides };
+    // Simulate only the container mount; execute the actual CLI and installation transaction.
+    const preload = `
+      import fs from "node:fs/promises";
+      const read = fs.readFile, path = "/run/vrata-plugin-activation.json";
+      fs.readFile = async (file, ...rest) => {
+        if (file === "/proc/self/mountinfo") return "1 2 0:1 /grant " + path + " ro - ext4 /dev/test rw";
+        if (file === path) return JSON.stringify(${JSON.stringify(grant)});
+        return read(file, ...rest);
+      };`;
+    return runCommand(["--import", "data:text/javascript," + encodeURIComponent(preload)], args);
+  };
+  assert.throws(() => command(...fresh));
+  assert.throws(() => command(...args));
+  for (const mismatch of [{ bootstrap: false }, { database: "0:0" }, { attempt: "12-2" },
+    { candidate: "a".repeat(40) }, { rollback: candidate }, { formats: "1" }]) {
+    assert.throws(() => bootstrap(mismatch));
+  }
+  assert.equal((await pool.query("select to_regclass('room_identity_protocol_policy') as policy")).rows[0].policy, null);
+  const verify = (proof: string) => command("--verify-bootstrap", "--database", database, "--installation", proof);
+  await pool.query("create schema restored; create table restored.rooms (id int)");
+  assert.throws(bootstrap);
+  await pool.query("drop schema restored cascade");
+  const { stagingTemplateRooms } = await import(new URL("../../../../tools/seed-staging-template-fixtures.mjs", import.meta.url).href);
+  const fixtures = await stagingTemplateRooms();
+  await assert.rejects(storage.bootstrapPluginDatabase(database, async client => {
+    assert.equal((await client.query("select 1 from rooms where room_id like 'qa-legacy-%'")).rowCount, 30);
+    throw new Error("abort activation");
+  }, fixtures), /abort activation/);
+  assert.equal((await pool.query("select to_regclass('rooms') as rooms")).rows[0].rooms, null);
+  await storage.init();
+  await storage.identityProtocol.raise(2);
+  assert.throws(() => command("--confirm-irreversible"));
+  const policyFile = async () => (await pool.query(`select tableoid::text || ':' || pg_relation_filenode(tableoid)::text as id
+    from room_identity_protocol_policy`)).rows[0].id;
+  const original = await policyFile();
+  const env = { ...process.env, PGHOST: url.hostname, PGPORT: url.port, PGUSER: decodeURIComponent(url.username),
+    PGPASSWORD: decodeURIComponent(url.password), PGDATABASE: decodeURIComponent(url.pathname.slice(1)) };
+  const dump = execFileSync("pg_dump", ["--schema", "public", "--clean", "--if-exists", "--no-owner", "--no-privileges"],
+    { env, stdio: "pipe", maxBuffer: 16 * 1024 * 1024 });
+  const { tenantId, roomId } = await storage.createRoom({
+    tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Restore"
+  });
+  // A data-only restore can add a room without replacing any table or adding a single plugin.
+  const rooms = execFileSync("pg_dump", ["--schema=public", "--data-only", "--inserts", "--on-conflict-do-nothing"],
+    { env, stdio: "pipe", maxBuffer: 16 * 1024 * 1024 });
+  await pool.query("delete from rooms where room_id=$1", [roomId]);
+  assert.equal((await pool.query("select 1 from rooms where room_id=$1", [roomId])).rowCount, 0);
+  execFileSync("psql", ["-Xq", "-v", "ON_ERROR_STOP=1"], { env, input: rooms, stdio: "pipe" });
+  assert.equal((await pool.query("select 1 from rooms where room_id=$1", [roomId])).rowCount, 1);
+  assert.equal((await pool.query("select 1 from room_plugin_packages union all select 1 from room_plugin_state union all select 1 from room_plugin_bindings")).rowCount, 0);
+  assert.equal(await policyFile(), original);
+  assert.throws(bootstrap);
+  assert.throws(() => verify(original));
+  await assert.rejects(activateRoomPluginsV2(pool, false, database, original), /bootstrap_unconfirmed/);
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  const f = pluginHttpFixture();
+  const access = storage.roomPluginAccess;
+  const legacy = await createRoomPluginHttpPackageService(access, f.deps.getBlobs).savePackage(
+    access.author({ actorType: "administrator", scope: { tenantId, roomId } }), f.bytes);
+  // Interrupt a clean restore just after recreating public. Neither the old
+  // command nor self-supplied release arguments can install a new floor here.
+  const cleanDump = execFileSync("pg_dump", ["--schema=public", "--clean", "--if-exists", "--no-owner",
+    "--no-privileges", "--inserts", "--on-conflict-do-nothing"], { env, stdio: "pipe", encoding: "utf8" });
+  const boundary = "CREATE SCHEMA public;";
+  assert.ok(cleanDump.includes(boundary));
+  const apply = (input: string) => execFileSync("psql", ["-Xq", "-v", "ON_ERROR_STOP=1"], { env, input, stdio: "pipe" });
+  apply(cleanDump.slice(0, cleanDump.indexOf(boundary) + boundary.length));
+  assert.throws(() => command(...fresh));
+  assert.throws(() => command(...args));
+  assert.equal((await pool.query("select to_regclass('room_identity_protocol_policy') as policy")).rows[0].policy, null);
+  apply(cleanDump);
+  const restoredPolicy = await policyFile();
+  assert.notEqual(restoredPolicy, original);
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  assert.deepEqual(await storage.roomPlugins.listPackages({ tenantId, roomId }), [legacy]);
+  const truncate = "truncate room_plugin_bindings, room_plugin_packages, room_plugin_state";
+  for (const mode of ["--data-only", "--clean"]) {
+    const library = execFileSync("pg_dump", ["--table", "public.room_plugin_*", mode, "--no-owner", "--no-privileges"],
+      { env, stdio: "pipe" });
+    await pool.query(truncate);
+    execFileSync("psql", ["-Xq", "-v", "ON_ERROR_STOP=1"], { env, input: library, stdio: "pipe" });
+    assert.deepEqual(await storage.roomPlugins.listPackages({ tenantId, roomId }), [legacy]);
+    assert.throws(bootstrap);
+    assert.equal(await policyFile(), restoredPolicy);
+    assert.throws(() => verify(restoredPolicy));
+    await assert.rejects(activateRoomPluginsV2(pool, true, database, restoredPolicy), /room_plugin_bootstrap_unconfirmed/);
+    assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  }
+  const partial = execFileSync("pg_dump", ["--table=public.room_plugin_*", "--section=pre-data", "--section=data",
+    "--no-owner", "--no-privileges"], { env, stdio: "pipe" });
+  await pool.query(`insert into tenants values ('restored', 'Restored');
+    insert into assets (asset_id, tenant_id, kind, url) values ('saved', 'restored', 'image', '/saved')`);
+  const assets = execFileSync("pg_dump", ["--table=public.tenants", "--table=public.assets",
+    "--no-owner", "--no-privileges"], { env, stdio: "pipe" });
+  const role = (await pool.query("select quote_ident(current_user) as name")).rows[0].name;
+  await pool.query(`alter schema public rename to ${role}`);
+  const roleDump = execFileSync("pg_dump", ["--schema", role, "--no-owner", "--no-privileges"],
+    { env, stdio: "pipe", maxBuffer: 16 * 1024 * 1024 });
+  await pool.query(`alter schema ${role} rename to public`);
+  const reset = "drop schema public cascade; create schema public";
+  // Restore from a separate session after the emptiness check, before the corresponding DDL.
+  async function raceRestore(input: Buffer, ddl: string, expected: RegExp | ReturnType<typeof hasPgCode>) {
+    await pool.query(reset);
+    const installer = await pool.connect();
+    const query = installer.query;
+    let restored = false;
+    const hook = t.mock.method(installer, "query", (...args: unknown[]) => {
+      if (!restored && String(args[0]).includes(ddl)) {
+        execFileSync("psql", ["-Xq", "-v", "ON_ERROR_STOP=1"], { env, input, stdio: "pipe", timeout: 5000 });
+        restored = true;
+      }
+      return Reflect.apply(query, installer, args);
+    });
+    installer.release();
+    try {
+      await assert.rejects(storage.bootstrapPluginDatabase(database, async () => assert.fail("unexpected activation"), fixtures),
+        expected);
+    } finally { hook.mock.restore(); }
+    assert.ok(restored);
+    assert.deepEqual((await pool.query(`select to_regclass('rooms') as rooms,
+      to_regclass('room_identity_protocol_policy') as policy`)).rows, [{ rooms: null, policy: null }]);
+  }
+  await raceRestore(partial, "room_plugin_state (", hasPgCode("42P07"));
+  assert.deepEqual((await pool.query("select package_id from room_plugin_packages")).rows, [{ package_id: legacy.packageId }]);
+  await raceRestore(assets, "tenants (tenant_id text", /room_plugin_bootstrap_not_new/);
+  assert.deepEqual((await pool.query(`select tenant_id, asset_id from tenants join assets using (tenant_id)`)).rows,
+    [{ tenant_id: "restored", asset_id: "saved" }]);
+  assert.equal((await pool.query("select to_regclass('room_plugin_packages') as packages")).rows[0].packages, null);
+  await pool.query(reset);
+  // CREATE has finished, so catalog SHARE locks succeed. COMMIT between the
+  // observer's empty snapshot and activation must still invalidate bootstrap.
+  const restore = await pool.connect();
+  let committed = false;
+  let checks = 0;
+  const query = Client.prototype.query;
+  const hook = t.mock.method(Client.prototype, "query", function(this: Client, ...args: unknown[]) {
+    const result = Reflect.apply(query, this, args);
+    if (!String(args[0]).includes("current_schema() = 'public'")) return result;
+    if (++checks !== 2) return result;
+    return Promise.resolve(result).then(async rows => {
+      await restore.query("commit");
+      committed = true;
+      return rows;
+    });
+  });
+  try {
+    await restore.query(`begin; create schema restored; create table restored.room_plugin_packages(package_id text);
+      insert into restored.room_plugin_packages values ('legacy')`);
+    await assert.rejects(storage.bootstrapPluginDatabase(database, async () => assert.fail("unexpected activation"), fixtures),
+      /room_plugin_bootstrap_database_busy/);
+    assert.ok(committed);
+  } finally {
+    hook.mock.restore();
+    if (!committed) await restore.query("rollback");
+    restore.release();
+  }
+  assert.deepEqual((await pool.query(`select package_id, to_regclass('public.room_identity_protocol_policy') as policy
+    from restored.room_plugin_packages`)).rows, [{ package_id: "legacy", policy: null }]);
+  await pool.query("drop schema restored cascade");
+  // The default "$user", public path would switch policy tables after the observer's check.
+  await assert.rejects(storage.bootstrapPluginDatabase(database, async client => {
+    assert.throws(() => execFileSync("psql", ["-Xq", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"], {
+      env, input: roleDump.toString().replace("SET lock_timeout = 0;", "SET lock_timeout = '300ms';"),
+      stdio: "pipe", timeout: 5000
+    }), (error: { stderr?: Buffer }) => /55P03/.test(String(error.stderr)));
+    await assert.rejects(pool.query("set local lock_timeout='300ms'; create table public.restored(id int)"),
+      hasPgCode("55P03"));
+    assert.equal((await client.query("show search_path")).rows[0].search_path, "public");
+    throw new Error("abort after concurrent restore");
+  }, fixtures), /abort after concurrent restore/);
+  execFileSync("psql", ["-Xq", "-v", "ON_ERROR_STOP=1"], { env, input: roleDump, stdio: "pipe" });
+  assert.throws(bootstrap);
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  assert.deepEqual(await storage.roomPlugins.listPackages({ tenantId, roomId }), [legacy]);
+  await pool.query(`drop schema ${role} cascade`);
+  const { installation, raised } = bootstrap();
+  assert.equal(raised, true);
+  assert.equal(installation, await policyFile());
+  assert.equal(await storage.identityProtocol.minimum(), 2);
+  assert.ok(await storage.identityProtocol.mediaNamespace());
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 2);
+  assert.equal((await pool.query(`select 1 from room_page_settings where room_id like 'qa-legacy-room-pages-model-%'
+    and visibility='authenticated'`)).rowCount, 2);
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { once } from "node:events";
+    import { startApiServer } from "./apps/api/dist/index.js";
+    import { seedStagingTemplateFixtures } from "./tools/seed-staging-template-fixtures.mjs";
+    const server = startApiServer(0);
+    await once(server, "listening");
+    const { rooms } = await seedStagingTemplateFixtures("http://127.0.0.1:" + server.address().port,
+      process.env.CONTROL_PLANE_ADMIN_TOKEN, (url, options) => {
+        if (options.method === "POST") throw new Error("missing bootstrap room");
+        return fetch(url, options);
+      });
+    process.exit(rooms.length === 30 ? 0 : 1);
+  `], { cwd: new URL("../../../../", import.meta.url), stdio: "ignore", timeout: 15000,
+    env: { NODE_ENV: "test", POSTGRES_URL: connectionHref, STATE_TOKEN_SECRET: randomUUID(), CONTROL_PLANE_ADMIN_TOKEN: randomUUID() } });
+  await storage.init();
+  assert.throws(bootstrap);
+  assert.deepEqual(verify(installation), { ok: true, before: 2, after: 2, raised: false, dryRun: true });
+  // Rewriting the heap preserves the table OID. Even an idempotent retry must verify the proof.
+  await pool.query("vacuum full room_identity_protocol_policy");
+  assert.equal((await pool.query("select tableoid::text as oid from room_identity_protocol_policy")).rows[0].oid,
+    installation.split(":")[0]);
+  await assert.rejects(activateRoomPluginsV2(pool, false, database, installation), /bootstrap_installation_mismatch/);
+  execFileSync("psql", ["-Xq", "-v", "ON_ERROR_STOP=1"], { env, input: dump, stdio: "pipe" });
+  // The same dump arriving before the one-shot installer must never gain a new proof.
+  assert.throws(bootstrap);
+  await storage.init();
+  await assert.rejects(activateRoomPluginsV2(pool, false, database, installation), /bootstrap_installation_mismatch/);
+  assert.throws(() => verify(installation));
+  assert.throws(() => command("--confirm-irreversible", "--database", database));
+  assert.throws(() => command("--confirm-irreversible", "--database", database,
+    "--release", "12-1", "b".repeat(40), "a".repeat(40)));
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+});
+
+test("PostgreSQL serializes activation with upload admission and keeps mixed writes across restart", {
+  skip: skipPostgres, timeout: 60_000
+}, async t => {
+  const { pool, connectionHref } = await createIsolatedPostgres(fn => t.after(fn));
+  const storage = new PostgresStorage(pool);
+  await storage.init();
+  await storage.identityProtocol.raise(2);
+  const { tenantId, roomId } = await storage.createRoom({
+    tenantId: "demo-tenant", templateId: "meeting-room-basic", name: "Upload race"
+  });
+  const scope = { tenantId, roomId };
+  const f = pluginHttpFixture();
+  const bytes = createMixedLibraryFixture(scope).byKey.v2RoomChess.artifact.bytes;
+  const save = (api: PostgresStorage, format: 1 | 2) => {
+    const access = api.roomPluginAccess;
+    return createRoomPluginHttpPackageService(access, f.deps.getBlobs).savePackage(
+      access.author({ actorType: "administrator", scope }), format === 2 ? bytes : f.bytes, format);
+  };
+  await assert.rejects(save(storage, 2), hasStorageError("plugin_invalid_transition"));
+  assert.deepEqual(await storage.roomPlugins.listPackages(scope), []);
+  assert.equal(f.objects.size, 0);
+  await save(storage, 1);
+  // Hold the author admission open. The raising transaction must wait for its shared policy lock.
+  const contender = new Pool({ connectionString: connectionHref, statement_timeout: 300, max: 1 });
+  const activate = await releaseFixture(t, pool);
+  try {
+    await createPostgresRoomPluginAdapter(pool).repository.transaction(scope, async tx => {
+      assert.equal(tx.pluginSchemaVersion, 1);
+      await assert.rejects(activate(contender), hasPgCode("57014"));
+    }, { access: { actor: { actorType: "administrator", scope }, author: true } });
+  } finally { await contender.end(); }
+  assert.equal(await storage.identityProtocol.roomPluginSchemaVersion(), 1);
+  const [activation, raced] = await Promise.all([activate(),
+    save(storage, 2).catch(error => {
+      if (!hasStorageError("plugin_invalid_transition")(error)) throw error;
+      return null;
+    })]);
+  assert.equal(activation.raised, true);
+  const ready = raced ?? await save(storage, 2);
+  const restarted = new PostgresStorage(pool);
+  await restarted.init();
+  assert.deepEqual(await activate(), { before: 2, after: 2, dryRun: false, raised: false });
+  assert.deepEqual(await save(restarted, 2), ready);
+  assert.deepEqual((await restarted.roomPlugins.listPackages(scope)).map(pkg => pkg.manifest.schemaVersion).sort(), [1, 2]);
+  assert.equal(f.calls.filter(call => call === "put").length, 2);
 });
 
 test("PostgreSQL lock timeout rolls back schema installation and runtime plugin transactions atomically", {

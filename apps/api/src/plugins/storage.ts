@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { bindingDescriptorSha256, resolvePluginBinding, type RoomPluginBindingPolicy } from "./access-policy.js";
 import { ROOM_PLUGIN_LIMITS, validateRoomPluginCapabilities, validateRoomPluginData } from "@vrata/room-plugin-sdk";
-import { validateRoomPluginArtifact, validateRoomPluginSha256, type ValidatedRoomPluginArtifact,
+import { validateAnyRoomPluginArtifact, validateRoomPluginArtifact, validateRoomPluginSha256, type ValidatedRoomPluginArtifact,
   type ValidatedRoomPluginV2Artifact } from "@vrata/room-plugin-sdk/artifact";
 import { validateBindingConfig, validatePersistedRoomPluginManifest } from "./format.js";
 import { RoomPluginStorageError, type RoomPluginBindingDescriptor, type RoomPluginBindingInput, type RoomPluginRepository, type RoomPluginScope,
@@ -60,11 +60,20 @@ export interface RoomPluginUploadPolicy {
   assertWritable(version: RoomPluginPackage["manifest"]["schemaVersion"], threshold: RoomPluginTransaction["pluginSchemaVersion"]): void;
 }
 
-// R remains a v1 writer even when rolling back from a database already activated by W.
+// Unscoped storage has no admission transaction and remains v1-only.
 export const legacyUploadPolicy: RoomPluginUploadPolicy = {
   validate: validateRoomPluginArtifact,
   assertWritable(version) {
     if (version !== 1) throw new RoomPluginStorageError("plugin_invalid_transition");
+  }
+};
+
+export const authorUploadPolicy: RoomPluginUploadPolicy = {
+  validate: validateAnyRoomPluginArtifact,
+  assertWritable(version, threshold) {
+    if (version !== 1 && !(version === 2 && threshold === 2)) {
+      throw new RoomPluginStorageError("plugin_invalid_transition");
+    }
   }
 };
 

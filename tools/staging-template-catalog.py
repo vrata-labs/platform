@@ -145,6 +145,11 @@ def assert_target_allowed(marker, status, target_contract, target_sha, minimum_i
             raise ValueError("template_rollback_requires_reference_capable_image")
 
 
+USER_RELATIONS_SQL = """from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace
+    where n.nspname not in ('pg_catalog','information_schema') and n.nspname !~ '^pg_(toast|temp)'
+    and c.relkind in ('r','p','v','m','S','f')"""
+
+
 class CatalogHost:
     def __init__(self, root, state_dir=None):
         self.root = Path(root).resolve()
@@ -303,7 +308,9 @@ class CatalogHost:
             raise RuntimeError("template_rollout_postgres_not_running")
         result = self.run(self.compose + ["exec", "-T", "postgres", "sh", "-c",
                          'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh",
-                         "select json_build_object('relations', (select count(*) from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace where n.nspname not in ('pg_catalog','information_schema') and n.nspname !~ '^pg_(toast|temp)' and c.relkind in ('r','p','v','m','S','f')), 'templates', exists(select 1 from pg_catalog.pg_class where oid=to_regclass('public.templates') and relkind in ('r','p')), 'rooms', exists(select 1 from pg_catalog.pg_class where oid=to_regclass('public.rooms') and relkind in ('r','p')))"])
+                         f"select json_build_object('relations', (select count(*) {USER_RELATIONS_SQL}), "
+                         "'templates', exists(select 1 from pg_catalog.pg_class where oid=to_regclass('public.templates') and relkind in ('r','p')), "
+                         "'rooms', exists(select 1 from pg_catalog.pg_class where oid=to_regclass('public.rooms') and relkind in ('r','p')))"])
         try:
             status = json.loads(result)
         except json.JSONDecodeError:

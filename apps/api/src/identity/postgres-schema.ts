@@ -232,7 +232,7 @@ const columns = [
   ["room_identity_recoveries_v2", "consumed_at", "timestamp with time zone", false]
 ];
 
-export async function installRoomIdentitySchema(client: PoolClient): Promise<void> {
+export async function installRoomIdentitySchema(client: PoolClient, requireNewPolicy = false): Promise<void> {
   await client.query(`
     alter table room_invites add column if not exists protocol_version integer not null default 1;
     do $invite$
@@ -255,6 +255,8 @@ export async function installRoomIdentitySchema(client: PoolClient): Promise<voi
           minimum_protocol integer not null constraint identity_protocol_minimum check (minimum_protocol >= 1)
         );
         insert into room_identity_protocol_policy values (true, 1);
+      elsif ${requireNewPolicy} then
+        raise exception 'room_plugin_bootstrap_not_new';
       end if;
       if not exists (select 1 from room_identity_protocol_policy where singleton=true) then
         raise exception 'identity_protocol_policy_missing';

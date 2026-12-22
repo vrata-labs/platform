@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
 import type { DocumentUploadStorage } from "../upload-storage-config.js";
-import { deleteDocumentObject, readPrivateUploadedObject, writeDocumentObject } from "../uploaded-object-storage.js";
+import { deleteDocumentObject, PrivateObjectMissingError, PrivateObjectTooLargeError, PrivateObjectWriteRejected, readPrivateUploadedObject, writeDocumentObject } from "../uploaded-object-storage.js";
 import { roomPluginPrefix } from "./storage.js";
 import type { RoomPluginScope } from "./contracts.js";
 import { RoomPluginBlobIoError, RoomPluginBlobConfigurationError } from "./blob-errors.js";
@@ -14,6 +14,11 @@ import { roomPluginUploadStorage } from "./blob-config.js";
 export class RoomPluginBlobWriteUncertain extends Error {
   constructor(cause: unknown) { super("plugin_blob_write_unconfirmed", { cause }); this.name = "RoomPluginBlobWriteUncertain"; }
 }
+export function isUnrecoverableBlobRead(error: unknown): boolean {
+  return error instanceof RoomPluginBlobIoError && error.operation === "read"
+    && (error.cause instanceof PrivateObjectTooLargeError || error.cause instanceof PrivateObjectMissingError);
+}
+
 export interface RoomPluginBlobStorage {
   /** Hash of the immutable, credential-free target locator; server-only, not an author-supplied claim. */
   readonly backendFingerprint: string;
@@ -78,29 +83,28 @@ export function createRoomPluginBlobStorage(input: DocumentUploadStorage, option
     async put(scope, key, bytes) {
       assertKey(scope, key);
       if (!(bytes instanceof Uint8Array) || bytes.byteLength > ROOM_PLUGIN_LIMITS.artifactBytes) throw new Error("plugin_object_too_large");
-      try { await remote(signal => writeDocumentObject(config, key, Buffer.from(bytes), "application/octet-stream", { ifAbsent: true, signal })); }
+      try { await remote(signal => writeDocumentObject(config, key, Buffer.from(bytes), "application/octet-stream",
+        { ifAbsent: true, signal, confirmRejection: true })); }
       catch (error) {
-        if ((error as { code?: string }).code === "EEXIST" || error instanceof Error && /^document_object_upload_failed:(409|412)$/.test(error.message)) {
+        if ((error as { code?: string }).code === "EEXIST") {
           throw new RoomPluginBlobWriteUncertain(error);
         }
-        // Gateway/server failures may return a response while the upstream PUT continues.
-        if (config.type === "s3" && error instanceof Error && /^document_object_upload_failed:(408|429|5\d\d)$/.test(error.message)) {
-          throw new RoomPluginBlobWriteUncertain(error);
-        }
-        if (config.type === "s3" && !(error instanceof Error && /^document_object_upload_failed:\d+$/.test(error.message))) {
-          throw new RoomPluginBlobWriteUncertain(error);
-        }
+        // A proxy can return even a 4xx while the upstream PUT is still running.
+        if (config.type === "s3" && !(error instanceof PrivateObjectWriteRejected)) throw new RoomPluginBlobWriteUncertain(error);
         throw new RoomPluginBlobIoError("put", error);
       }
     },
     async read(scope, key) {
       assertKey(scope, key);
-      try { return await remote(signal => readPrivateUploadedObject(config, key, ROOM_PLUGIN_LIMITS.artifactBytes, signal)); }
-      catch (error) { throw new RoomPluginBlobIoError("read", error); }
+      try { return await remote(signal => readPrivateUploadedObject(config, key, ROOM_PLUGIN_LIMITS.artifactBytes, signal, true)); }
+      catch (error) {
+        const missing = config.type === "local" && error instanceof Error && "code" in error && error.code === "ENOENT";
+        throw new RoomPluginBlobIoError("read", missing ? new PrivateObjectMissingError(error) : error);
+      }
     },
     async delete(scope, key) {
       assertKey(scope, key);
-      try { await remote(signal => deleteDocumentObject(config, key, { signal, immutableTemp: true })); }
+      try { await remote(signal => deleteDocumentObject(config, key, { signal, immutableTemp: true, requireMissingKey: true })); }
       catch (error) { throw new RoomPluginBlobIoError("delete", error); }
     }
   };

@@ -1,8 +1,10 @@
 import type { PoolClient } from "pg";
 
-export async function installRoomPluginSchema(client: PoolClient): Promise<void> {
+export async function installRoomPluginSchema(client: PoolClient, requireNew = false): Promise<void> {
+  // A concurrent restore can commit after the bootstrap emptiness check.
+  const create = requireNew ? "create table" : "create table if not exists";
   await client.query(`
-    create table if not exists room_plugin_state (
+    ${create} room_plugin_state (
       tenant_id text not null, room_id text not null,
       revision bigint not null default 0 check (revision between 0 and 9007199254740991),
       deleting boolean not null default false,
@@ -12,7 +14,7 @@ export async function installRoomPluginSchema(client: PoolClient): Promise<void>
       primary key (tenant_id, room_id),
       foreign key (tenant_id, room_id) references rooms(tenant_id, room_id) on delete cascade
     );
-    create table if not exists room_plugin_packages (
+    ${create} room_plugin_packages (
       tenant_id text not null, room_id text not null, package_id text not null,
       plugin_id text not null, version text not null,
       artifact_sha256 text not null check (artifact_sha256 ~ '^[a-f0-9]{64}$'),
@@ -93,7 +95,7 @@ export async function installRoomPluginSchema(client: PoolClient): Promise<void>
         );
       end if;
     end; $backend$;
-    create table if not exists room_plugin_bindings (
+    ${create} room_plugin_bindings (
       tenant_id text not null, room_id text not null, plugin_id text not null,
       package_id text not null, version text not null, artifact_sha256 text not null,
       binding_id text not null, generation bigint not null check (generation between 0 and 9007199254740991),

@@ -31,7 +31,7 @@ test("mutations never release metadata or ACK to a former Host after the final a
 });
 
 for (const threshold of [1, 2] as const) {
-  test(`R negotiates metadata only and protects hidden packages and bindings at threshold ${threshold}`, async () => {
+  test(`W negotiates uploads and protects hidden packages and bindings at threshold ${threshold}`, async () => {
     const f = pluginHttpFixture();
     const scope = { tenantId: "tenant", roomId: "room" };
     const adapter = createMemoryRoomPlugins(() => scope, {
@@ -86,11 +86,23 @@ for (const threshold of [1, 2] as const) {
     assert.equal(page.captured.statusCode, 404);
     noSource(page.captured);
     assert.equal((await call(f, "POST", "packages", chess.artifact.bytes)).captured.statusCode, 400);
-    assert.equal((await call(f, "POST", "packages?schemaVersion=2", chess.artifact.bytes)).captured.statusCode, 400);
+    assert.equal((await call(f, "POST", "packages?schemaVersion=2", f.bytes)).captured.statusCode, 400);
     for (const { record } of fixture.packages.filter(p => p.record.manifest.schemaVersion === 2)) {
       assert.equal((await call(f, "DELETE", `packages/${record.packageId}`)).captured.statusCode, 404);
     }
     assert.ok(!f.calls.includes("config"));
+    for (const { record } of fixture.packages) {
+      const retry = await call(f, "DELETE", `packages/${record.packageId}?schemaVersion=2`);
+      if (record.state !== "cleanup-pending") assert.equal(retry.captured.statusCode, 404);
+      else assert.equal(retry.captured.statusCode, threshold === 2 ? 200 : 409);
+      assert.equal(f.objects.has(record.storageKey), !(threshold === 2 && record.state === "cleanup-pending"));
+    }
+    const upload = await call(f, "POST", "packages?schemaVersion=2", chess.artifact.bytes);
+    assert.equal(upload.captured.statusCode, threshold === 2 ? 201 : 409);
+    if (threshold === 2) assert.equal(upload.json().package.packageId, chess.record.packageId);
+    else assert.equal(upload.json().error, "plugin_invalid_transition");
+    noSource(upload.captured);
+    assert.ok(!f.calls.includes("put"));
     const content = await call(f, "GET", `packages/${legacy.packageId}/content`);
     assert.equal(content.captured.statusCode, 200);
     assert.deepEqual(content.captured.bytes, Buffer.from(fixture.byKey.legacyWelcome.artifact.bytes));

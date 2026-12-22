@@ -50,11 +50,33 @@ PY
     remote "sudo python3 /tmp/vrata-admin-token.py /opt/vrata/infra/docker/.env.staging && rm -f /tmp/vrata-admin-token.py /tmp/vrata-ci.pub" <"$STAGE_ADMIN_TOKEN"
     ;;
   deploy)
+    # Dispatch runs on main even when the requested image comes from a historical SHA.
+    # A failed lookup is not evidence that an input is unsupported.
+    plugin_args=()
+    if [[ ${STAGE_IDENTITY_V2:-true} == true ]]; then
+      # Use the same retry policy as dispatch, including on an already installed stage tool.
+      supported=$(python3 -B - "$VRATA_STAGE_BIN" "$STAGE_REPO" "$STAGE_DEPLOY_SHA" <<'PY'
+import re, runpy, sys
+tool, repo, target = sys.argv[1:]
+github = runpy.run_path(tool)["GitHub"]()
+for ref in ("main", target):
+    workflow = github.gh("api", "-H", "Accept: application/vnd.github.raw+json",
+                         f"repos/{repo}/contents/.github/workflows/staging-deploy.yml?ref={ref}")
+    if not workflow.strip():
+        raise SystemExit("stage_workflow_empty")
+    if not re.search(r"^      activate_room_plugins_v2:\s*$", workflow, re.M):
+        break
+else:
+    print("yes")
+PY
+)
+      if [[ $supported == yes ]]; then plugin_args=(-f activate_room_plugins_v2=true); fi
+    fi
     # A new host has no accepted release: bootstrap, and raise the identity floor and then the media codec boundary
     # before the first gate, so a fresh stand matches the activated shared staging. Both raises are irreversible.
     python3 -B "$VRATA_STAGE_BIN" dispatch --repo "$STAGE_REPO" --workflow staging-deploy.yml \
       -f "deploy_sha=$STAGE_DEPLOY_SHA" -f bootstrap=true -f "activate_identity_v2=${STAGE_IDENTITY_V2:-true}" \
-      -f "activate_media_codec3=${STAGE_MEDIA_CODEC3:-true}"
+      -f "activate_media_codec3=${STAGE_MEDIA_CODEC3:-true}" "${plugin_args[@]}"
     # Its first gate runs on the Wave 2 catalog and records the Wave 2 marker; the reference catalog that the full
     # staging suite expects is activated only by its own gated transition on the accepted image.
     python3 -B "$VRATA_STAGE_BIN" dispatch --repo "$STAGE_REPO" --workflow template-catalog.yml \

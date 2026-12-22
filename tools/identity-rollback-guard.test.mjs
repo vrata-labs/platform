@@ -92,6 +92,26 @@ test("plugin floor is independent of identity and requires both readers even wit
   assert.throws(() => assertIdentityRollbackTarget(options, host({ packages: "f" }).run), /invalid_schema/);
 });
 
+test("activation preflight requires both compatible SHA pairs even before the first v2 row", () => {
+  const activationRollbackSha = "b".repeat(40);
+  const target = { ...options, activationRollbackSha };
+  const checked = [];
+  let badImage;
+  const run = (args, env) => {
+    if (args[3] === "{{json .Config.Labels}}") {
+      checked.push(args.at(-1));
+      return JSON.stringify({ "io.vrata.room-plugin-formats": args.at(-1) === badImage ? "1" : "1,2" });
+    }
+    return host({ candidateTag: env?.IMAGE_TAG, browserTag: env?.IMAGE_TAG }).run(args, env);
+  };
+  assertIdentityRollbackTarget(target, run);
+  const expected = [activationRollbackSha, imageTag].flatMap(tag => ["api", "room-state"].map(name => `registry/${name}:${tag}`));
+  assert.deepEqual(checked, expected);
+  for (badImage of expected) assert.throws(() => assertIdentityRollbackTarget(target, run), /room_plugin_rollback_incompatible/);
+  assert.throws(() => assertIdentityRollbackTarget(target, host({ floor: "1" }).run), /activation_requires_identity_v2/);
+  assert.throws(() => assertIdentityRollbackTarget({ ...target, activationRollbackSha: "" }, run), /requires_rollback_sha/);
+});
+
 test("floor-two rollback cannot silently remove terminal user-media eviction", () => {
   for (const screenReconciler of ["", "<no value>", "0", "1", "3", "02", "2.0", "true"]) {
     assert.throws(() => assertIdentityRollbackTarget(options, host({ screenReconciler }).run), /media_rollback_requires_screen_reconciler2:api/);

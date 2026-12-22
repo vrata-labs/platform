@@ -6,7 +6,7 @@ import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginReposito
   type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
 import { allowsPluginChannel, bindingDescriptorSha256, pluginSessionGuard, resolvePluginBinding,
   type RoomPluginBindingPolicy } from "./access-policy.js";
-import { createRoomPluginStorage, legacyUploadPolicy, roomPluginPrefix } from "./storage.js";
+import { authorUploadPolicy, createRoomPluginStorage, roomPluginPrefix } from "./storage.js";
 
 interface Upload { scope: RoomPluginScope; package: RoomPluginPackage; owner: object; disposition: RoomPluginUploadTicket["disposition"];
   outcome?: "acked" | "rejected" }
@@ -143,7 +143,7 @@ export function roomModuleReader(repository: RoomPluginRepository, policy: RoomP
 }
 
 export function createRoomPluginAccess(repository: RoomPluginRepository, now = Date.now,
-  uploadPolicy = legacyUploadPolicy, bindingPolicy?: RoomPluginBindingPolicy): RoomPluginAccessFactory {
+  uploadPolicy = authorUploadPolicy, bindingPolicy?: RoomPluginBindingPolicy): RoomPluginAccessFactory {
   const uploads = new WeakMap<object, Upload>();
   const cleanups = new WeakMap<object, Cleanup>();
   const cleanupTicket = (value: RoomPluginPackage, pageDeletion?: boolean): RoomPluginCleanupTicket => {
@@ -158,7 +158,17 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
   };
   // These tickets complete previously authorized I/O. Only author transactions can publish or change bindings.
   const continuation = <T>(value: Cleanup, operation: (tx: RoomPluginTransaction) => Promise<T>) =>
-    repository.transaction(value.scope, operation, { pageDeletion: value.pageDeletion });
+    repository.transaction(value.scope, tx => {
+      // Committed room deletion must still drain outstanding writers after a policy restore.
+      if (!tx.state.deleting && value.package.manifest.schemaVersion === 2) {
+        uploadPolicy.assertWritable(value.package.manifest.schemaVersion, tx.pluginSchemaVersion);
+      }
+      return operation(tx);
+    }, {
+      pageDeletion: value.pageDeletion,
+      // Lock the v2 threshold without requiring the original author's now-revocable session.
+      access: value.package.manifest.schemaVersion === 2 ? {} : undefined
+    });
   // Reuse T04 reducers on the already-held transaction. This facade never escapes and never calls the pool again.
   const metadata = (tx: RoomPluginTransaction) => createRoomPluginStorage({ transaction: (_scope, operation) => operation(tx) },
     { resumeSettledUploads: true, uploadPolicy, bindingPolicy });
@@ -212,10 +222,21 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           await tx.recordPageChange?.(previous ? "updated" : "unchanged");
           return { ...result, previous: previous ? { version: previous.version, artifactSha256: previous.artifactSha256 } : undefined };
         }),
-        async beginPackageDeletion(packageId) {
+        async beginPackageDeletion(packageId, format = 1) {
           const value = await transact(async tx => {
             const current = await tx.getPackage(packageId);
-            if (current?.manifest.schemaVersion !== 1) throw new RoomPluginStorageError("plugin_package_not_found");
+            if (!current || current.manifest.schemaVersion !== format) throw new RoomPluginStorageError("plugin_package_not_found");
+            if (format === 2) {
+              // Reissue a lost cleanup ticket only; never initiate v2 deletion.
+              if (current.state !== "cleanup-pending" || !current.uploadSettled) {
+                throw new RoomPluginStorageError("plugin_package_not_found");
+              }
+              uploadPolicy.assertWritable(format, tx.pluginSchemaVersion);
+              if ((await tx.listBindings()).some(binding => binding.packageId === packageId)) {
+                throw new RoomPluginStorageError("plugin_package_bound");
+              }
+              return current;
+            }
             return metadata(tx).beginPackageDeletion(scope, packageId);
           });
           return cleanupTicket(value, actor.actorType === "page-session");

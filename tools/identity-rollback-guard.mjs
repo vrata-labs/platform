@@ -146,7 +146,18 @@ function isSemVerImageTag(tag) {
   return !match[4] || match[4].split(".").every(id => id !== "" && !/^0\d+$/.test(id));
 }
 
-export function assertIdentityRollbackTarget({ envFile, composeFile, composeFiles = [composeFile], imageTag, candidateEnvFile }, run = docker) {
+export function assertIdentityRollbackTarget(options, run = docker) {
+  const { activationRollbackSha } = options;
+  if (activationRollbackSha !== undefined) {
+    if (options.candidateEnvFile || !/^[a-f0-9]{40}$/.test(activationRollbackSha)) {
+      throw new Error("room_plugin_activation_requires_rollback_sha");
+    }
+    checkTarget({ ...options, imageTag: activationRollbackSha }, run, true);
+  }
+  return checkTarget(options, run, activationRollbackSha !== undefined);
+}
+
+function checkTarget({ envFile, composeFile, composeFiles = [composeFile], imageTag, candidateEnvFile }, run, activating) {
   if (typeof imageTag !== "string" || imageTag === "latest" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(imageTag)) throw new Error("invalid_image_tag");
   const command = file => ["compose", "--env-file", file, ...composeFiles.flatMap(path => ["-f", path])];
   const compose = command(envFile);
@@ -214,6 +225,7 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, composeFile
   if (packages !== policy) throw new Error("room_plugin_rollout_invalid_schema");
   const pluginReader = packages ? sql(ROOM_PLUGIN_READER_SQL) : undefined;
   if (packages && pluginReader !== "1" && pluginReader !== "2") throw new Error("room_plugin_rollout_invalid_format");
+  if (activating && (!packages || minimum !== 2)) throw new Error("room_plugin_activation_requires_identity_v2");
   if (!boundary && !reader && !packages && !candidateEnvFile) return;
   const requiresSha = boundary || reader || pluginReader === "2";
   if (!/^[a-f0-9]{40}$/.test(imageTag) && (requiresSha || (packages && !isSemVerImageTag(imageTag)))) {
@@ -254,7 +266,7 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, composeFile
     }
   }
   if (packages) {
-    for (const service of ["api", "room-state"]) checkPluginReader(run, model.services[service].image, service, pluginReader);
+    for (const service of ["api", "room-state"]) checkPluginReader(run, model.services[service].image, service, activating ? "2" : pluginReader);
   }
   // Frame-token v2 follows the identity boundary; checked last so boundary/reader failures keep their codes.
   if (!boundary && !candidateEnvFile) return;
@@ -294,11 +306,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const options = {};
     for (let index = 2; index < process.argv.length; index += 2) {
       const key = process.argv[index], value = process.argv[index + 1];
-      if (!["--env-file", "--compose-file", "--image-tag"].includes(key) || !value || Object.hasOwn(options, key)) throw new Error("identity_rollout_invalid_arguments");
+      if (!["--env-file", "--compose-file", "--image-tag", "--activation-rollback-sha"].includes(key) || !value || Object.hasOwn(options, key)) throw new Error("identity_rollout_invalid_arguments");
       options[key] = value;
     }
     if (!options["--env-file"] || !options["--compose-file"] || !options["--image-tag"]) throw new Error("identity_rollout_missing_arguments");
-    assertIdentityRollbackTarget({ envFile: options["--env-file"], composeFile: options["--compose-file"], imageTag: options["--image-tag"] });
+    assertIdentityRollbackTarget({ envFile: options["--env-file"], composeFile: options["--compose-file"], imageTag: options["--image-tag"],
+      activationRollbackSha: options["--activation-rollback-sha"] });
     process.stdout.write("identity_rollout_preflight_passed\n");
   } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }
 }
