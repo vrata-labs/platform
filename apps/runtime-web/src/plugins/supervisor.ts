@@ -1,11 +1,12 @@
 import {
-  parseRoomPluginJson, validateRoomPluginRequest, validateRoomPluginResponse, validateRoomPluginEvent, validateRoomPluginData,
+  parseRoomPluginJson, validateRoomPluginResponse, validateRoomPluginData,
   validateRoomPluginCapabilities, roomPluginUtf8ByteLength,
-  type RoomPluginEvent, type RoomPluginConfig, type RoomPluginRequest, type RoomPluginResponse, type RoomPluginCapability
+  type RoomPluginConfig, type RoomPluginRequest, type RoomPluginResponse, type RoomPluginCapability
 } from "@vrata/room-plugin-sdk";
 import { SANDBOX_FAILURES, SANDBOX_LIMITS, SandboxError, type SandboxFailure, type GuestExceptionHint } from "./limits.js";
 import type { WorkerCommand, WorkerReply } from "./protocol.js";
 import type { VmTurn } from "./vm.js";
+import { validateSandboxEvent, validateSandboxRequest, type SandboxEvent, type SandboxRequest } from "./ui-protocol.js";
 
 export interface SandboxWorker {
   onmessage: ((event: MessageEvent<WorkerReply>) => void) | null;
@@ -30,7 +31,7 @@ interface Action {
 export type InstanceState = "booting" | "ready" | "disposing" | "disposed" | "failed";
 export interface SupervisorOptions {
   clock?: () => number;
-  dispatch?: (request: RoomPluginRequest, signal: AbortSignal, canCommit: () => boolean) => RoomPluginResponse | Promise<RoomPluginResponse>;
+  dispatch?: (request: SandboxRequest, signal: AbortSignal, canCommit: () => boolean, actionToken?: string) => RoomPluginResponse | Promise<RoomPluginResponse>;
   onFailure?: (error: SandboxError) => void;
 }
 
@@ -105,8 +106,9 @@ export class PluginSupervisor {
     this.sendPreparation(); return promise;
   }
 
+  private ui = false;
   init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1,
-    startDeadline?: () => number | undefined, startPort?: MessagePort): Promise<PluginActionResult> {
+    startDeadline?: () => number | undefined, ui = false, startPort?: MessagePort): Promise<PluginActionResult> {
     if (this.bootSubmitted || this.currentState !== "booting") return Promise.reject(new SandboxError("instance_closed"));
     this.bootSubmitted = true;
     try {
@@ -117,7 +119,8 @@ export class PluginSupervisor {
       if (!safe || Array.isArray(safe) || typeof safe !== "object"
         || Object.values(safe).some(value => !["string", "number", "boolean"].includes(typeof value))) throw new SandboxError("invalid_input");
       void this.prepare(wasm).catch(() => undefined);
-      const result = this.enqueue({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, startDeadlineMs: startDeadline?.(), startPort,
+      this.ui = sdkApiVersion === 2 && ui === true;
+      const result = this.enqueue({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, ui: this.ui, startDeadlineMs: startDeadline?.(), startPort,
         source, configJson: JSON.stringify(safe) });
       this.sendPreparation(); return result;
     } catch {
@@ -125,13 +128,14 @@ export class PluginSupervisor {
     }
   }
 
-  event(event: RoomPluginEvent): Promise<PluginActionResult> {
+  event(event: SandboxEvent): Promise<PluginActionResult> {
     if (this.currentState !== "ready") return Promise.reject(new SandboxError("instance_closed"));
     try {
-      const validated = validateRoomPluginEvent(event), eventJson = JSON.stringify(validated);
+      const validated = validateSandboxEvent(event), eventJson = JSON.stringify(validated);
+      if (validated.type === "ui.action" && !this.ui) throw new SandboxError("invalid_input");
       // Informational state notifications are latest-value data, not an
       // unbounded queue of events while the guest awaits a broker response.
-      const index = this.queue.findIndex(action => action.command.type === "event"
+      const index = validated.type === "ui.action" ? -1 : this.queue.findIndex(action => action.command.type === "event"
         && JSON.parse(action.command.eventJson).type === validated.type);
       if (index >= 0) {
         const [queued] = this.queue.splice(index, 1);
@@ -184,7 +188,7 @@ export class PluginSupervisor {
     try {
       let turn = await this.exchange(action.command);
       let executionMs = 0, jobs = 0, maxTurnExecutionMs = 0, turnCount = 0, requestCount = 0;
-      const requests: RoomPluginRequest[] = [];
+      const requests: SandboxRequest[] = [];
       for (;;) {
         this.checkAction(deadline);
         executionMs += turn.executionMs; jobs += turn.jobs; maxTurnExecutionMs = Math.max(maxTurnExecutionMs, turn.executionMs); turnCount++;
@@ -305,13 +309,13 @@ export class PluginSupervisor {
         || !Number.isInteger(turn.jobs) || turn.jobs < 0 || turn.jobs > SANDBOX_LIMITS.jobsPerTurn || !this.validMemory(turn.wasmMemoryBytes)
         || !["pending", "fulfilled"].includes(turn.lifecycle) || !Array.isArray(turn.requests) || turn.requests.length > SANDBOX_LIMITS.requestQueueSize
         || (turn.requests.length > 0) !== (turn.lifecycle === "pending")) throw new SandboxError("worker_protocol");
-      const requests = turn.requests.map(request => validateRoomPluginRequest(request));
+      const requests = turn.requests.map(validateSandboxRequest);
       let lastId = this.lastRequestId;
       for (const request of requests) {
         const id = Number(request.requestId);
         if (!Number.isSafeInteger(id) || id <= lastId || String(id) !== request.requestId) throw new SandboxError("worker_protocol");
         lastId = id;
-        if (!this.approved.includes(request.operation)) throw new SandboxError("capability_denied");
+        if (request.sdkApiVersion === 2 ? !this.ui : !this.approved.includes(request.operation)) throw new SandboxError("capability_denied");
       }
       const now = this.clock(); if (!Number.isFinite(now) || now < 0) throw new SandboxError("host_error");
       const requestTimes = this.requestTimes.filter(time => now - time < 1000), statusTimes = this.statusTimes.filter(time => now - time < 1000);

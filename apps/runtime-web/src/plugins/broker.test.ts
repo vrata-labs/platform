@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { RoomPluginResponse } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, selectRoomPluginV2Capabilities, type RoomPluginResponse } from "@vrata/room-plugin-sdk";
+import { validateSandboxRequest, type UiRequest } from "./ui-protocol.js";
 import { createRoomPluginBroker, type RoomPluginSeatingPort } from "./broker.js";
 import { RoomPluginBindingLease } from "./lease.js";
-import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
+import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, uiOfferings, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
 
 const makeBinding = (): RoomPluginRuntimeBinding => parseRoomPluginRuntimeSnapshot(JSON.stringify({ schemaVersion: 1, sdkApiVersion: 1, revision: 1, leaseExpiresAtMs: 1,
   bindings: [{ bindingId: "11111111-1111-4111-8111-111111111111", packageId: "22222222-2222-4222-8222-222222222222", pluginId: "external.status", version: "1.0.0",
@@ -35,4 +36,38 @@ test("a reappearing tuple cannot authorize an old instance with a different conf
 test("an expired action cannot commit under a freshly renewed binding lease", () => {
   const h = fixture(); assert.equal(h.broker(request(), h.abort.signal, () => false).ok, false);
   assert.deepEqual(h.effects, []);
+});
+
+test("v2 validates the whole panel before rendering, checks named grants and bounds updates per instance", () => {
+  const binding: RoomPluginRuntimeBinding = { ...makeBinding(), approvedCapabilities: [],
+    client: { clientSha256: "a".repeat(64), clientPartSha256: "b".repeat(64), ui: ["view.ui", "input.ui"] } };
+  const selection = selectRoomPluginV2Capabilities([
+    { name: "tools", capability: "view.ui", version: 1, access: "write", required: true },
+    { name: "edit", capability: "input.ui", version: 1, access: "read", required: true }
+  ], uiOfferings(binding));
+  let now = 0, renders = 0;
+  const lease = new RoomPluginBindingLease(() => now), proof = () => ({ token: "test", deadlineMs: 10000 });
+  assert.ok(lease.accept(lease.beginRequest(proof())!, { schemaVersion: 2, sdkApiVersion: 2, revision: 1,
+    serverTimeUpperMs: 1, leaseExpiresAtMs: 5001, bindings: [binding] }));
+  const broker = createRoomPluginBroker({ binding, currentBinding: () => binding, available: () => true, lease, proof,
+    clock: () => now, status: assert.fail, ui: { selection, view: { activate() {}, set() { renders++; }, focus: assert.fail } } });
+  const signal = new AbortController().signal;
+  const item = { kind: "number", name: "speed", input: "edit", label: "Speed", min: 0, max: 10, value: 5 } as const;
+  const set = (panel = "tools", input = "edit"): UiRequest => ({ sdkApiVersion: 2, requestId: "1", operation: "ui.set",
+    payload: { panel, controls: [{ ...item, input }] } });
+  for (const controls of [[item, item], [{ ...item, value: "5" }], [{ ...item, value: 11 }], [{ ...item, max: Infinity }],
+    [{ ...item, html: "<b>" }], [{ kind: "select", name: "mode", input: "edit", label: "Mode", options: ["a"], value: "b" }]]) {
+    assert.throws(() => validateSandboxRequest({ ...set(), payload: { panel: "tools", controls } }));
+  }
+  for (const invalid of [set("other"), set("tools", "other"), { sdkApiVersion: 2, requestId: "2", operation: "ui.focus",
+    payload: { panel: "tools", name: "speed", token: "old" } } as const]) {
+    assert.deepEqual(broker(invalid, signal), { sdkApiVersion: 1, requestId: invalid.requestId, ok: false, error: "capability-denied" });
+  }
+  assert.equal(renders, 0);
+  now = 1000;
+  for (let i = 0; i < ROOM_PLUGIN_LIMITS.requestsPerSecond; i++) broker(set(), signal);
+  assert.deepEqual(broker(set(), signal), { sdkApiVersion: 1, requestId: "1", ok: false, error: "quota-exceeded" });
+  now = 5000;
+  assert.deepEqual(broker(set(), signal), { sdkApiVersion: 1, requestId: "1", ok: false, error: "lease-expired" });
+  assert.equal(renders, ROOM_PLUGIN_LIMITS.requestsPerSecond);
 });

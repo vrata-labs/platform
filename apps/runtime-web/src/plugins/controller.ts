@@ -2,7 +2,9 @@ import { validateRoomPluginConfig, type RoomPluginArtifact, type RoomPluginV2Cli
   type RoomPluginRoomSnapshot } from "@vrata/room-plugin-sdk";
 import type { IdentityRequirementReason } from "@vrata/shared-types";
 import { createRoomPluginHttp, RoomPluginHttpError, ROOM_PLUGIN_SNAPSHOT_TIMEOUT_MS } from "./http.js";
-import { verifyRoomPluginArtifact } from "./artifact-verify.js";
+import { verifyRoomPluginArtifact, type VerifiedRoomPluginArtifact } from "./artifact-verify.js";
+import type { SandboxEvent, UiAction } from "./ui-protocol.js";
+import type { createPluginUiView } from "./ui-view.js";
 import { RoomPluginBindingLease } from "./lease.js";
 import { createRoomPluginBroker, type RoomPluginSeatingPort } from "./broker.js";
 import { RoomPluginRuntimeError, type RoomPluginRuntimeFailure } from "./runtime-errors.js";
@@ -15,7 +17,7 @@ import type { SessionControlPollerTimers } from "../session-control-poller.js";
 export interface RoomPluginInstance {
   readonly state: string; readonly busy: boolean; readonly failure?: SandboxFailure;
   readonly startupTiming?: SandboxStartupTiming;
-  event(event: RoomPluginEvent): Promise<unknown>; dispose(): Promise<unknown>; terminate(): void;
+  event(event: SandboxEvent, canDeliver?: () => boolean): Promise<unknown>; dispose(): Promise<unknown>; terminate(): void;
 }
 /** Platform seating facts for plugins; absent in runtimes without the adapter. */
 export interface RoomPluginSeatingHost {
@@ -38,6 +40,7 @@ interface RefreshRequest {
   routeProbe?: Promise<boolean>;
 }
 interface Entry {
+  admittedToken?: string;
   binding: RoomPluginRuntimeBinding; key: string; generation: number; ordinal: number;
   state: RoomPluginStatusRow["state"]; name: string | null; text: string;
   abort: AbortController; instance?: RoomPluginInstance; starting: boolean; starts: number[];
@@ -55,7 +58,7 @@ type Failure = RoomPluginRuntimeFailure | SandboxFailure;
 type StopReason = "session-stop" | "controller-restart" | "inactive-context" | "unsupported-protocol" | "framework-failure";
 type PauseReason = "availability-changed" | "lease-expired" | "refresh-unavailable" | "snapshot-rejected" | "refresh-failed" | "route-probe";
 type RetirementReason = StopReason | PauseReason | "binding-removed" | "binding-replaced" | "instance-closed"
-  | "start-budget" | "start-failed" | "connection-event-failed" | "seating-event-failed";
+  | "start-budget" | "start-failed" | "connection-event-failed" | "seating-event-failed" | "ui-event-failed";
 
 /** Native room owner. No await from this controller belongs in room boot, a
  * frame, or a room-state callback. Only its bounded status broker commits effects. */
@@ -102,7 +105,8 @@ export class RoomPluginController {
     proof(): RoomPluginTokenProof | null;
     start(source: string, config: RoomPluginConfig, approved: readonly RoomPluginCapability[],
       dispatch: ReturnType<typeof createRoomPluginBroker>, signal: AbortSignal, sdkApiVersion: 1 | 2,
-      startDeadline?: () => number | undefined): Promise<RoomPluginInstance>;
+      startDeadline?: () => number | undefined, ui?: boolean): Promise<RoomPluginInstance>;
+    createUi?: (title: string, signal: AbortSignal, send: (action: UiAction) => Promise<boolean>) => ReturnType<typeof createPluginUiView>;
     render(rows: readonly RoomPluginStatusRow[]): void;
     identityRequired?(reason: IdentityRequirementReason): void;
     seating?: RoomPluginSeatingHost;
@@ -288,6 +292,7 @@ export class RoomPluginController {
             this.entries.set(binding.bindingId, entry);
           }
           entry.binding = binding;
+          if (binding.client) entry.admittedToken = proof.token;
           if (!this.available()) continue;
           if (binding.client && !this.lease.permit(binding)) { this.suspendClient(entry, "lease-expired"); continue; }
           if (binding.client && context.connection !== "connected") { this.suspendClient(entry, "availability-changed"); continue; }
@@ -376,6 +381,7 @@ export class RoomPluginController {
       };
       let artifact: RoomPluginArtifact | RoomPluginV2ClientArtifact | undefined = binding.client ? undefined : this.cache.get(binding.artifactSha256);
       let config: RoomPluginConfig;
+      let selection: VerifiedRoomPluginArtifact["selection"];
       if (artifact) {
         const { manifest } = artifact;
         if (artifact.manifest.id !== entry.binding.pluginId || artifact.manifest.version !== entry.binding.version
@@ -387,7 +393,7 @@ export class RoomPluginController {
         if (!current() || (binding.client && startDeadline() === undefined)) return;
         const checked = await verifyRoomPluginArtifact(bytes, binding);
         if (!current()) return;
-        artifact = checked.artifact; config = checked.config;
+        artifact = checked.artifact; config = checked.config; selection = checked.selection;
         if ("entry" in artifact) {
           if (this.cache.size >= 2) this.cache.delete(this.cache.keys().next().value!);
           this.cache.set(binding.artifactSha256, artifact);
@@ -396,15 +402,40 @@ export class RoomPluginController {
       if (startDeadline() === undefined) return;
       entry.name = artifact.manifest.displayName;
       const owner = ownerOf(entry);
+      // After init, only an accepted renewal for this generation can carry UI access over a token rotation.
+      const uiLive = () => {
+        if (!entry.instance) return startDeadline() !== undefined;
+        const latest = this.input.proof();
+        return current() && this.available() && this.input.context().connection === "connected"
+          && !!latest && latest.token === entry.admittedToken && this.clock() < latest.deadlineMs;
+      };
       signal.addEventListener("abort", () => this.input.sceneEffects?.retire(owner), { once: true });
       const effectLive = () => current() && entry.state === "running" && this.available() && this.lease.diagnostics().remainingMs > 0;
+      const ui = selection?.enabledCapabilities.includes("view.ui") && this.input.createUi ? {
+        selection, view: this.input.createUi(entry.name, signal, async event => {
+          const permit = this.lease.authorize(binding, "input.ui"), token = entry.admittedToken;
+          if (!entry.instance || entry.state !== "running" || !uiLive() || !permit
+            || !this.lease.authorize(binding, "view.ui")) return false;
+          try {
+            await entry.instance.event(event, () => entry.state === "running" && uiLive()
+              && token === entry.admittedToken && this.lease.isCurrent(permit));
+            return true;
+          } catch (error) {
+            if (error instanceof RoomPluginRuntimeError && error.code === "lease-expired") return false;
+            if (current()) this.failEntry(entry, error instanceof SandboxError ? error.code : "host-unavailable", "ui-event-failed");
+            return false;
+          }
+        })
+      } : undefined;
+      if (selection?.enabledCapabilities.length && !ui) throw new RoomPluginRuntimeError("unsupported-version");
       const broker = createRoomPluginBroker({ binding: entry.binding, lease: this.lease, clock: this.clock,
+        ui,
         currentBinding: () => current() && (entry.state === "loading" || entry.state === "running") ? entry.binding : null,
-        available: () => current() && this.available(), proof: this.input.proof,
+        available: () => binding.client ? uiLive() : current() && this.available(), proof: this.input.proof,
         seating: seatingCapable(entry.binding) && this.input.seating?.supported() ? this.input.seating.port(ownerOf(entry)) : null,
         setEffectEnabled: (id, enabled) => this.input.sceneEffects?.set(owner, id, enabled, effectLive) ?? false,
         status: text => { entry.text = text; if (!this.render()) throw new RoomPluginRuntimeError("host-unavailable"); } });
-      const dispatch: typeof broker = (request, action, canCommit) => {
+      const dispatch: typeof broker = (request, action, canCommit, actionToken) => {
         const probe = this.request?.routeProbe;
         // A queued v1 lifecycle can reach the broker during route negotiation.
         // Wait before dispatch, then recheck the generation, lease and action deadline.
@@ -416,13 +447,26 @@ export class RoomPluginController {
             return broker(request, action, () => accepted && (canCommit?.() ?? true));
           });
         }
-        return broker(request, action, canCommit);
+        const reply = broker(request, action, canCommit, actionToken);
+        // UI calls are synchronous. Retire this launch before QuickJS can turn
+        // a temporary loss of admission into a permanent guest failure.
+        if (binding.client && current() && "ok" in reply && !reply.ok
+          && (reply.error === "offline" || reply.error === "lease-expired")) {
+          this.suspendClient(entry, reply.error === "offline" ? "availability-changed" : "lease-expired");
+          this.render();
+        }
+        return reply;
       };
       const instance = await this.input.start("client" in artifact ? artifact.client : artifact.entry, config, binding.approvedCapabilities,
-        dispatch, signal, artifact.manifest.sdkApiVersion, binding.client ? startDeadline : undefined);
-      if (startDeadline() === undefined) { instance.terminate(); return; }
+        dispatch, signal, artifact.manifest.sdkApiVersion, binding.client ? startDeadline : undefined, !!ui);
+      if (startDeadline() === undefined) {
+        instance.terminate();
+        if (current() && binding.client) entry.abort.abort();
+        return;
+      }
       this.startupTiming = instance.startupTiming ? { ...instance.startupTiming } : null;
-      entry.instance = instance; entry.state = "running"; this.notifyConnection(entry); this.notifySeating(entry, false); this.render();
+      entry.instance = instance; entry.state = "running"; ui?.view.activate();
+      this.notifyConnection(entry); this.notifySeating(entry, false); this.render();
     } catch (error) {
       if (!current()) return;
       if (proof && error instanceof RoomPluginHttpError && this.handleAccessFailure(error, proof)) return;

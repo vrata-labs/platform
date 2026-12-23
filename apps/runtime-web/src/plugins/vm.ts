@@ -1,14 +1,15 @@
 import {
-  ROOM_PLUGIN_LIMITS, parseRoomPluginEvent, parseRoomPluginRequest,
+  ROOM_PLUGIN_LIMITS, parseRoomPluginRequest,
   validateRoomPluginData, validateRoomPluginCapabilities, validateRoomPluginResponse, parseRoomPluginJson, RoomPluginValidationError,
   roomPluginUtf8ByteLength, type RoomPluginConfig, type RoomPluginRequest, type RoomPluginCapability
 } from "@vrata/room-plugin-sdk";
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule, VmCallResult } from "quickjs-emscripten-core";
+import { validateSandboxEvent, validateSandboxRequest, type SandboxRequest } from "./ui-protocol.js";
 import { ExecutionBudget, SANDBOX_FAILURES, SANDBOX_LIMITS, SandboxError, type SandboxFailure } from "./limits.js";
 import { VM_BOOTSTRAP } from "./vm-bootstrap.js";
 
 export interface VmTurn {
-  requests: RoomPluginRequest[]; executionMs: number; jobs: number;
+  requests: SandboxRequest[]; executionMs: number; jobs: number;
   lifecycle: "fulfilled" | "pending";
   /** Actual WASM buffer size, NOT VM heap usage or total Worker/browser memory. */
   wasmMemoryBytes: number;
@@ -131,7 +132,8 @@ export class PluginVm {
     } finally { this.active = this.bootstrapping = false; }
   }
 
-  init(source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1, startDeadlineMs?: number): VmTurn {
+  private ui = false;
+  init(source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1, startDeadlineMs?: number, ui = false): VmTurn {
     if (!this.closed && !this.helpers.size) this.prepare();
     return this.turn(() => {
       if (this.phase !== "new") throw new SandboxError("invalid_lifecycle");
@@ -140,7 +142,8 @@ export class PluginVm {
       if (safeConfig === null || Array.isArray(safeConfig) || typeof safeConfig !== "object" ||
           Object.values(safeConfig).some((value) => !["string", "number", "boolean"].includes(typeof value))) throw new SandboxError("invalid_input");
       if (sdkApiVersion !== 1 && (sdkApiVersion !== 2 || this.approvedCapabilities.length)) throw new SandboxError("invalid_input");
-      this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities), String(sdkApiVersion)], (args) => {
+      this.ui = sdkApiVersion === 2 && ui === true;
+      this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities), String(sdkApiVersion), String(this.ui)], (args) => {
         this.call("configure", args).dispose();
       });
       this.begin();
@@ -162,7 +165,8 @@ export class PluginVm {
   event(eventJson: string): VmTurn {
     return this.turn(() => {
       if (this.phase !== "ready") throw new SandboxError("invalid_lifecycle");
-      parseRoomPluginEvent(eventJson);
+      const event = validateSandboxEvent(parseRoomPluginJson(eventJson));
+      if (event.type === "ui.action" && !this.ui) throw new SandboxError("capability_denied");
       this.begin();
       this.phase = "event";
       this.lifecycleHandle = this.invoke("onEvent", eventJson);
@@ -228,7 +232,7 @@ export class PluginVm {
       try { this.guard(); json = this.vm.getString(collected); } finally { collected.dispose(); }
       const requests = JSON.parse(json) as string[];
       if (!Array.isArray(requests) || requests.length > SANDBOX_LIMITS.requestQueueSize) throw new SandboxError("worker_protocol");
-      const parsed = requests.map((request) => parseRoomPluginRequest(request));
+      const parsed = requests.map(request => this.ui ? validateSandboxRequest(parseRoomPluginJson(request)) : parseRoomPluginRequest(request));
       const wasmMemoryBytes = this.module.getWasmMemory().buffer.byteLength;
       const ended = this.clock();
       this.guard(ended);

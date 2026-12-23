@@ -1,5 +1,6 @@
 import { parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginResponse, roomPluginUtf8ByteLength,
-  type RoomPluginRequest, type RoomPluginResponse } from "@vrata/room-plugin-sdk";
+  type RoomPluginResponse } from "@vrata/room-plugin-sdk";
+import type { SandboxRequest } from "./ui-protocol.js";
 import { PluginSupervisor, type SandboxWorker } from "./supervisor.js";
 import { SANDBOX_LIMITS, SandboxError } from "./limits.js";
 import type { KernelCommand, KernelReply } from "./kernel-protocol.js";
@@ -7,7 +8,7 @@ import type { KernelCommand, KernelReply } from "./kernel-protocol.js";
 const scope = globalThis as unknown as { onmessage: ((event: MessageEvent<KernelCommand>) => void) | null; postMessage(reply: KernelReply): void; close(): void };
 let guest: Worker | undefined, kernel: PluginSupervisor | undefined, wasm: WebAssembly.Module | undefined;
 let current: Extract<KernelCommand, { id: number }> | undefined, closing = false, batchSequence = 0, scheduled = false;
-interface Rpc { request: RoomPluginRequest; signal: AbortSignal; resolve(value: RoomPluginResponse): void; reject(error: SandboxError): void }
+interface Rpc { request: SandboxRequest; signal: AbortSignal; resolve(value: RoomPluginResponse): void; reject(error: SandboxError): void }
 const queued: Rpc[] = [];
 const batches = new Map<number, { actionId: number; requests: Rpc[]; cancel(): void }>();
 
@@ -43,7 +44,7 @@ function flush(): void {
   if (roomPluginUtf8ByteLength(requestsJson) > SANDBOX_LIMITS.messageBytes) { fail(new SandboxError("worker_protocol")); return; }
   scope.postMessage({ version: 1, type: "requests", actionId, batchId, requestsJson });
 }
-function dispatch(request: RoomPluginRequest, signal: AbortSignal): Promise<RoomPluginResponse> {
+function dispatch(request: SandboxRequest, signal: AbortSignal): Promise<RoomPluginResponse> {
   if (closing || !current || signal.aborted || queued.length >= SANDBOX_LIMITS.requestQueueSize) return Promise.reject(new SandboxError("instance_closed"));
   const result = new Promise<RoomPluginResponse>((resolve, reject) => queued.push({ request, signal, resolve, reject }));
   if (!scheduled) { scheduled = true; queueMicrotask(flush); }
@@ -78,7 +79,7 @@ async function command(message: Extract<KernelCommand, { id: number }>): Promise
       if (!kernel || !wasm) throw new SandboxError("invalid_lifecycle");
       if (message.type === "init" && message.sdkApiVersion !== 1 && message.sdkApiVersion !== 2) throw new SandboxError("worker_protocol");
       const result = message.type === "init" ? await kernel.init(wasm, message.source, message.config, message.sdkApiVersion,
-        () => message.startDeadlineMs, message.startPort)
+        () => message.startDeadlineMs, message.ui, message.startPort)
         : message.type === "event" ? await kernel.event(message.event) : await kernel.dispose();
       if (message.type === "dispose") { kernel.terminate(); guest?.terminate(); }
       scope.postMessage({ version: 1, type: "result", id: message.id, result });

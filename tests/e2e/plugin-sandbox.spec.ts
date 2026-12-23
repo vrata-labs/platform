@@ -7,17 +7,125 @@ import { resolve } from "node:path";
 import { enterOwnedPluginRoom, useOwnedActor } from "./room-plugin-fixture";
 import { startLightSceneRoomPluginFixture } from "./room-plugin-no-anchor-fixture";
 import { withCleanup } from "./test-cleanup";
+import { openMeetingPanel } from "./meeting-tools-acceptance";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 test.describe("local v2 client", () => {
+  test("numeric rollback handles rejection on either side of blur and respects a newer change", async ({ page }) => {
+    await page.route("/ui-view.js", route => route.fulfill({ path: resolve("apps/runtime-web/dist/plugins/ui-view.js") }));
+    await page.route("/contracts.js", route => route.fulfill({ path: resolve("packages/room-plugin-sdk/dist/contracts.js") }));
+    await page.route("/numeric-input", route => route.fulfill({ contentType: "text/html", body: `
+      <script type="importmap">{"imports":{"@vrata/room-plugin-sdk":"/contracts.js"}}</script>
+      <script type="module">
+        import { createPluginUiView } from "/ui-view.js";
+        const view = createPluginUiView(document.body, "Numeric", new AbortController().signal, action => {
+          if (document.body.dataset.sent) {
+            document.body.dataset.sent += "," + action.value;
+            return Promise.resolve(true);
+          }
+          document.body.dataset.sent = String(action.value);
+          return new Promise(resolve => window.addEventListener("reject-change", () => resolve(false), { once: true }));
+        });
+        view.set("tools", [{ kind: "number", name: "speed", label: "Speed", min: 0, max: 100, value: 1, input: "edit" }]);
+        view.activate();
+      </script>` }));
+    const speed = page.getByRole("spinbutton");
+    const reject = () => page.evaluate(() => window.dispatchEvent(new Event("reject-change")));
+    for (const beforeBlur of [true, false]) {
+      await page.goto("/numeric-input");
+      await speed.fill("3");
+      await speed.press("Enter");
+      await speed.press("2");
+      if (beforeBlur) await reject();
+      await expect(speed).toHaveValue("32");
+      await speed.press("Backspace");
+      await speed.press("Tab");
+      await expect(speed).not.toBeFocused();
+      if (!beforeBlur) {
+        await expect(speed).toHaveValue("3");
+        await reject();
+      }
+      await expect(page.locator("body")).toHaveAttribute("data-sent", "3");
+      await expect(speed).toHaveValue("1");
+    }
+    await page.goto("/numeric-input");
+    await speed.fill("3");
+    await speed.press("Enter");
+    await speed.press("2");
+    await speed.press("Tab");
+    await reject();
+    await expect(page.locator("body")).toHaveAttribute("data-sent", "3,32");
+    await expect(speed).toHaveValue("32");
+  });
+
   test("a current grant starts the isolated client; withdrawal stops it and leaves the room connected", async ({ browser }) => {
     test.setTimeout(180_000);
     const { createRoomPluginV2Artifact, extractRoomPluginV2ClientArtifact }: typeof import("../../packages/room-plugin-sdk/dist/artifact.js") =
       createRequire(resolve("apps/runtime-web/package.json"))("@vrata/room-plugin-sdk/artifact");
     const pkg = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "local.lifecycle", version: "1.0.0",
-      displayName: "Local lifecycle", configSchema: {} }, `
-      export function init(c) { if (c.sdkApiVersion !== 2 || c.sdk.status || typeof fetch !== "undefined") throw 1; }
-      export function onEvent(e) { if (e.sdkApiVersion !== 2 || e.type !== "room.connection") throw 2; }
+      displayName: "Local lifecycle", configSchema: {}, capabilities: [
+        { name: "tools", capability: "view.ui", access: "write", version: 1, required: true },
+        { name: "edit", capability: "input.ui", access: "read", version: 1, required: true }
+      ] }, `
+      let count = 0, connected = false, history = [];
+      function draw(c, message) {
+        const controls = [
+          { kind: "text", name: "note", label: "<b>literal</b> " + message },
+          { kind: "button", name: "start", label: "Edit speed", input: "edit" },
+          { kind: "number", name: "speed", label: "Speed", min: 0, max: 10, value: 1, input: "edit" },
+          { kind: "select", name: "mode", label: "Mode", options: ["slow", "fast", "x".repeat(90)], value: "slow", input: "edit" },
+          { kind: "metric", name: "count", label: "Actions", value: count },
+          { kind: "button", name: "refresh", label: "Refresh", input: "edit" },
+          { kind: "text", name: "long", label: "W".repeat(160) }
+        ];
+        if (count >= 6) {
+          controls[2].value = message === "focus denied" ? (count === 7 ? 3 : 1) : 2;
+          controls[2].max = 1000;
+          controls[3].options = ["A", "B", "C", "D"];
+          controls[3].value = "A";
+          for (const index of [2, 3]) {
+            const last = history.filter(action => action.name === controls[index].name).pop();
+            if (last) controls[index].value = last.value;
+          }
+        }
+        if (count <= 1) {
+          for (let i = 0; i < 3; i++) controls.splice(2, 0, { kind: "text", name: "info" + i, label: "W".repeat(160) });
+        }
+        if (message.startsWith("refresh:")) {
+          if (count === 5) controls[2] = { value: 1, ...controls[2] };
+          controls.unshift(controls.splice(2, 1)[0]);
+        }
+        if (message.startsWith("mode:")) controls.unshift(controls.splice(3, 1)[0]);
+        return c.sdk.ui.set("tools", controls);
+      }
+      export function init(c) {
+        if (c.sdkApiVersion !== 2 || c.sdk.status || typeof fetch !== "undefined") throw 1;
+        return draw(c, "ready");
+      }
+      export async function onEvent(e, c) {
+        if (e.sdkApiVersion !== 2) throw 2;
+        if (e.type === "room.connection") { connected = true; return; }
+        if (!connected || e.type !== "ui.action" || e.input !== "edit" || e.panel !== "tools") throw 3;
+        count++;
+        if (count > 9) {
+          history.push({ name: e.name, value: e.value });
+          return draw(c, history.map(action => action.value).join(","));
+        }
+        if (e.name === "speed" && e.value === 3) {
+          try { await c.sdk.ui.focus("tools", "mode", e.token); }
+          catch (error) {
+            if (error !== "capability-denied") throw error;
+            return draw(c, "focus denied");
+          }
+        }
+        if (e.name === "start") {
+          await c.sdk.ui.focus("tools", "speed", e.token);
+          let denied = false;
+          try { await c.sdk.ui.focus("tools", "mode", e.token); } catch (error) { denied = error === "capability-denied"; }
+          if (!denied) throw 4;
+        }
+        await draw(c, e.name + ":" + typeof e.value + ":" + e.value);
+      }
     `);
     const client = extractRoomPluginV2ClientArtifact(pkg);
     const bindingId = randomUUID(), packageId = randomUUID();
@@ -25,11 +133,34 @@ test.describe("local v2 client", () => {
       artifactSha256: pkg.artifactSha256, generation: 1, bindingRevision: 1 };
     const fixture = await startLightSceneRoomPluginFixture();
     await withCleanup(async () => {
-      let available = true, reads = 0;
+      let available = true, reads = 0, snapshots = 0;
       const actor = await enterOwnedPluginRoom(browser, fixture, async context => {
+        // Hold the focus reply until Chromium has processed the next keystroke.
+        await context.addInitScript(() => {
+          window.Worker = class extends Worker {
+            constructor(url: string | URL, options?: WorkerOptions) {
+              super(url, options);
+              this.addEventListener("message", event => {
+                if (event.data?.type !== "requests") return;
+                if (document.body?.dataset.delayPanel && event.data.requestsJson.includes('"ui.set"')) {
+                  event.stopImmediatePropagation();
+                  window.addEventListener("change", () => this.onmessage?.(event), { once: true });
+                  document.body.dataset.delayPanel = "waiting";
+                  return;
+                }
+                if (!event.data.requestsJson.includes('"ui.focus"')) return;
+                const field = document.activeElement;
+                if (!(field instanceof HTMLInputElement) || field.value !== "3") return;
+                event.stopImmediatePropagation();
+                field.addEventListener("input", () => this.onmessage?.(event), { once: true });
+              }, true);
+            }
+          };
+        });
         await context.route(url => url.pathname.endsWith("/plugins/runtime") && url.search === "?schemaVersion=2", route => {
+          snapshots++;
           const path = new URL(route.request().url()).pathname.replace(/runtime$/, `packages/${packageId}/content`);
-          const binding = available ? { ...identity, available, config: {}, approvedCapabilities: [],
+          const binding = available ? { ...identity, available, config: {}, approvedCapabilities: [], ui: ["view.ui", "input.ui"],
             contentUrl: `${path}?schemaVersion=2&bindingId=${bindingId}&generation=1`,
             clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256 } : { ...identity, available };
           const now = new Date();
@@ -44,9 +175,105 @@ test.describe("local v2 client", () => {
       await useOwnedActor(actor, async () => {
         const running = () => actor.page.evaluate(() => (window as any).__VRATA_DEBUG__?.plugins?.running);
         await expect.poll(running, { timeout: 30_000 }).toBe(1);
+        const viewport = actor.page.viewportSize()!;
+        await actor.page.setViewportSize({ width: 800, height: 500 });
+        await openMeetingPanel(actor.page, "room");
+        const panel = actor.page.locator("#room-plugin-panels fieldset");
+        await expect(panel).toBeVisible();
+        await expect(panel).toContainText("<b>literal</b> ready");
+        await expect(panel.locator("b")).toHaveCount(0);
+        expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth
+          && node.offsetWidth <= node.parentElement!.clientWidth && node.parentElement!.scrollWidth <= node.parentElement!.clientWidth)).toBe(true);
+        const button = panel.getByRole("button", { name: "Edit speed" }), speed = panel.getByRole("spinbutton"), mode = panel.getByRole("combobox");
+        await button.dispatchEvent("click");
+        await button.scrollIntoViewIfNeeded();
+        await expect(speed).not.toBeInViewport();
+        await button.click();
+        await expect(panel).toContainText("Actions: 1");
+        await expect(speed).toBeFocused();
+        await expect(speed).toBeInViewport({ ratio: 1 });
+        await actor.page.setViewportSize(viewport);
+        await speed.fill("11");
+        await speed.press("Escape");
+        await expect(panel).toBeHidden();
+        await openMeetingPanel(actor.page, "room");
+        await expect(speed).toHaveValue("1");
+        await speed.fill("11");
+        await speed.press("Tab");
+        await expect(speed).toHaveValue("1");
+        await speed.fill("7.5");
+        await speed.press("Tab");
+        await expect(panel).toContainText("speed:number:7.5");
+        await expect(speed).toHaveValue("1");
+        await expect(mode).toBeFocused();
+        await mode.press("ArrowDown");
+        await expect(panel).toContainText("mode:string:fast");
+        await expect(panel).toContainText("Actions: 3");
+        await expect(mode).toHaveValue("slow");
+        await expect(mode).toBeFocused();
+        // Cross a full renewal interval so both bursts fit the SDK request budget.
+        const renewed = snapshots + 2;
+        await expect.poll(() => snapshots, { timeout: 15_000 }).toBeGreaterThanOrEqual(renewed);
+        // Trigger a guest redraw without committing the number by moving focus to the button.
+        const refresh = panel.getByRole("button", { name: "Refresh" });
+        await refresh.evaluate(node => node.addEventListener("mousedown", event => event.preventDefault()));
+        await speed.fill("8");
+        for (const count of [4, 5, 6]) {
+          await refresh.click();
+          await expect(panel).toContainText(`Actions: ${count}`);
+          await expect(speed).toBeFocused();
+          await expect(speed).toHaveValue(count === 6 ? "2" : "8");
+        }
+        await speed.fill("3");
+        await speed.press("Enter");
+        await actor.page.keyboard.press("2");
+        await expect(panel).toContainText("focus denied");
+        await expect(speed).toBeFocused();
+        await expect(speed).toHaveValue("32");
+        await expect(panel).toContainText("Actions: 7");
+        await speed.press("Tab");
+        await expect(panel).toContainText("speed:number:32");
+        await expect(panel).toContainText("Actions: 8");
+        await expect(speed).toHaveValue("2");
+        // Returning to the Enter value suppresses a second change on Tab.
+        await speed.fill("3");
+        await speed.press("Enter");
+        await actor.page.keyboard.press("2");
+        await expect(panel).toContainText("Actions: 9");
+        await expect(speed).toHaveValue("32");
+        await speed.press("Backspace");
+        await speed.press("Tab");
+        await expect(speed).toHaveValue("1");
+        await expect(panel).toContainText("Actions: 9");
+        const nextBurst = snapshots + 2;
+        await expect.poll(() => snapshots, { timeout: 15_000 }).toBeGreaterThanOrEqual(nextBurst);
+        // Release each of the first two redraws only after the next trusted
+        // change has been queued. Read the first redraw before the third key.
+        for (const numeric of [true, false]) {
+          const field = numeric ? speed : mode;
+          const submit = numeric ? "Enter" : "ArrowDown";
+          const delay = () => actor.page.evaluate(() => { document.body.dataset.delayPanel = "armed"; });
+          const waiting = () => actor.page.waitForFunction(() => document.body.dataset.delayPanel === "waiting");
+          await delay();
+          if (numeric) await speed.fill("3");
+          await field.press(submit);
+          await waiting();
+          await delay();
+          if (numeric) await actor.page.keyboard.press("2");
+          await actor.page.keyboard.press(submit);
+          await waiting();
+          await actor.page.evaluate(() => { delete document.body.dataset.delayPanel; });
+          await expect(field).toBeFocused();
+          await expect(field).toHaveValue(numeric ? "32" : "C");
+          if (numeric) await actor.page.keyboard.press("1");
+          await actor.page.keyboard.press(submit);
+          await expect(panel).toContainText(numeric ? "3,32,321" : "3,32,321,B,C,D");
+          await expect(field).toHaveValue(numeric ? "321" : "D");
+        }
         available = false;
         await expect(actor.page.locator("#room-plugin-status-list")).toContainText("не поддерживаются", { timeout: 15_000 });
         expect(await running()).toBe(0);
+        await expect(panel).toHaveCount(0);
         expect(reads).toBe(1);
         expect(await actor.page.evaluate(() => (window as any).__VRATA_DEBUG__?.roomStateConnected)).toBe(true);
       });

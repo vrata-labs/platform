@@ -1,6 +1,7 @@
 import { parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
-  validateRoomPluginEvent, validateRoomPluginRequest, validateRoomPluginResponse, roomPluginUtf8ByteLength,
-  type RoomPluginCapability, type RoomPluginConfig, type RoomPluginEvent, type RoomPluginRequest, type RoomPluginResponse } from "@vrata/room-plugin-sdk";
+  validateRoomPluginResponse, roomPluginUtf8ByteLength,
+  type RoomPluginCapability, type RoomPluginConfig, type RoomPluginRequest, type RoomPluginResponse } from "@vrata/room-plugin-sdk";
+import { validateSandboxEvent, validateSandboxRequest, type SandboxEvent } from "./ui-protocol.js";
 import { SANDBOX_FAILURES, SANDBOX_LIMITS, SandboxError, type SandboxFailure, type SandboxHostPhase, type SandboxStartupTiming } from "./limits.js";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
 import { KERNEL_EFFECT_MARGIN_MS, KERNEL_TERMINATE_ACK_MS, KERNEL_TRANSPORT_TIMEOUT_MS,
@@ -15,13 +16,17 @@ export interface KernelWorker {
   terminate(): void;
 }
 interface Operation {
+  actionToken?: string;
   id: number; type: "prepare" | "init" | "event" | "dispose"; effectDeadline: number;
   startedAtMs: number;
   lastBatchId: number;
   resolve(value: PluginActionResult | undefined): void; reject(error: Error): void;
   abort: AbortController; timer: ReturnType<typeof setTimeout>; batches: Map<number, AbortController>;
 }
-interface QueuedEvent { event: RoomPluginEvent; promise: Promise<PluginActionResult>; resolve(value: PluginActionResult): void; reject(error: Error): void }
+interface QueuedEvent {
+  event: SandboxEvent; canDeliver?: () => boolean;
+  promise: Promise<PluginActionResult>; resolve(value: PluginActionResult): void; reject(error: Error): void;
+}
 const bridgeFailures = new Set<KernelBridgeFailure>(["kernel-transport-timeout", "kernel-unsupported", "kernel-protocol"]);
 const hostPhases: readonly SandboxHostPhase[] = ["worker-hello", "worker-prepare", "init", "event", "respond", "dispose"];
 
@@ -77,8 +82,9 @@ export class PluginKernelClient {
     this.preparing = this.send({ version: 1, id: ++this.nextId, type: "prepare", wasm, approvedCapabilities: this.approved }).then(() => undefined);
     return this.preparing;
   }
+  private ui = false;
   async init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1,
-    startDeadline?: () => number | undefined): Promise<PluginActionResult> {
+    startDeadline?: () => number | undefined, ui = false): Promise<PluginActionResult> {
     if (this.submitted || this.closed()) throw new SandboxError("instance_closed"); this.submitted = true;
     let safe: RoomPluginConfig;
     try {
@@ -118,20 +124,22 @@ export class PluginKernelClient {
       };
     }
     try {
-      return (await this.send({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, startDeadlineMs,
+      this.ui = sdkApiVersion === 2 && ui === true;
+      return (await this.send({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, ui: this.ui, startDeadlineMs,
         startPort: channel?.port2, source, config: safe }))!;
     } finally { channel?.port1.close(); }
   }
-  event(event: RoomPluginEvent): Promise<PluginActionResult> {
+  event(event: SandboxEvent, canDeliver?: () => boolean): Promise<PluginActionResult> {
     if (this.currentState !== "ready") return Promise.reject(new SandboxError("instance_closed"));
-    let safe: RoomPluginEvent;
-    try { safe = validateRoomPluginEvent(event); } catch { return Promise.reject(new SandboxError("invalid_input")); }
-    const index = this.events.findIndex(value => value.event.type === safe.type);
+    let safe: SandboxEvent;
+    try { safe = validateSandboxEvent(event); } catch { return Promise.reject(new SandboxError("invalid_input")); }
+    if (safe.type === "ui.action" && !this.ui) return Promise.reject(new SandboxError("capability_denied"));
+    const index = safe.type === "ui.action" ? -1 : this.events.findIndex(value => value.event.type === safe.type);
     if (index >= 0) { const [queued] = this.events.splice(index, 1); queued.event = safe; this.events.push(queued); return queued.promise; }
     if (this.events.length >= SANDBOX_LIMITS.requestQueueSize) { this.fail(new SandboxError("host_queue_limit")); return Promise.reject(new SandboxError("host_queue_limit")); }
     let resolve!: QueuedEvent["resolve"], reject!: QueuedEvent["reject"];
     const promise = new Promise<PluginActionResult>((yes, no) => { resolve = yes; reject = no; });
-    this.events.push({ event: safe, promise, resolve, reject }); this.pump(); return promise;
+    this.events.push({ event: safe, canDeliver, promise, resolve, reject }); this.pump(); return promise;
   }
   async dispose(): Promise<PluginActionResult> {
     if (this.currentState !== "ready" || this.operation) { this.terminate(); throw new SandboxError("instance_closed"); }
@@ -142,8 +150,15 @@ export class PluginKernelClient {
 
   private pump(): void {
     if (this.operation || this.currentState !== "ready") return;
-    const queued = this.events.shift(); if (!queued) return;
-    void this.send({ version: 1, id: ++this.nextId, type: "event", event: queued.event }).then(value => queued.resolve(value!), queued.reject);
+    while (this.events.length) {
+      const queued = this.events.shift()!;
+      if (queued.event.type === "ui.action" && !queued.canDeliver?.()) {
+        queued.reject(new RoomPluginRuntimeError("lease-expired"));
+        continue;
+      }
+      void this.send({ version: 1, id: ++this.nextId, type: "event", event: queued.event }).then(value => queued.resolve(value!), queued.reject);
+      return;
+    }
   }
   private send(command: Extract<KernelCommand, { id: number }>): Promise<PluginActionResult | undefined> {
     if (this.operation || this.closed()) return Promise.reject(new SandboxError("instance_closed"));
@@ -151,6 +166,7 @@ export class PluginKernelClient {
     return new Promise((resolve, reject) => {
       const lifetime = command.type === "prepare" ? 0 : command.type === "dispose" ? SANDBOX_LIMITS.workerResponseDeadlineMs : SANDBOX_LIMITS.bindingLeaseMs;
       this.operation = { id: command.id, type: command.type, startedAtMs: now, effectDeadline: now + Math.max(0, lifetime - KERNEL_EFFECT_MARGIN_MS), resolve, reject,
+        actionToken: command.type === "event" && command.event.type === "ui.action" ? command.event.token : undefined,
         lastBatchId: 0, abort: new AbortController(), batches: new Map(), timer: setTimeout(() => this.fail(new RoomPluginRuntimeError("kernel-transport-timeout")), KERNEL_TRANSPORT_TIMEOUT_MS) };
       try { this.worker.postMessage(command, command.type === "init" && command.startPort ? [command.startPort] : []); }
       catch { this.fail(new RoomPluginRuntimeError("kernel-protocol")); }
@@ -167,10 +183,11 @@ export class PluginKernelClient {
     if (!Number.isSafeInteger(message.batchId) || message.batchId <= operation.lastBatchId || operation.batches.size) throw new RoomPluginRuntimeError("kernel-protocol");
     const raw = parseRoomPluginJson(message.requestsJson);
     if (!Array.isArray(raw) || !raw.length || raw.length > SANDBOX_LIMITS.requestQueueSize) throw new RoomPluginRuntimeError("kernel-protocol");
-    const requests = raw.map(validateRoomPluginRequest); let lastId = this.lastRequestId;
+    const requests = raw.map(validateSandboxRequest); let lastId = this.lastRequestId;
     for (const request of requests) {
       const id = Number(request.requestId);
-      if (!Number.isSafeInteger(id) || id <= lastId || String(id) !== request.requestId || !this.approved.includes(request.operation)) throw new RoomPluginRuntimeError("kernel-protocol");
+      if (!Number.isSafeInteger(id) || id <= lastId || String(id) !== request.requestId
+        || (request.sdkApiVersion === 2 ? !this.ui : !this.approved.includes(request.operation))) throw new RoomPluginRuntimeError("kernel-protocol");
       lastId = id;
     }
     this.lastRequestId = lastId; operation.lastBatchId = message.batchId;
@@ -180,7 +197,7 @@ export class PluginKernelClient {
       const pending: Array<Promise<RoomPluginResponse>> = [];
       for (const request of requests) {
         const withinAction = () => this.live(operation) && !abort.signal.aborted;
-        const value = withinAction() ? this.dispatch(request, abort.signal, withinAction)
+        const value = withinAction() ? this.dispatch(request, abort.signal, withinAction, operation.actionToken)
           : { sdkApiVersion: 1 as const, requestId: request.requestId, ok: false as const, error: "cancelled" as const };
         const response = Promise.resolve(value); void response.catch(() => undefined); pending.push(response);
       }
@@ -246,7 +263,7 @@ export class PluginKernelClient {
         || !Number.isFinite(result.maxTurnExecutionMs) || result.maxTurnExecutionMs < 0 || result.maxTurnExecutionMs > SANDBOX_LIMITS.handlerBudgetMs
         || !Number.isSafeInteger(result.jobs) || result.jobs < 0 || result.jobs > result.turnCount * SANDBOX_LIMITS.jobsPerTurn
         || !Number.isSafeInteger(result.requestCount) || result.requestCount < result.requests.length || result.requestCount > result.turnCount * SANDBOX_LIMITS.requestQueueSize) throw new RoomPluginRuntimeError("kernel-protocol");
-      result.requests.forEach(validateRoomPluginRequest); this.memory(result.wasmMemoryBytes);
+      result.requests.forEach(validateSandboxRequest); this.memory(result.wasmMemoryBytes);
       if (operation.type === "init") this.currentState = "ready";
       if (operation.type === "dispose") this.currentState = "disposed";
       this.finish(operation, result);

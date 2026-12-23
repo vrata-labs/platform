@@ -1,11 +1,19 @@
 import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_SDK_API_VERSION, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
+  ROOM_PLUGIN_V2_CAPABILITY_SPECS,
   validateRoomPluginSha256, type RoomPluginBinding, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
 
 export const ROOM_PLUGIN_RUNTIME_CONFIG_BYTES = 64 * 1024;
 export interface RoomPluginRuntimeBinding extends RoomPluginBinding {
   packageId: string; contentUrl: string;
-  client?: Readonly<{ clientSha256: string; clientPartSha256: string }>;
+  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[] }>;
+}
+type UiCapability = "view.ui" | "input.ui";
+export function uiOfferings(binding: RoomPluginRuntimeBinding) {
+  return (binding.client?.ui ?? []).map(capability => {
+    const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
+    return { capability, versions: spec.supportedVersions, access: spec.access };
+  });
 }
 export interface RoomPluginRuntimeSnapshot {
   schemaVersion: 1 | 2; sdkApiVersion: 1 | 2; revision: number; leaseExpiresAtMs: number;
@@ -69,6 +77,13 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
         continue;
       }
       const delivery = format === 2 ? ["available", "clientSha256", "clientPartSha256"] : ["enabled"];
+      let ui: readonly UiCapability[] | undefined;
+      if (format === 2 && Object.hasOwn(value, "ui")) {
+        delivery.push("ui");
+        if (!Array.isArray(value.ui) || value.ui.some(id => id !== "view.ui" && id !== "input.ui")
+          || new Set(value.ui).size !== value.ui.length) invalid();
+        ui = Object.freeze([...value.ui].sort());
+      }
       fields(value, [...identity, ...delivery, "config", "approvedCapabilities", "contentUrl"]);
       const contentUrl = format === 2 ? roomPluginClientPath(roomId, value.packageId, value.bindingId, generation)
         : roomPluginContentPath(roomId, value.packageId);
@@ -81,7 +96,8 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
       bindings.push(Object.freeze({ bindingId: value.bindingId, packageId: value.packageId, pluginId: value.pluginId,
         version: value.version, artifactSha256, enabled: true, generation, bindingRevision, config: config as RoomPluginConfig,
         approvedCapabilities, contentUrl, ...(format === 2 ? { client: Object.freeze({
-          clientSha256: validateRoomPluginSha256(value.clientSha256), clientPartSha256: validateRoomPluginSha256(value.clientPartSha256)
+          clientSha256: validateRoomPluginSha256(value.clientSha256), clientPartSha256: validateRoomPluginSha256(value.clientPartSha256),
+          ...(ui ? { ui } : {})
         }) } : {}) }));
     }
     return Object.freeze({ schemaVersion, sdkApiVersion, revision, leaseExpiresAtMs, bindings: Object.freeze(bindings),

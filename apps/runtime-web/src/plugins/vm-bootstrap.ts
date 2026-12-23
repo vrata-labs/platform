@@ -110,7 +110,7 @@ export const VM_BOOTSTRAP = `(() => {
       append(requestTimes, now);
       if (queue.length >= ${SANDBOX_LIMITS.requestQueueSize} || pendingCount >= ${SANDBOX_LIMITS.requestQueueSize}) fail("bridge_queue_limit");
       const requestId = StringValue(++nextId);
-      const json = serialize({ sdkApiVersion: 1, requestId, operation, payload });
+      const json = serialize({ sdkApiVersion: context.version, requestId, operation, payload });
       if (failure) throw null;
       if (!context.allowed[operation]) return apply(promiseReject, PromiseValue, ["capability-denied"]);
       if (operation === "status.set") {
@@ -141,15 +141,18 @@ export const VM_BOOTSTRAP = `(() => {
   }
   let facade;
   return freeze({
-    configure(json, capabilitiesJson, version) {
+    configure(json, capabilitiesJson, version, uiEnabled) {
       const config = freeze(parse(json));
       if (version === "2") {
-        facade = record(["config", config, "sdkApiVersion", 2, "sdk", record([])]);
+        const ui = record(["set", (panel, controls) => request("ui.set", { panel, controls }),
+          "focus", (panel, name, token) => request("ui.focus", { panel, name, token })]);
+        context = { version: 2, allowed: record(["ui.set", true, "ui.focus", true]) };
+        facade = record(["config", config, "sdkApiVersion", 2, "sdk", record(uiEnabled === "true" ? ["ui", ui] : [])]);
         return;
       }
       const capabilities = parse(capabilitiesJson), allowed = create(null);
       for (let i = 0; i < capabilities.length; i++) define(allowed, capabilities[i], { __proto__: null, value: true });
-      context = { allowed: freeze(allowed) };
+      context = { version: 1, allowed: freeze(allowed) };
       const seating = record(["claimSelfOnEntry", seatId => request("seating.claimSelfOnEntry", { seatId }),
         "cancelPendingOwnClaim", () => request("seating.cancelPendingOwnClaim", {})]);
       const status = record(["set", text => request("status.set", { text })]);
@@ -173,6 +176,7 @@ export const VM_BOOTSTRAP = `(() => {
       if (name !== "onEvent") return apply(fn, undefined, [facade]);
       const event = parse(json);
       if (facade.sdkApiVersion === 2) {
+        if (event.type === "ui.action") return apply(fn, undefined, [freeze(event), facade]);
         if (event.type !== "room.connection") fail("invalid_lifecycle");
         return apply(fn, undefined, [record(["sdkApiVersion", 2, "type", event.type, "state", event.state]), facade]);
       }

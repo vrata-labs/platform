@@ -48,6 +48,7 @@ import { appendBrandingSuffix, applyRoomShellBootState, renderSceneAttributions 
 import { RuntimeAccessError, bootRuntime, deleteRoomDocument, downloadRoomDocument, editRoomAdministrators, exportRoomNote, exportRoomNotesArchive, fetchRoomAdministrators, fetchRoomDocumentMediaContent, fetchRoomDocumentPresentation, fetchRoomNote, fetchRoomSessionControl, fetchRuntimeSpaces, fetchStateToken, grantRoomPresenter, listPresence, listRoomDocuments, listRoomNoteVersions, openPersonalRoom, planVoiceSession, removePresence, removeRoomParticipant, resolveCurrentSpace, resolveJoinMode, restoreRoomNoteVersion, revokeRoomPresenter, runRoomSessionControlAction, savePersonalRoomState, saveRoomNote, transferRoomHost, transferRoomOwner, uploadRoomDocument, upsertPresence, type PresenceState, type RuntimeDocumentRecord, type RuntimePersonalState, type RuntimeSessionControlResponse, type RuntimeSpaceOption } from "./index.js";
 import { createSessionControlPoller } from "./session-control-poller.js";
 import { RoomPluginController } from "./plugins/controller.js";
+import { createPluginUiView } from "./plugins/ui-view.js";
 import { RoomPluginTokenBound } from "./plugins/token-bound.js";
 import { createRoomPluginSeatChoiceView, createRoomPluginStatusView } from "./plugins/status-view.js";
 import { createRoomPluginAuthorHttp } from "./plugins/author-http.js";
@@ -4611,6 +4612,7 @@ const roomPluginSeatChoice = createRoomPluginSeatChoiceView({ root: document.que
   checkbox: document.querySelector<HTMLInputElement>("#room-plugin-seat-choice-input")!, optOut: roomPluginSeatOptOut,
   veto: () => roomPluginSeats.manualIntent() });
 const roomPluginRuntime = new RoomPluginController({ apiBaseUrl, roomId,
+  createUi: (title, signal, send) => createPluginUiView(document.querySelector<HTMLElement>("#room-plugin-panels")!, title, signal, send),
   sceneEffects: {
     set: (owner, id, enabled, live) => activeSceneEffects?.set(owner, id, enabled, live) ?? false,
     retire: owner => activeSceneEffects?.retire(owner)
@@ -4628,9 +4630,9 @@ const roomPluginRuntime = new RoomPluginController({ apiBaseUrl, roomId,
     port: owner => ({ claim: seatId => roomPluginSeats.claim(seatId, owner), cancel: () => roomPluginSeats.cancelOwn(owner) }),
     retire: owner => roomPluginSeats.retire(owner)
   },
-  start: async (source, config, approved, dispatch, signal, sdkApiVersion, startDeadline) => {
+  start: async (source, config, approved, dispatch, signal, sdkApiVersion, startDeadline, ui) => {
     const { startPluginSandbox } = await import("./plugins/host.js");
-    return startPluginSandbox(source, config, approved, undefined, { dispatch, signal, sdkApiVersion, startDeadline });
+    return startPluginSandbox(source, config, approved, undefined, { dispatch, signal, sdkApiVersion, startDeadline, ui });
   }
 });
 Object.defineProperty(debugState, "plugins", { enumerable: true, get: () => ({ ...roomPluginRuntime.diagnostics(), seating: roomPluginSeats.diagnostics() }) });

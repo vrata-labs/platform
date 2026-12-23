@@ -5,7 +5,10 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, extractRoomPluginV2ClientArtifact } from "@vrata/room-plugin-sdk/artifact";
-import { ROOM_PLUGIN_LIMITS, type RoomPluginEvent, type RoomPluginRequest } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, type RoomPluginEvent } from "@vrata/room-plugin-sdk";
+import type { SandboxRequest, UiAction } from "./ui-protocol.js";
+import { RoomPluginBindingLease } from "./lease.js";
+import type { createRoomPluginBroker } from "./broker.js";
 import { RoomPluginController, type RoomPluginCoreContext, type RoomPluginInstance, type RoomPluginSeatingHost } from "./controller.js";
 import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, roomPluginClientPath, type RoomPluginRuntimeSnapshot } from "./runtime-dto.js";
 import type { RoomPluginStatusRow } from "./status-view.js";
@@ -25,7 +28,11 @@ function snapshot(revision = 1, greeting: unknown = "first", enabled = true) {
 }
 class Instance implements RoomPluginInstance {
   state = "ready"; busy = false; terminated = 0; disposed = 0; events: RoomPluginEvent[] = [];
-  async event(event: RoomPluginEvent) { this.events.push(event); }
+  canDeliver?: () => boolean;
+  async event(event: RoomPluginEvent | UiAction, canDeliver?: () => boolean) {
+    if (event.type === "ui.action") this.canDeliver = canDeliver;
+    else this.events.push(event);
+  }
   async dispose() { this.disposed++; this.state = "disposed"; }
   terminate() { this.terminated++; this.state = "failed"; }
 }
@@ -38,7 +45,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number) {
   const context: RoomPluginCoreContext = { active: true, ready: true, online: true, visible: true, connection: "connected" };
   const timers = new Map<number, { at: number; callback(): void }>();
   const counters = { snapshots: 0, contents: 0, starts: 0 };
-  const instances: Instance[] = [], dispatches: Array<(request: RoomPluginRequest, signal: AbortSignal) => unknown> = [];
+  const instances: Instance[] = [], dispatches: Array<ReturnType<typeof createRoomPluginBroker>> = [];
   const signals: AbortSignal[] = [];
   const identityReasons: string[] = [];
   const proof = { token: "native-private-token", deadlineMs: 900_000 };
@@ -46,7 +53,9 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number) {
   let pendingSnapshot: ReturnType<typeof createRoomPluginHttp>["snapshot"] | null = null;
   let pendingContent: (() => Promise<Uint8Array>) | null = null;
   let pendingStart: (() => Promise<Instance>) | null = null;
+  let sendUi!: (event: UiAction) => Promise<boolean>;
   const controller = new RoomPluginController({ apiBaseUrl: "https://app.invalid", roomId: "room", context: () => context, seating,
+    createUi: (_title, _signal, send) => { sendUi = send; return { activate() {}, set() {}, focus: () => false }; },
     proof: () => ({ ...proof }), identityRequired: reason => identityReasons.push(reason), clock: clock ?? (() => now),
     timers: { schedule(callback, ms) { const handle = ++id; timers.set(handle, { at: now + ms, callback }); return handle; }, cancel(handle) { timers.delete(handle as number); } },
     http: { async snapshot(...args) { counters.snapshots++; return { serverTimeUpperMs: Date.now(), ...await (pendingSnapshot ? pendingSnapshot(...args) : current) }; },
@@ -66,6 +75,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number) {
     render(rows) { renderings.push(rows.map(row => ({ ...row }))); }
   });
   return { controller, counters, context, instances, dispatches, signals, renderings, identityReasons, proof,
+    action: () => sendUi({ sdkApiVersion: 2, type: "ui.action", name: "go", panel: "tools", input: "edit", value: null, token: "1" }),
     config(value: RoomPluginRuntimeSnapshot) { current = value; }, bytes(value: Uint8Array) { content = value; }, failStart(error: Error) { startsError = error; },
     snapshotTask(value: typeof pendingSnapshot) { pendingSnapshot = value; },
     contentTask(value: (() => Promise<Uint8Array>) | null) { pendingContent = value; },
@@ -80,19 +90,114 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number) {
   };
 }
 
-function clientFixture(revision = 1, clientId = bindingId, pluginId = "external.client") {
+function clientFixture(revision = 1, clientId = bindingId, pluginId = "external.client", panel: boolean | "interactive" = false) {
   const greeting = `v${revision}`, id = revision === 1 ? packageId : "33333333-3333-4333-8333-333333333333";
   const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: pluginId, version: `${revision}.0.0`,
-    displayName: "Local", configSchema: artifact.artifact.manifest.configSchema }, `export function init() {} // ${greeting}`);
+    displayName: "Local", configSchema: artifact.artifact.manifest.configSchema,
+    ...(panel ? { capabilities: [{ name: "tools", capability: "view.ui", version: 1, access: "write" as const, required: true },
+      ...(panel === "interactive" ? [{ name: "edit", capability: "input.ui", version: 1, access: "read" as const, required: true }] : [])] } : {})
+  }, `export function init() {} // ${greeting}`);
   const client = extractRoomPluginV2ClientArtifact(built);
   const binding = { schemaVersion: 2, bindingId: clientId, packageId: id, pluginId: built.artifact.manifest.id, version: built.artifact.manifest.version,
     generation: revision, bindingRevision: revision, artifactSha256: built.artifactSha256, available: true, config: { greeting },
     approvedCapabilities: [], clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256,
+    ...(panel ? { ui: panel === "interactive" ? ["view.ui", "input.ui"] : ["view.ui"] } : {}),
     contentUrl: roomPluginClientPath("room", id, clientId, revision) };
   const snapshot = parseRoomPluginRuntimeSnapshot(JSON.stringify({ schemaVersion: 2, sdkApiVersion: 2, revision,
     leaseExpiresAtMs: Date.now() + 60_000, bindings: [binding] }), "room");
   return { snapshot, bytes: client.bytes };
 }
+
+test("queued UI input retains the original token and lease deadline", async t => {
+  let now = 0;
+  const h = harness(undefined, () => now); t.after(() => h.controller.stop());
+  const client = clientFixture(1, bindingId, "external.panel", "interactive");
+  h.config(client.snapshot); h.bytes(client.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.ok(await h.action());
+  const original = h.instances[0].canDeliver!;
+  assert.ok(original());
+  h.proof.token = "renewed";
+  assert.equal(original(), false);
+  now = 2100;
+  await h.advance(now);
+  assert.equal(original(), false);
+  assert.ok(await h.action());
+  const renewed = h.instances[0].canDeliver!;
+  assert.ok(renewed());
+  now += ROOM_PLUGIN_LIMITS.bindingLeaseMs;
+  assert.equal(renewed(), false);
+});
+
+test("UI resumes under a rotated token only after renewal and rejects a control without input permission", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const client = clientFixture(1, bindingId, "external.panel", true);
+  h.config(client.snapshot); h.bytes(client.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  const set = (interactive = false, index = 0) => (h.dispatches[index]({ sdkApiVersion: 2, operation: "ui.set", requestId: "1",
+    payload: { panel: "tools", controls: interactive ? [{ kind: "button", name: "go", label: "Go", input: "edit" }] : [] }
+  }, new AbortController().signal) as { ok: boolean }).ok;
+  assert.ok(set()); assert.equal(set(true), false);
+  h.proof.token = "renewed";
+  assert.equal(set(), false);
+  await h.advance(2100);
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(set(), false); assert.ok(set(false, 1));
+  h.controller.stop();
+  assert.equal(set(false, 1), false);
+});
+
+for (const phase of ["init", "action"]) test(`UI admission lost during ${phase} allows a fresh launch without replay`, async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const client = clientFixture(1, bindingId, "external.panel", "interactive");
+  h.config(client.snapshot); h.bytes(client.bytes);
+  const interrupted = async (): Promise<never> => {
+    h.proof.token = "rotated";
+    h.dispatches[0]({ sdkApiVersion: 2, operation: "ui.set", requestId: "1",
+      payload: { panel: "tools", controls: [] } }, new AbortController().signal);
+    throw new SandboxError("guest_exception");
+  };
+  if (phase === "init") h.startTask(interrupted);
+  h.controller.start(2);
+  if (phase === "action") {
+    await until(() => h.controller.diagnostics().running === 1);
+    h.instances[0].event = interrupted;
+    assert.equal(await h.action(), false);
+  }
+  await until(() => h.signals[0]?.aborted);
+  assert.equal(h.controller.diagnostics().failed, 0);
+  assert.equal(h.renderings.at(-1)?.[0].state, "suspended");
+  h.startTask(null);
+  await h.advance(2100);
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.starts, 2);
+  assert.equal(h.instances.at(-1)?.canDeliver, undefined);
+  assert.ok(await h.action());
+});
+
+for (const operation of ["ui.set", "ui.focus"] as const) test(`${operation} resumes after expiry at input authorization`, async t => {
+  let now = 0;
+  const h = harness(undefined, () => now); t.after(() => h.controller.stop());
+  const client = clientFixture(1, bindingId, "external.panel", "interactive");
+  h.config(client.snapshot); h.bytes(client.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  const authorize = RoomPluginBindingLease.prototype.authorize;
+  t.mock.method(RoomPluginBindingLease.prototype, "authorize", function (this: RoomPluginBindingLease, ...args: Parameters<typeof authorize>) {
+    if (args[1] === "input.ui") now = ROOM_PLUGIN_LIMITS.bindingLeaseMs;
+    return authorize.call(this, ...args);
+  });
+  const request: SandboxRequest = operation === "ui.set"
+    ? { sdkApiVersion: 2, operation, requestId: "1", payload: { panel: "tools", controls: [
+      { kind: "button", name: "go", label: "Go", input: "edit" }] } }
+    : { sdkApiVersion: 2, operation, requestId: "1", payload: { panel: "tools", name: "go", token: "1" } };
+  assert.deepEqual(h.dispatches[0](request, new AbortController().signal, undefined, "1"),
+    { sdkApiVersion: 1, requestId: "1", ok: false, error: "lease-expired" });
+  assert.equal(h.renderings.at(-1)?.[0].state, "suspended");
+  await h.advance(2100);
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.starts, 2);
+  assert.ok(await h.action());
+});
 
 test("role socket replacement cancels the previous download even without an onClose callback", async t => {
   const h = harness(); t.after(() => h.controller.stop());

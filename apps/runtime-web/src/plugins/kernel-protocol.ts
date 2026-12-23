@@ -1,12 +1,13 @@
-import type { RoomPluginCapability, RoomPluginConfig, RoomPluginEvent } from "@vrata/room-plugin-sdk";
+import type { RoomPluginCapability, RoomPluginConfig } from "@vrata/room-plugin-sdk";
+import type { SandboxEvent } from "./ui-protocol.js";
 import type { GuestExceptionHint, SandboxFailure, SandboxHostPhase } from "./limits.js";
 import type { PluginActionResult } from "./supervisor.js";
 
 export type KernelBridgeFailure = "kernel-transport-timeout" | "kernel-unsupported" | "kernel-protocol";
 export type KernelCommand =
   | { version: 1; id: number; type: "prepare"; wasm: WebAssembly.Module; approvedCapabilities: readonly RoomPluginCapability[] }
-  | { version: 1; id: number; type: "init"; sdkApiVersion: 1 | 2; startDeadlineMs?: number; startPort?: MessagePort; source: string; config: RoomPluginConfig }
-  | { version: 1; id: number; type: "event"; event: RoomPluginEvent }
+  | { version: 1; id: number; type: "init"; sdkApiVersion: 1 | 2; ui?: boolean; startDeadlineMs?: number; startPort?: MessagePort; source: string; config: RoomPluginConfig }
+  | { version: 1; id: number; type: "event"; event: SandboxEvent }
   | { version: 1; id: number; type: "dispose" }
   | { version: 1; type: "respond"; actionId: number; batchId: number; responsesJson: string }
   | { version: 1; type: "terminate" };

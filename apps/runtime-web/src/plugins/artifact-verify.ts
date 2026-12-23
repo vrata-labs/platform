@@ -1,10 +1,13 @@
 import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, RoomPluginValidationError, parseRoomPluginArtifactEnvelope,
   parseRoomPluginV2ClientArtifactEnvelope, selectRoomPluginV2Capabilities, validateRoomPluginConfig,
   type RoomPluginArtifact, type RoomPluginV2ClientArtifact, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
-import type { RoomPluginRuntimeBinding } from "./runtime-dto.js";
+import { uiOfferings, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
 
-export interface VerifiedRoomPluginArtifact { artifact: RoomPluginArtifact | RoomPluginV2ClientArtifact; config: RoomPluginConfig }
+export interface VerifiedRoomPluginArtifact {
+  artifact: RoomPluginArtifact | RoomPluginV2ClientArtifact; config: RoomPluginConfig;
+  selection?: ReturnType<typeof selectRoomPluginV2Capabilities>;
+}
 async function sha256(bytes: Uint8Array): Promise<string> {
   const buffer = new ArrayBuffer(bytes.byteLength); new Uint8Array(buffer).set(bytes);
   const digest = await globalThis.crypto.subtle.digest("SHA-256", buffer);
@@ -26,10 +29,11 @@ export async function verifyRoomPluginArtifact(bytes: Uint8Array, binding: RoomP
         || await sha256(clientBytes) !== manifest.clientSha256) throw new RoomPluginRuntimeError("integrity-failed");
       if (manifest.id !== binding.pluginId || manifest.version !== binding.version || binding.approvedCapabilities.length)
         throw new RoomPluginRuntimeError("invalid-artifact");
-      // Only the local lifecycle is implemented. No host operations or shared owners yet.
+      // Only local panels are available. No shared owners yet.
       if (manifest.channels?.length) throw new RoomPluginRuntimeError("unsupported-version");
-      selectRoomPluginV2Capabilities(manifest.capabilities ?? [], []);
-      return Object.freeze({ artifact, config: validateRoomPluginConfig(manifest.configSchema, binding.config) });
+      const selection = selectRoomPluginV2Capabilities(manifest.capabilities ?? [], uiOfferings(binding));
+      if (binding.client.ui?.some(id => !selection.enabledCapabilities.includes(id))) throw new RoomPluginRuntimeError("invalid-artifact");
+      return Object.freeze({ artifact, selection, config: validateRoomPluginConfig(manifest.configSchema, binding.config) });
     }
     if (await sha256(owned) !== binding.artifactSha256) throw new RoomPluginRuntimeError("integrity-failed");
     const envelope = parseRoomPluginArtifactEnvelope(owned);

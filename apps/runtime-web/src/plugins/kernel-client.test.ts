@@ -44,6 +44,42 @@ test("v2 rechecks authority after Worker preparation and rejects forged replies 
   }
 });
 
+test("UI actions keep FIFO order and stop at the host queue limit", async () => {
+  const worker = new WorkerDouble();
+  const client = new PluginKernelClient(worker, []);
+  const boot = client.init(module, "source", {}, 2, () => performance.now() + 5000, true);
+  worker.prepared(); await flush();
+  const init = worker.commands.find(command => command.type === "init")!;
+  await new Promise<void>(resolve => {
+    init.startPort!.onmessage = () => resolve();
+    init.startPort!.postMessage("start");
+  });
+  init.startPort!.close();
+  worker.success(); await boot;
+  const send = (i: number, canDeliver = () => true) => client.event({ sdkApiVersion: 2, type: "ui.action", name: "go", panel: "tools",
+    input: "edit", value: null, token: String(i) }, canDeliver);
+  const first = [send(1), send(2), send(3)];
+  for (const token of ["1", "2", "3"]) {
+    const command = worker.commands.at(-1)!;
+    assert.ok(command.type === "event" && command.event.type === "ui.action");
+    assert.equal(command.event.token, token); worker.success();
+  }
+  await Promise.all(first);
+  let live = true;
+  const busy = send(4), stale = assert.rejects(send(5, () => live), { code: "lease-expired" }), fresh = send(6);
+  live = false;
+  worker.success();
+  const next = worker.commands.at(-1)!;
+  assert.ok(next.type === "event" && next.event.type === "ui.action" && next.event.token === "6");
+  worker.success();
+  await Promise.all([busy, stale, fresh]);
+  const pending = Array.from({ length: SANDBOX_LIMITS.requestQueueSize + 1 }, (_, i) => send(i));
+  assert.equal(client.state, "ready");
+  const results = await Promise.allSettled([...pending, send(100)]);
+  assert.ok(results.every(result => result.status === "rejected" && result.reason.code === "host_queue_limit"));
+  worker.close();
+});
+
 test("withdrawal after init was queued prevents top-level evaluation in the nested QuickJS Worker", async t => {
   const wasm = await WebAssembly.compile(Uint8Array.from(await readFile(new URL(import.meta.resolve("@jitl/quickjs-wasmfile-release-sync/wasm")))));
   const outer = new WorkerDouble();
