@@ -141,13 +141,16 @@ export const VM_BOOTSTRAP = `(() => {
   }
   let facade;
   return freeze({
-    configure(json, capabilitiesJson, version, uiEnabled) {
+    configure(json, capabilitiesJson, version, uiEnabled, sceneEnabled) {
       const config = freeze(parse(json));
       if (version === "2") {
         const ui = record(["set", (panel, controls) => request("ui.set", { panel, controls }),
           "focus", (panel, name, token) => request("ui.focus", { panel, name, token })]);
-        context = { version: 2, allowed: record(["ui.set", true, "ui.focus", true]) };
-        facade = record(["config", config, "sdkApiVersion", 2, "sdk", record(uiEnabled === "true" ? ["ui", ui] : [])]);
+        const scene = record(["set", (name, property, value) => request("scene.set", { name, property, value })]);
+        context = { version: 2, allowed: record(["ui.set", true, "ui.focus", true, "scene.set", sceneEnabled === "true"]) };
+        const fields = uiEnabled === "true" ? ["ui", ui] : [];
+        if (sceneEnabled === "true") { fields[fields.length] = "scene"; fields[fields.length] = scene; }
+        facade = record(["config", config, "sdkApiVersion", 2, "sdk", record(fields)]);
         return;
       }
       const capabilities = parse(capabilitiesJson), allowed = create(null);
@@ -176,7 +179,7 @@ export const VM_BOOTSTRAP = `(() => {
       if (name !== "onEvent") return apply(fn, undefined, [facade]);
       const event = parse(json);
       if (facade.sdkApiVersion === 2) {
-        if (event.type === "ui.action") return apply(fn, undefined, [freeze(event), facade]);
+        if (event.type === "ui.action" || event.type === "scene.pick") return apply(fn, undefined, [freeze(event), facade]);
         if (event.type !== "room.connection") fail("invalid_lifecycle");
         return apply(fn, undefined, [record(["sdkApiVersion", 2, "type", event.type, "state", event.state]), facade]);
       }

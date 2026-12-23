@@ -21,6 +21,7 @@ export interface DirectInteractionRayPerformInput extends RuntimeInteractionTarg
   state: InteractionRayDebugState;
   mode?: InteractionRayMode;
   clearVisuals(): void;
+  performSurface?(): boolean;
   options?: InteractionPerformOptions;
 }
 
@@ -36,6 +37,10 @@ export function createInteractionTargetPerformer(input: {
   activateEffectSwitch?(id: string): void;
 }): InteractionTargetPerformer {
   function performTarget(target: InteractionTarget, options: InteractionPerformOptions = {}): RuntimeCommand[] {
+    if (target.kind === "scene-pick") {
+      for (const action of target.actions) action();
+      return [];
+    }
     if (target.kind === "effect-switch") {
       input.activateEffectSwitch?.(target.effectId);
       return [];
@@ -58,6 +63,8 @@ export function createInteractionTargetPerformer(input: {
     performTarget,
     performDirectRayTarget(directInput) {
       const target = resolveInteractionTargetForRay(directInput);
+      // A scene pick has already beaten every visible room surface on this ray.
+      if (target.kind !== "scene-pick" && directInput.performSurface?.()) return { kind: "none" };
       if (target.kind === "none") {
         directInput.clearVisuals();
         return target;

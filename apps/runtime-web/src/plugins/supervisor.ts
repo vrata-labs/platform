@@ -107,8 +107,9 @@ export class PluginSupervisor {
   }
 
   private ui = false;
+  private scene?: import("./ui-protocol.js").SceneAccess;
   init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1,
-    startDeadline?: () => number | undefined, ui = false, startPort?: MessagePort): Promise<PluginActionResult> {
+    startDeadline?: () => number | undefined, ui = false, scene?: import("./ui-protocol.js").SceneAccess, startPort?: MessagePort): Promise<PluginActionResult> {
     if (this.bootSubmitted || this.currentState !== "booting") return Promise.reject(new SandboxError("instance_closed"));
     this.bootSubmitted = true;
     try {
@@ -120,7 +121,8 @@ export class PluginSupervisor {
         || Object.values(safe).some(value => !["string", "number", "boolean"].includes(typeof value))) throw new SandboxError("invalid_input");
       void this.prepare(wasm).catch(() => undefined);
       this.ui = sdkApiVersion === 2 && ui === true;
-      const result = this.enqueue({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, ui: this.ui, startDeadlineMs: startDeadline?.(), startPort,
+      this.scene = sdkApiVersion === 2 ? scene : undefined;
+      const result = this.enqueue({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, ui: this.ui, scene: this.scene, startDeadlineMs: startDeadline?.(), startPort,
         source, configJson: JSON.stringify(safe) });
       this.sendPreparation(); return result;
     } catch {
@@ -133,9 +135,10 @@ export class PluginSupervisor {
     try {
       const validated = validateSandboxEvent(event), eventJson = JSON.stringify(validated);
       if (validated.type === "ui.action" && !this.ui) throw new SandboxError("invalid_input");
+      if (validated.type === "scene.pick" && !this.scene?.pick) throw new SandboxError("invalid_input");
       // Informational state notifications are latest-value data, not an
       // unbounded queue of events while the guest awaits a broker response.
-      const index = validated.type === "ui.action" ? -1 : this.queue.findIndex(action => action.command.type === "event"
+      const index = validated.sdkApiVersion === 2 ? -1 : this.queue.findIndex(action => action.command.type === "event"
         && JSON.parse(action.command.eventJson).type === validated.type);
       if (index >= 0) {
         const [queued] = this.queue.splice(index, 1);
@@ -315,7 +318,8 @@ export class PluginSupervisor {
         const id = Number(request.requestId);
         if (!Number.isSafeInteger(id) || id <= lastId || String(id) !== request.requestId) throw new SandboxError("worker_protocol");
         lastId = id;
-        if (request.sdkApiVersion === 2 ? !this.ui : !this.approved.includes(request.operation)) throw new SandboxError("capability_denied");
+        if (request.sdkApiVersion === 2 ? !(request.operation === "scene.set" ? this.scene?.write : this.ui)
+          : !this.approved.includes(request.operation)) throw new SandboxError("capability_denied");
       }
       const now = this.clock(); if (!Number.isFinite(now) || now < 0) throw new SandboxError("host_error");
       const requestTimes = this.requestTimes.filter(time => now - time < 1000), statusTimes = this.statusTimes.filter(time => now - time < 1000);

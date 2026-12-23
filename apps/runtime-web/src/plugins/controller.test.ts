@@ -14,6 +14,8 @@ import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, roomPluginClient
 import type { RoomPluginStatusRow } from "./status-view.js";
 import { createRoomPluginHttp, RoomPluginHttpError } from "./http.js";
 import { SandboxError } from "./limits.js";
+import { Group } from "three";
+import { PluginSceneAdapter } from "./scene-adapter.js";
 import { RoomPluginSeatAdapter, type RoomPluginSeatWorld } from "./seat-adapter.js";
 
 const artifact = createRoomPluginArtifact({ schemaVersion: 1, sdkApiVersion: 1, id: "external.greeting", version: "1.0.0", displayName: "<b>owned label</b>",
@@ -40,7 +42,7 @@ async function until(check: () => boolean) {
   const deadline = Date.now() + 5000;
   while (!check()) { if (Date.now() >= deadline) assert.fail("controller_condition_not_reached"); await delay(1); }
 }
-function harness(seating?: RoomPluginSeatingHost, clock?: () => number) {
+function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: PluginSceneAdapter) {
   let now = 0, id = 0, current = snapshot(0, "", false), content = artifact.bytes, startsError: Error | null = null;
   const context: RoomPluginCoreContext = { active: true, ready: true, online: true, visible: true, connection: "connected" };
   const timers = new Map<number, { at: number; callback(): void }>();
@@ -55,6 +57,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number) {
   let pendingStart: (() => Promise<Instance>) | null = null;
   let sendUi!: (event: UiAction) => Promise<boolean>;
   const controller = new RoomPluginController({ apiBaseUrl: "https://app.invalid", roomId: "room", context: () => context, seating,
+    scene: () => scene,
     createUi: (_title, _signal, send) => { sendUi = send; return { activate() {}, set() {}, focus: () => false }; },
     proof: () => ({ ...proof }), identityRequired: reason => identityReasons.push(reason), clock: clock ?? (() => now),
     timers: { schedule(callback, ms) { const handle = ++id; timers.set(handle, { at: now + ms, callback }); return handle; }, cancel(handle) { timers.delete(handle as number); } },
@@ -107,6 +110,75 @@ function clientFixture(revision = 1, clientId = bindingId, pluginId = "external.
     leaseExpiresAtMs: Date.now() + 60_000, bindings: [binding] }), "room");
   return { snapshot, bytes: client.bytes };
 }
+
+function sceneHarness() {
+  const pin = { manifestSha256: "c".repeat(64), assetSha256: "d".repeat(64) };
+  const part = new Group();
+  part.name = "Part";
+  const scene = new PluginSceneAdapter(new Group().add(part), [{ id: "part", node: "Part", actions: [],
+    properties: { visibility: "boolean" } }], [], pin);
+  let now = 0;
+  const h = harness(undefined, () => now, scene);
+  const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "external.client", version: "1.0.0",
+    displayName: "Local", configSchema: artifact.artifact.manifest.configSchema,
+    capabilities: [{ name: "show", capability: "view.scene", version: 1, access: "write", required: true }]
+  }, "export function init() {} // v1");
+  const client = extractRoomPluginV2ClientArtifact(built);
+  const { snapshot } = clientFixture();
+  h.config({ ...snapshot, bindings: [{ ...snapshot.bindings[0], artifactSha256: built.artifactSha256,
+    client: { clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256,
+      scene: { ...pin, resources: [{ logicalName: "show", capability: "view.scene", protocolVersion: 1,
+        access: "write", hostResource: "node:part", property: "visibility" }] } } }] });
+  h.bytes(client.bytes);
+  const set = (value: boolean) => h.dispatches[0]({ sdkApiVersion: 2, operation: "scene.set", requestId: "1",
+    payload: { name: "show", property: "visibility", value } }, new AbortController().signal);
+  return { h, scene, part, set, expire() { now = ROOM_PLUGIN_LIMITS.bindingLeaseMs; } };
+}
+
+test("token renewal between draws discards only the pending scene update", async t => {
+  const { h, scene, part, set } = sceneHarness();
+  t.after(() => h.controller.stop());
+  h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  set(false);
+  scene.draw();
+  assert.equal(part.visible, false);
+  assert.deepEqual(set(true), { sdkApiVersion: 1, requestId: "1", ok: true, result: null });
+  h.proof.token = "renewed";
+  await h.advance(2100);
+  assert.equal(h.counters.starts, 1);
+  scene.draw();
+  assert.equal(part.visible, false);
+  set(true);
+  scene.draw();
+  assert.equal(part.visible, true);
+});
+
+test("scene expiry at the adapter during init allows a fresh launch", async t => {
+  const { h, set, expire } = sceneHarness();
+  t.after(() => h.controller.stop());
+  let reply: unknown;
+  h.startTask(async () => {
+    h.startTask(null);
+    const check = RoomPluginBindingLease.prototype.isCurrent;
+    let checks = 0;
+    const hook = t.mock.method(RoomPluginBindingLease.prototype, "isCurrent", function (this: RoomPluginBindingLease, ...args: Parameters<typeof check>) {
+      const valid = check.call(this, ...args);
+      if (++checks === 2) expire();
+      return valid;
+    });
+    reply = set(false);
+    hook.mock.restore();
+    throw new SandboxError("capability_denied");
+  });
+  h.controller.start(2);
+  await until(() => reply !== undefined);
+  assert.deepEqual(reply, { sdkApiVersion: 1, requestId: "1", ok: false, error: "lease-expired" });
+  assert.equal(h.renderings.at(-1)?.[0].state, "suspended");
+  await h.advance(2100);
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.starts, 2);
+});
 
 test("queued UI input retains the original token and lease deadline", async t => {
   let now = 0;

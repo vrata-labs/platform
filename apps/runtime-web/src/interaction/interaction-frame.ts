@@ -15,9 +15,11 @@ import {
   type InteractionRayDebugState,
   type InteractionRayView
 } from "./interaction-ray-view.js";
-import { isSeatMarkerBlocked, resolveInteractionTargetFromRay, type InteractionTarget } from "./interaction-targets.js";
+import { isSeatMarkerBlocked, resolveInteractionHit, type InteractionTarget, type SceneTarget } from "./interaction-targets.js";
 
 import type { FloorLinkPicker } from "./floor-link-picker.js";
+
+type ScenePicker = (ray: THREE.Ray, maxDistance: number, pointer?: boolean) => SceneTarget | undefined;
 
 type EffectSwitchPicker = (ray: THREE.Ray, maxDistance: number) => Extract<InteractionTarget, { kind: "effect-switch" }> | undefined;
 
@@ -47,6 +49,8 @@ export interface RuntimeInteractionRayInput {
 
 export interface RuntimeInteractionTargetInput {
   ray: THREE.Ray;
+  pointer?: boolean;
+  keyboardHit?: { point: THREE.Vector3 } | null;
   forcedSeatId?: string | null;
   seatMarkerHitMeshes: THREE.Object3D[];
   seatAnchorMap: ReadonlyMap<string, SceneBundleSeatAnchor>;
@@ -55,6 +59,7 @@ export interface RuntimeInteractionTargetInput {
   teleportFloorY: number;
   floorAreas?: SceneFloorArea[];
   pickFloorLink?: FloorLinkPicker;
+  pickScene?: ScenePicker;
   pickEffectSwitch?: EffectSwitchPicker;
   maxDistance?: number;
 }
@@ -67,6 +72,7 @@ export interface RuntimeInteractionFrameInput extends RuntimeInteractionRayInput
   teleportFloorY: number;
   floorAreas?: SceneFloorArea[];
   pickFloorLink?: FloorLinkPicker;
+  pickScene?: ScenePicker;
   pickEffectSwitch?: EffectSwitchPicker;
   maxDistance?: number;
   view: InteractionRayView;
@@ -113,7 +119,7 @@ export function resolveInteractionTargetForRay(input: RuntimeInteractionTargetIn
     };
   }
 
-  const target = resolveInteractionTargetFromRay({
+  const hit = resolveInteractionHit({
     ray: input.ray,
     seatMarkerHitMeshes: input.floorAreas ? input.seatMarkerHitMeshes.filter(m => sameFloor(input.seatAnchorMap.get(m.userData.seatAnchorId))) : input.seatMarkerHitMeshes,
     seatAnchorMap: input.seatAnchorMap,
@@ -125,6 +131,11 @@ export function resolveInteractionTargetForRay(input: RuntimeInteractionTargetIn
   });
   const link = input.pickFloorLink?.(input.ray, input.teleportFloorY, input.maxDistance ?? 20);
   const marker = input.pickEffectSwitch?.(input.ray, input.maxDistance ?? 20);
+  const pick = input.pickScene?.(input.ray, input.maxDistance ?? 20, input.pointer);
+  if (pick && (!input.keyboardHit || pick.point.distanceToSquared(input.ray.origin) < input.keyboardHit.point.distanceToSquared(input.ray.origin))
+    && [hit, link, marker].every(other => !other || other.kind === "none" ||
+    pick.point.distanceToSquared(input.ray.origin) < other.point.distanceToSquared(input.ray.origin))) return pick;
+  const target = hit.kind === "blocked" ? { kind: "none" as const } : hit;
   if (marker && [target, link].every(other => !other || other.kind === "none" ||
     marker.point.distanceToSquared(input.ray.origin) < other.point.distanceToSquared(input.ray.origin))) return marker;
   if (link && (target.kind !== "seat" || link.point.distanceToSquared(input.ray.origin) < target.point.distanceToSquared(input.ray.origin))) return link;
@@ -135,8 +146,8 @@ function updateSeatMarkers(input: RuntimeInteractionFrameInput): void {
   input.updateSeatMarkerVisuals?.(input.nowSeconds?.() ?? input.frameContext.nowMs / 1000);
 }
 
-export function updateInteractionRayState(input: RuntimeInteractionFrameInput): InteractionTarget {
-  const resolvedRay = resolveRuntimeInteractionRay(input);
+export function updateInteractionRayState(input: RuntimeInteractionFrameInput,
+  resolvedRay = resolveRuntimeInteractionRay(input), keyboardHit?: RuntimeInteractionTargetInput["keyboardHit"]): InteractionTarget {
   if (!resolvedRay) {
     clearInteractionRayView({
       view: input.view,
@@ -150,7 +161,10 @@ export function updateInteractionRayState(input: RuntimeInteractionFrameInput): 
 
   const target = resolveInteractionTargetForRay({
     ray: resolvedRay.ray,
+    pointer: resolvedRay.pointer,
+    keyboardHit,
     pickFloorLink: input.pickFloorLink,
+    pickScene: input.pickScene,
     pickEffectSwitch: input.pickEffectSwitch,
     forcedSeatId: input.forcedSeatId,
     seatMarkerHitMeshes: input.seatMarkerHitMeshes,

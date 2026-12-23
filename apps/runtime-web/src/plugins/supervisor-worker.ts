@@ -79,7 +79,7 @@ async function command(message: Extract<KernelCommand, { id: number }>): Promise
       if (!kernel || !wasm) throw new SandboxError("invalid_lifecycle");
       if (message.type === "init" && message.sdkApiVersion !== 1 && message.sdkApiVersion !== 2) throw new SandboxError("worker_protocol");
       const result = message.type === "init" ? await kernel.init(wasm, message.source, message.config, message.sdkApiVersion,
-        () => message.startDeadlineMs, message.ui, message.startPort)
+        () => message.startDeadlineMs, message.ui, message.scene, message.startPort)
         : message.type === "event" ? await kernel.event(message.event) : await kernel.dispose();
       if (message.type === "dispose") { kernel.terminate(); guest?.terminate(); }
       scope.postMessage({ version: 1, type: "result", id: message.id, result });

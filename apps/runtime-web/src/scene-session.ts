@@ -13,6 +13,7 @@ type SceneBinding = Pick<Parameters<typeof loadSceneBundle>[0], "bundleUrl" | "r
 
 export interface SceneSessionResult {
   effects?: import("./scene-effects.js").SceneEffects;
+  pluginScene?: import("./plugins/scene-adapter.js").PluginSceneAdapter;
   activeSceneBundleRoot: THREE.Object3D | null;
   sceneManifest: SceneBundleManifest | null;
   effectiveCleanSceneMode: boolean;
@@ -133,6 +134,7 @@ export async function startSceneBundleSession(input: {
     }
     return {
       effects: loadedScene.effects,
+      pluginScene: loadedScene.pluginScene,
       activeSceneBundleRoot: loadedScene.group,
       sceneManifest: loadedScene.manifest,
       effectiveCleanSceneMode,

@@ -18,6 +18,11 @@ test("the same stair mesh has two destinations; aiming through another mesh, off
   assert.equal(pick(ray, 0, 1), null);
   wall.position.x = 0; root.updateMatrixWorld(true);
   assert.equal(pick(ray, 0, 4), null);
+  wall.visible = false;
+  assert.deepEqual(pick(ray, 0, 4)?.destination, links[0].destination);
+  stairs.visible = false;
+  assert.equal(pick(ray, 0, 4), null);
+  stairs.visible = true;
   ray.origin.x = 3;
   assert.equal(pick(ray, 2, 4), null);
 });

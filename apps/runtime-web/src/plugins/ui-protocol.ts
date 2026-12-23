@@ -18,8 +18,20 @@ export interface UiAction {
   sdkApiVersion: 2; type: "ui.action"; panel: string; name: string; input: string;
   value: string | number | null; token: string;
 }
-export type SandboxRequest = RoomPluginRequest | UiRequest;
-export type SandboxEvent = RoomPluginEvent | UiAction;
+export interface ScenePick { sdkApiVersion: 2; type: "scene.pick"; input: string }
+export interface SceneAccess { pick: boolean; write: boolean }
+type Position = [number, number, number];
+type Rotation = [number, number, number, number];
+export type SceneUpdate = { name: string } & (
+  | { property: "visibility"; value: boolean }
+  | { property: "clip"; value: number }
+  | { property: "position"; value: Position }
+  | { property: "rotation"; value: Rotation }
+  | { property: "pose"; value: { position: Position; rotation: Rotation } }
+);
+interface SceneRequest { sdkApiVersion: 2; requestId: string; operation: "scene.set"; payload: SceneUpdate }
+export type SandboxRequest = RoomPluginRequest | UiRequest | SceneRequest;
+export type SandboxEvent = RoomPluginEvent | UiAction | ScenePick;
 
 function check(valid: unknown): asserts valid {
   if (!valid) throw new SandboxError("invalid_input");
@@ -59,12 +71,38 @@ function control(item: UiControl) {
   check([item.min, item.max, item.value].every(Number.isFinite) && item.min <= item.value && item.value <= item.max);
 }
 
+function sceneUpdate(update: SceneUpdate) {
+  exact(update, ["name", "property", "value"]);
+  validateRoomPluginLogicalName(update.name);
+  const vector = (v: number[], size: number) => check(Array.isArray(v) && v.length === size
+    && v.every(n => Number.isFinite(n) && Number.isFinite(Math.fround(n))));
+  const rotation = (v: Rotation) => {
+    vector(v, 4);
+    check(Math.abs(Math.hypot(...v) - 1) <= 1e-4);
+  };
+  switch (update.property) {
+    case "visibility": return check(typeof update.value === "boolean");
+    case "clip": return check(Number.isFinite(update.value) && update.value >= 0);
+    case "position": return vector(update.value, 3);
+    case "rotation": return rotation(update.value);
+    case "pose":
+      exact(update.value, ["position", "rotation"]);
+      vector(update.value.position, 3);
+      return rotation(update.value.rotation);
+    default: throw new SandboxError("invalid_input");
+  }
+}
+
 export function validateSandboxRequest(raw: unknown): SandboxRequest {
   if ((raw as UiRequest | null)?.sdkApiVersion !== 2) return validateRoomPluginRequest(raw);
-  const request = validateRoomPluginData(raw) as unknown as UiRequest;
+  const request = validateRoomPluginData(raw) as unknown as UiRequest | SceneRequest;
   exact(request, ["sdkApiVersion", "requestId", "operation", "payload"]);
   check(request.sdkApiVersion === 2 && typeof request.requestId === "string" && /^[1-9]\d*$/.test(request.requestId)
     && Number.isSafeInteger(Number(request.requestId)));
+  if (request.operation === "scene.set") {
+    sceneUpdate(request.payload);
+    return request;
+  }
   const payload = request.payload;
   check(payload && typeof payload === "object");
   validateRoomPluginLogicalName(payload.panel);
@@ -85,7 +123,12 @@ export function validateSandboxRequest(raw: unknown): SandboxRequest {
 
 export function validateSandboxEvent(raw: unknown): SandboxEvent {
   if ((raw as UiAction | null)?.sdkApiVersion !== 2) return validateRoomPluginEvent(raw);
-  const event = validateRoomPluginData(raw) as unknown as UiAction;
+  const event = validateRoomPluginData(raw) as unknown as UiAction | ScenePick;
+  if (event.type === "scene.pick") {
+    exact(event, ["sdkApiVersion", "type", "input"]);
+    validateRoomPluginLogicalName(event.input);
+    return event;
+  }
   exact(event, ["sdkApiVersion", "type", "panel", "name", "input", "value", "token"]);
   check(event.sdkApiVersion === 2 && event.type === "ui.action");
   for (const name of [event.panel, event.name, event.input]) validateRoomPluginLogicalName(name);

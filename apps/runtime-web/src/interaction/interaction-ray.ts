@@ -2,7 +2,7 @@ import * as THREE from "three";
 
 import { resolveLocalAvatarHandTargets, type LocalAvatarHandFrameResult, type XrSpatialLike } from "../avatar/avatar-xr-hands.js";
 import { resolveXrInteractionRay } from "../avatar/avatar-xr-ray.js";
-import type { RuntimeFrameContext } from "../input/runtime-frame-context.js";
+import { frameXrPoses, type RuntimeFrameContext } from "../input/runtime-frame-context.js";
 
 interface Vector3Like {
   x: number;
@@ -24,6 +24,7 @@ export interface InteractionRayDebugSample {
 
 export interface ResolvedInteractionRay {
   ray: THREE.Ray;
+  pointer?: boolean;
   debug: InteractionRayDebugSample | null;
 }
 
@@ -88,7 +89,7 @@ export function resolveInteractionRay(input: {
     }
     const xrRay = resolveXrInteractionRay({
       inputSources: frameContext.xr.inputSources,
-      xrFrame: frameContext.xr.frame,
+      xrFrame: frameXrPoses(frameContext),
       referenceSpace: frameContext.xr.referenceSpace,
       playerOffset: input.playerPosition,
       playerYaw: input.playerYaw
@@ -102,7 +103,7 @@ export function resolveInteractionRay(input: {
         inputSources: frameContext.xr.inputSources,
         grips: input.xrControllerGrips,
         controllers: input.xrControllers,
-        xrFrame: frameContext.xr.frame,
+        xrFrame: frameXrPoses(frameContext),
         referenceSpace: frameContext.xr.referenceSpace,
         playerOffset: input.playerPosition,
         playerYaw: input.playerYaw
@@ -125,5 +126,5 @@ export function resolveInteractionRay(input: {
     return null;
   }
   input.pointerRaycaster.setFromCamera(input.pointerNdc, input.camera);
-  return { ray: input.pointerRaycaster.ray.clone(), debug: null };
+  return { ray: input.pointerRaycaster.ray.clone(), debug: null, pointer: true };
 }

@@ -200,7 +200,7 @@ import { applySceneSpawnPoint } from "./local/scene-spawn.js";
 import { resolveSceneRenderSettings } from "./scene-render-profile.js";
 import { createPbrRoomEnvironment, type PbrRoomEnvironment } from "./scene-environment.js";
 import { resolveDesktopTouchInputIntents, resolveTouchControlZone, resolveTouchDragMoveVector, resolveXrConfirmInteractionIntent, resolveXrInputIntents, type TouchControlZone } from "./input/input-intents.js";
-import type { RuntimeFrameContext } from "./input/runtime-frame-context.js";
+import { frameXrPoses, type RuntimeFrameContext } from "./input/runtime-frame-context.js";
 import {
   applySurfaceInputResolution,
   createSyntheticSurfaceHit,
@@ -228,7 +228,7 @@ import {
   planSeatAnchorReconciliation
 } from "./seating/seat-anchor-reconcile.js";
 import { planSeatReclaimOnReconnect, shouldRetrySeatReclaim } from "./seating/seat-reclaim.js";
-import { resolveRuntimeInteractionRay, updateInteractionRayState } from "./interaction/interaction-frame.js";
+import { resolveInteractionTargetForRay, resolveRuntimeInteractionRay, updateInteractionRayState } from "./interaction/interaction-frame.js";
 import { createXrMenuState, stepXrMenu, withoutLocomotionInput, XR_MENU_ACTIONS, xrMenuButtonLabel, xrMenuOwnsFrame, type XrRoomMenuAction, type XrMenuCommand } from "./xr-menu/xr-menu.js";
 import { createXrMenuView, resolveXrMenuHit } from "./xr-menu/xr-menu-view.js";
 import { clearInteractionRayView, createInteractionRayView, showInteractionRayPointView } from "./interaction/interaction-ray-view.js";
@@ -823,6 +823,13 @@ let syntheticXrState: {
   rayVisible: boolean;
 } | null = null;
 let activeSceneBundleRoot: THREE.Object3D | null = null;
+let pluginScene: import("./plugins/scene-adapter.js").PluginSceneAdapter | undefined;
+function* sceneObstacles() {
+  yield* mediaSurfaceViews.values();
+  if (roomMirror?.activeSurface) yield { object: roomMirror.activeSurface };
+}
+const pickPluginScene = (ray: THREE.Ray, maxDistance: number, pointer?: boolean) => pluginScene?.pick(ray, maxDistance,
+  sceneObstacles(), 2 / (camera.projectionMatrix.elements[5] * renderer.domElement.height), pointer ? camera : undefined);
 let activeSceneEffects: import("./scene-effects.js").SceneEffects | undefined;
 const sceneSwitches = createSceneSwitchRuntime({
   canActivate: () => !sessionControlBlocked && roomStateConnected,
@@ -2785,6 +2792,21 @@ const interactionTargetPerformer = createInteractionTargetPerformer({
   })
 });
 
+function getInteractionTargets() {
+  return {
+    raycaster: interactionRaycaster,
+    seatMarkerHitMeshes: seatMarkerView.hitMeshes,
+    seatAnchorMap: sceneSeatAnchorMap,
+    seatAnchors: sceneSeatAnchors,
+    teleportFloorY: interactionFloorY(),
+    floorAreas: sceneFloorAreas,
+    pickFloorLink,
+    pickEffectSwitch: sceneSwitches.pick,
+    pickScene: pickPluginScene,
+    maxDistance: 18
+  };
+}
+
 function getInteractionFrameInput(frameContext: RuntimeFrameContext, options: { forceXrAimRay?: boolean } = {}) {
   return {
     frameContext,
@@ -2802,15 +2824,7 @@ function getInteractionFrameInput(frameContext: RuntimeFrameContext, options: { 
     pointerHoveringScene,
     pointerNdc,
     camera,
-    raycaster: interactionRaycaster,
-    seatMarkerHitMeshes: seatMarkerView.hitMeshes,
-    seatAnchorMap: sceneSeatAnchorMap,
-    seatAnchors: sceneSeatAnchors,
-    teleportFloorY: interactionFloorY(),
-    floorAreas: sceneFloorAreas,
-    pickFloorLink,
-    pickEffectSwitch: sceneSwitches.pick,
-    maxDistance: 18,
+    ...getInteractionTargets(),
     view: interactionRayView,
     state: debugState.interactionRay,
     markTelemetry: markXrTelemetry,
@@ -2834,7 +2848,7 @@ function createFrameLocalAvatarHandFrame(frameContext: RuntimeFrameContext): Loc
     inputSources: frameContext.xr?.inputSources ?? [],
     grips: xrControllerGrips,
     controllers: xrControllers,
-    xrFrame: frameContext.xr?.frame,
+    xrFrame: frameXrPoses(frameContext),
     referenceSpace: frameContext.xr?.referenceSpace ?? null,
     playerOffset: {
       x: pose.position.x,
@@ -2854,7 +2868,25 @@ function getFrameLocalAvatarHandFrame(frameContext: RuntimeFrameContext): LocalA
   return handFrame;
 }
 
+let sceneOwnsTrigger = false;
+const confirmedBrowserRays = new WeakMap<RuntimeFrameContext, ReturnType<typeof resolveRuntimeInteractionRay>>();
+
 function confirmInteractionTarget(frameContext: RuntimeFrameContext): void {
+  if (sceneOwnsTrigger) return;
+  const input = getInteractionFrameInput(frameContext, { forceXrAimRay: isRemoteBrowserXrInputActive(frameContext) });
+  const resolved = resolveRuntimeInteractionRay(input);
+  if (input.forceXrAimRay) confirmedBrowserRays.set(frameContext, resolved);
+  const browserTarget = resolveRemoteBrowserXrInputTarget(frameContext, resolved);
+  // The browser requests a ray even when the room's aiming stick is idle.
+  // A miss in that mode must not turn a trigger press into a teleport.
+  const roomRay = input.forceXrAimRay && !frameContext.intents.aimRay && !browserTarget && !input.forcedRay ? null : resolved;
+  const target = updateInteractionRayState(input, roomRay, browserTarget?.keyboardHit);
+  if (target.kind === "scene-pick") {
+    sceneOwnsTrigger = frameContext.source === "xr";
+    interactionTargetPerformer.performTarget(target);
+    forcedTestInteractionSeatId = null;
+    return;
+  }
   const whiteboardXrDrawInput = canUseWhiteboardXrDrawInput(frameContext);
   if (whiteboardXrDrawInput) {
     const hit = resolveDebugSurfaceHitFromXrPencil(frameContext, "xr-controller");
@@ -2873,13 +2905,12 @@ function confirmInteractionTarget(frameContext: RuntimeFrameContext): void {
       }
     }
   }
-  if (resolveRemoteBrowserXrInputTarget(frameContext)) {
+  if (browserTarget) {
     return;
   }
-  if (!whiteboardXrDrawInput) {
-    commitDebugSurfaceInputFromFrameRay(frameContext, "pointer-down");
+  if (!whiteboardXrDrawInput && roomRay) {
+    commitDebugSurfaceInputFromFrameRay(frameContext, roomRay.ray, "pointer-down");
   }
-  const target = updateInteractionRayState(getInteractionFrameInput(frameContext));
   interactionTargetPerformer.performTarget(target);
   forcedTestInteractionSeatId = null;
 }
@@ -2903,7 +2934,7 @@ function updateWhiteboardXrDrawInput(frameContext: RuntimeFrameContext): void {
   const hit = resolveDebugSurfaceHitFromXrPencil(frameContext, "xr-controller");
   if (!xrWhiteboardPointerActive) {
     syncWhiteboardPencilVisuals(frameContext, true);
-    if (frameContext.xr?.triggerPressed && hit) {
+    if (!sceneOwnsTrigger && frameContext.xr?.triggerPressed && hit) {
       xrWhiteboardPointerActive = commitDebugSurfaceInput({
         hit,
         source: "xr-controller",
@@ -3150,23 +3181,12 @@ function resolveDebugSurfaceHit(ray: THREE.Ray, source: SurfaceInputSource): Res
   });
 }
 
-function resolveDebugSurfaceHitFromPointer(clientX: number, clientY: number, source: SurfaceInputSource): ResolvedSurfaceHit | null {
+function resolveDebugSurfaceHitFromPointer(clientX: number, clientY: number, source: SurfaceInputSource, captured = false): ResolvedSurfaceHit | null {
   updatePointerNdcFromClientPosition(clientX, clientY);
   surfaceInputRaycaster.setFromCamera(pointerNdc, camera);
-  return resolveDebugSurfaceHit(surfaceInputRaycaster.ray.clone(), source);
-}
-
-function resolveDebugSurfaceRayHit(frameContext: RuntimeFrameContext, source: SurfaceInputSource, options: { forceXrAimRay?: boolean } = {}): { ray: THREE.Ray; hit: ResolvedSurfaceHit } | null {
-  const resolvedRay = resolveRuntimeInteractionRay(getInteractionFrameInput(frameContext, options));
-  if (!resolvedRay) {
-    return null;
-  }
-  const hit = resolveDebugSurfaceHit(resolvedRay.ray, source);
-  return hit ? { ray: resolvedRay.ray, hit } : null;
-}
-
-function resolveDebugSurfaceHitFromFrameRay(frameContext: RuntimeFrameContext, source: SurfaceInputSource, options: { forceXrAimRay?: boolean } = {}): ResolvedSurfaceHit | null {
-  return resolveDebugSurfaceRayHit(frameContext, source, options)?.hit ?? null;
+  const ray = surfaceInputRaycaster.ray.clone();
+  if (!captured && pluginScene && resolveInteractionTargetForRay({ ...getInteractionTargets(), ray, pointer: true }).kind === "scene-pick") return null;
+  return resolveDebugSurfaceHit(ray, source);
 }
 
 function resolveWhiteboardPencilPose(frameContext: RuntimeFrameContext): XrPencilPose | null {
@@ -3322,7 +3342,7 @@ function commitDebugSurfaceInput(input: {
 
 function commitDebugSurfaceInputFromPointer(event: PointerEvent, kind: SurfaceInputKind): boolean {
   const source = surfaceInputSourceFromPointer(event);
-  const hit = resolveDebugSurfaceHitFromPointer(event.clientX, event.clientY, source);
+  const hit = resolveDebugSurfaceHitFromPointer(event.clientX, event.clientY, source, true);
   return commitDebugSurfaceInput({
     hit,
     source,
@@ -3407,9 +3427,9 @@ function scrollDeltaFromWheelEvent(event: WheelEvent): SurfaceInputScrollDelta {
   };
 }
 
-function commitDebugSurfaceInputFromFrameRay(frameContext: RuntimeFrameContext, kind: SurfaceInputKind): boolean {
+function commitDebugSurfaceInputFromFrameRay(frameContext: RuntimeFrameContext, ray: THREE.Ray, kind: SurfaceInputKind): boolean {
   const source: SurfaceInputSource = frameContext.source === "xr" ? "xr-controller" : "mouse";
-  const hit = resolveDebugSurfaceHitFromFrameRay(frameContext, source);
+  const hit = resolveDebugSurfaceHit(ray, source);
   if (!hit) {
     return false;
   }
@@ -3461,14 +3481,7 @@ function syncRemoteBrowserVrKeyboardState(active: boolean): void {
   }
 }
 
-function resolveRemoteBrowserXrRay(frameContext: RuntimeFrameContext): { ray: THREE.Ray } | null {
-  if (!isRemoteBrowserXrInputActive(frameContext)) {
-    return null;
-  }
-  return resolveRuntimeInteractionRay(getInteractionFrameInput(frameContext, { forceXrAimRay: true }));
-}
-
-function resolveRemoteBrowserXrInputTarget(frameContext: RuntimeFrameContext): {
+function resolveRemoteBrowserXrInputTarget(frameContext: RuntimeFrameContext, resolvedRay: ReturnType<typeof resolveRuntimeInteractionRay>): {
   ray: THREE.Ray;
   keyboardHit: RemoteBrowserVrKeyboardHit | null;
   surfaceHit: ResolvedSurfaceHit | null;
@@ -3478,7 +3491,6 @@ function resolveRemoteBrowserXrInputTarget(frameContext: RuntimeFrameContext): {
   if (!browserActive) {
     return null;
   }
-  const resolvedRay = resolveRemoteBrowserXrRay(frameContext);
   if (!resolvedRay) {
     return null;
   }
@@ -3619,7 +3631,12 @@ function updateRemoteBrowserXrInput(frameContext: RuntimeFrameContext): boolean 
   if (!triggerPressed && remoteBrowserVrKeyboardPress) {
     remoteBrowserVrKeyboardPress = null;
   }
-  const target = browserActive ? resolveRemoteBrowserXrInputTarget(frameContext) : null;
+  const input = browserActive ? getInteractionFrameInput(frameContext, { forceXrAimRay: true }) : null;
+  const resolved = confirmedBrowserRays.has(frameContext)
+    ? confirmedBrowserRays.get(frameContext)! : input && resolveRuntimeInteractionRay(input);
+  const target = browserActive ? resolveRemoteBrowserXrInputTarget(frameContext, resolved) : null;
+  if (pluginScene && input && target && !remoteBrowserVrKeyboardPress && !pointerWasActive
+    && updateInteractionRayState(input, resolved, target.keyboardHit).kind === "scene-pick") return true;
   if (!browserActive) {
     syncRemoteBrowserVrKeyboardState(false);
   }
@@ -3628,8 +3645,7 @@ function updateRemoteBrowserXrInput(frameContext: RuntimeFrameContext): boolean 
   const pressedTarget = targetFromRemoteBrowserVrKeyboardHit(remoteBrowserVrKeyboardPress);
   const hoveredTarget = targetFromRemoteBrowserVrKeyboardHit(keyboardHit);
   const surfaceHit = visibleKeyboardHit ? null : target?.surfaceHit ?? null;
-  const fallbackRay = !target && remoteBrowserVrKeyboardPress && browserActive ? resolveRemoteBrowserXrRay(frameContext) : null;
-  const ray = target?.ray ?? fallbackRay?.ray ?? null;
+  const ray = resolved?.ray ?? null;
   setRemoteBrowserVrKeyboardTargets(remoteBrowserVrKeyboardView, hoveredTarget, pressedTarget);
   debugState.remoteBrowser.xrKeyboardHoveredKey = keyboardHit?.kind === "key" ? keyboardHit.key.id : null;
   debugState.remoteBrowser.xrKeyboardHoveredTarget = remoteBrowserVrKeyboardTargetDebugId(hoveredTarget);
@@ -4612,6 +4628,7 @@ const roomPluginSeatChoice = createRoomPluginSeatChoiceView({ root: document.que
   checkbox: document.querySelector<HTMLInputElement>("#room-plugin-seat-choice-input")!, optOut: roomPluginSeatOptOut,
   veto: () => roomPluginSeats.manualIntent() });
 const roomPluginRuntime = new RoomPluginController({ apiBaseUrl, roomId,
+  scene: () => pluginScene,
   createUi: (title, signal, send) => createPluginUiView(document.querySelector<HTMLElement>("#room-plugin-panels")!, title, signal, send),
   sceneEffects: {
     set: (owner, id, enabled, live) => activeSceneEffects?.set(owner, id, enabled, live) ?? false,
@@ -4630,9 +4647,9 @@ const roomPluginRuntime = new RoomPluginController({ apiBaseUrl, roomId,
     port: owner => ({ claim: seatId => roomPluginSeats.claim(seatId, owner), cancel: () => roomPluginSeats.cancelOwn(owner) }),
     retire: owner => roomPluginSeats.retire(owner)
   },
-  start: async (source, config, approved, dispatch, signal, sdkApiVersion, startDeadline, ui) => {
+  start: async (source, config, approved, dispatch, signal, sdkApiVersion, startDeadline, ui, scene) => {
     const { startPluginSandbox } = await import("./plugins/host.js");
-    return startPluginSandbox(source, config, approved, undefined, { dispatch, signal, sdkApiVersion, startDeadline, ui });
+    return startPluginSandbox(source, config, approved, undefined, { dispatch, signal, sdkApiVersion, startDeadline, ui, scene });
   }
 });
 Object.defineProperty(debugState, "plugins", { enumerable: true, get: () => ({ ...roomPluginRuntime.diagnostics(), seating: roomPluginSeats.diagnostics() }) });
@@ -8246,19 +8263,14 @@ document.addEventListener("visibilitychange", () => {
 });
 
 renderer.domElement.addEventListener("pointerdown", (event) => {
-  whiteboardPointerActive = whiteboardDrawToolActive && canUseWhiteboardDrawTool()
-    ? commitDebugSurfaceInputFromPointer(event, "pointer-down")
-    : false;
-  const remoteBrowserHit = !whiteboardPointerActive ? resolveDebugSurfaceHitFromPointer(event.clientX, event.clientY, surfaceInputSourceFromPointer(event)) : null;
-  remoteBrowserPointerActive = Boolean(remoteBrowserHit && activeRemoteBrowserObjectForSurface(remoteBrowserHit.surfaceId))
-    && commitDebugSurfaceInput({
-      hit: remoteBrowserHit,
-      source: surfaceInputSourceFromPointer(event),
-      kind: "pointer-down",
-      clientTimeMs: Date.now(),
-      button: surfaceInputButtonFromPointer(event.button),
-      pressure: event.pressure
-    });
+  const source = surfaceInputSourceFromPointer(event);
+  const hit = resolveDebugSurfaceHitFromPointer(event.clientX, event.clientY, source);
+  const draw = whiteboardDrawToolActive && canUseWhiteboardDrawTool();
+  const captured = !!hit && (draw || !!activeRemoteBrowserObjectForSurface(hit.surfaceId))
+    && commitDebugSurfaceInput({ hit, source, kind: "pointer-down", clientTimeMs: Date.now(),
+      button: surfaceInputButtonFromPointer(event.button), pressure: event.pressure });
+  whiteboardPointerActive = captured && draw;
+  remoteBrowserPointerActive = captured && !draw;
   pointerActive = !remoteBrowserPointerActive;
   pointerMovedSinceDown = false;
   suppressPointerClick = false;
@@ -8303,33 +8315,22 @@ renderer.domElement.addEventListener("click", (event) => {
     return;
   }
   updatePointerNdcFromClientPosition(event.clientX, event.clientY);
-  const hit = resolveDebugSurfaceHitFromPointer(event.clientX, event.clientY, "mouse");
-  const activeObject = hit ? activeMediaObjectForSurface(hit.surfaceId) : null;
-  const whiteboardClickCanDraw = whiteboardDrawToolActive && canUseWhiteboardDrawTool();
-  const clickHandled = commitDebugSurfaceInput({
-    hit,
-    source: "mouse",
-    kind: "click",
-    clientTimeMs: Date.now(),
-    button: "primary",
-    routeMediaObjectInput: activeObject?.type !== WHITEBOARD_OBJECT_TYPE || whiteboardClickCanDraw
-  });
-  if (clickHandled && activeObject?.type === WHITEBOARD_OBJECT_TYPE && whiteboardClickCanDraw) {
-    return;
-  }
   pointerHoveringScene = true;
   interactionRaycaster.setFromCamera(pointerNdc, camera);
+  const ray = interactionRaycaster.ray.clone();
   interactionTargetPerformer.performDirectRayTarget({
-    ray: interactionRaycaster.ray.clone(),
-    seatMarkerHitMeshes: seatMarkerView.hitMeshes,
-    seatAnchorMap: sceneSeatAnchorMap,
-    raycaster: interactionRaycaster,
-    seatAnchors: sceneSeatAnchors,
-    teleportFloorY: interactionFloorY(),
-    floorAreas: sceneFloorAreas,
-    pickFloorLink,
-    pickEffectSwitch: sceneSwitches.pick,
-    maxDistance: 18,
+    performSurface: () => {
+      const hit = resolveDebugSurfaceHit(ray, "mouse");
+      const activeObject = hit ? activeMediaObjectForSurface(hit.surfaceId) : null;
+      const draw = whiteboardDrawToolActive && canUseWhiteboardDrawTool();
+      return commitDebugSurfaceInput({
+        hit, source: "mouse", kind: "click", clientTimeMs: Date.now(), button: "primary",
+        routeMediaObjectInput: activeObject?.type !== WHITEBOARD_OBJECT_TYPE || draw
+      }) && activeObject?.type === WHITEBOARD_OBJECT_TYPE && draw;
+    },
+    ray,
+    pointer: true,
+    ...getInteractionTargets(),
     state: debugState.interactionRay,
     mode: "cursor",
     clearVisuals: clearInteractionVisuals
@@ -8475,6 +8476,7 @@ window.addEventListener("beforeunload", () => {
   mediaSourceUpgrade.invalidate();
   disposeRoomMirror();
   activeSceneEffects?.dispose();
+  pluginScene?.dispose();
   sceneSwitches.bind(undefined);
   detachVideoTrack();
   for (const surfaceId of Array.from(mediaSurfaceViews.keys())) {
@@ -8531,6 +8533,7 @@ renderer.setAnimationLoop(() => {
   activeSceneEffects?.tick(delta);
   const nowMs = Date.now();
   const frameContext = sampleRuntimeFrameContext(delta, nowMs);
+  if (!frameContext.xr?.triggerPressed) sceneOwnsTrigger = false;
   lastRuntimeFrameContext = frameContext;
   recentFrameBudgetMs.push(delta * 1000);
   if (recentFrameBudgetMs.length > 60) {
@@ -8565,7 +8568,7 @@ renderer.setAnimationLoop(() => {
       }
     });
   }
-  if (!menuOwnsInput && !xrMenuOwnsRay && !updateRemoteBrowserXrInput(frameContext)) {
+  if (!menuOwnsInput && !xrMenuOwnsRay && (sceneOwnsTrigger || !updateRemoteBrowserXrInput(frameContext))) {
     updateInteractionRayState(getInteractionFrameInput(frameContext));
   }
   updateSeatMarkerVisuals(nowMs / 1000);
@@ -8625,6 +8628,7 @@ renderer.setAnimationLoop(() => {
     }
   }
 
+  pluginScene?.draw();
   renderer.render(scene, camera);
 
   if (runtimeBootReady) {
@@ -8983,6 +8987,8 @@ async function main(): Promise<void> {
       setFallbackEnvironmentVisible
     });
     activeSceneBundleRoot = sceneResult.activeSceneBundleRoot;
+    pluginScene?.dispose();
+    pluginScene = sceneResult.pluginScene;
     activeSceneEffects?.dispose();
     activeSceneEffects = sceneResult.effects;
     sceneSwitches.bind(activeSceneEffects, boot.privateScene?.bundleVersionId);

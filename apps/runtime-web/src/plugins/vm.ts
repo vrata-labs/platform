@@ -133,7 +133,9 @@ export class PluginVm {
   }
 
   private ui = false;
-  init(source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1, startDeadlineMs?: number, ui = false): VmTurn {
+  private scene?: import("./ui-protocol.js").SceneAccess;
+  init(source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1, startDeadlineMs?: number, ui = false,
+    scene?: import("./ui-protocol.js").SceneAccess): VmTurn {
     if (!this.closed && !this.helpers.size) this.prepare();
     return this.turn(() => {
       if (this.phase !== "new") throw new SandboxError("invalid_lifecycle");
@@ -143,7 +145,9 @@ export class PluginVm {
           Object.values(safeConfig).some((value) => !["string", "number", "boolean"].includes(typeof value))) throw new SandboxError("invalid_input");
       if (sdkApiVersion !== 1 && (sdkApiVersion !== 2 || this.approvedCapabilities.length)) throw new SandboxError("invalid_input");
       this.ui = sdkApiVersion === 2 && ui === true;
-      this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities), String(sdkApiVersion), String(this.ui)], (args) => {
+      this.scene = sdkApiVersion === 2 ? scene : undefined;
+      this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities), String(sdkApiVersion), String(this.ui),
+        String(this.scene?.write)], (args) => {
         this.call("configure", args).dispose();
       });
       this.begin();
@@ -167,6 +171,7 @@ export class PluginVm {
       if (this.phase !== "ready") throw new SandboxError("invalid_lifecycle");
       const event = validateSandboxEvent(parseRoomPluginJson(eventJson));
       if (event.type === "ui.action" && !this.ui) throw new SandboxError("capability_denied");
+      if (event.type === "scene.pick" && !this.scene?.pick) throw new SandboxError("capability_denied");
       this.begin();
       this.phase = "event";
       this.lifecycleHandle = this.invoke("onEvent", eventJson);
@@ -232,7 +237,7 @@ export class PluginVm {
       try { this.guard(); json = this.vm.getString(collected); } finally { collected.dispose(); }
       const requests = JSON.parse(json) as string[];
       if (!Array.isArray(requests) || requests.length > SANDBOX_LIMITS.requestQueueSize) throw new SandboxError("worker_protocol");
-      const parsed = requests.map(request => this.ui ? validateSandboxRequest(parseRoomPluginJson(request)) : parseRoomPluginRequest(request));
+      const parsed = requests.map(request => this.ui || this.scene?.write ? validateSandboxRequest(parseRoomPluginJson(request)) : parseRoomPluginRequest(request));
       const wasmMemoryBytes = this.module.getWasmMemory().buffer.byteLength;
       const ended = this.clock();
       this.guard(ended);

@@ -44,10 +44,10 @@ test("v2 rechecks authority after Worker preparation and rejects forged replies 
   }
 });
 
-test("UI actions keep FIFO order and stop at the host queue limit", async () => {
+test("UI actions and scene picks keep FIFO order and stop at the host queue limit", async () => {
   const worker = new WorkerDouble();
   const client = new PluginKernelClient(worker, []);
-  const boot = client.init(module, "source", {}, 2, () => performance.now() + 5000, true);
+  const boot = client.init(module, "source", {}, 2, () => performance.now() + 5000, true, { pick: true, write: false });
   worker.prepared(); await flush();
   const init = worker.commands.find(command => command.type === "init")!;
   await new Promise<void>(resolve => {
@@ -66,13 +66,21 @@ test("UI actions keep FIFO order and stop at the host queue limit", async () => 
   }
   await Promise.all(first);
   let live = true;
-  const busy = send(4), stale = assert.rejects(send(5, () => live), { code: "lease-expired" }), fresh = send(6);
+  const pick = (input: string, current = () => true) => client.event({ sdkApiVersion: 2, type: "scene.pick", input }, current);
+  const busy = send(4), stale = assert.rejects(send(5, () => live), { code: "lease-expired" });
+  const oldPick = assert.rejects(pick("old", () => live), { code: "lease-expired" });
+  const fresh = send(6), picks = [pick("first"), pick("second")];
   live = false;
   worker.success();
   const next = worker.commands.at(-1)!;
   assert.ok(next.type === "event" && next.event.type === "ui.action" && next.event.token === "6");
   worker.success();
-  await Promise.all([busy, stale, fresh]);
+  for (const input of ["first", "second"]) {
+    const command = worker.commands.at(-1)!;
+    assert.ok(command.type === "event" && command.event.type === "scene.pick" && command.event.input === input);
+    worker.success();
+  }
+  await Promise.all([busy, stale, fresh, oldPick, ...picks]);
   const pending = Array.from({ length: SANDBOX_LIMITS.requestQueueSize + 1 }, (_, i) => send(i));
   assert.equal(client.state, "ready");
   const results = await Promise.allSettled([...pending, send(100)]);

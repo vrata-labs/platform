@@ -57,7 +57,7 @@ async function command(message: WorkerCommand): Promise<void> {
       const config = parseRoomPluginJson(message.configJson) as RoomPluginConfig;
       const deadline = message.sdkApiVersion === 2 ? await confirmStart(message.startPort, message.startDeadlineMs) : undefined;
       if (deadline !== undefined) scope.postMessage({ version: 1, type: "start-confirmed", id });
-      turn = instance.init(message.source, config, message.sdkApiVersion, deadline, message.ui);
+      turn = instance.init(message.source, config, message.sdkApiVersion, deadline, message.ui, message.scene);
     } else {
       if (!instance || !initialized) throw new SandboxError("invalid_lifecycle");
       if (message.type === "event") turn = instance.event(message.eventJson);

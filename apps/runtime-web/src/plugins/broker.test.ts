@@ -4,7 +4,7 @@ import { ROOM_PLUGIN_LIMITS, selectRoomPluginV2Capabilities, type RoomPluginResp
 import { validateSandboxRequest, type UiRequest } from "./ui-protocol.js";
 import { createRoomPluginBroker, type RoomPluginSeatingPort } from "./broker.js";
 import { RoomPluginBindingLease } from "./lease.js";
-import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, uiOfferings, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
+import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, localOfferings, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
 
 const makeBinding = (): RoomPluginRuntimeBinding => parseRoomPluginRuntimeSnapshot(JSON.stringify({ schemaVersion: 1, sdkApiVersion: 1, revision: 1, leaseExpiresAtMs: 1,
   bindings: [{ bindingId: "11111111-1111-4111-8111-111111111111", packageId: "22222222-2222-4222-8222-222222222222", pluginId: "external.status", version: "1.0.0",
@@ -38,13 +38,31 @@ test("an expired action cannot commit under a freshly renewed binding lease", ()
   assert.deepEqual(h.effects, []);
 });
 
+test("scene renewal ignores JSON order but rejects reassignment within a generation", () => {
+  const { enabled, contentUrl, ...identity } = makeBinding();
+  const lease = new RoomPluginBindingLease(() => 0);
+  const pick = { logicalName: "choose", hostResource: "node:part", capability: "input.scene", access: "read", protocolVersion: 1 };
+  const show = { ...pick, logicalName: "show", capability: "view.scene", access: "write", property: "visibility" };
+  const renew = (resources: unknown[]) => {
+    const snapshot = parseRoomPluginRuntimeSnapshot(JSON.stringify({ schemaVersion: 2, sdkApiVersion: 2, revision: 1,
+      leaseExpiresAtMs: 5001, bindings: [{ ...identity, available: enabled, schemaVersion: 2, approvedCapabilities: [],
+        contentUrl: `${contentUrl}?schemaVersion=2&bindingId=${identity.bindingId}&generation=1`,
+        clientSha256: "a".repeat(64), clientPartSha256: "b".repeat(64),
+        scene: { manifestSha256: "c".repeat(64), assetSha256: "d".repeat(64), resources } }] }), "room");
+    return lease.accept(lease.beginRequest({ token: "test", deadlineMs: 10000 })!, { ...snapshot, serverTimeUpperMs: 1 });
+  };
+  assert.ok(renew([pick, show]));
+  assert.ok(renew([Object.fromEntries(Object.entries(show).reverse()), pick]));
+  assert.equal(renew([pick, { ...show, hostResource: "node:other" }]), false);
+});
+
 test("v2 validates the whole panel before rendering, checks named grants and bounds updates per instance", () => {
   const binding: RoomPluginRuntimeBinding = { ...makeBinding(), approvedCapabilities: [],
     client: { clientSha256: "a".repeat(64), clientPartSha256: "b".repeat(64), ui: ["view.ui", "input.ui"] } };
   const selection = selectRoomPluginV2Capabilities([
     { name: "tools", capability: "view.ui", version: 1, access: "write", required: true },
     { name: "edit", capability: "input.ui", version: 1, access: "read", required: true }
-  ], uiOfferings(binding));
+  ], localOfferings(binding));
   let now = 0, renders = 0;
   const lease = new RoomPluginBindingLease(() => now), proof = () => ({ token: "test", deadlineMs: 10000 });
   assert.ok(lease.accept(lease.beginRequest(proof())!, { schemaVersion: 2, sdkApiVersion: 2, revision: 1,

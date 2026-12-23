@@ -10,11 +10,13 @@ import { disposeSceneObject } from "./scene-dispose.js";
 import { applyBakedLightMaps } from "./scene-lightmaps.js";
 import { SceneEffects } from "./scene-effects.js";
 import { checkSceneGlb, sceneBundleGroupName, isSceneAudioWav, SCENE_AUDIO_MAX_BYTES, type SceneBundleIntegrity } from "@vrata/shared-types";
-import { assertSelfContainedGlb, verifySceneBytes } from "./scene-integrity.js";
+import { assertSelfContainedGlb, sceneDigest, verifySceneBytes } from "./scene-integrity.js";
+import { PluginSceneAdapter } from "./plugins/scene-adapter.js";
 import type { PrivateSceneFileFetch } from "./private-scene-source.js";
 import type { RoomSceneFileFetch } from "./room-scene-source.js";
 
 export interface LoadedSceneBundle {
+  pluginScene?: PluginSceneAdapter;
   effects?: SceneEffects;
   manifest: SceneBundleManifest;
   group: THREE.Group;
@@ -157,13 +159,12 @@ export async function loadSceneBundle(input: {
     throw new Error(`failed_to_load_scene_bundle_manifest:${response.status}`);
   }
 
-  let manifestData: unknown;
+  const bytes = await response.arrayBuffer();
   if (input.integrity) {
-    const bytes = await response.arrayBuffer();
     await verifySceneBytes(bytes, input.integrity.manifestSha256, "manifest");
-    manifestData = JSON.parse(new TextDecoder().decode(bytes));
     input.onLoadStage?.("manifest_verified");
-  } else manifestData = await response.json();
+  }
+  const manifestData: unknown = JSON.parse(new TextDecoder().decode(bytes));
   const manifest = parseSceneBundleManifest(manifestData);
   if (input.integrity && manifest.materialOverrides?.some(override => override.mapPath)) throw new Error("verified_scene_external_resource");
   input.onLoadStage?.("manifest_loaded");
@@ -175,6 +176,8 @@ export async function loadSceneBundle(input: {
   if ((input.integrity || input.roomFile || manifest.sceneResources) && !/[.]glb$/i.test(sceneAssetUrl)) throw new Error("verified_scene_requires_glb");
   const missingAssets = new Set<string>();
   let effects: SceneEffects | undefined;
+  let pluginScene: PluginSceneAdapter | undefined;
+  let pin: SceneBundleIntegrity | undefined;
   input.onLoadStage?.("asset_load_started");
   if (/[.]fbx$/i.test(sceneAssetUrl)) {
     if (manifest.renderProfile === "baked-pbr-v1") {
@@ -207,8 +210,11 @@ export async function loadSceneBundle(input: {
         await verifySceneBytes(assetBuffer, input.integrity.assetSha256, "asset");
         input.onLoadStage?.("asset_verified");
       }
-      if (manifest.sceneResources) checkSceneGlb(manifestData, new Uint8Array(assetBuffer));
-      if (input.integrity || input.roomFile) assertSelfContainedGlb(assetBuffer);
+      if (manifest.sceneResources) {
+        checkSceneGlb(manifestData, new Uint8Array(assetBuffer));
+        pin = input.integrity ?? { manifestSha256: await sceneDigest(bytes), assetSha256: await sceneDigest(assetBuffer) };
+      }
+      if (input.integrity || input.roomFile || pin) assertSelfContainedGlb(assetBuffer);
       gltf = await loader.parseAsync(assetBuffer, new URL("./", sceneAssetUrl).toString());
       input.onLoadStage?.("asset_parsed");
     } else {
@@ -246,6 +252,7 @@ export async function loadSceneBundle(input: {
           if (reader) void reader.cancel().catch(() => undefined);
         }
       });
+      if (pin && manifest.sceneResources) pluginScene = new PluginSceneAdapter(gltf.scene, manifest.sceneResources, gltf.animations, pin);
       group.add(gltf.scene);
     } catch (error) {
       disposeSceneObject(gltf.scene);
@@ -265,6 +272,7 @@ export async function loadSceneBundle(input: {
   const spawnPoint = pickSceneSpawnPoint(manifest);
 
   return {
+    pluginScene,
     effects,
     manifest,
     group,

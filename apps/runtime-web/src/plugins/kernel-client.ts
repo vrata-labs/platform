@@ -83,8 +83,9 @@ export class PluginKernelClient {
     return this.preparing;
   }
   private ui = false;
+  private scene?: import("./ui-protocol.js").SceneAccess;
   async init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1,
-    startDeadline?: () => number | undefined, ui = false): Promise<PluginActionResult> {
+    startDeadline?: () => number | undefined, ui = false, scene?: import("./ui-protocol.js").SceneAccess): Promise<PluginActionResult> {
     if (this.submitted || this.closed()) throw new SandboxError("instance_closed"); this.submitted = true;
     let safe: RoomPluginConfig;
     try {
@@ -125,7 +126,8 @@ export class PluginKernelClient {
     }
     try {
       this.ui = sdkApiVersion === 2 && ui === true;
-      return (await this.send({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, ui: this.ui, startDeadlineMs,
+      this.scene = sdkApiVersion === 2 ? scene : undefined;
+      return (await this.send({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, ui: this.ui, scene: this.scene, startDeadlineMs,
         startPort: channel?.port2, source, config: safe }))!;
     } finally { channel?.port1.close(); }
   }
@@ -134,7 +136,8 @@ export class PluginKernelClient {
     let safe: SandboxEvent;
     try { safe = validateSandboxEvent(event); } catch { return Promise.reject(new SandboxError("invalid_input")); }
     if (safe.type === "ui.action" && !this.ui) return Promise.reject(new SandboxError("capability_denied"));
-    const index = safe.type === "ui.action" ? -1 : this.events.findIndex(value => value.event.type === safe.type);
+    if (safe.type === "scene.pick" && !this.scene?.pick) return Promise.reject(new SandboxError("capability_denied"));
+    const index = safe.sdkApiVersion === 2 ? -1 : this.events.findIndex(value => value.event.type === safe.type);
     if (index >= 0) { const [queued] = this.events.splice(index, 1); queued.event = safe; this.events.push(queued); return queued.promise; }
     if (this.events.length >= SANDBOX_LIMITS.requestQueueSize) { this.fail(new SandboxError("host_queue_limit")); return Promise.reject(new SandboxError("host_queue_limit")); }
     let resolve!: QueuedEvent["resolve"], reject!: QueuedEvent["reject"];
@@ -152,7 +155,7 @@ export class PluginKernelClient {
     if (this.operation || this.currentState !== "ready") return;
     while (this.events.length) {
       const queued = this.events.shift()!;
-      if (queued.event.type === "ui.action" && !queued.canDeliver?.()) {
+      if (queued.event.sdkApiVersion === 2 && !queued.canDeliver?.()) {
         queued.reject(new RoomPluginRuntimeError("lease-expired"));
         continue;
       }
@@ -187,7 +190,8 @@ export class PluginKernelClient {
     for (const request of requests) {
       const id = Number(request.requestId);
       if (!Number.isSafeInteger(id) || id <= lastId || String(id) !== request.requestId
-        || (request.sdkApiVersion === 2 ? !this.ui : !this.approved.includes(request.operation))) throw new RoomPluginRuntimeError("kernel-protocol");
+        || (request.sdkApiVersion === 2 ? !(request.operation === "scene.set" ? this.scene?.write : this.ui)
+          : !this.approved.includes(request.operation))) throw new RoomPluginRuntimeError("kernel-protocol");
       lastId = id;
     }
     this.lastRequestId = lastId; operation.lastBatchId = message.batchId;

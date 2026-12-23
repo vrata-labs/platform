@@ -1,7 +1,8 @@
 import { test, expect, type Page, type BrowserContext } from "playwright/test";
 import type { ProbeResult } from "../../apps/runtime-web/src/plugins/probe.js";
 import type { ProbeFixture } from "../../apps/runtime-web/src/plugins/probe-fixtures.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { resourceGlb } from "../../packages/shared-types/src/testing/scene-resources";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { enterOwnedPluginRoom, useOwnedActor } from "./room-plugin-fixture";
@@ -11,6 +12,146 @@ import { openMeetingPanel } from "./meeting-tools-acceptance";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 test.describe("local v2 client", () => {
+  for (const mode of ["mouse card", "mouse remote-browser", "XR remote-browser", "mouse whiteboard", "XR whiteboard"]) test(
+    `scene pick before surface input and restoration on withdrawal: ${mode}`, async ({ browser }) => {
+    test.setTimeout(150_000);
+    const sdk: typeof import("../../packages/room-plugin-sdk/dist/artifact.js") =
+      createRequire(resolve("apps/runtime-web/package.json"))("@vrata/room-plugin-sdk/artifact");
+    const pkg = sdk.createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "local.pick", version: "1.0.0",
+      displayName: "Scene input", configSchema: {}, capabilities: [
+        { name: "choose", capability: "input.scene", access: "read", version: 1, required: true },
+        { name: "show", capability: "view.scene", access: "write", version: 1, required: true }
+      ] }, `
+      export async function onEvent(e, c) {
+        if (e.type === "room.connection") return;
+        if (c.sdk.ui || e.type !== "scene.pick" || e.input !== "choose" || Object.keys(e).length !== 3) throw 1;
+        try { await c.sdk.scene.set("choose", "visibility", false); throw 2; }
+        catch (error) { if (error !== "capability-denied") throw error; }
+        await c.sdk.scene.set("show", "visibility", false);
+      }`);
+    const client = sdk.extractRoomPluginV2ClientArtifact(pkg);
+    const bindingId = randomUUID(), packageId = randomUUID();
+    const identity = { schemaVersion: 2, bindingId, packageId, pluginId: pkg.artifact.manifest.id, version: "1.0.0",
+      artifactSha256: pkg.artifactSha256, generation: 1, bindingRevision: 1 };
+    const model = resourceGlb([{ name: "Handle", translation: [-0.5, 1.6, 0], mesh: 0 }], [], { meshName: "Line" });
+    const manifest = JSON.stringify({ schemaVersion: 1, sceneId: "pick", label: "Pick", source: "fixture", glbPath: "scene.glb",
+      spawnPoints: [{ id: "main", position: { x: 0, y: 0, z: 4 }, yaw: 0 }], bounds: { width: 10, height: 6, depth: 10 },
+      mediaSurfaces: [{ surfaceId: "debug-main", representation: "platform-runtime-plane",
+        position: { x: 0, y: 1.6, z: -2 }, yaw: 0, widthM: 2.4, heightM: 1.35,
+        pixelDimensions: { width: 1280, height: 720 }, frontFace: "local-positive-z",
+        input: { enabled: true, maxDistanceM: 12 } }],
+      sceneResources: [{ id: "part", node: "Handle", properties: { visibility: "boolean" }, actions: ["pick"] }] });
+    const scene = { manifestSha256: createHash("sha256").update(manifest).digest("hex"),
+      assetSha256: createHash("sha256").update(model).digest("hex"), resources: [
+        { logicalName: "choose", capability: "input.scene", access: "read", protocolVersion: 1, hostResource: "node:part" },
+        { logicalName: "show", capability: "view.scene", access: "write", protocolVersion: 1, hostResource: "node:part", property: "visibility" }
+      ] };
+    const fixture = await startLightSceneRoomPluginFixture();
+    await withCleanup(async () => {
+      let available = true;
+      fixture.lightScene.sceneBundleUrl = new URL("/pick/scene.json", fixture.origin).href;
+      let screenClicks = 0;
+      const actor = await enterOwnedPluginRoom(browser, fixture, async (context, page) => {
+        page.on("websocket", socket => socket.on("framesent", ({ payload }) => {
+          if (payload.toString().includes("increment-click-count")) screenClicks++;
+        }));
+        await context.addInitScript(xr => {
+          if (xr) {
+            const url = new URL(location.href);
+            url.searchParams.set("debug", "1");
+            url.searchParams.set("avatarvrmock", "1");
+            history.replaceState(null, "", url);
+          }
+          const tools = new EventTarget();
+          (window as any).__THREE_DEVTOOLS__ = tools;
+          tools.addEventListener("observe", e => {
+            const scene = (e as CustomEvent).detail;
+            if (scene.isScene) (window as any).handleVisible = () => scene.getObjectByName("Handle")?.visible;
+          });
+        }, mode.startsWith("XR"));
+        await context.route("**/pick/scene.json", route => route.fulfill({ contentType: "application/json", body: manifest }));
+        await context.route("**/pick/scene.glb", route => route.fulfill({ body: model }));
+        await context.route("**/plugins/runtime?schemaVersion=2", route => {
+          const path = new URL(route.request().url()).pathname.replace(/runtime$/, `packages/${packageId}/content`);
+          const binding = available ? { ...identity, available, config: {}, approvedCapabilities: [], scene,
+            contentUrl: `${path}?schemaVersion=2&bindingId=${bindingId}&generation=1`,
+            clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256 } : { ...identity, available };
+          const now = new Date();
+          return route.fulfill({ headers: { date: now.toUTCString() }, json: { schemaVersion: 2, sdkApiVersion: 2,
+            revision: available ? 1 : 2, leaseExpiresAtMs: now.getTime() + 5000, bindings: [binding] } });
+        });
+        await context.route(url => url.pathname.endsWith(`/packages/${packageId}/content`),
+          route => route.fulfill({ body: Buffer.from(client.bytes) }));
+      });
+      await useOwnedActor(actor, async () => {
+        const running = () => actor.page.evaluate(() => (window as any).__VRATA_DEBUG__?.plugins?.running);
+        const visible = () => actor.page.evaluate(() => (window as any).handleVisible?.());
+        await expect.poll(running, { timeout: 30_000 }).toBe(1);
+        const count = () => actor.page.evaluate(() => (window as any).__VRATA_DEBUG__.mediaObjects.activeTestCardClickCount);
+        expect(await actor.page.evaluate(mode => {
+          const api = (window as any).__VRATA_TEST__;
+          api.setDebugSurfaceInputEnabled(true);
+          if (mode.endsWith("remote-browser")) return api.createRemoteBrowserObject();
+          if (mode.endsWith("whiteboard")) return api.createWhiteboardObject();
+          return api.createSurfaceTestCard();
+        }, mode)).toBe(true);
+        const canvas = actor.page.locator("#scene > canvas").first();
+        const box = (await canvas.boundingBox())!;
+        if (mode === "mouse card") {
+          await expect.poll(count).toBe(0);
+          await canvas.click({ position: { x: box.width / 2, y: box.height / 2 + 24 } });
+          await expect.poll(count).toBe(1);
+        } else {
+          await expect.poll(() => actor.page.evaluate(() => (window as any).__VRATA_DEBUG__.mediaObjects.surfaces
+            .find((s: any) => s.surfaceId === "debug-main" && s.inputEnabled)?.activeObjectType)).toBe(mode.split(" ")[1]);
+          if (mode.endsWith("whiteboard")) {
+            const draw = actor.page.locator("#draw-whiteboard");
+            await expect(draw).toBeEnabled();
+            await draw.evaluate((button: HTMLButtonElement) => button.click());
+            await expect(draw).toHaveAttribute("aria-pressed", "true");
+          }
+        }
+        expect(await visible()).toBe(true);
+        const accepted = () => actor.page.evaluate(() => (window as any).__VRATA_DEBUG__.surfaceInput.acceptedEventCount);
+        const before = await accepted();
+        if (mode.startsWith("XR")) {
+          const aim = (triggerPressed: boolean, x = 0, rayVisible = true) => actor.page.evaluate(
+            ({ triggerPressed, x, rayVisible }) => (window as any).__VRATA_TEST__.setSyntheticXrState({
+              rightController: { x, y: 1.6, z: 4 }, rayDirection: { x: 0, y: x ? -1 : 0, z: -1 },
+              rayVisible, triggerPressed
+            }), { triggerPressed, x, rayVisible });
+          const ray = () => actor.page.evaluate(() => (window as any).__VRATA_DEBUG__.interactionRay);
+          await aim(false);
+          await expect.poll(() => actor.page.evaluate(() => (window as any).__VRATA_DEBUG__.interactionRay.targetKind)).toBe("scene-pick");
+          await aim(true);
+          await expect.poll(visible).toBe(false);
+          const nextFrames = () => actor.page.evaluate(() => new Promise<void>(done =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+          await nextFrames();
+          expect((await ray()).targetKind).not.toBe("scene-pick");
+          await aim(true, 0.4);
+          await expect.poll(ray).toMatchObject({ active: true, targetKind: "floor", point: { x: 0.4 } });
+          await aim(true, 0.4, false);
+          await expect.poll(ray).toMatchObject({ active: false, point: null });
+          await aim(false);
+          await nextFrames();
+          expect(await accepted()).toBe(before);
+          if (mode === "XR whiteboard") {
+            await aim(true);
+            await expect.poll(accepted).toBeGreaterThan(before);
+            await aim(false);
+          }
+        } else await canvas.click();
+        await expect.poll(visible).toBe(false);
+        if (!mode.startsWith("XR")) expect(await accepted()).toBe(before);
+        expect(screenClicks).toBe(mode === "mouse card" ? 1 : 0);
+        available = false;
+        await expect.poll(running, { timeout: 15_000 }).toBe(0);
+        expect(await visible()).toBe(true);
+      });
+    }, () => [() => fixture.close()]);
+  });
+
   test("numeric rollback handles rejection on either side of blur and respects a newer change", async ({ page }) => {
     await page.route("/ui-view.js", route => route.fulfill({ path: resolve("apps/runtime-web/dist/plugins/ui-view.js") }));
     await page.route("/contracts.js", route => route.fulfill({ path: resolve("packages/room-plugin-sdk/dist/contracts.js") }));

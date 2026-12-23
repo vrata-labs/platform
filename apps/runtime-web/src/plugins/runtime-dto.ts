@@ -1,19 +1,62 @@
 import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_SDK_API_VERSION, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
-  ROOM_PLUGIN_V2_CAPABILITY_SPECS,
+  ROOM_PLUGIN_V2_CAPABILITY_SPECS, ROOM_PLUGIN_V2_LIMITS, validateRoomPluginLogicalName, type RoomPluginV2HostCapability,
   validateRoomPluginSha256, type RoomPluginBinding, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
+import { isSceneEffectId, type SceneBundleIntegrity, type SceneResource } from "@vrata/shared-types";
+
+type SceneAssignment = { logicalName: string; hostResource: string; protocolVersion: number } & (
+  | { capability: "input.scene"; access: "read" }
+  | { capability: "view.scene"; access: "write"; property: keyof SceneResource["properties"] }
+);
+export interface SceneGrant extends SceneBundleIntegrity { resources: readonly SceneAssignment[] }
 
 export const ROOM_PLUGIN_RUNTIME_CONFIG_BYTES = 64 * 1024;
 export interface RoomPluginRuntimeBinding extends RoomPluginBinding {
   packageId: string; contentUrl: string;
-  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[] }>;
+  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant }>;
 }
 type UiCapability = "view.ui" | "input.ui";
-export function uiOfferings(binding: RoomPluginRuntimeBinding) {
-  return (binding.client?.ui ?? []).map(capability => {
+export function localOfferings(binding: RoomPluginRuntimeBinding) {
+  const offerings: RoomPluginV2HostCapability[] = (binding.client?.ui ?? []).map(capability => {
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
     return { capability, versions: spec.supportedVersions, access: spec.access };
   });
+  for (const capability of ["view.scene", "input.scene"] as const) {
+    const resources = binding.client?.scene?.resources.filter(item => item.capability === capability);
+    if (!resources?.length) continue;
+    const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
+    offerings.push({ capability, versions: spec.supportedVersions, access: spec.access,
+      resources: resources.map(({ logicalName: name, access, protocolVersion }) => ({ name, access, protocolVersion })) });
+  }
+  return offerings;
+}
+
+function parseScene(raw: unknown): SceneGrant {
+  const scene = record(raw);
+  fields(scene, ["manifestSha256", "assetSha256", "resources"]);
+  if (!Array.isArray(scene.resources) || !scene.resources.length || scene.resources.length > ROOM_PLUGIN_V2_LIMITS.capabilities) invalid();
+  const names = new Set<string>();
+  const resources = scene.resources.map(item => {
+    const ref = record(item);
+    const write = ref.capability === "view.scene";
+    fields(ref, ["logicalName", "hostResource", "protocolVersion", "access", "capability", ...(write ? ["property"] : [])]);
+    const name = validateRoomPluginLogicalName(ref.logicalName);
+    if (names.has(name) || typeof ref.hostResource !== "string" || !ref.hostResource.startsWith("node:")
+      || !isSceneEffectId(ref.hostResource.slice(5))) invalid();
+    names.add(name);
+    if (ref.capability !== "view.scene" && ref.capability !== "input.scene") invalid();
+    const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[ref.capability];
+    if (ref.access !== spec.access || !spec.supportedVersions.includes(counter(ref.protocolVersion))
+      || (write && typeof ref.property !== "string")) invalid();
+    // The loaded scene validates the exact property and its units before init.
+    const assignment = { logicalName: name, hostResource: ref.hostResource, protocolVersion: counter(ref.protocolVersion),
+      capability: ref.capability, access: ref.access, ...(write ? { property: ref.property } : {}) };
+    return Object.freeze(assignment) as SceneAssignment;
+  });
+  // Lease identity depends on assignments, not their serialization order.
+  resources.sort((a, b) => a.logicalName < b.logicalName ? -1 : a.logicalName > b.logicalName ? 1 : 0);
+  return Object.freeze({ manifestSha256: validateRoomPluginSha256(scene.manifestSha256),
+    assetSha256: validateRoomPluginSha256(scene.assetSha256), resources: Object.freeze(resources) });
 }
 export interface RoomPluginRuntimeSnapshot {
   schemaVersion: 1 | 2; sdkApiVersion: 1 | 2; revision: number; leaseExpiresAtMs: number;
@@ -84,6 +127,8 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
           || new Set(value.ui).size !== value.ui.length) invalid();
         ui = Object.freeze([...value.ui].sort());
       }
+      const scene = format === 2 && Object.hasOwn(value, "scene") ? parseScene(value.scene) : undefined;
+      if (scene) delivery.push("scene");
       fields(value, [...identity, ...delivery, "config", "approvedCapabilities", "contentUrl"]);
       const contentUrl = format === 2 ? roomPluginClientPath(roomId, value.packageId, value.bindingId, generation)
         : roomPluginContentPath(roomId, value.packageId);
@@ -97,7 +142,7 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
         version: value.version, artifactSha256, enabled: true, generation, bindingRevision, config: config as RoomPluginConfig,
         approvedCapabilities, contentUrl, ...(format === 2 ? { client: Object.freeze({
           clientSha256: validateRoomPluginSha256(value.clientSha256), clientPartSha256: validateRoomPluginSha256(value.clientPartSha256),
-          ...(ui ? { ui } : {})
+          ...(ui ? { ui } : {}), ...(scene ? { scene } : {})
         }) } : {}) }));
     }
     return Object.freeze({ schemaVersion, sdkApiVersion, revision, leaseExpiresAtMs, bindings: Object.freeze(bindings),
