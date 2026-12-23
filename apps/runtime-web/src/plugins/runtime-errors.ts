@@ -1,5 +1,5 @@
 export type RoomPluginRuntimeFailure =
-  | "invalid-runtime-config" | "invalid-artifact" | "integrity-failed"
+  | "invalid-runtime-config" | "invalid-artifact" | "integrity-failed" | "unsupported-version"
   | "insecure-context" | "network-unavailable" | "lease-expired" | "host-unavailable"
   | "kernel-transport-timeout" | "kernel-unsupported" | "kernel-protocol";
 

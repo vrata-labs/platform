@@ -1,6 +1,58 @@
 import { test, expect, type Page, type BrowserContext } from "playwright/test";
 import type { ProbeResult } from "../../apps/runtime-web/src/plugins/probe.js";
 import type { ProbeFixture } from "../../apps/runtime-web/src/plugins/probe-fixtures.js";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { enterOwnedPluginRoom, useOwnedActor } from "./room-plugin-fixture";
+import { startLightSceneRoomPluginFixture } from "./room-plugin-no-anchor-fixture";
+import { withCleanup } from "./test-cleanup";
+
+test.use({ trace: "off", screenshot: "off", video: "off" });
+test.describe("local v2 client", () => {
+  test("a current grant starts the isolated client; withdrawal stops it and leaves the room connected", async ({ browser }) => {
+    test.setTimeout(180_000);
+    const { createRoomPluginV2Artifact, extractRoomPluginV2ClientArtifact }: typeof import("../../packages/room-plugin-sdk/dist/artifact.js") =
+      createRequire(resolve("apps/runtime-web/package.json"))("@vrata/room-plugin-sdk/artifact");
+    const pkg = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "local.lifecycle", version: "1.0.0",
+      displayName: "Local lifecycle", configSchema: {} }, `
+      export function init(c) { if (c.sdkApiVersion !== 2 || c.sdk.status || typeof fetch !== "undefined") throw 1; }
+      export function onEvent(e) { if (e.sdkApiVersion !== 2 || e.type !== "room.connection") throw 2; }
+    `);
+    const client = extractRoomPluginV2ClientArtifact(pkg);
+    const bindingId = randomUUID(), packageId = randomUUID();
+    const identity = { schemaVersion: 2, bindingId, packageId, pluginId: pkg.artifact.manifest.id, version: "1.0.0",
+      artifactSha256: pkg.artifactSha256, generation: 1, bindingRevision: 1 };
+    const fixture = await startLightSceneRoomPluginFixture();
+    await withCleanup(async () => {
+      let available = true, reads = 0;
+      const actor = await enterOwnedPluginRoom(browser, fixture, async context => {
+        await context.route(url => url.pathname.endsWith("/plugins/runtime") && url.search === "?schemaVersion=2", route => {
+          const path = new URL(route.request().url()).pathname.replace(/runtime$/, `packages/${packageId}/content`);
+          const binding = available ? { ...identity, available, config: {}, approvedCapabilities: [],
+            contentUrl: `${path}?schemaVersion=2&bindingId=${bindingId}&generation=1`,
+            clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256 } : { ...identity, available };
+          const now = new Date();
+          return route.fulfill({ headers: { date: now.toUTCString() }, json: { schemaVersion: 2, sdkApiVersion: 2, revision: available ? 1 : 2,
+            leaseExpiresAtMs: now.getTime() + 5000, bindings: [binding] } });
+        });
+        await context.route(url => url.pathname.endsWith(`/packages/${packageId}/content`)
+          && url.search === `?schemaVersion=2&bindingId=${bindingId}&generation=1`, route => {
+          reads++; return route.fulfill({ body: Buffer.from(client.bytes) });
+        });
+      });
+      await useOwnedActor(actor, async () => {
+        const running = () => actor.page.evaluate(() => (window as any).__VRATA_DEBUG__?.plugins?.running);
+        await expect.poll(running, { timeout: 30_000 }).toBe(1);
+        available = false;
+        await expect(actor.page.locator("#room-plugin-status-list")).toContainText("не поддерживаются", { timeout: 15_000 });
+        expect(await running()).toBe(0);
+        expect(reads).toBe(1);
+        expect(await actor.page.evaluate(() => (window as any).__VRATA_DEBUG__?.roomStateConnected)).toBe(true);
+      });
+    }, () => [() => fixture.close()]);
+  });
+});
 
 const workerPath = /\/assets\/room-plugin-worker-[\w-]+\.js(?:\?|$)/;
 const kernelPath = /\/assets\/room-plugin-kernel-[\w-]+\.js(?:\?|$)/;

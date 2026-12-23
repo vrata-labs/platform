@@ -1,12 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
 import { setTimeout as delay } from "node:timers/promises";
-import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
-import type { RoomPluginEvent, RoomPluginRequest } from "@vrata/room-plugin-sdk";
+import { createRoomPluginArtifact, createRoomPluginV2Artifact, extractRoomPluginV2ClientArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { ROOM_PLUGIN_LIMITS, type RoomPluginEvent, type RoomPluginRequest } from "@vrata/room-plugin-sdk";
 import { RoomPluginController, type RoomPluginCoreContext, type RoomPluginInstance, type RoomPluginSeatingHost } from "./controller.js";
-import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, type RoomPluginRuntimeSnapshot } from "./runtime-dto.js";
+import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, roomPluginClientPath, type RoomPluginRuntimeSnapshot } from "./runtime-dto.js";
 import type { RoomPluginStatusRow } from "./status-view.js";
-import { RoomPluginHttpError } from "./http.js";
+import { createRoomPluginHttp, RoomPluginHttpError } from "./http.js";
+import { SandboxError } from "./limits.js";
 import { RoomPluginSeatAdapter, type RoomPluginSeatWorld } from "./seat-adapter.js";
 
 const artifact = createRoomPluginArtifact({ schemaVersion: 1, sdkApiVersion: 1, id: "external.greeting", version: "1.0.0", displayName: "<b>owned label</b>",
@@ -29,35 +33,41 @@ async function until(check: () => boolean) {
   const deadline = Date.now() + 5000;
   while (!check()) { if (Date.now() >= deadline) assert.fail("controller_condition_not_reached"); await delay(1); }
 }
-function harness(seating?: RoomPluginSeatingHost) {
+function harness(seating?: RoomPluginSeatingHost, clock?: () => number) {
   let now = 0, id = 0, current = snapshot(0, "", false), content = artifact.bytes, startsError: Error | null = null;
   const context: RoomPluginCoreContext = { active: true, ready: true, online: true, visible: true, connection: "connected" };
   const timers = new Map<number, { at: number; callback(): void }>();
   const counters = { snapshots: 0, contents: 0, starts: 0 };
   const instances: Instance[] = [], dispatches: Array<(request: RoomPluginRequest, signal: AbortSignal) => unknown> = [];
   const signals: AbortSignal[] = [];
+  const identityReasons: string[] = [];
+  const proof = { token: "native-private-token", deadlineMs: 900_000 };
   const renderings: RoomPluginStatusRow[][] = [];
-  let pendingSnapshot: (() => Promise<RoomPluginRuntimeSnapshot>) | null = null;
+  let pendingSnapshot: ReturnType<typeof createRoomPluginHttp>["snapshot"] | null = null;
   let pendingContent: (() => Promise<Uint8Array>) | null = null;
   let pendingStart: (() => Promise<Instance>) | null = null;
   const controller = new RoomPluginController({ apiBaseUrl: "https://app.invalid", roomId: "room", context: () => context, seating,
-    proof: () => ({ token: "native-private-token", deadlineMs: 900_000 }), clock: () => now,
+    proof: () => ({ ...proof }), identityRequired: reason => identityReasons.push(reason), clock: clock ?? (() => now),
     timers: { schedule(callback, ms) { const handle = ++id; timers.set(handle, { at: now + ms, callback }); return handle; }, cancel(handle) { timers.delete(handle as number); } },
-    http: { async snapshot() { counters.snapshots++; return pendingSnapshot ? pendingSnapshot() : current; },
+    http: { async snapshot(...args) { counters.snapshots++; return { serverTimeUpperMs: Date.now(), ...await (pendingSnapshot ? pendingSnapshot(...args) : current) }; },
       async content(_binding, _proof, signal) { counters.contents++; signals.push(signal); return pendingContent ? pendingContent() : content; } },
-    async start(source, config, _caps, dispatch, signal) {
+    async start(source, config, _caps, dispatch, signal, version, startDeadline) {
       counters.starts++; dispatches.push(dispatch); signals.push(signal);
-      assert.equal(source, artifact.artifact.entry); assert.equal(signal.aborted, false);
+      assert.equal(signal.aborted, false);
+      if (version === 2) {
+        assert.ok((startDeadline?.() ?? 0) > now); assert.deepEqual(_caps, []);
+        assert.equal(source, `export function init() {} // ${config.greeting}`);
+      } else assert.equal(source, artifact.artifact.entry);
       if (startsError) throw startsError;
       if (pendingStart) return pendingStart();
-      assert.equal((dispatch({ sdkApiVersion: 1, requestId: "1", operation: "status.set", payload: { text: String(config.greeting) } }, new AbortController().signal) as { ok: boolean }).ok, true);
+      assert.equal((dispatch({ sdkApiVersion: 1, requestId: "1", operation: "status.set", payload: { text: String(config.greeting) } }, new AbortController().signal) as { ok: boolean }).ok, version === 1);
       const instance = new Instance(); instances.push(instance); return instance;
     },
     render(rows) { renderings.push(rows.map(row => ({ ...row }))); }
   });
-  return { controller, counters, context, instances, dispatches, signals, renderings,
+  return { controller, counters, context, instances, dispatches, signals, renderings, identityReasons, proof,
     config(value: RoomPluginRuntimeSnapshot) { current = value; }, bytes(value: Uint8Array) { content = value; }, failStart(error: Error) { startsError = error; },
-    snapshotTask(value: (() => Promise<RoomPluginRuntimeSnapshot>) | null) { pendingSnapshot = value; },
+    snapshotTask(value: typeof pendingSnapshot) { pendingSnapshot = value; },
     contentTask(value: (() => Promise<Uint8Array>) | null) { pendingContent = value; },
     startTask(value: (() => Promise<Instance>) | null) { pendingStart = value; },
     async advance(target: number) {
@@ -69,6 +79,391 @@ function harness(seating?: RoomPluginSeatingHost) {
     }
   };
 }
+
+function clientFixture(revision = 1, clientId = bindingId, pluginId = "external.client") {
+  const greeting = `v${revision}`, id = revision === 1 ? packageId : "33333333-3333-4333-8333-333333333333";
+  const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: pluginId, version: `${revision}.0.0`,
+    displayName: "Local", configSchema: artifact.artifact.manifest.configSchema }, `export function init() {} // ${greeting}`);
+  const client = extractRoomPluginV2ClientArtifact(built);
+  const binding = { schemaVersion: 2, bindingId: clientId, packageId: id, pluginId: built.artifact.manifest.id, version: built.artifact.manifest.version,
+    generation: revision, bindingRevision: revision, artifactSha256: built.artifactSha256, available: true, config: { greeting },
+    approvedCapabilities: [], clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256,
+    contentUrl: roomPluginClientPath("room", id, clientId, revision) };
+  const snapshot = parseRoomPluginRuntimeSnapshot(JSON.stringify({ schemaVersion: 2, sdkApiVersion: 2, revision,
+    leaseExpiresAtMs: Date.now() + 60_000, bindings: [binding] }), "room");
+  return { snapshot, bytes: client.bytes };
+}
+
+test("role socket replacement cancels the previous download even without an onClose callback", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture();
+  let release!: () => void;
+  h.contentTask(() => new Promise(resolve => { release = () => resolve(first.bytes); }));
+  h.config(first.snapshot); h.controller.start(2);
+  await until(() => h.counters.contents === 1);
+  h.snapshotTask(() => new Promise(() => {}));
+  const main = readFileSync(new URL("../../src/main.ts", import.meta.url), "utf8");
+  const replace = main.match(/^function replaceRoomStateSocket\([\s\S]*?^}/m)![0];
+  const runtime = {
+    roomStateClient: { close() {} }, roomStateConnected: true, sessionControlBlocked: false, runtimeSessionGate: {},
+    debugState: { roomStateUrl: "local" }, roomStateRenewal: { clear() {} }, resetCommandPresence() {},
+    mediaSurfaceCommands: { rejectAll() {} }, roomPluginRuntime: h.controller,
+    connectRoomStateWithRetry() { h.context.connection = "connected"; h.controller.connectionChanged(); }
+  };
+  Object.defineProperty(runtime, "roomStateConnected", { set(value) { h.context.connection = value ? "connected" : "reconnecting"; } });
+  runInNewContext(ts.transpile(`${replace}\nreplaceRoomStateSocket(roomStateClient);`), runtime);
+  release(); await delay(1);
+  assert.ok(h.signals[0].aborted);
+  assert.equal(h.counters.starts, 0);
+  assert.ok(h.controller.diagnostics().fetchPending);
+});
+
+test("renewal crossing expiry at acceptance replaces a running v2 instance despite delayed timers", async t => {
+  let now = 0;
+  const h = harness(undefined, () => now < 4999 ? now : Math.min(now++, 5000)); t.after(() => h.controller.stop());
+  const first = clientFixture();
+  h.config(first.snapshot); h.bytes(first.bytes); h.controller.start(2);
+  await until(() => h.instances.length === 1);
+  now = 4000;
+  h.snapshotTask(async () => { now = 4999; return first.snapshot; });
+  h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
+  assert.equal(h.instances[0].terminated, 1);
+  await until(() => h.instances.length === 2);
+});
+
+test("v2 expiry after acceptance but before timer installation stops the running client immediately", async t => {
+  let now = 0;
+  const h = harness(undefined, () => now < 4998 ? now : Math.min(now++, 5000)); t.after(() => h.controller.stop());
+  const first = clientFixture();
+  h.config(first.snapshot); h.bytes(first.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  // Both requests start at zero. The epoch check sees 4998, acceptance 4999 and scheduling 5000.
+  h.snapshotTask(async () => { now = 4998; return first.snapshot; });
+  h.controller.kick(); await delay(0);
+  assert.equal(h.controller.diagnostics().fetchPending, false);
+  assert.equal(h.controller.diagnostics().remainingLeaseMs, 0);
+  assert.equal(h.controller.diagnostics().running, 0);
+  assert.equal(h.instances[0].terminated, 1);
+});
+
+test("legacy projections preserve the v2 start budget while hiding a newer generation", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture(), second = clientFixture(2);
+  h.config(first.snapshot); h.bytes(first.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  for (let attempt = 2; attempt <= 4; attempt++) {
+    h.config(snapshot(1, "", false)); h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
+    assert.equal(h.controller.diagnostics().running, 0);
+    h.config(first.snapshot); h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
+    if (attempt <= 3) await until(() => h.controller.diagnostics().running === 1);
+  }
+  assert.equal(h.counters.contents, 3);
+  h.config(snapshot(2, "", false)); h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
+  h.config(second.snapshot); h.bytes(second.bytes); h.controller.kick();
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.starts, 4);
+});
+
+test("v2 expiry cancels content even during renewal; a reconnect needs a new grant and ignores late VM completion", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture(); h.bytes(first.bytes);
+  h.config({ ...first.snapshot, leaseExpiresAtMs: Date.now() - 1 });
+  h.controller.start(2); await until(() => h.controller.diagnostics().state === "suspended");
+  assert.equal(h.counters.contents, 0);
+  h.config(first.snapshot);
+  let release!: () => void;
+  h.contentTask(() => new Promise(resolve => { release = () => resolve(first.bytes); }));
+  h.controller.kick(); await until(() => h.counters.contents === 1);
+  const renewal = await expireWhileRenewing(h);
+  assert.ok(h.signals[0].aborted); release(); await delay(1); assert.equal(h.counters.starts, 0);
+  h.contentTask(null);
+  const finish = holdPreparation(h, "VM");
+  renewal.answer(first.snapshot); await until(() => finish.length === 1);
+  h.context.connection = "reconnecting"; h.controller.connectionChanged();
+  assert.ok(h.signals.at(-1)?.aborted);
+  const late = new Instance(); finish[0](late); await until(() => late.terminated === 1);
+  assert.equal(h.controller.diagnostics().running, 0);
+  h.startTask(null); h.context.connection = "connected"; h.controller.connectionChanged();
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.contents, 3); assert.equal(h.instances[0].events.length, 1);
+  h.context.connection = "disconnected"; h.controller.connectionChanged();
+  assert.equal(h.instances[0].terminated, 1);
+  h.context.connection = "connected"; h.controller.connectionChanged();
+  await until(() => !h.controller.diagnostics().fetchPending);
+  assert.equal(h.counters.contents, 3, "the start budget still applies");
+  assert.equal(h.controller.diagnostics().failed, 0);
+  h.context.visible = false; h.controller.availabilityChanged();
+  await h.advance(610_000);
+  h.context.visible = true; h.controller.availabilityChanged();
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.contents, 4);
+});
+
+test("a missing, closed or paused room cancels a download without v1 retry; only a fresh snapshot can restart it", async t => {
+  for (const [status, reason] of [[404, "room_not_found"], [410, "room_closed"], [423, "room_paused"]] as const) {
+    const h = harness(); t.after(() => h.controller.stop());
+    const first = clientFixture();
+    const calls: string[] = [];
+    const http = createRoomPluginHttp({ apiBaseUrl: "https://app.invalid", roomId: "room",
+      fetch: async url => {
+        calls.push(new URL(String(url)).search);
+        if (calls.length > 1) return new Response(null, { status: 503 });
+        return Response.json(status === 404 ? { error: reason } : { error: "room_access_denied", reason }, { status });
+      } });
+    let release!: () => void;
+    h.contentTask(() => new Promise(resolve => { release = () => resolve(first.bytes); }));
+    h.config(first.snapshot); h.controller.start(2); await until(() => h.signals.length === 1);
+    h.snapshotTask(() => http.snapshot(h.proof, new AbortController().signal));
+    h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
+    assert.deepEqual(calls, ["?schemaVersion=2"]);
+    assert.ok(h.signals[0].aborted); assert.equal(h.controller.diagnostics().remainingLeaseMs, 0);
+    release(); await delay(1); assert.equal(h.counters.starts, 0);
+    h.snapshotTask(null); h.contentTask(null); h.bytes(first.bytes);
+    h.controller.kick(); await until(() => h.controller.diagnostics().running === 1);
+  }
+});
+
+test("a missing v2 route preserves a slow v1 download and a busy v1 instance across renewals", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const finish = holdPreparation(h, "content");
+  h.snapshotTask(createRoomPluginHttp({ apiBaseUrl: "https://app.invalid", roomId: "room",
+    fetch: async url => new URL(String(url)).search
+      ? Response.json({ error: "not_found" }, { status: 404 }) : Response.json(snapshot()) }).snapshot);
+  h.controller.start(2); await until(() => finish.length === 1);
+  await h.advance(2500);
+  assert.equal(h.counters.snapshots, 2);
+  assert.equal(h.signals[0].aborted, false);
+  finish[0](new Instance()); await until(() => h.controller.diagnostics().running === 1);
+  h.instances[0].busy = true;
+  await h.advance(6000);
+  assert.equal(h.instances[0].terminated, 0);
+  assert.deepEqual(h.controller.diagnostics().retirements, []);
+  assert.equal(h.controller.diagnostics().running, 1);
+  assert.deepEqual(h.counters, { snapshots: 4, contents: 1, starts: 1 });
+});
+
+test("snapshot 404 headers cancel v2 before the body confirms whether v1 is available", async t => {
+  for (const error of ["not_found", "room_not_found"]) {
+    const h = harness(); t.after(() => h.controller.stop());
+    const first = clientFixture(), calls: string[] = [];
+    let release!: () => void, finish!: () => void;
+    h.contentTask(() => new Promise(resolve => { release = () => resolve(first.bytes); }));
+    h.config(first.snapshot); h.controller.start(2); await until(() => h.signals.length === 1);
+    h.snapshotTask(createRoomPluginHttp({ apiBaseUrl: "https://app.invalid", roomId: "room",
+      fetch: async url => {
+        calls.push(new URL(String(url)).search);
+        if (calls.length > 1) return Response.json({ schemaVersion: 1, sdkApiVersion: 1, revision: 2, leaseExpiresAtMs: 1, bindings: [] });
+        return new Response(new ReadableStream({ start(stream) {
+          finish = () => { stream.enqueue(new TextEncoder().encode(JSON.stringify({ error }))); stream.close(); };
+        } }), { status: 404 });
+      } }).snapshot);
+    h.controller.kick(); await delay(1);
+    release(); await delay(1);
+    assert.ok(h.signals[0].aborted); assert.equal(h.counters.starts, 0);
+    assert.equal(h.controller.diagnostics().remainingLeaseMs, 0);
+    assert.deepEqual(calls, ["?schemaVersion=2"]);
+    finish(); await until(() => !h.controller.diagnostics().fetchPending);
+    assert.deepEqual(calls, error === "not_found" ? ["?schemaVersion=2", ""] : ["?schemaVersion=2"]);
+    assert.equal(h.controller.diagnostics().revision, error === "not_found" ? 2 : 1);
+  }
+});
+
+test("snapshot denial headers revoke a concurrent download; only the same session and token get the reason", async t => {
+  for (const [status, change] of [[401, "none"], [426, "token"], [426, "hidden"], [426, "socket"],
+    [401, "restart"], [409, "socket"], [403, "room"], [409, "binding"]] as const) {
+    const h = harness(); t.after(() => h.controller.stop());
+    const first = clientFixture();
+    let release!: () => void, finish!: () => void;
+    const reason = status === 426 ? "identity_upgrade_required" : "identity_recovery_required";
+    const body = change === "room" ? { error: "room_access_denied" } : change === "binding" ? { error: "plugin_binding_changed" }
+      : { error: "identity_required", reason };
+    const http = createRoomPluginHttp({ apiBaseUrl: "https://app.invalid", roomId: "room",
+      fetch: async () => new Response(new ReadableStream({ start(stream) {
+        finish = () => {
+          stream.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+          stream.close();
+        };
+      } }), { status }) });
+    h.contentTask(() => new Promise(resolve => { release = () => resolve(first.bytes); }));
+    h.config(first.snapshot); h.controller.start(2); await until(() => h.signals.length === 1);
+    h.snapshotTask(() => http.snapshot(h.proof, new AbortController().signal));
+    h.controller.kick(); await delay(1);
+    release(); await delay(1);
+    assert.ok(h.signals[0].aborted); assert.equal(h.counters.starts, 0);
+    assert.equal(h.controller.diagnostics().remainingLeaseMs, 0);
+    h.controller.kick(); assert.equal(h.counters.snapshots, 2);
+    h.snapshotTask(null); h.contentTask(null); h.bytes(first.bytes);
+    if (change === "token") h.proof.token = "replacement";
+    if (change === "hidden") { h.context.visible = false; h.controller.availabilityChanged(); }
+    if (change === "socket") { h.context.connection = "reconnecting"; h.controller.connectionChanged(); }
+    if (change === "restart") { h.context.visible = false; h.controller.start(2); }
+    finish(); await delay(1);
+    assert.deepEqual(h.identityReasons, ["none", "hidden", "socket"].includes(change) ? [reason] : []);
+    if (change === "room" || change === "binding") {
+      h.controller.kick(); await until(() => h.controller.diagnostics().running === 1);
+    }
+  }
+});
+
+test("a snapshot denial with a stalled body cannot become a transient refresh failure", async t => {
+  await Promise.all([403, 404, 409].map(async status => {
+    const h = harness(); t.after(() => h.controller.stop());
+    const first = clientFixture();
+    h.config(first.snapshot); h.bytes(first.bytes); h.controller.start(2);
+    await until(() => h.instances.length === 1);
+    let timedOut = false, calls = 0;
+    const http = createRoomPluginHttp({ apiBaseUrl: "https://app.invalid", roomId: "room",
+      fetch: async (_, init) => new Response(new ReadableStream({ start(stream) {
+        calls++;
+        init!.signal!.addEventListener("abort", () => { timedOut = true; stream.error(new Error("timeout")); });
+      } }), { status }) });
+    h.snapshotTask(http.snapshot);
+    h.controller.kick(); await delay(1);
+    assert.equal(h.instances[0].terminated, 1);
+    await until(() => timedOut);
+    assert.equal(calls, 1);
+    assert.equal(h.instances[0].terminated, 1);
+    assert.equal(h.controller.diagnostics().remainingLeaseMs, 0);
+    h.snapshotTask(null); h.controller.kick();
+    if (status === 404) await until(() => h.instances.length === 2);
+    else assert.equal(h.counters.snapshots, 2);
+  }));
+});
+
+test("expired start confirmation permits retry only on a fresh snapshot within the same start budget", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture();
+  h.config(first.snapshot); h.bytes(first.bytes);
+  h.startTask(async () => { throw new SandboxError("lease_expired"); });
+  h.controller.start(2); await until(() => h.counters.starts === 1);
+  h.startTask(null); await delay(1); assert.equal(h.counters.starts, 1);
+  h.controller.kick(); await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.starts, 2); assert.equal(h.counters.contents, 2);
+});
+
+test("content denial cancels neighbouring v2 and pending renewal only for room or current identity failures", async t => {
+  for (const mode of ["denied", "changed", "old-token", "room_not_found", "plugin_package_not_found", "unknown", 404, 403, 409]) {
+    const h = harness(); t.after(() => h.controller.stop());
+    const first = clientFixture(), second = clientFixture(2, "44444444-4444-4444-8444-444444444444", "external.other");
+    const both = { ...second.snapshot, bindings: [...first.snapshot.bindings, ...second.snapshot.bindings] };
+    const http = createRoomPluginHttp({ apiBaseUrl: "https://app.invalid", roomId: "room",
+      fetch: async () => {
+        if (typeof mode === "number") return new Response(new ReadableStream(), { status: mode });
+        if (mode === "room_not_found" || mode === "plugin_package_not_found" || mode === "unknown")
+          return Response.json({ error: mode }, { status: 404 });
+        return Response.json(mode === "changed" ? { error: "plugin_binding_changed" }
+          : { error: "identity_required", reason: "identity_recovery_required" }, { status: 409 });
+      } });
+    let deny!: () => void, release!: () => void, renew!: () => void;
+    h.contentTask(() => new Promise(resolve => {
+      if (h.counters.contents === 1) deny = () => resolve(http.content(first.snapshot.bindings[0], h.proof, h.signals[0]));
+      else release = () => resolve(second.bytes);
+    }));
+    h.config(both); h.controller.start(2); await until(() => h.counters.contents === 2);
+    if (mode === "old-token") h.proof.token = "replacement";
+    h.snapshotTask(() => new Promise(resolve => { renew = () => resolve(both); }));
+    h.controller.kick();
+    if (typeof mode === "number") {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      deny(); await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(h.signals[0].aborted, false);
+      t.mock.timers.tick(ROOM_PLUGIN_LIMITS.bindingLeaseMs);
+      t.mock.timers.reset();
+    } else deny();
+    await until(() => h.signals[0].aborted);
+    const revoked = mode === "denied" || mode === "room_not_found" || mode === "unknown" || typeof mode === "number";
+    assert.equal(h.signals[1].aborted, revoked);
+    if (revoked) assert.equal(h.controller.diagnostics().fetchPending, false);
+    assert.deepEqual(h.identityReasons, mode === "denied" ? ["identity_recovery_required"] : []);
+    renew(); release(); await until(() => !h.controller.diagnostics().fetchPending);
+    if (revoked) {
+      if (mode === "denied" || mode === 403 || mode === 409) h.controller.kick();
+      await delay(1);
+      assert.equal(h.controller.diagnostics().remainingLeaseMs, 0);
+      assert.equal(h.counters.starts, 0); assert.equal(h.counters.snapshots, 2);
+    } else if (mode !== "old-token") await until(() => h.controller.diagnostics().running === 1);
+    else assert.ok(h.controller.diagnostics().remainingLeaseMs > 0);
+  }
+});
+
+test("v2 withdrawal survives retries and reconnects until a newer generation is granted", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture(), next = clientFixture(3);
+  h.config(first.snapshot); h.bytes(first.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  h.snapshotTask(async () => { throw new RoomPluginHttpError("unavailable"); });
+  h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
+  assert.equal(h.controller.diagnostics().running, 1);
+  h.snapshotTask(null);
+  const { bindingId, packageId, pluginId, version, generation, bindingRevision, artifactSha256 } = first.snapshot.bindings[0];
+  const withdrawn = parseRoomPluginRuntimeSnapshot(JSON.stringify({ ...first.snapshot, revision: 2, bindings: [
+    { schemaVersion: 2, available: false, bindingId, packageId, pluginId, version, generation, bindingRevision, artifactSha256 }
+  ] }), "room");
+  h.config(withdrawn); h.controller.kick(); await until(() => h.instances[0].disposed === 1);
+  h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
+  h.context.visible = false; h.controller.availabilityChanged();
+  h.config({ ...first.snapshot, revision: 2 });
+  h.context.visible = true; h.controller.availabilityChanged();
+  await until(() => !h.controller.diagnostics().fetchPending);
+  assert.equal(h.counters.contents, 1);
+  assert.equal(h.controller.diagnostics().running, 0);
+  h.config(next.snapshot); h.bytes(next.bytes); h.controller.kick();
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.starts, 2);
+});
+
+test("replaying a withdrawn v2 generation preserves the neighbouring v1 instance and its permit", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture();
+  h.config(first.snapshot); h.bytes(first.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  const legacyPackage = "44444444-4444-4444-8444-444444444444";
+  const legacy = { ...snapshot(2).bindings[0], schemaVersion: 1, bindingId: "33333333-3333-4333-8333-333333333333",
+    packageId: legacyPackage, contentUrl: roomPluginContentPath("room", legacyPackage) };
+  const { pluginId, version, generation, bindingRevision, artifactSha256 } = first.snapshot.bindings[0];
+  h.config(parseRoomPluginRuntimeSnapshot(JSON.stringify({ ...first.snapshot, revision: 2, bindings: [legacy,
+    { schemaVersion: 2, available: false, bindingId, packageId, pluginId, version, generation, bindingRevision, artifactSha256 }
+  ] }), "room"));
+  h.bytes(artifact.bytes); h.controller.kick(); await until(() => h.instances.length === 2);
+  h.config({ ...first.snapshot, revision: 2, bindings: [legacy, first.snapshot.bindings[0]] });
+  h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
+  assert.equal(h.controller.diagnostics().running, 1);
+  assert.equal(h.controller.diagnostics().instances, 1);
+  assert.equal(h.counters.contents, 2);
+  const result = await h.dispatches[1]({ sdkApiVersion: 1, requestId: "live", operation: "status.set",
+    payload: { text: "live" } }, new AbortController().signal);
+  assert.equal((result as { ok: boolean }).ok, true);
+});
+
+test("v2 cannot replace a binding at an already observed library revision", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture(), second = clientFixture(2);
+  h.config({ ...first.snapshot, revision: 2 }); h.bytes(first.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  h.config(second.snapshot); h.bytes(second.bytes); h.controller.kick();
+  await until(() => !h.controller.diagnostics().fetchPending);
+  assert.equal(h.controller.diagnostics().lastFailure, "invalid-runtime-config");
+  assert.equal(h.counters.contents, 1);
+  assert.equal(h.instances[0].disposed, 1);
+});
+
+test("v2 package replacement retires the previous lifecycle and rejects substituted bytes", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture(), second = clientFixture(2);
+  h.config(first.snapshot); h.bytes(first.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  h.config(second.snapshot); h.controller.kick();
+  await until(() => h.controller.diagnostics().failed === 1);
+  assert.equal(h.controller.diagnostics().lastFailure, "integrity-failed");
+  assert.equal(h.instances[0].disposed, 1); assert.equal(h.counters.starts, 1);
+  const next = clientFixture(3);
+  h.bytes(next.bytes); h.config(next.snapshot); h.controller.kick();
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.starts, 2);
+  h.config({ ...next.snapshot, bindings: [{ ...next.snapshot.bindings[0], client: first.snapshot.bindings[0].client }] });
+  h.controller.kick(); await until(() => h.controller.diagnostics().state === "failed");
+  assert.equal(h.instances[1].disposed, 1);
+});
 
 /** A renewal that starts late is in flight when the old deadline passes: the refresh at
  * base+2000 is lost without touching the lease and the one at base+4000 stays pending. */

@@ -20,7 +20,7 @@ export interface PluginActionResult extends VmTurn {
   turnCount: number;
   requestCount: number;
 }
-interface Pending { command: WorkerCommand; resolve(turn: VmTurn): void; reject(error: SandboxError): void }
+interface Pending { command: WorkerCommand; awaitingStart: boolean; resolve(turn: VmTurn): void; reject(error: SandboxError): void }
 interface Action {
   command: WorkerCommand;
   promise: Promise<PluginActionResult>;
@@ -105,17 +105,20 @@ export class PluginSupervisor {
     this.sendPreparation(); return promise;
   }
 
-  init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}): Promise<PluginActionResult> {
+  init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1,
+    startDeadline?: () => number | undefined, startPort?: MessagePort): Promise<PluginActionResult> {
     if (this.bootSubmitted || this.currentState !== "booting") return Promise.reject(new SandboxError("instance_closed"));
     this.bootSubmitted = true;
     try {
+      if (sdkApiVersion !== 1 && (sdkApiVersion !== 2 || this.approved.length)) throw new SandboxError("invalid_input");
       if (!(wasm instanceof WebAssembly.Module) || typeof source !== "string" || source.length > SANDBOX_LIMITS.artifactBytes
         || roomPluginUtf8ByteLength(source) > SANDBOX_LIMITS.artifactBytes) throw new SandboxError("invalid_input");
       const safe = validateRoomPluginData(config);
       if (!safe || Array.isArray(safe) || typeof safe !== "object"
         || Object.values(safe).some(value => !["string", "number", "boolean"].includes(typeof value))) throw new SandboxError("invalid_input");
       void this.prepare(wasm).catch(() => undefined);
-      const result = this.enqueue({ version: 1, id: ++this.nextId, type: "init", source, configJson: JSON.stringify(safe) });
+      const result = this.enqueue({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, startDeadlineMs: startDeadline?.(), startPort,
+        source, configJson: JSON.stringify(safe) });
       this.sendPreparation(); return result;
     } catch {
       this.fail("invalid_input"); return Promise.reject(new SandboxError("invalid_input"));
@@ -177,7 +180,7 @@ export class PluginSupervisor {
     const started = this.clock();
     if (!Number.isFinite(started) || started < 0) throw new SandboxError("host_error");
     const deadline = started + lifetime, abort = new AbortController(); this.actionAbort = abort;
-    this.actionTimer = setTimeout(() => this.fail("lifecycle_timeout"), lifetime);
+    this.actionTimer = setTimeout(() => this.fail(this.pending?.awaitingStart ? "lease_expired" : "lifecycle_timeout"), lifetime);
     try {
       let turn = await this.exchange(action.command);
       let executionMs = 0, jobs = 0, maxTurnExecutionMs = 0, turnCount = 0, requestCount = 0;
@@ -241,9 +244,15 @@ export class PluginSupervisor {
   private exchange(command: WorkerCommand): Promise<VmTurn> {
     if (this.isClosed() || this.pending) return Promise.reject(new SandboxError("instance_closed"));
     return new Promise((resolve, reject) => {
-      this.pending = { command, resolve, reject };
-      this.timer = setTimeout(() => this.fail("worker_timeout"), SANDBOX_LIMITS.workerResponseDeadlineMs);
-      try { this.worker.postMessage(command, []); } catch { this.fail("worker_error"); }
+      const awaitingStart = command.type === "init" && command.sdkApiVersion === 2;
+      this.pending = { command, awaitingStart, resolve, reject };
+      if (awaitingStart) {
+        const remaining = (command.startDeadlineMs ?? NaN) - (performance.timeOrigin + performance.now());
+        if (!Number.isFinite(remaining) || remaining <= 0) { this.fail("lease_expired"); return; }
+        this.timer = setTimeout(() => this.fail("lease_expired"), Math.ceil(Math.min(remaining, SANDBOX_LIMITS.bindingLeaseMs)));
+      } else this.timer = setTimeout(() => this.fail("worker_timeout"), SANDBOX_LIMITS.workerResponseDeadlineMs);
+      try { this.worker.postMessage(command, command.type === "init" && command.startPort ? [command.startPort] : []); }
+      catch { this.fail("worker_error"); }
     });
   }
 
@@ -271,6 +280,13 @@ export class PluginSupervisor {
       if (typeof reply.prepareMs === "number" && Number.isFinite(reply.prepareMs) && reply.prepareMs >= 0) this.prepareMs = Math.min(60_000, reply.prepareMs);
       clearTimeout(this.timer); this.timer = undefined; this.preparationReady?.resolve(); this.flush(); return;
     }
+    if (reply.type === "start-confirmed") {
+      if (!this.pending?.awaitingStart || reply.id !== this.pending.command.id) { this.fail("worker_protocol"); return; }
+      this.pending.awaitingStart = false;
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.fail("worker_timeout"), SANDBOX_LIMITS.workerResponseDeadlineMs);
+      return;
+    }
     if (reply.type !== "result") { this.fail("worker_protocol"); return; }
     const expectedId = this.prepared ? this.pending?.command.id : this.preparation?.id;
     if (!expectedId || reply.id !== expectedId) { this.fail("worker_protocol"); return; }
@@ -280,7 +296,7 @@ export class PluginSupervisor {
       this.fail(allowed ? reply.failure : "worker_protocol", reply.exceptionHint); return;
     }
     const pending = this.pending;
-    if (!pending) { this.fail("worker_protocol"); return; }
+    if (!pending || pending.awaitingStart) { this.fail("worker_protocol"); return; }
     try {
       if (reply.ok !== true || typeof reply.turnJson !== "string") throw new SandboxError("worker_protocol");
       const turn = parseRoomPluginJson(reply.turnJson) as unknown as VmTurn;

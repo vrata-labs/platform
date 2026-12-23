@@ -1920,6 +1920,7 @@ function replaceRoomStateSocket(previous: RoomStateClient | null): void {
   if (roomStateClient !== previous || !debugState.roomStateUrl || sessionControlBlocked || runtimeSessionGate.reason) return;
   roomStateRenewal.clear();
   roomStateConnected = false;
+  roomPluginRuntime.connectionChanged();
   resetCommandPresence();
   debugState.roomStateConnected = false;
   mediaSurfaceCommands.rejectAll("room_state_reconnecting");
@@ -4627,9 +4628,9 @@ const roomPluginRuntime = new RoomPluginController({ apiBaseUrl, roomId,
     port: owner => ({ claim: seatId => roomPluginSeats.claim(seatId, owner), cancel: () => roomPluginSeats.cancelOwn(owner) }),
     retire: owner => roomPluginSeats.retire(owner)
   },
-  start: async (source, config, approved, dispatch, signal) => {
+  start: async (source, config, approved, dispatch, signal, sdkApiVersion, startDeadline) => {
     const { startPluginSandbox } = await import("./plugins/host.js");
-    return startPluginSandbox(source, config, approved, undefined, { dispatch, signal });
+    return startPluginSandbox(source, config, approved, undefined, { dispatch, signal, sdkApiVersion, startDeadline });
   }
 });
 Object.defineProperty(debugState, "plugins", { enumerable: true, get: () => ({ ...roomPluginRuntime.diagnostics(), seating: roomPluginSeats.diagnostics() }) });

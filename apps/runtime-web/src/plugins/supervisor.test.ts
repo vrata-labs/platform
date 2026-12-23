@@ -29,6 +29,31 @@ class WorkerDouble implements SandboxWorker {
 }
 function prepare(worker: WorkerDouble) { worker.hello(); worker.prepared(); }
 
+test("v2 confirmation consumes the lease, then a separate watchdog bounds guest execution", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const response = SANDBOX_LIMITS.workerResponseDeadlineMs;
+  for (const mode of ["success", "missing", "stalled", "forged"]) {
+    const worker = new WorkerDouble(), instance = new PluginSupervisor(worker, []);
+    const boot = instance.init(wasm, "", {}, 2, () => performance.timeOrigin + performance.now() + SANDBOX_LIMITS.bindingLeaseMs);
+    prepare(worker);
+    t.mock.timers.tick(response + 1);
+    assert.equal(worker.terminated, 0);
+    if (mode === "missing") {
+      t.mock.timers.tick(SANDBOX_LIMITS.bindingLeaseMs);
+      await assert.rejects(boot, { code: "lease_expired" });
+    } else if (mode === "forged") {
+      worker.success(); await assert.rejects(boot, { code: "worker_protocol" });
+    } else {
+      worker.reply({ version: 1, type: "start-confirmed", id: worker.commands.at(-1)!.id });
+      if (mode === "stalled") {
+        t.mock.timers.tick(response); await assert.rejects(boot, { code: "worker_timeout" });
+      } else {
+        worker.success(); await boot; assert.equal(instance.state, "ready"); instance.terminate();
+      }
+    }
+  }
+});
+
 test("missing approvals reject closed; empty approvals deny a forged Worker status", async () => {
   const missing = new WorkerDouble();
   assert.throws(() => new PluginSupervisor(missing, undefined as never), { code: "invalid_input" });

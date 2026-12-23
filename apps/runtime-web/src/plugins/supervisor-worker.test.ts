@@ -61,7 +61,7 @@ test("an idle guest error is reported unsolicited and closes only the owned kern
   const f = await fixture("dispose-request");
   try {
     f.send({ version: 1, type: "prepare", id: 1, wasm, approvedCapabilities: [] }); await flush();
-    f.send({ version: 1, type: "init", id: 2, source: "owned-source", config: {} }); await flush();
+    f.send({ version: 1, type: "init", sdkApiVersion: 1, id: 2, source: "owned-source", config: {} }); await flush();
     f.guests[0].onerror!({ preventDefault() {} } as ErrorEvent); await flush();
     const failure = f.replies.find(row => row.reply.type === "failed")!.reply;
     assert.ok(failure.type === "failed" && failure.channel === "sandbox"); assert.equal(failure.id, null); assert.equal(failure.failure, "worker_error");

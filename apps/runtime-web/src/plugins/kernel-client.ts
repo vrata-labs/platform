@@ -42,6 +42,7 @@ export class PluginKernelClient {
   private preparing?: Promise<void>;
   private shutdownTimer?: ReturnType<typeof setTimeout>;
   private closing = false;
+  private pendingStart?: MessagePort;
   private readonly approved: readonly RoomPluginCapability[];
   private readonly clock: () => number;
   private readonly dispatch: NonNullable<SupervisorOptions["dispatch"]>;
@@ -76,10 +77,12 @@ export class PluginKernelClient {
     this.preparing = this.send({ version: 1, id: ++this.nextId, type: "prepare", wasm, approvedCapabilities: this.approved }).then(() => undefined);
     return this.preparing;
   }
-  async init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}): Promise<PluginActionResult> {
+  async init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1,
+    startDeadline?: () => number | undefined): Promise<PluginActionResult> {
     if (this.submitted || this.closed()) throw new SandboxError("instance_closed"); this.submitted = true;
     let safe: RoomPluginConfig;
     try {
+      if (sdkApiVersion !== 1 && (sdkApiVersion !== 2 || this.approved.length)) throw new SandboxError("invalid_input");
       if (typeof source !== "string" || roomPluginUtf8ByteLength(source, SANDBOX_LIMITS.artifactBytes, "artifact_too_large") > SANDBOX_LIMITS.artifactBytes) throw new SandboxError("invalid_input");
       const data = validateRoomPluginData(config);
       if (!data || Array.isArray(data) || typeof data !== "object" || Object.values(data).some(value => !["string", "number", "boolean"].includes(typeof value))) throw new SandboxError("invalid_input");
@@ -87,7 +90,37 @@ export class PluginKernelClient {
     } catch { this.fail(new SandboxError("invalid_input")); throw new SandboxError("invalid_input"); }
     await this.prepare(wasm);
     if (this.closed()) throw new SandboxError("instance_closed");
-    return (await this.send({ version: 1, id: ++this.nextId, type: "init", source, config: safe }))!;
+    let startDeadlineMs: number | undefined;
+    if (sdkApiVersion === 2) {
+      const deadline = startDeadline?.();
+      if (deadline === undefined || !Number.isFinite(deadline) || !(this.clock() < deadline)) {
+        const error = new RoomPluginRuntimeError("lease-expired");
+        this.fail(error); throw error;
+      }
+      // Worker clocks have different origins. Queueing must consume the same lease.
+      startDeadlineMs = performance.timeOrigin + deadline;
+    }
+    // The guest requests permission only after dequeuing init in the innermost Worker.
+    // A terminate command on the normal FIFO cannot overtake that init.
+    const channel = sdkApiVersion === 2 ? new MessageChannel() : undefined;
+    if (channel) {
+      this.pendingStart = channel.port1;
+      channel.port1.onmessage = event => {
+        if (this.closed()) return;
+        let deadline: number | undefined;
+        try { deadline = startDeadline?.(); } catch { this.fail(new RoomPluginRuntimeError("lease-expired")); return; }
+        if (event.data !== "start" || deadline === undefined || !Number.isFinite(deadline) || !(this.clock() < deadline)) {
+          this.fail(new RoomPluginRuntimeError("lease-expired")); return;
+        }
+        channel.port1.postMessage(performance.timeOrigin + deadline);
+        this.pendingStart = undefined;
+        channel.port1.close();
+      };
+    }
+    try {
+      return (await this.send({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, startDeadlineMs,
+        startPort: channel?.port2, source, config: safe }))!;
+    } finally { channel?.port1.close(); }
   }
   event(event: RoomPluginEvent): Promise<PluginActionResult> {
     if (this.currentState !== "ready") return Promise.reject(new SandboxError("instance_closed"));
@@ -119,7 +152,8 @@ export class PluginKernelClient {
       const lifetime = command.type === "prepare" ? 0 : command.type === "dispose" ? SANDBOX_LIMITS.workerResponseDeadlineMs : SANDBOX_LIMITS.bindingLeaseMs;
       this.operation = { id: command.id, type: command.type, startedAtMs: now, effectDeadline: now + Math.max(0, lifetime - KERNEL_EFFECT_MARGIN_MS), resolve, reject,
         lastBatchId: 0, abort: new AbortController(), batches: new Map(), timer: setTimeout(() => this.fail(new RoomPluginRuntimeError("kernel-transport-timeout")), KERNEL_TRANSPORT_TIMEOUT_MS) };
-      try { this.worker.postMessage(command, []); } catch { this.fail(new RoomPluginRuntimeError("kernel-protocol")); }
+      try { this.worker.postMessage(command, command.type === "init" && command.startPort ? [command.startPort] : []); }
+      catch { this.fail(new RoomPluginRuntimeError("kernel-protocol")); }
     });
   }
   private live(operation: Operation): boolean {
@@ -204,7 +238,7 @@ export class PluginKernelClient {
         if (operation.type !== "prepare") throw new RoomPluginRuntimeError("kernel-protocol");
         this.memory(message.wasmMemoryBytes); this.timings(message.startupTiming); this.finish(operation); return;
       }
-      if (message.type !== "result" || operation.type === "prepare") throw new RoomPluginRuntimeError("kernel-protocol");
+      if (message.type !== "result" || operation.type === "prepare" || this.pendingStart) throw new RoomPluginRuntimeError("kernel-protocol");
       const result = message.result;
       if (!result || result.lifecycle !== "fulfilled" || !Array.isArray(result.requests) || result.requests.length > SANDBOX_LIMITS.requestQueueSize
         || !Number.isSafeInteger(result.turnCount) || result.turnCount < 1 || result.turnCount > 1000
@@ -243,6 +277,10 @@ export class PluginKernelClient {
   private fail(error: Error): void {
     if (this.closed()) return;
     this.currentState = "failed"; this.failureCode = error instanceof SandboxError ? error.code : "worker_error";
+    if (this.pendingStart) {
+      this.pendingStart.postMessage(null);
+      this.pendingStart.close(); this.pendingStart = undefined;
+    }
     const operation = this.operation; this.operation = undefined;
     this.observePrepare(operation);
     const diagnosed = error instanceof SandboxError ? new SandboxError(error.code, error.exceptionHint, error.hostPhase, { ...this.startup })

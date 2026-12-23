@@ -141,8 +141,12 @@ export const VM_BOOTSTRAP = `(() => {
   }
   let facade;
   return freeze({
-    configure(json, capabilitiesJson) {
+    configure(json, capabilitiesJson, version) {
       const config = freeze(parse(json));
+      if (version === "2") {
+        facade = record(["config", config, "sdkApiVersion", 2, "sdk", record([])]);
+        return;
+      }
       const capabilities = parse(capabilitiesJson), allowed = create(null);
       for (let i = 0; i < capabilities.length; i++) define(allowed, capabilities[i], { __proto__: null, value: true });
       context = { allowed: freeze(allowed) };
@@ -166,7 +170,13 @@ export const VM_BOOTSTRAP = `(() => {
     invoke(name, json) {
       const fn = callbacks[name];
       if (!fn) return undefined;
-      return apply(fn, undefined, name === "onEvent" ? [freeze(parse(json)), facade] : [facade]);
+      if (name !== "onEvent") return apply(fn, undefined, [facade]);
+      const event = parse(json);
+      if (facade.sdkApiVersion === 2) {
+        if (event.type !== "room.connection") fail("invalid_lifecycle");
+        return apply(fn, undefined, [record(["sdkApiVersion", 2, "type", event.type, "state", event.state]), facade]);
+      }
+      return apply(fn, undefined, [freeze(event), facade]);
     },
     validateReturn(value) {
       if (value !== undefined) { serialize(value); fail("invalid_lifecycle_result"); }

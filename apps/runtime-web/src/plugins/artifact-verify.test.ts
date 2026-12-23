@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
+import { createRoomPluginArtifact, createRoomPluginV2Artifact, extractRoomPluginV2ClientArtifact, roomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
 import { verifyRoomPluginArtifact } from "./artifact-verify.js";
 import { roomPluginContentPath, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
 
@@ -15,4 +15,24 @@ test("insecure hosts fail closed instead of using an unverified hashing fallback
   Object.defineProperty(globalThis, "crypto", { value: undefined, configurable: true });
   try { await assert.rejects(verifyRoomPluginArtifact(built.bytes, binding()), { code: "insecure-context" }); }
   finally { if (descriptor) Object.defineProperty(globalThis, "crypto", descriptor); else Reflect.deleteProperty(globalThis, "crypto"); }
+});
+
+test("v2 independently checks the delivery bytes, source package, decoded client, settings and supported operations", async () => {
+  const manifest = { schemaVersion: 2, sdkApiVersion: 2, id: built.artifact.manifest.id, version: "1.0.0",
+    displayName: "Local", configSchema: built.artifact.manifest.configSchema } as const;
+  const deliver = (pkg: ReturnType<typeof createRoomPluginV2Artifact>) => {
+    const { bytes, clientSha256, clientPartSha256 } = extractRoomPluginV2ClientArtifact(pkg);
+    return { bytes, grant: { ...binding(), artifactSha256: pkg.artifactSha256, approvedCapabilities: [], client: { clientSha256, clientPartSha256 } } };
+  };
+  const source = "export function init() {} // Привет";
+  const { bytes, grant } = deliver(createRoomPluginV2Artifact(manifest, source));
+  await assert.rejects(verifyRoomPluginArtifact(bytes, { ...grant, artifactSha256: "a".repeat(64) }), { code: "integrity-failed" });
+  await assert.rejects(verifyRoomPluginArtifact(bytes, { ...grant, config: {} }), { code: "invalid-artifact" });
+  const forged = new TextEncoder().encode(new TextDecoder().decode(bytes).replace("Привет", "Подмена"));
+  await assert.rejects(verifyRoomPluginArtifact(forged, { ...grant, client: { ...grant.client, clientPartSha256: roomPluginSha256(forged) } }),
+    { code: "integrity-failed" });
+  const required = deliver(createRoomPluginV2Artifact({ ...manifest, capabilities: [
+    { name: "panel", capability: "view.ui", version: 1, access: "write", required: true }
+  ] }, source));
+  await assert.rejects(verifyRoomPluginArtifact(required.bytes, required.grant), { code: "unsupported-version" });
 });

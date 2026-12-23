@@ -17,7 +17,7 @@ export const SANDBOX_LIMITS = Object.freeze({
 });
 
 export const SANDBOX_FAILURES = [
-  "execution_timeout", "execution_budget_second", "execution_budget_minute",
+  "execution_timeout", "execution_budget_second", "execution_budget_minute", "lease_expired",
   "execution_sample_limit", "interrupt_limit", "job_limit", "pending_promise",
   "memory_exhausted", "stack_exhausted", "guest_exception", "native_failure",
   "invalid_lifecycle", "invalid_lifecycle_result", "invalid_data", "unsafe_key",

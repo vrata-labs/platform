@@ -44,6 +44,7 @@ export class PluginVm {
   private interrupts = 0;
   private jobs = 0;
   private interrupted?: SandboxFailure;
+  private initDeadlineMs?: number;
   private bootstrapping = false;
   private readonly approvedCapabilities: readonly RoomPluginCapability[];
 
@@ -130,7 +131,7 @@ export class PluginVm {
     } finally { this.active = this.bootstrapping = false; }
   }
 
-  init(source: string, config: RoomPluginConfig = {}): VmTurn {
+  init(source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1, startDeadlineMs?: number): VmTurn {
     if (!this.closed && !this.helpers.size) this.prepare();
     return this.turn(() => {
       if (this.phase !== "new") throw new SandboxError("invalid_lifecycle");
@@ -138,15 +139,22 @@ export class PluginVm {
       const safeConfig = validateRoomPluginData(config);
       if (safeConfig === null || Array.isArray(safeConfig) || typeof safeConfig !== "object" ||
           Object.values(safeConfig).some((value) => !["string", "number", "boolean"].includes(typeof value))) throw new SandboxError("invalid_input");
-      this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities)], (args) => {
+      if (sdkApiVersion !== 1 && (sdkApiVersion !== 2 || this.approvedCapabilities.length)) throw new SandboxError("invalid_input");
+      this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities), String(sdkApiVersion)], (args) => {
         this.call("configure", args).dispose();
       });
       this.begin();
+      if (sdkApiVersion === 2) {
+        if (startDeadlineMs === undefined || !Number.isFinite(startDeadlineMs)) throw new SandboxError("lease_expired");
+        this.initDeadlineMs = startDeadlineMs;
+        this.guard();
+      }
       const namespace = this.result(this.vm.evalCode(source, "room-plugin.mjs", { type: "module" }));
       try {
         this.settled(namespace, (exports) => { this.call("bind", [exports]).dispose(); });
       } finally { namespace.dispose(); }
       this.phase = "initializing";
+      this.guard();
       this.lifecycleHandle = this.invoke("init");
     });
   }
@@ -188,16 +196,16 @@ export class PluginVm {
     try { this.vm.dispose(); } finally { if (this.runtime.alive) this.runtime.dispose(); }
   }
 
-  private checkDeadline(): SandboxFailure | undefined {
-    const now = this.clock();
+  private checkDeadline(now = this.clock()): SandboxFailure | undefined {
+    if (this.initDeadlineMs !== undefined && !(performance.timeOrigin + now < this.initDeadlineMs)) return "lease_expired";
     const elapsed = Math.max(0, now - this.started);
     if (elapsed > (this.bootstrapping ? SANDBOX_LIMITS.workerModuleLoadDeadlineMs : SANDBOX_LIMITS.handlerBudgetMs)) return "execution_timeout";
     if (!this.firstComputation) return this.budget.check(now, elapsed);
     return undefined;
   }
 
-  private guard(): void {
-    this.interrupted ??= this.checkDeadline();
+  private guard(now?: number): void {
+    this.interrupted ??= this.checkDeadline(now);
     if (this.interrupted) throw new SandboxError(this.interrupted);
   }
 
@@ -222,8 +230,9 @@ export class PluginVm {
       if (!Array.isArray(requests) || requests.length > SANDBOX_LIMITS.requestQueueSize) throw new SandboxError("worker_protocol");
       const parsed = requests.map((request) => parseRoomPluginRequest(request));
       const wasmMemoryBytes = this.module.getWasmMemory().buffer.byteLength;
-      this.guard();
       const ended = this.clock();
+      this.guard(ended);
+      if (lifecycle === "fulfilled") this.initDeadlineMs = undefined;
       const executionMs = Math.max(0, ended - this.started);
       if (executionMs > SANDBOX_LIMITS.handlerBudgetMs) throw new SandboxError("execution_timeout");
       if (!this.firstComputation) {

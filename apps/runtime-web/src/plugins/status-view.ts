@@ -4,6 +4,7 @@ export interface RoomPluginStatusRow {
   name: string | null;
   state: "loading" | "running" | "suspended" | "failed";
   text: string;
+  unsupported?: boolean;
   seatingUnavailable?: boolean;
   /** A seating-capable behavior runs and the server supports correlated claims. */
   seatingOffered?: boolean;
@@ -12,6 +13,7 @@ function text(row: RoomPluginStatusRow): string | null {
   try {
     const name = row.name && isRoomPluginPlainText(row.name) && roomPluginUtf8ByteLength(row.name) <= 128 ? row.name : null;
     const prefix = name ? `Плагин «${name}»: ` : "Room behavior: ";
+    if (row.unsupported) return prefix + "Эта версия плагина или его возможности не поддерживаются клиентом или сервером.";
     if (row.state === "loading") return prefix + "Loading…";
     if (row.state === "suspended") return prefix + "Paused until room access and connection are revalidated.";
     if (row.state === "failed") return prefix + "Stopped. Re-enable this behavior or reload the room to try again.";

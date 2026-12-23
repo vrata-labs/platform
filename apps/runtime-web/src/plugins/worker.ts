@@ -16,6 +16,19 @@ let disposing = false;
 let busy = false;
 let failed = false;
 
+async function confirmStart(port?: MessagePort, deadline?: number): Promise<number> {
+  if (!port || deadline === undefined || !Number.isFinite(deadline)) throw new SandboxError("lease_expired");
+  try {
+    const current = await new Promise<number>((resolve, reject) => {
+      port.onmessage = event => resolve(event.data);
+      port.onmessageerror = () => reject(new SandboxError("lease_expired"));
+      port.postMessage("start");
+    });
+    if (!Number.isFinite(current)) throw new SandboxError("lease_expired");
+    return Math.min(deadline, current);
+  } finally { port.close(); }
+}
+
 async function command(message: WorkerCommand): Promise<void> {
   if (failed) return;
   const id = message?.id;
@@ -37,12 +50,14 @@ async function command(message: WorkerCommand): Promise<void> {
       return;
     }
     if (message.type === "init") {
-      if (!instance || initialized ||
+      if (!instance || initialized || (message.sdkApiVersion !== 1 && message.sdkApiVersion !== 2) ||
           typeof message.source !== "string" || message.source.length > SANDBOX_LIMITS.artifactBytes || roomPluginUtf8ByteLength(message.source) > SANDBOX_LIMITS.artifactBytes ||
           typeof message.configJson !== "string") throw new SandboxError("invalid_input");
       initialized = true;
       const config = parseRoomPluginJson(message.configJson) as RoomPluginConfig;
-      turn = instance.init(message.source, config);
+      const deadline = message.sdkApiVersion === 2 ? await confirmStart(message.startPort, message.startDeadlineMs) : undefined;
+      if (deadline !== undefined) scope.postMessage({ version: 1, type: "start-confirmed", id });
+      turn = instance.init(message.source, config, message.sdkApiVersion, deadline);
     } else {
       if (!instance || !initialized) throw new SandboxError("invalid_lifecycle");
       if (message.type === "event") turn = instance.event(message.eventJson);

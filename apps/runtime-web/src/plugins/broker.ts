@@ -36,6 +36,8 @@ export function createRoomPluginBroker(input: {
     const binding = input.currentBinding(), expected = input.binding;
     if (!binding || binding.bindingId !== expected.bindingId || binding.generation !== expected.generation
       || binding.bindingRevision !== expected.bindingRevision || binding.artifactSha256 !== expected.artifactSha256) return denied("stale-generation");
+    // The v2 lifecycle grants no legacy operations, even for a forged Worker request.
+    if (binding.client || expected.client) return denied("capability-denied");
     if (!input.available()) return denied("offline");
     const now = clock();
     if (!Number.isFinite(now) || now < 0 || now < lastNow) throw new RoomPluginRuntimeError("host-unavailable");

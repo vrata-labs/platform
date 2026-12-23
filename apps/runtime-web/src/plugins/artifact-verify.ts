@@ -1,8 +1,10 @@
-import { ROOM_PLUGIN_LIMITS, parseRoomPluginArtifactEnvelope, validateRoomPluginConfig, type RoomPluginArtifact, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, RoomPluginValidationError, parseRoomPluginArtifactEnvelope,
+  parseRoomPluginV2ClientArtifactEnvelope, selectRoomPluginV2Capabilities, validateRoomPluginConfig,
+  type RoomPluginArtifact, type RoomPluginV2ClientArtifact, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import type { RoomPluginRuntimeBinding } from "./runtime-dto.js";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
 
-export interface VerifiedRoomPluginArtifact { artifact: RoomPluginArtifact; config: RoomPluginConfig }
+export interface VerifiedRoomPluginArtifact { artifact: RoomPluginArtifact | RoomPluginV2ClientArtifact; config: RoomPluginConfig }
 async function sha256(bytes: Uint8Array): Promise<string> {
   const buffer = new ArrayBuffer(bytes.byteLength); new Uint8Array(buffer).set(bytes);
   const digest = await globalThis.crypto.subtle.digest("SHA-256", buffer);
@@ -11,10 +13,24 @@ async function sha256(bytes: Uint8Array): Promise<string> {
 
 /** Hash exact private bytes before a VM exists; never import/evaluate the entry. */
 export async function verifyRoomPluginArtifact(bytes: Uint8Array, binding: RoomPluginRuntimeBinding): Promise<VerifiedRoomPluginArtifact> {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength > ROOM_PLUGIN_LIMITS.artifactBytes) throw new RoomPluginRuntimeError("invalid-artifact");
+  const maximum = binding.client ? ROOM_PLUGIN_V2_LIMITS.clientEnvelopeBytes : ROOM_PLUGIN_LIMITS.artifactBytes;
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength > maximum) throw new RoomPluginRuntimeError("invalid-artifact");
   if (!globalThis.crypto?.subtle) throw new RoomPluginRuntimeError("insecure-context");
   try {
     const owned = new Uint8Array(bytes);
+    if (binding.client) {
+      if (await sha256(owned) !== binding.client.clientPartSha256) throw new RoomPluginRuntimeError("integrity-failed");
+      const { artifact, clientBytes } = parseRoomPluginV2ClientArtifactEnvelope(owned);
+      const { manifest } = artifact;
+      if (artifact.sourceArtifactSha256 !== binding.artifactSha256 || manifest.clientSha256 !== binding.client.clientSha256
+        || await sha256(clientBytes) !== manifest.clientSha256) throw new RoomPluginRuntimeError("integrity-failed");
+      if (manifest.id !== binding.pluginId || manifest.version !== binding.version || binding.approvedCapabilities.length)
+        throw new RoomPluginRuntimeError("invalid-artifact");
+      // Only the local lifecycle is implemented. No host operations or shared owners yet.
+      if (manifest.channels?.length) throw new RoomPluginRuntimeError("unsupported-version");
+      selectRoomPluginV2Capabilities(manifest.capabilities ?? [], []);
+      return Object.freeze({ artifact, config: validateRoomPluginConfig(manifest.configSchema, binding.config) });
+    }
     if (await sha256(owned) !== binding.artifactSha256) throw new RoomPluginRuntimeError("integrity-failed");
     const envelope = parseRoomPluginArtifactEnvelope(owned);
     const { manifest } = envelope.artifact;
@@ -27,6 +43,7 @@ export async function verifyRoomPluginArtifact(bytes: Uint8Array, binding: RoomP
     return Object.freeze({ artifact: envelope.artifact, config });
   } catch (error) {
     if (error instanceof RoomPluginRuntimeError) throw error;
+    if (error instanceof RoomPluginValidationError && error.code.startsWith("unsupported_")) throw new RoomPluginRuntimeError("unsupported-version");
     throw new RoomPluginRuntimeError("invalid-artifact");
   }
 }

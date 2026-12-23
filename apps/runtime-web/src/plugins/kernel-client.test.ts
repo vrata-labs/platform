@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import type { WorkerCommand, WorkerReply } from "./protocol.js";
 import { PluginKernelClient, type KernelWorker } from "./kernel-client.js";
 import type { KernelCommand, KernelReply } from "./kernel-protocol.js";
 import { SANDBOX_LIMITS } from "./limits.js";
@@ -22,6 +24,55 @@ class WorkerDouble implements KernelWorker {
   requests(id: number, requestId = "1") { this.reply({ version: 1, type: "requests", actionId: id, batchId: 1,
     requestsJson: JSON.stringify([{ sdkApiVersion: 1, requestId, operation: "status.set", payload: { text: "literal" } }]) }); }
 }
+
+test("v2 rechecks authority after Worker preparation and rejects forged replies and legacy operations", async () => {
+  for (const scenario of ["expired", "wrong-id", "legacy"]) {
+    const live = scenario !== "expired";
+    const worker = new WorkerDouble();
+    const client = new PluginKernelClient(worker, [], undefined, { clock: () => 4999 });
+    const boot = client.init(module, "source", {}, 2, () => live ? 5000 : undefined);
+    const failed = assert.rejects(boot, { code: live ? "kernel-protocol" : "lease-expired" });
+    worker.prepared(); await flush();
+    const init = worker.commands.find(command => command.type === "init");
+    if (live) assert.equal(init?.startDeadlineMs, performance.timeOrigin + 5000);
+    if (scenario === "legacy") worker.requests(worker.id());
+    if (scenario === "wrong-id") worker.reply({ version: 1, type: "result", id: worker.id() + 1, result: stats() });
+    await failed;
+    assert.equal(worker.commands.some(command => command.type === "init"), live);
+    assert.equal(worker.commands.some(command => command.type === "respond"), false);
+    worker.close();
+  }
+});
+
+test("withdrawal after init was queued prevents top-level evaluation in the nested QuickJS Worker", async t => {
+  const wasm = await WebAssembly.compile(Uint8Array.from(await readFile(new URL(import.meta.resolve("@jitl/quickjs-wasmfile-release-sync/wasm")))));
+  const outer = new WorkerDouble();
+  const client = new PluginKernelClient(outer, []);
+  const boot = client.init(wasm, "throw 1;", {}, 2, () => performance.now() + 5000);
+  const rejected = assert.rejects(boot, { code: "instance_closed" });
+  outer.prepared(); await flush();
+  const init = outer.commands.find(command => command.type === "init")!;
+  assert.ok(init.startPort);
+  const queued = structuredClone(init, { transfer: [init.startPort] });
+  client.terminate(); outer.close(); await rejected;
+
+  const scope = globalThis as unknown as { onmessage(event: MessageEvent<WorkerCommand>): void; postMessage(reply: WorkerReply): void; close(): void };
+  for (const key of ["onmessage", "postMessage", "close"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(scope, key);
+    t.after(() => { if (descriptor) Object.defineProperty(scope, key, descriptor); else Reflect.deleteProperty(scope, key); });
+  }
+  let receive!: (reply: WorkerReply) => void;
+  scope.postMessage = reply => { if (reply.type !== "hello") receive(reply); };
+  scope.close = () => {};
+  await import("./worker.js");
+  function send(data: WorkerCommand) {
+    return new Promise<WorkerReply>(resolve => { receive = resolve; scope.onmessage({ data } as MessageEvent<WorkerCommand>); });
+  }
+  assert.equal((await send({ version: 1, id: 1, type: "prepare", wasm, approvedCapabilities: [] })).type, "prepared");
+  const reply = await send({ version: 1, id: queued.id, type: "init", sdkApiVersion: 2, source: queued.source, configJson: "{}",
+    startDeadlineMs: queued.startDeadlineMs, startPort: structuredClone(queued.startPort!, { transfer: [queued.startPort!] }) });
+  assert.deepEqual(reply, { version: 1, id: queued.id, type: "result", ok: false, failure: "lease_expired" });
+});
 
 test("broker failure aborts other native batch work and no token/binding metadata crosses the channel", async () => {
   const worker = new WorkerDouble(); let signal!: AbortSignal;
