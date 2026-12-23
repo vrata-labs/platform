@@ -16,6 +16,8 @@ import {
 } from "./contracts.js";
 import { validatePersistedRoomPluginManifest } from "./format.js";
 import { roomPluginPrefix } from "./storage.js";
+import { SceneResourceInventory } from "./access-policy.js";
+import { resourceGlb } from "@vrata/shared-types/testing/scene-resources";
 
 export const RW_FIXTURE_BACKEND_FINGERPRINT = "a".repeat(64);
 
@@ -24,8 +26,18 @@ function required(capability: RoomPluginV2CapabilityId, resource?: string) {
     access: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].access, ...(resource ? { resource } : {}) };
 }
 
+const sceneResources = [
+  { id: "valve_a", node: "Valve", actions: ["pick"], properties: { rotation: "quaternion", visibility: "boolean" } },
+  { id: "other", node: "Other", actions: [], properties: { rotation: "quaternion" } },
+  { id: "chess_board", node: "Board", actions: ["pick"], properties: {} },
+  { id: "chess_pieces", node: "Pieces", actions: [], properties: { pose: "m+quaternion" } },
+  { id: "arm_joint", node: "Arm", actions: [], properties: { pose: "m+quaternion" } }
+];
+const model = resourceGlb(sceneResources.map(({ node }) => ({ name: node })));
+
 export function fixturePolicy(descriptor: RoomPluginBindingDescriptorV2) {
   return { descriptor, currentScene: descriptor.scene, availableResources: descriptor.resources,
+    sceneInventory: descriptor.scene ? new SceneResourceInventory(descriptor.scene, { glbPath: "scene.glb", sceneResources }, model) : undefined,
     availableCatalogRefs: descriptor.catalogRefs,
     availableCapabilities: descriptor.capabilities.map(capability => ({ capability, versions: [1] })) };
 }

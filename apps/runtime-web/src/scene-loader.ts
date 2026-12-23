@@ -9,7 +9,7 @@ import { parseSceneBundleManifest, pickSceneSpawnPoint, resolveSceneAssetUrl, ty
 import { disposeSceneObject } from "./scene-dispose.js";
 import { applyBakedLightMaps } from "./scene-lightmaps.js";
 import { SceneEffects } from "./scene-effects.js";
-import { isSceneAudioWav, SCENE_AUDIO_MAX_BYTES, type SceneBundleIntegrity } from "@vrata/shared-types";
+import { checkSceneGlb, sceneBundleGroupName, isSceneAudioWav, SCENE_AUDIO_MAX_BYTES, type SceneBundleIntegrity } from "@vrata/shared-types";
 import { assertSelfContainedGlb, verifySceneBytes } from "./scene-integrity.js";
 import type { PrivateSceneFileFetch } from "./private-scene-source.js";
 import type { RoomSceneFileFetch } from "./room-scene-source.js";
@@ -168,11 +168,11 @@ export async function loadSceneBundle(input: {
   if (input.integrity && manifest.materialOverrides?.some(override => override.mapPath)) throw new Error("verified_scene_external_resource");
   input.onLoadStage?.("manifest_loaded");
   const group = new THREE.Group();
-  group.name = `scene-bundle:${manifest.sceneId}`;
+  group.name = sceneBundleGroupName(manifest.sceneId);
   if (input.privateFile && manifest.glbPath!=="scene.glb") throw new Error("private_scene_expected_glb");
   const logicalBase = input.privateFile || input.roomFile ? input.bundleUrl : response.url;
   const sceneAssetUrl = resolveSceneAssetUrl(logicalBase, manifest.glbPath);
-  if ((input.integrity || input.roomFile) && !/[.]glb$/i.test(sceneAssetUrl)) throw new Error("verified_scene_requires_glb");
+  if ((input.integrity || input.roomFile || manifest.sceneResources) && !/[.]glb$/i.test(sceneAssetUrl)) throw new Error("verified_scene_requires_glb");
   const missingAssets = new Set<string>();
   let effects: SceneEffects | undefined;
   input.onLoadStage?.("asset_load_started");
@@ -207,6 +207,7 @@ export async function loadSceneBundle(input: {
         await verifySceneBytes(assetBuffer, input.integrity.assetSha256, "asset");
         input.onLoadStage?.("asset_verified");
       }
+      if (manifest.sceneResources) checkSceneGlb(manifestData, new Uint8Array(assetBuffer));
       if (input.integrity || input.roomFile) assertSelfContainedGlb(assetBuffer);
       gltf = await loader.parseAsync(assetBuffer, new URL("./", sceneAssetUrl).toString());
       input.onLoadStage?.("asset_parsed");

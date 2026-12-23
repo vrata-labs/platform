@@ -10,11 +10,14 @@ import { fileURLToPath } from "node:url";
 import test, { after, before, describe, type TestContext } from "node:test";
 import { deleteDocumentBytes, readDocumentBytes } from "../document-storage.js";
 import { Client, Pool } from "pg";
+import { inspectRoomSceneZip, unpackPersonalScene } from "@vrata/asset-pipeline";
+import { sceneResourceCases } from "@vrata/shared-types/testing/scene-resources";
+import { createStoredZip } from "../stored-zip.js";
 import { ROOM_PLUGIN_LIMITS, RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { clientModuleReader, createRoomPluginAccess, roomModuleReader } from "./access.js";
 import type { RoomPluginSessionActor } from "./access-contracts.js";
-import { allowsPluginChannel, bindingDescriptorSha256, resolvePluginBinding, type RoomPluginBindingPolicy } from "./access-policy.js";
+import { allowsPluginChannel, bindingDescriptorSha256, resolvePluginBinding, SceneResourceInventory, type RoomPluginBindingPolicy } from "./access-policy.js";
 import { parseRoomPluginBindingHttpBody } from "./http-dto.js";
 import { createRoomPluginStorage } from "./storage.js";
 import { MemoryStorage, PostgresStorage } from "../storage.js";
@@ -57,6 +60,19 @@ import {
 } from "./rw-storage-fixture.test-helper.js";
 
 const skipPostgres = !process.env.VRATA_TEST_POSTGRES_URL && !process.env.CI;
+
+test("scene resource GLBs: API inventory, room ZIP and personal release accept only checked targets", async () => {
+  for (const { name, manifest, model, ok } of sceneResourceCases()) {
+    const inventory = () => new SceneResourceInventory({ version: "fixture" }, manifest, model);
+    if (ok) assert.doesNotThrow(inventory, name);
+    else assert.throws(inventory, /invalid_scene_resources/, name);
+    const zip = createStoredZip([{ name: "scene.json", content: JSON.stringify(manifest) }, { name: "scene.glb", content: model }]);
+    const issues = await inspectRoomSceneZip(zip, true, async () => assert.fail());
+    assert.deepEqual(issues.filter(issue => issue.severity === "error").map(issue => issue.code), ok ? [] : ["invalid_scene_resources"], name);
+    if (ok) assert.deepEqual(unpackPersonalScene(zip).model, model);
+    else assert.throws(() => unpackPersonalScene(zip), /invalid_scene_resources/, name);
+  }
+});
 
 function isolatedBindingWriter(repository: RoomPluginRepository, policy: RoomPluginBindingPolicy) {
   return createRoomPluginAccess(repository, Date.now, {
@@ -150,6 +166,18 @@ test("Policy resolves the requirement alias before comparing primary, active and
     }), { ...pkg, manifest });
 
   assert.deepEqual(admit(active, primary, [node, panel]), primary);
+  assert.throws(() => resolvePluginBinding(() => ({ ...trustedPolicy(primary), sceneInventory: undefined }),
+    { ...pkg, manifest: active }), hasStorageError("plugin_invalid_binding"));
+  const noPick = { ...base, resources: [{ ...base.resources[0], hostResource: "node:other" }, base.resources[1]] };
+  assert.throws(() => resolvePluginBinding(() => trustedPolicy(noPick), pkg), hasStorageError("plugin_invalid_binding"));
+  for (const changed of [{ ...node, property: "position" }, { ...node, property: "pick" },
+    { ...node, hostResource: "node:missing" }]) {
+    assert.throws(() => admit(active, { ...primary, resources: [changed] }, [changed]), hasStorageError("plugin_invalid_binding"));
+  }
+  const updated = { ...primary, scene: { version: "next" } };
+  assert.throws(() => resolvePluginBinding(() => ({ ...trustedPolicy(updated), sceneInventory: trustedPolicy(primary).sceneInventory }),
+    { ...pkg, manifest: active }), hasStorageError("plugin_invalid_binding"));
+  assert.deepEqual(admit(active, updated, [node]), updated);
   assert.deepEqual(admit(active, replacement, [panel]), replacement);
   const unboundPanel = { ...replacement, resources: [] };
   assert.deepEqual(admit(active, unboundPanel, []), unboundPanel);
@@ -181,15 +209,15 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
   const author = access.author({ actorType: "administrator", scope });
   const reader = createRoomPluginStorage(repository);
   let revision = 0;
-  async function publish(capabilities: RoomPluginV2CapabilityRequirement[]) {
+  async function publish(capabilities: RoomPluginV2CapabilityRequirement[], pluginId = trainer.pluginId) {
     const { bytes, artifact } = createRoomPluginV2Artifact({
-      schemaVersion: 2, sdkApiVersion: 2, id: trainer.pluginId, version: `2.0.${revision}`,
+      schemaVersion: 2, sdkApiVersion: 2, id: pluginId, version: `2.0.${revision}`,
       displayName: "Hull", configSchema: {}, capabilities
     }, "export function mount() {}");
     const ticket = await author.reservePackage(bytes, RW_FIXTURE_BACKEND_FINGERPRINT);
     await access.continuation.settleUpload(ticket, "acked");
     const { packageId, version, artifactSha256 } = await author.publishPackage(ticket);
-    const put = () => author.putBinding(trainer.pluginId, {
+    const put = () => author.putBinding(pluginId, {
       schemaVersion: 2, packageId, version, artifactSha256, approvedCapabilities: [], config: {}, enabled: true,
       bindingApproval: { artifactSha256, descriptorSha256: bindingDescriptorSha256(policy.descriptor) }
     }, revision);
@@ -208,11 +236,12 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
       async accept(candidate: typeof policy) {
         policy = candidate;
         const saved = await put();
-        assert.deepEqual(saved.bindings[0].descriptor, candidate.descriptor);
+        assert.deepEqual(saved.bindings.find(item => item.pluginId === pluginId)?.descriptor, candidate.descriptor);
         revision = saved.revision;
         const snapshot = await reader.readBindings(scope);
-        assert.equal(snapshot.bindings[0].packageId, packageId);
-        assert.deepEqual(snapshot.bindings[0].descriptor, candidate.descriptor);
+        const stored = snapshot.bindings.find(item => item.pluginId === pluginId);
+        assert.equal(stored?.packageId, packageId);
+        assert.deepEqual(stored?.descriptor, candidate.descriptor);
       }
     };
   }
@@ -272,6 +301,9 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
   await sceneFallback.rejectDescriptor({ ...scene, resources: [] });
   await sceneFallback.reject({ ...withPanel, availableResources: [{ ...target, logicalName: "panel.main" }] });
   await sceneFallback.accept(withPanel);
+  const competitor = await publish([writer], "second-writer");
+  await competitor.reject(trustedPolicy({ ...hidden, fallbackModes: [] }));
+  await competitor.accept(trustedPolicy({ ...hidden, fallbackModes: [], resources: [{ ...target, property: "visibility" }] }));
 }
 
 async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: RoomPluginScope,

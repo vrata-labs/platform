@@ -1,17 +1,41 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { checkSceneGlb, type SceneResource } from "@vrata/shared-types";
 import { assertActorSession } from "../identity/authority.js";
 import type { RoomEffectActor, RoomEffectGuard } from "../identity/effect-write-guard.js";
 import type { RoomRecord } from "../storage-contracts.js";
 import { RoomPluginAccessError, type RoomPluginAuthorActor, type RoomPluginSessionActor } from "./access-contracts.js";
-import { RoomPluginStorageError, type RoomPluginAccessRole, type RoomPluginBindingDescriptor,
+import { RoomPluginStorageError, type RoomPluginAccessRole, type RoomPluginBindingDescriptor, type RoomPluginBindingResourceRef, type RoomPluginBindingScenePin,
   type RoomPluginPackage, type StoredRoomPluginBinding } from "./contracts.js";
-import { type BindingAvailability, validateRoomPluginBindingDescriptor } from "./format.js";
+import { type BindingAvailability, SCENE_CAPABILITIES, validateRoomPluginBindingDescriptor } from "./format.js";
+
+/** Build from the trusted scene revision before taking the room lock. Never retain mutable manifest data. */
+export class SceneResourceInventory {
+  readonly #pin: RoomPluginBindingScenePin;
+  readonly #nodes = new Map<string, SceneResource>();
+
+  constructor(pin: RoomPluginBindingScenePin, manifest: unknown, model: Buffer) {
+    this.#pin = { ...pin };
+    for (const resource of checkSceneGlb(manifest, model).resources) {
+      this.#nodes.set(`node:${resource.id}`, structuredClone(resource));
+    }
+  }
+
+  allows(scene: RoomPluginBindingDescriptor["scene"], ref: RoomPluginBindingResourceRef): boolean {
+    if (!isDeepStrictEqual(this.#pin, scene)) return false;
+    const node = this.#nodes.get(ref.hostResource);
+    if (!node) return false;
+    if (ref.capability === "input.scene") return ref.property === undefined && node.actions.includes("pick");
+    if (!ref.property || !Object.hasOwn(node.properties, ref.property)) return false;
+    return ref.capability === "view.scene" || (ref.capability === "motion.bind" && ref.property === "pose");
+  }
+}
 
 /** Synchronous server-side lookup under the room fence. No request fields are policy inputs. */
 export type RoomPluginBindingPolicy = (key: Pick<RoomPluginPackage, "tenantId" | "roomId" | "pluginId" | "packageId" | "artifactSha256">) => (BindingAvailability & {
   descriptor: RoomPluginBindingDescriptor;
   currentScene: RoomPluginBindingDescriptor["scene"];
+  sceneInventory?: SceneResourceInventory;
 }) | null;
 
 /** JSONB may reorder object keys. Arrays retain the exact order presented for approval. */
@@ -30,6 +54,7 @@ export function resolvePluginBinding(policy: RoomPluginBindingPolicy, pkg: RoomP
   const descriptor = validateRoomPluginBindingDescriptor(current.descriptor, manifest, current);
   const { scene, resources, catalogRefs } = descriptor;
   if ((scene && !isDeepStrictEqual(scene, current.currentScene))
+    || resources.some(ref => SCENE_CAPABILITIES.has(ref.capability) && !current.sceneInventory?.allows(scene, ref))
     || resources.some(ref => !current.availableResources.some(item => isDeepStrictEqual(item, ref)))
     || catalogRefs.some(ref => !current.availableCatalogRefs.some(item => isDeepStrictEqual(item, ref)))) {
     throw new RoomPluginStorageError("plugin_invalid_binding");

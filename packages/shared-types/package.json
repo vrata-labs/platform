@@ -4,6 +4,10 @@
   "version": "0.1.0",
   "type": "module",
   "exports": {
+    "./testing/scene-resources": {
+      "types": "./src/testing/scene-resources.ts",
+      "default": "./dist/testing/scene-resources.js"
+    },
     ".": {
       "types": "./src/index.ts",
       "import": "./dist/index.js",
@@ -34,7 +38,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "lint": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test dist/**/*.test.js",
+    "test": "node --test \"dist/**/*.test.js\"",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   }
 }

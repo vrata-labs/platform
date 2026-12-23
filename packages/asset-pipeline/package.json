@@ -25,7 +25,7 @@
     "scenes:validate": "node dist/cli.js scenes validate",
     "validate:sample": "node dist/cli.js --file sample.glb --ext .glb --size-mb 12",
     "validate:avatars": "node dist/cli.js --avatar-release --avatar-catalog ../../apps/runtime-web/public/assets/avatars/catalog.v1.json --avatar-recipes ../../apps/runtime-web/public/assets/avatars/avatar-recipes.v1.json",
-    "test": "node --test dist/**/*.test.js",
+    "test": "node --test \"dist/**/*.test.js\"",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   }
 }
