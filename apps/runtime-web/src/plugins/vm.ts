@@ -147,7 +147,7 @@ export class PluginVm {
       this.ui = sdkApiVersion === 2 && ui === true;
       this.access = sdkApiVersion === 2 ? access : undefined;
       this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities), String(sdkApiVersion), String(this.ui),
-        String(this.access?.write), String(this.access?.series)], (args) => {
+        String(this.access?.write), String(this.access?.series), String(this.access?.minPublicPeriodMs ?? 0)], (args) => {
         this.call("configure", args).dispose();
       });
       this.begin();

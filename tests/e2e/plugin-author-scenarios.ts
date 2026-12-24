@@ -317,15 +317,15 @@ type CliSummary = { ok: boolean; command: string; artifactSha256?: string; entry
 export type ExternalArtifact = { bytes: Buffer; artifactSha256: string; entrySha256: string; pluginId: string; version: string; capabilities: string[] };
 
 /** Until the v2 SDK release, exercise exactly the examples shipped by pnpm pack. */
-export async function buildLocalTrainer() {
-  const directory = await mkdtemp(join(tmpdir(), "vrata-trainer-sdk-"));
+export async function buildClientExample(name: "local-trainer" | "public-chart") {
+  const directory = await mkdtemp(join(tmpdir(), "vrata-client-sdk-"));
   try {
     const cwd = resolve("packages/room-plugin-sdk");
     const { version } = JSON.parse(await readFile(join(cwd, "package.json"), "utf8"));
     execFileSync("pnpm", ["pack", "--pack-destination", directory], { cwd, stdio: "ignore" });
     const sdk = await readFile(join(directory, `vrata-room-plugin-sdk-${version}.tgz`));
     const author = await createExternalAuthorProject(sdk, version);
-    try { return await author.buildTrainer(); }
+    try { return await author.buildExample(name); }
     finally { await author.close(); }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
@@ -425,17 +425,17 @@ export function dispose() {}`}
         + "\n" + stripImports(await readFile(`${directory}/entry.ts`, "utf8"));
       return build("auto-seat-scaffold", "1.0.0", ["seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim", "status.set"], body, {});
     }
-    async function buildTrainer() {
-      const example = join(root, "local-trainer");
-      await cp(join(root, "node_modules/@vrata/room-plugin-sdk/examples/local-trainer"), example, { recursive: true });
+    async function buildExample(name: "local-trainer" | "public-chart") {
+      const example = join(root, name);
+      await cp(join(root, "node_modules/@vrata/room-plugin-sdk/examples", name), example, { recursive: true });
       // Install the example's own dependency; npm run alone also finds the parent's CLI.
       await writeFile(join(example, `vrata-room-plugin-sdk-${sdkVersion}.tgz`), sdk);
       await run("npm", install, false, example);
-      const trainerCli = join(example, "node_modules/.bin/vrata-room-plugin");
-      await access(trainerCli);
+      const exampleCli = join(example, "node_modules/.bin/vrata-room-plugin");
+      await access(exampleCli);
       await run("npm", ["run", "build"], false, example);
-      const file = join(example, "trainer.vrata-plugin.json");
-      const summary = await run(trainerCli, ["validate", file], true, example) as CliSummary & { roomSha256: string | null; roomBytes: number | null };
+      const file = join(example, name === "local-trainer" ? "trainer.vrata-plugin.json" : "chart.vrata-plugin.json");
+      const summary = await run(exampleCli, ["validate", file], true, example) as CliSummary & { roomSha256: string | null; roomBytes: number | null };
       const bytes = await readFile(file);
       expect(summary.artifactSha256).toBe(sha256(bytes));
       expect(summary.roomSha256).toBeNull();
@@ -443,7 +443,7 @@ export function dispose() {}`}
       const { id, version } = JSON.parse(await readFile(join(example, "manifest.json"), "utf8"));
       return { bytes, pluginId: id, version };
     }
-    return { build, buildAutoSeat, buildTrainer, close, assertNotExecuted };
+    return { build, buildAutoSeat, buildExample, close, assertNotExecuted };
   } catch {
     await close();
     throw new Error("plugin_author_external_project_setup_failed");

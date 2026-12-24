@@ -32,6 +32,17 @@ export async function startRoomPluginFixture(protocol: 1 | 2) {
   return value;
 }
 
+export async function enableLocalPlugins(schema: string) {
+  expect(schema).toMatch(/^template_e2e_[0-9a-f]{32}$/);
+  const { Pool } = createRequire(resolve("apps/api/package.json"))("pg");
+  const pool = new Pool({ connectionString: process.env.VRATA_TEST_POSTGRES_URL, options: `-c search_path=${schema},public` });
+  try {
+    const owner = await pool.query("select current_schema() as schema,n.nspname as owner from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.oid='room_identity_protocol_policy'::regclass");
+    expect(owner.rows).toEqual([{ schema, owner: schema }]);
+    expect((await pool.query("update room_identity_protocol_policy set room_plugin_schema_version=2 where singleton and minimum_protocol=2")).rowCount).toBe(1);
+  } finally { await pool.end(); }
+}
+
 export async function createOwnedPluginRoom(value: RoomPluginOrigin): Promise<string> {
   const created = await privateHttp(value.origin, "/api/rooms", "POST", { "x-vrata-admin-token": value.adminToken },
     { tenantId: "demo-tenant", templateId: value.lightScene?.templateId ?? "meeting-room-basic", name: "Owned T07 runtime room", visibility: "private",
@@ -67,7 +78,11 @@ export async function enterPluginRoom(browser: Browser, value: RoomPluginOrigin,
     const link = invite.json<{ inviteLink: string }>().inviteLink;
     const params = new URL(link).searchParams;
     expect(params.has("invite") && !params.has("role") && !params.has("onboard")).toBe(true);
-    try { await page.goto(link); } catch { throw new Error("owned_plugin_runtime_navigation_failed"); }
+    // Playwright puts the goto URL into report step titles; navigate from the page and drop invite afterwards.
+    try {
+      await page.evaluate(target => { window.location.replace(target); }, link);
+      await page.locator("#guest-name-input").waitFor({ state: "visible", timeout: 30_000 });
+    } catch { throw new Error("owned_plugin_runtime_navigation_failed"); }
     await page.locator("#guest-name-input").fill(name);
     if (beforeSubmit) {
       await expect(page.locator("#guest-name-input")).toHaveValue(name);
@@ -79,6 +94,11 @@ export async function enterPluginRoom(browser: Browser, value: RoomPluginOrigin,
     void admission.catch(() => undefined);
     await page.locator("#guest-enter-without-audio").click({ noWaitAfter: true });
     const session = await (await admission).json() as AuthorHttpSession;
+    await page.evaluate(() => {
+      const url = new URL(location.href);
+      url.searchParams.delete("invite");
+      history.replaceState(null, "", url.pathname + url.search + url.hash);
+    });
     await expect.poll(() => page.evaluate(() => (window as any).__VRATA_DEBUG__?.sceneBundleState), { timeout: 90_000 }).toBe("loaded");
     await expect.poll(() => page.evaluate(() => (window as any).__VRATA_DEBUG__?.roomStateConnected), { timeout: 30_000 }).toBe(true);
     return { page, context, requests, session, roomId };

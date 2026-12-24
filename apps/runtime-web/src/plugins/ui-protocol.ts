@@ -19,7 +19,11 @@ export interface UiAction {
   value: string | number | null; token: string;
 }
 export interface ScenePick { sdkApiVersion: 2; type: "scene.pick"; input: string }
-export interface LocalAccess { pick: boolean; write: boolean; series?: boolean; publicNames?: readonly string[] }
+export interface LocalAccess {
+  pick: boolean; write: boolean; series?: boolean;
+  publicNames?: readonly string[];
+  minPublicPeriodMs?: number;
+}
 export interface PublicEvent {
   sdkApiVersion: 2; type: "data.public"; input: string; stale: boolean; value: RoomPluginJson;
 }

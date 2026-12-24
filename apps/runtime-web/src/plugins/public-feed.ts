@@ -25,10 +25,12 @@ export function publicFeed(input: PublicInput, signal: AbortSignal, remainingMs:
     }
   }
   function live() { return enabled && !signal.aborted && remainingMs() > 0; }
-  function notify(stale: boolean, value: unknown = null) {
+  function notify(stale: boolean, value: unknown = null, withdrawal = false) {
     const epoch = ++generation;
     const event = validateSandboxEvent({ sdkApiVersion: 2, type: "data.public", input: input.logicalName, stale, value });
-    if (event.type === "data.public") publish(event, () => epoch === generation && (stale || live()));
+    // A withdrawal separates two grants even if the next one is already active.
+    if (event.type === "data.public") publish(event,
+      () => withdrawal ? !signal.aborted : epoch === generation && (stale || live()));
   }
   function schedule() {
     if (!enabled || signal.aborted) return;
@@ -78,6 +80,6 @@ export function publicFeed(input: PublicInput, signal: AbortSignal, remainingMs:
     enabled = consent;
     generation++;
     if (enabled) schedule();
-    else { close(); notify(true); }
+    else { close(); notify(true, null, true); }
   };
 }

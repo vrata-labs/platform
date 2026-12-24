@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 2,
+  "sdkApiVersion": 2,
+  "id": "public.chart",
+  "version": "1.0.0",
+  "displayName": "Market chart",
+  "configSchema": {},
+  "capabilities": [
+    { "name": "guide", "capability": "view.ui", "access": "write", "version": 1, "required": true },
+    { "name": "controls", "capability": "input.ui", "access": "read", "version": 1, "required": true },
+    { "name": "prices", "capability": "data.public.read", "access": "read", "version": 1, "required": true },
+    { "name": "chart", "capability": "view.series", "access": "write", "version": 1, "required": true }
+  ]
+}

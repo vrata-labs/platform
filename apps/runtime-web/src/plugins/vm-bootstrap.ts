@@ -141,7 +141,7 @@ export const VM_BOOTSTRAP = `(() => {
   }
   let facade;
   return freeze({
-    configure(json, capabilitiesJson, version, uiEnabled, sceneEnabled, seriesEnabled) {
+    configure(json, capabilitiesJson, version, uiEnabled, sceneEnabled, seriesEnabled, minPublicPeriodMs) {
       const config = freeze(parse(json));
       if (version === "2") {
         const ui = record(["set", (panel, controls) => request("ui.set", { panel, controls }),
@@ -153,7 +153,9 @@ export const VM_BOOTSTRAP = `(() => {
         if (sceneEnabled === "true") { fields[fields.length] = "scene"; fields[fields.length] = scene; }
         if (seriesEnabled === "true") {
           fields[fields.length] = "view";
-          fields[fields.length] = record(["series", (name, points) => request("series.set", { name, points })]);
+          // Same monotonic sample as the bridge limiter, fixed until the next turn or reply.
+          fields[fields.length] = record(["series", (name, points) => request("series.set", { name, points }),
+            "turnTimeMs", () => now, "minPublicPeriodMs", +minPublicPeriodMs]);
         }
         facade = record(["config", config, "sdkApiVersion", 2, "sdk", record(fields)]);
         return;

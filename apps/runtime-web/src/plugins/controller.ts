@@ -450,7 +450,8 @@ export class RoomPluginController {
       if (scene) signal.addEventListener("abort", () => { entry.discardPendingScene = undefined; }, { once: true });
       const access = selection && (scene || inputs || selection.enabledCapabilities.includes("view.series")) ? {
         pick: selection.enabledCapabilities.includes("input.scene"), write: selection.enabledCapabilities.includes("view.scene"),
-        series: selection.enabledCapabilities.includes("view.series"), publicNames: inputs?.map(input => input.logicalName)
+        series: selection.enabledCapabilities.includes("view.series"), publicNames: inputs?.map(input => input.logicalName),
+        minPublicPeriodMs: inputs?.length ? Math.min(...inputs.map(input => input.periodMs)) : undefined
       } : undefined;
       const broker = createRoomPluginBroker({ binding: entry.binding, lease: this.lease, clock: this.clock,
         ui, scene,
@@ -493,12 +494,31 @@ export class RoomPluginController {
       if (inputs && ui) {
         for (const input of inputs) {
           const status = ui.view.publicSource(input.logicalName, input.url);
+          let latest = 0, pendingClear = false;
+          let confirmed = Promise.resolve();
           status.onConsent(publicFeed(input, signal, () => {
             const permit = localLive() && this.lease.authorize(binding, "data.public.read");
             return permit ? Math.min(permit.deadlineMs, this.input.proof()?.deadlineMs ?? 0) - this.clock() : 0;
           }, (event, attached) => {
-            status.update(event.stale);
-            void send(event, attached);
+            const sequence = ++latest;
+            if (event.stale) status.update(true);
+            // Capture admission now. The kernel can reject the next queued event
+            // before the previous success reaches us, so only order the results.
+            const delivery = send(event, attached);
+            confirmed = confirmed.then(async () => {
+              const delivered = await delivery;
+              if (!current()) return;
+              if (delivered) {
+                pendingClear = false;
+                if (!event.stale && sequence === latest && attached()) status.update(false);
+                return;
+              }
+              if (event.stale) pendingClear = true;
+              if ((event.stale && attached()) || (sequence === latest && pendingClear)) {
+                this.suspendClient(entry, "lease-expired");
+                this.render();
+              }
+            });
           }));
         }
       }

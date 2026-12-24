@@ -14,7 +14,9 @@ import { RoomPluginController, type RoomPluginCoreContext, type RoomPluginInstan
 import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, roomPluginClientPath, type RoomPluginRuntimeSnapshot } from "./runtime-dto.js";
 import type { RoomPluginStatusRow } from "./status-view.js";
 import { createRoomPluginHttp, RoomPluginHttpError } from "./http.js";
-import { SandboxError } from "./limits.js";
+import { SANDBOX_LIMITS, SandboxError } from "./limits.js";
+import { PluginKernelClient, type KernelWorker } from "./kernel-client.js";
+import type { KernelReply } from "./kernel-protocol.js";
 import { Group } from "three";
 import { PluginSceneAdapter } from "./scene-adapter.js";
 import { RoomPluginSeatAdapter, type RoomPluginSeatWorld } from "./seat-adapter.js";
@@ -57,6 +59,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
   let pendingContent: (() => Promise<Uint8Array>) | null = null;
   let pendingStart: (() => Promise<Instance>) | null = null;
   let sendUi!: (event: UiAction) => Promise<boolean>;
+  let consent!: (enabled: boolean) => void;
   const charts: number[][] = [], sources: string[] = [];
   const controller = new RoomPluginController({ apiBaseUrl: "https://app.invalid", roomId: "room", context: () => context, seating,
     scene: () => scene,
@@ -64,7 +67,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
       sendUi = send;
       return { activate() {}, set() {}, focus: () => false,
         series(_name, points) { charts.push(points); },
-        publicSource(_name, url) { sources.push(url); return { onConsent() {}, update() {} }; } };
+        publicSource(_name, url) { sources.push(url); return { onConsent(change) { consent = change; }, update() {} }; } };
     },
     proof: () => ({ ...proof }), identityRequired: reason => identityReasons.push(reason), clock: clock ?? (() => now),
     timers: { schedule(callback, ms) { const handle = ++id; timers.set(handle, { at: now + ms, callback }); return handle; }, cancel(handle) { timers.delete(handle as number); } },
@@ -85,6 +88,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
     render(rows) { renderings.push(rows.map(row => ({ ...row }))); }
   });
   return { controller, counters, context, instances, dispatches, signals, renderings, identityReasons, proof, charts, sources,
+    consent: (enabled: boolean) => consent(enabled),
     action: () => sendUi({ sdkApiVersion: 2, type: "ui.action", name: "go", panel: "tools", input: "edit", value: null, token: "1" }),
     config(value: RoomPluginRuntimeSnapshot) { current = value; }, bytes(value: Uint8Array) { content = value; }, failStart(error: Error) { startsError = error; },
     snapshotTask(value: typeof pendingSnapshot) { pendingSnapshot = value; },
@@ -118,9 +122,8 @@ function clientFixture(revision = 1, clientId = bindingId, pluginId = "external.
   return { snapshot, bytes: client.bytes };
 }
 
-test("public grant binds the consent URL and limits series output to the named chart and active launch", async t => {
+async function publicHarness() {
   const h = harness();
-  t.after(() => h.controller.stop());
   const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "external.client", version: "1.0.0",
     displayName: "Local", configSchema: artifact.artifact.manifest.configSchema, capabilities: [
       { name: "prices", capability: "data.public.read", version: 1, access: "read", required: true },
@@ -144,6 +147,112 @@ test("public grant binds the consent URL and limits series output to the named c
   assert.deepEqual(h.sources, [target.url]);
   const draw = (points: number[], name = "chart") => h.dispatches[0]({ sdkApiVersion: 2, operation: "series.set",
     requestId: "1", payload: { name, points } }, new AbortController().signal);
+  return { ...h, draw, grant, target };
+}
+
+for (const reason of ["withdrawal", "read failure"]) test(`${reason} during token rotation retires the chart before renewal can reuse it`, async t => {
+  const h = await publicHarness();
+  t.after(() => h.controller.stop());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  h.consent(true);
+  h.draw([10, 11]);
+  h.proof.token = "renewed";
+  if (reason === "withdrawal") h.consent(false);
+  else t.mock.timers.tick(0); // the scheduled read loses admission before it starts
+  await Promise.resolve();
+  t.mock.timers.reset();
+  await h.advance(2100);
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.ok(h.signals[0].aborted);
+  assert.equal(h.instances[0].terminated, 1);
+  assert.equal(h.instances.length, 2);
+  h.draw([3]);
+  assert.deepEqual(h.charts, [[10, 11]]);
+});
+
+for (const rotation of ["none", "before clear", "after clear"]) test(`queued read failure and replacement snapshot, rotation: ${rotation}`, async t => {
+  const h = await publicHarness();
+  t.after(() => h.controller.stop());
+  const wasmMemoryBytes = SANDBOX_LIMITS.wasmInitialMemoryBytes;
+  const reply = (data: KernelReply) => worker.onmessage!({ data } as MessageEvent<KernelReply>);
+  const success = (id: number) => reply({ version: 1, type: "result", id, result: {
+    requests: [], executionMs: 1, jobs: 0, wasmMemoryBytes, lifecycle: "fulfilled", maxTurnExecutionMs: 1, turnCount: 1, requestCount: 0
+  } });
+  let acknowledge!: () => void;
+  const worker: KernelWorker = {
+    onmessage: null, onerror: null, onmessageerror: null, terminate() {},
+    postMessage(command) {
+      if (command.type === "prepare") reply({ version: 1, type: "prepared", id: command.id, wasmMemoryBytes,
+        startupTiming: { moduleAgeMs: 0, prepareMs: 1 } });
+      if (command.type === "init") {
+        const port = command.startPort!;
+        port.onmessage = () => { port.close(); success(command.id); };
+        port.postMessage("start");
+      }
+      if (command.type === "event") {
+        if (command.event.type === "data.public") h.draw(command.event.stale ? [] : [23]);
+        acknowledge = () => success(command.id);
+      }
+    }
+  };
+  const kernel = new PluginKernelClient(worker, []);
+  await kernel.init(new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)), "source", {}, 2,
+    () => performance.now() + 5000, false, { pick: true, write: false, publicNames: ["prices"] });
+  const events = t.mock.method(h.instances[0], "event", kernel.event.bind(kernel));
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  t.mock.method(performance, "now", Date.now);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "Worker", original);
+    else Reflect.deleteProperty(globalThis, "Worker");
+  });
+  let stale = true;
+  Object.defineProperty(globalThis, "Worker", { configurable: true, value: class {
+    onmessage!: (message: { data: unknown }) => void;
+    terminate() {}
+    postMessage(message: unknown) {
+      if (!message) return;
+      this.onmessage({ data: { started: true } });
+      this.onmessage({ data: { stale, value: stale ? null : true } });
+    }
+  } });
+  // Hold a prior operation unless the clear itself should reach the worker.
+  const prior = rotation === "after clear" ? undefined :
+    kernel.event({ sdkApiVersion: 2, type: "scene.pick", input: "prior" }, () => true);
+  h.draw([10]);
+  h.consent(true);
+  t.mock.timers.tick(0);
+  stale = false;
+  t.mock.timers.tick(h.target.periodMs);
+  assert.equal(events.mock.callCount(), 2);
+  assert.deepEqual(h.charts, prior ? [[10]] : [[10], []]);
+  if (rotation !== "none") {
+    h.proof.token = "renewed";
+    await h.advance(2100);
+    assert.ok(h.counters.snapshots >= 2 && h.controller.diagnostics().remainingLeaseMs > 0);
+  }
+  acknowledge();
+  await prior;
+  if (rotation === "none") acknowledge();
+  await delay(1);
+  assert.equal(kernel.busy, false);
+  assert.equal(h.signals[0].aborted, rotation === "before clear");
+  assert.equal(h.instances[0].terminated, Number(rotation === "before clear"));
+  assert.deepEqual(h.charts, rotation === "none" ? [[10], [23]] : prior ? [[10]] : [[10], []]);
+  if (rotation === "after clear") {
+    await h.advance(4200);
+    assert.equal(h.instances.length, 1);
+    t.mock.timers.tick(h.target.periodMs);
+    acknowledge();
+    await delay(1);
+    assert.deepEqual(h.charts, [[10], [], [23]]);
+  }
+});
+
+test("public grant binds the consent URL and limits series output to the named chart and active launch", async t => {
+  const h = await publicHarness();
+  t.after(() => h.controller.stop());
+  const { draw, grant, target } = h;
   assert.throws(() => draw(Array(ROOM_PLUGIN_V2_LIMITS.arrayItems + 1).fill(1)));
   assert.throws(() => draw([Infinity]));
   draw([10], "other"); draw([1, 2]);

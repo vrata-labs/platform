@@ -1,27 +1,14 @@
-import { createRequire } from "node:module";
-import { resolve } from "node:path";
 import { expect, test, type BrowserContext, type Page } from "playwright/test";
 import { completeGuestEntry } from "./guest-entry";
 import { openMeetingPanel } from "./meeting-tools-acceptance";
-import { buildLocalTrainer, pluginPath } from "./plugin-author-scenarios";
+import { buildClientExample, pluginPath } from "./plugin-author-scenarios";
 import { act, uploadThroughUi } from "./plugin-author-ui";
 import { bindAssemblyScene } from "./plugin-apps-scene";
-import { createOwnedPluginRoom, deleteOwnedPluginRoom, enterPluginRoom } from "./room-plugin-fixture";
+import { enableLocalPlugins, createOwnedPluginRoom, deleteOwnedPluginRoom, enterPluginRoom } from "./room-plugin-fixture";
 import { startLightSceneRoomPluginFixture } from "./room-plugin-no-anchor-fixture";
 import { withCleanup } from "./test-cleanup";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
-
-async function enableLocalPlugins(schema: string) {
-  expect(schema).toMatch(/^template_e2e_[0-9a-f]{32}$/);
-  const { Pool } = createRequire(resolve("apps/api/package.json"))("pg");
-  const pool = new Pool({ connectionString: process.env.VRATA_TEST_POSTGRES_URL, options: `-c search_path=${schema},public` });
-  try {
-    const owner = await pool.query("select current_schema() as schema,n.nspname as owner from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.oid='room_identity_protocol_policy'::regclass");
-    expect(owner.rows).toEqual([{ schema, owner: schema }]);
-    expect((await pool.query("update room_identity_protocol_policy set room_plugin_schema_version=2 where singleton and minimum_protocol=2")).rowCount).toBe(1);
-  } finally { await pool.end(); }
-}
 
 function observe(roomId: string) {
   let active = false, requests = 0, messages = 0, sockets = 0;
@@ -120,7 +107,7 @@ async function button(page: Page, name: string) {
 
 test("local trainer: two independent assemblies, reset and restart without application traffic", async ({ browser }) => {
   test.setTimeout(240_000);
-  const artifact = await buildLocalTrainer();
+  const artifact = await buildClientExample("local-trainer");
   const fixture = await startLightSceneRoomPluginFixture();
   const cleanup: Array<() => Promise<unknown>> = [() => fixture.close()];
   await withCleanup(async () => {
