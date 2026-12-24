@@ -13,6 +13,11 @@ import { fixturePolicy, seedMixedLibraryFixture } from "./rw-storage-fixture.tes
 import { RoomPluginAccessError } from "./access-contracts.js";
 import { pluginHttpFixture, pluginHttpRequest, pluginHttpResponse } from "./http-test-helper.js";
 import { handleRoomPluginHttp } from "./http.js";
+import { parsePublicInputs } from "./public-inputs.js";
+import { serveStatic } from "../http-responses.js";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const base = "https://example.test/api/rooms/room/plugins/";
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -269,6 +274,118 @@ test("HTTP content rejects a session for another room before blob access", async
   assert.equal(result.captured.statusCode, 401);
   assert.ok(!f.calls.includes("config"));
   noSource(result.captured);
+});
+
+const feed = { catalogId: "quotes", url: "https://feed.example.org:8443/prices", schema: { type: "boolean" },
+  protocolVersion: 1, periodMs: 5000, maxBytes: 1024 };
+
+test("public catalog validates exact destinations and policies without echoing invalid configuration", () => {
+  for (const change of [{ catalogId: "https:invalid" }, { schema: {} }, { periodMs: 0 }, { periodMs: 2 ** 31 },
+    { maxBytes: 0 }, { maxBytes: 1e9 }, { protocolVersion: 99 }, { headers: {} },
+    ...["http://feed.example.org/", "https://user@feed.example.org/", "https://*.example.org/", "https://127.0.0.1/",
+      "https://feed.example.org:0/", `https://${Array(5).fill("a".repeat(60)).join(".")}/`,
+      `${feed.url}#x`, `${feed.url}?x=1`, "https://a.example;script-src/"].map(url => ({ url }))]) {
+    assert.throws(() => parsePublicInputs(JSON.stringify([{ ...feed, ...change }])), /^Error: Invalid ROOM_PLUGIN_PUBLIC_INPUTS$/);
+  }
+  assert.throws(() => parsePublicInputs(JSON.stringify([feed, feed])));
+  assert.equal(parsePublicInputs("[]").connectSrc, "'none'");
+  const fingerprint = (change: object) => parsePublicInputs(JSON.stringify([{ ...feed, ...change }])).targets[0].targetFingerprint;
+  for (const change of [{ url: `${feed.url}/new` }, { periodMs: 6000 }, { maxBytes: 512 }, { schema: { type: "null" } }]) {
+    assert.notEqual(fingerprint(change), fingerprint({}));
+  }
+});
+
+function configureFeeds(t: import("node:test").TestContext) {
+  const previous = process.env.ROOM_PLUGIN_PUBLIC_INPUTS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ROOM_PLUGIN_PUBLIC_INPUTS;
+    else process.env.ROOM_PLUGIN_PUBLIC_INPUTS = previous;
+  });
+  process.env.ROOM_PLUGIN_PUBLIC_INPUTS = JSON.stringify([feed, { ...feed, catalogId: "other", url: `${feed.url}/other` }]);
+}
+
+test("only the trusted runtime reader receives the catalog origins, without immutable caching", async t => {
+  configureFeeds(t);
+  const root = await mkdtemp(join(tmpdir(), "plugin-reader-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "assets"));
+  async function headers(name: string, trusted = true) {
+    const path = join(root, "assets", name);
+    await writeFile(path, "");
+    const result = pluginHttpResponse();
+    assert.ok(await serveStatic(result.response, path, trusted ? root : undefined));
+    return result.captured.headers;
+  }
+  const reader = "room-plugin-public-reader-12345678.js";
+  const result = await headers(reader);
+  assert.equal(result["cache-control"], "no-store");
+  assert.equal(result["content-security-policy"],
+    "default-src 'none'; script-src 'none'; connect-src https://feed.example.org:8443; worker-src 'none'; base-uri 'none'");
+  assert.equal((await headers(reader, false))["content-security-policy"], undefined);
+  assert.equal((await headers("index.html"))["content-security-policy"], undefined);
+  for (const kind of ["kernel", "worker"]) {
+    assert.match((await headers(`room-plugin-${kind}-12345678.js`))["content-security-policy"], /connect-src 'none'/);
+  }
+  process.env.ROOM_PLUGIN_PUBLIC_INPUTS = "[]";
+  assert.match((await headers(reader))["content-security-policy"], /connect-src 'none'/);
+});
+
+test("only the admitted host receives its assigned input; catalog changes revoke content and require new approval", async t => {
+  configureFeeds(t);
+  const f = pluginHttpFixture();
+  let role: "host" | "member" = "host";
+  const adapter = createMemoryRoomPlugins(() => ({ tenantId: "tenant", roomId: "room" }), {
+    minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check: () => ({ identity: { tenantId: "tenant", roomId: "room", identityId: "identity", participantId: "participant", authEpoch: 1 },
+      role, permissions: [], isOwner: false })
+  });
+  Object.defineProperty(f.deps.storage, "roomPluginAccess", { value: adapter.access });
+  const pkg = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "local.feed", version: "1.0.0",
+    displayName: "Local", configSchema: {}, capabilities: [
+      { name: "prices", capability: "data.public.read", version: 1, access: "read", required: true }
+    ] }, "export function init() {}");
+  const uploaded = (await call(f, "POST", "packages?schemaVersion=2", pkg.bytes)).json().package;
+  const library = async () => (await call(f, "GET", "packages?schemaVersion=2")).json();
+  const { local } = await library();
+  const choice = { readRoles: ["host"], assignments: { prices: 0 } };
+  const approval = (policy: typeof local) => ({ artifactSha256: pkg.artifactSha256,
+    descriptorSha256: roomPluginSha256(Buffer.from(canonicalPluginDescriptor(localPluginDescriptor(pkg.artifact.manifest, policy, choice)))) });
+  const body = { schemaVersion: 2, expectedRevision: 0, packageId: uploaded.packageId, version: uploaded.version,
+    artifactSha256: pkg.artifactSha256, config: {}, approvedCapabilities: [], enabled: true, choice, bindingApproval: approval(local) };
+  const put = async (change: object) => (await call(f, "PUT", "bindings/local.feed", encode({ ...body, ...change }))).captured.statusCode;
+  assert.equal(await put({ choice: { ...choice, assignments: { prices: 2 } } }), 400);
+  assert.equal(await put({ choice: { ...choice, assignments: { prices: 1 } } }), 403);
+  assert.equal(await put({ choice: { ...choice, url: feed.url } }), 400);
+  assert.equal(await put({}), 200);
+  assert.doesNotMatch(JSON.stringify(await library()), /feed\.example/);
+  const path = "runtime?schemaVersion=2&publicInputs=1";
+  const grant = async () => (await call(f, "GET", path)).json().bindings[0];
+  assert.equal((await call(f, "GET", `${path}&periodMs=1`)).captured.statusCode, 400);
+  assert.equal((await call(f, "GET", "runtime?schemaVersion=2")).json().bindings[0].available, false);
+  const current = await grant();
+  assert.deepEqual(current.publicInputs, [{ ...feed, logicalName: "prices", targetFingerprint: local.publicTargets[0].targetFingerprint }]);
+  const content = current.contentUrl.split("/plugins/")[1];
+  process.env.ROOM_PLUGIN_PUBLIC_INPUTS = JSON.stringify(JSON.parse(process.env.ROOM_PLUGIN_PUBLIC_INPUTS!).reverse());
+  assert.deepEqual((await grant()).publicInputs, current.publicInputs);
+  const moduleResponse = (await call(f, "GET", content)).captured;
+  assert.equal(moduleResponse.statusCode, 200);
+  assert.ok(moduleResponse.bytes.length);
+  assert.doesNotMatch(moduleResponse.bytes.toString(), /feed\.example/);
+  role = "member";
+  const denied = await grant();
+  assert.equal(denied.available, false);
+  assert.equal(denied.publicInputs, undefined);
+  assert.equal((await call(f, "GET", content)).captured.statusCode, 403);
+  role = "host";
+  process.env.ROOM_PLUGIN_PUBLIC_INPUTS = "[]";
+  assert.equal((await grant()).available, false);
+  process.env.ROOM_PLUGIN_PUBLIC_INPUTS = JSON.stringify([{ ...feed, url: `${feed.url}/new` }]);
+  assert.equal((await grant()).available, false);
+  assert.equal((await call(f, "GET", content)).captured.statusCode, 403);
+  assert.equal(await put({ expectedRevision: 1 }), 403);
+  assert.equal(await put({ expectedRevision: 1, bindingApproval: approval((await library()).local) }), 200);
+  assert.equal((await grant()).publicInputs[0].url, `${feed.url}/new`);
+  assert.equal((await call(f, "GET", content)).captured.statusCode, 403);
 });
 
 test("local author consent covers role and checked scene target; runtime rechecks both and the exact generation", async () => {

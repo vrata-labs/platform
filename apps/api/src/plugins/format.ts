@@ -47,6 +47,9 @@ import {
 const PACKAGE_STATES = new Set<RoomPluginPackageState>(["reserved", "ready", "cleanup-pending", "deleted"]);
 export const SCENE_CAPABILITIES: ReadonlySet<RoomPluginV2CapabilityId> = new Set(ROOM_PLUGIN_V2_SCENE_CAPABILITIES);
 const CATALOG_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+export function isPluginCatalogId(value: unknown): value is string {
+  return typeof value === "string" && CATALOG_ID_PATTERN.test(value) && !/^(?:https?|wss?|ftp|file|data):/i.test(value);
+}
 
 const DESCRIPTOR_REQUIRED_FIELDS = Object.freeze([
   "descriptorVersion",
@@ -244,9 +247,7 @@ function expectCatalogRefs(value: unknown): { list: RoomPluginBindingCatalogRef[
     expectFields(record, ["logicalName", "catalogId", "kind", "protocolVersion", "targetFingerprint", "access"]);
     const logicalName = expectLogicalName(record.logicalName);
     if (byLogicalName.has(logicalName)) invalidBinding();
-    if (typeof record.catalogId !== "string" || !CATALOG_ID_PATTERN.test(record.catalogId) || /^(?:https?|wss?|ftp|file|data):/i.test(record.catalogId)) {
-      invalidBinding();
-    }
+    if (!isPluginCatalogId(record.catalogId)) invalidBinding();
     if (typeof record.kind !== "string" || !(ROOM_PLUGIN_BINDING_CATALOG_KINDS as readonly string[]).includes(record.kind)) {
       invalidBinding();
     }

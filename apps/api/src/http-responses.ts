@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
-import { basename, extname, normalize } from "node:path";
+import { basename, dirname, extname, join, normalize } from "node:path";
+import { publicInputs } from "./plugins/public-inputs.js";
 
 function contentType(filePath: string): string {
   const extension = extname(filePath).toLowerCase();
@@ -15,13 +16,21 @@ function contentType(filePath: string): string {
   return "application/octet-stream";
 }
 
-export async function serveStatic(response: ServerResponse, filePath: string): Promise<boolean> {
+export async function serveStatic(response: ServerResponse, filePath: string, runtimeRoot?: string): Promise<boolean> {
   const normalized = normalize(filePath);
   if (!existsSync(normalized)) return false;
+  const reader = runtimeRoot && dirname(normalized) === join(runtimeRoot, "assets")
+    && /^room-plugin-public-reader-[A-Za-z0-9_-]{8,}\.js$/.test(basename(normalized));
   const [data, metadata] = await Promise.all([readFile(normalized), stat(normalized)]);
   response.writeHead(200, {
     "content-type": contentType(normalized),
     "content-length": String(metadata.size),
+    ...(reader ? {
+      "content-security-policy": `default-src 'none'; script-src 'none'; connect-src ${publicInputs().connectSrc}; worker-src 'none'; base-uri 'none'`,
+      "cache-control": "no-store",
+      "cross-origin-resource-policy": "same-origin",
+      "x-content-type-options": "nosniff"
+    } : {}),
     ...(extname(normalized).toLowerCase() === ".tgz" ? {
       "content-disposition": `attachment; filename="${basename(normalized).replace(/[^A-Za-z0-9._-]+/g, "-")}"`,
       "x-content-type-options": "nosniff"

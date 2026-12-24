@@ -112,6 +112,7 @@ import { parseBody, readRequestBuffer } from "./request-body.js";
 import { DOCUMENT_MULTIPART_OVERHEAD_BYTES, getDocumentUploadPolicy } from "./document-upload-policy.js";
 
 import { serveStatic, json, text } from "./http-responses.js";
+import { publicInputs } from "./plugins/public-inputs.js";
 
 import { createApiMetrics, incrementCounter } from "./api-metrics.js";
 
@@ -311,6 +312,7 @@ const runtimeStaticRoot = normalize(join(fileURLToPath(new URL("../../runtime-we
 const runtimePublicRoot = normalize(join(fileURLToPath(new URL("../../runtime-web/public", import.meta.url))));
 const controlPlaneStaticRoot = normalize(join(fileURLToPath(new URL("../../control-plane/dist", import.meta.url))));
 const presenceTtlMs = ROOM_PRESENCE_TTL_MS;
+publicInputs(); // Reject invalid operator configuration before opening storage or listening.
 const storagePromise = createStorage();
 const legacyIdentityBoundary = createLegacyIdentityBoundary(storagePromise);
 const requiredProductionApiEnvVars = ["CONTROL_PLANE_ADMIN_TOKEN", "ROOM_STATE_PUBLIC_URL", "RUNTIME_BASE_URL", "STATE_TOKEN_SECRET", "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"] as const;
@@ -2594,7 +2596,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     const uploadedScenePath = url.pathname.match(/^\/assets\/uploaded-scene-bundles\/(.+)$/)?.[1];
     const normalizedUploadedScenePath = uploadedScenePath ? normalizeSceneBundleRelativePath(uploadedScenePath) : null;
     const served = (localUploadRoot && normalizedUploadedScenePath ? await serveStatic(response, join(localUploadRoot, normalizedUploadedScenePath)) : false)
-      || await serveStatic(response, join(runtimeStaticRoot, url.pathname.slice(1)))
+      || await serveStatic(response, join(runtimeStaticRoot, url.pathname.slice(1)), runtimeStaticRoot)
       || await serveStatic(response, join(runtimePublicRoot, url.pathname.slice(1)));
     if (!served) json(response, 404, { error: "asset_not_found" });
     return;

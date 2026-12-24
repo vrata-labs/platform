@@ -10,6 +10,7 @@ import { ROOM_PLUGIN_ACCESS_ROLES, RoomPluginStorageError, type RoomPluginPackag
   type StoredRoomPluginBinding } from "./contracts.js";
 import { validateRoomPluginBindingDescriptor } from "./format.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
+import { publicInputs } from "./public-inputs.js";
 
 const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 const availableCapabilities = LOCAL_PLUGIN_CAPABILITIES.map(capability => ({ capability,
@@ -50,15 +51,23 @@ export async function loadPluginScene(storage: Storage, roomId: string): Promise
 
 export function localPolicy(tx: RoomPluginTransaction, roomId: string, scene?: PluginScene): LocalPluginPolicy {
   const active = scene && roomSceneHashFromManifestPath(roomId, tx.sceneBundleUrl) === scene.hash ? scene : undefined;
+  const { targets } = publicInputs();
   return { roles: ROOM_PLUGIN_ACCESS_ROLES, policyFingerprint, targets: active?.inventory.targets() ?? [],
+    ...(targets.length ? { publicTargets: structuredClone(targets) } : {}),
     scene: active ? { version: active.hash, contentHash: active.hash } : null };
 }
 
 export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPolicy, scene?: PluginScene, choice?: LocalPluginChoice) {
   if (!choice || pkg.manifest.schemaVersion !== 2) throw new RoomPluginStorageError("plugin_invalid_binding");
   const descriptor = validateRoomPluginBindingDescriptor(localPluginDescriptor(pkg.manifest, policy, choice), pkg.manifest);
-  return resolvePluginBinding(() => ({ descriptor, availableCapabilities, currentScene: policy.scene,
-    sceneInventory: scene?.inventory, availableResources: descriptor.resources, availableCatalogRefs: [] }), pkg);
+  const availableCatalogRefs = descriptor.catalogRefs.map(ref => {
+    publicInputs().resolve(ref);
+    return ref;
+  });
+  const capabilities = availableCatalogRefs.length ? [...availableCapabilities, { capability: "data.public.read" as const,
+    versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS["data.public.read"].supportedVersions }] : availableCapabilities;
+  return resolvePluginBinding(() => ({ descriptor, availableCapabilities: capabilities, currentScene: policy.scene,
+    sceneInventory: scene?.inventory, availableResources: descriptor.resources, availableCatalogRefs }), pkg);
 }
 
 export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage, scene?: PluginScene | null) {
@@ -74,6 +83,11 @@ export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoom
     const policy = localPolicy(tx, pkg.roomId, scene ?? undefined);
     const assignments = Object.fromEntries(descriptor.resources.map(ref => [ref.logicalName, policy.targets.findIndex(target =>
       target.capability === ref.capability && target.hostResource === ref.hostResource && target.property === ref.property)]));
+    for (const ref of descriptor.catalogRefs) {
+      const index = policy.publicTargets?.findIndex(target => target.catalogId === ref.catalogId);
+      if (index === undefined || index < 0) return false;
+      assignments[ref.logicalName] = policy.targets.length + index;
+    }
     const current = resolveLocalPlugin(pkg, policy, scene ?? undefined, { readRoles: descriptor.readRoles, assignments });
     return bindingDescriptorSha256(current) === bindingDescriptorSha256(descriptor);
   } catch { return false; }

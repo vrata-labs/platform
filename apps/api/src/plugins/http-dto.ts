@@ -4,6 +4,7 @@ import { validateRoomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
 import type { RoomPluginAuthorLibrary, RoomPluginRuntimeSnapshot } from "./access-contracts.js";
 import { RoomPluginStorageError, type RoomPluginBindingInput, type RoomPluginPackage, type StoredRoomPluginBinding } from "./contracts.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
+import { publicInputs } from "./public-inputs.js";
 
 export const ROOM_PLUGIN_BINDING_HTTP_BYTES = ROOM_PLUGIN_STORAGE_LIMITS.bindingEnvelopeBytes + ROOM_PLUGIN_STORAGE_LIMITS.choiceBytes + 128;
 
@@ -93,17 +94,19 @@ export function roomPluginLibraryHttpDto(value: RoomPluginAuthorLibrary, format:
       ...(binding.descriptor ? { descriptor: structuredClone(binding.descriptor) } : {}) })),
     revision: value.revision };
 }
-export function roomPluginRuntimeHttpDto(roomId: string, value: RoomPluginRuntimeSnapshot, format: 1 | 2 = 1, parts?: ReadonlyMap<string, string>) {
+export function roomPluginRuntimeHttpDto(roomId: string, value: RoomPluginRuntimeSnapshot, format: 1 | 2 = 1,
+  parts?: ReadonlyMap<string, string>, withPublicInputs = false) {
   return { schemaVersion: format, sdkApiVersion: format === 2 ? ROOM_PLUGIN_V2_SDK_API_VERSION : 1,
     revision: value.revision, leaseExpiresAtMs: value.leaseExpiresAtMs,
     bindings: value.bindings.filter(binding => binding.enabled && (!binding.descriptor || format === 2)).map(binding => {
       const local = value.local?.get(binding.packageId), clientPartSha256 = parts?.get(binding.artifactSha256);
-      if (binding.descriptor && local) {
+      if (binding.descriptor && local && (withPublicInputs || !binding.descriptor.catalogRefs.length)) {
         // A missing hash after re-admission is retryable. An unavailable entry withdraws this generation.
         if (!clientPartSha256) throw new RoomPluginStorageError("plugin_package_not_ready");
         const ui = binding.descriptor.capabilities.filter(id => id === "input.ui" || id === "view.ui");
         const { enabled: _enabled, ...identity } = roomPluginBindingHttpDto(binding);
         return { ...identity, schemaVersion: 2, available: true, clientPartSha256, clientSha256: local.clientSha256, ui,
+          ...(binding.descriptor.catalogRefs.length ? { publicInputs: binding.descriptor.catalogRefs.map(publicInputs().resolve) } : {}),
           ...(local.scene ? { scene: { ...local.scene, resources: binding.descriptor.resources } } : {}),
           contentUrl: `/api/rooms/${encodeURIComponent(roomId)}/plugins/packages/${binding.packageId}/content?schemaVersion=2&bindingId=${binding.bindingId}&generation=${binding.generation}` };
       }

@@ -107,9 +107,11 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
     // Upload and cleanup opt into v2 independently of metadata reads.
     const clientQuery = packageRoute?.[2] && request.method === "GET"
       ? /^\?schemaVersion=2&bindingId=([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})&generation=([1-9][0-9]*)$/.exec(url.search) : null;
+    // Older v2 hosts reject unknown snapshot fields, including inputs for a different plugin.
+    const withPublicInputs = request.method === "GET" && route === "runtime" && url.search === "?schemaVersion=2&publicInputs=1";
     const requestedFormat = (): 1 | 2 => {
       if (!url.search) return 1;
-      if (clientQuery && Number.isSafeInteger(Number(clientQuery[2]))) return 2;
+      if (withPublicInputs || clientQuery && Number.isSafeInteger(Number(clientQuery[2]))) return 2;
       if (request.method === "DELETE" && bindingRoute && url.search === "?schemaVersion=2") return 2;
       if (request.method === "POST" && route === "packages" && url.search === "?schemaVersion=2") return 2;
       if (request.method === "DELETE" && packageRoute && !packageRoute[2] && url.search === "?schemaVersion=2") return 2;
@@ -133,6 +135,7 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
         const snapshotResponse = (prepare: boolean) => fenced(release => runtime.releaseSnapshot(snapshot => {
           if (prepare && format === 2 && snapshot.local) {
             for (const binding of snapshot.bindings) {
+              if (!withPublicInputs && binding.descriptor?.catalogRefs.length) continue;
               if (!snapshot.local.has(binding.packageId) || clientHashes.has(binding.artifactSha256)) continue;
               missing.push(async () => {
                 const reader = runtime.client!(binding.bindingId, binding.generation);
@@ -144,7 +147,7 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
             }
             if (missing.length) return;
           }
-          body = roomPluginRuntimeHttpDto(roomId, snapshot, format, clientHashes);
+          body = roomPluginRuntimeHttpDto(roomId, snapshot, format, clientHashes, withPublicInputs);
           release();
         }), () => send(200, body));
         await snapshotResponse(true);
