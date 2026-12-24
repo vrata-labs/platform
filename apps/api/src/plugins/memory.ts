@@ -16,7 +16,7 @@ interface MemoryRoomPlugins extends RoomPluginRoomState {
 }
 interface MemoryRoomLock { tail: Promise<void>; readers: Set<Promise<void>>; writers: number }
 
-export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId: string } | undefined,
+export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId: string; sceneBundleUrl?: string } | undefined,
   access?: { minimum(): number; pluginSchemaVersion?(): RoomPluginSchemaVersion; check(actor: RoomPluginAuthorActor, author: boolean): string | void | RoomEffectActor; now(): number;
     recordPageChange?(roomId: string, change: RoomMonitorChange): void }) {
   const rooms = new Map<string, MemoryRoomPlugins>();
@@ -67,6 +67,7 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         };
         let pageChange: RoomMonitorChange | undefined;
         const tx: RoomPluginTransaction = {
+          get sceneBundleUrl() { return getRoom(scope.roomId)?.sceneBundleUrl; },
           state,
           ...(pluginSchemaVersion !== undefined ? { pluginSchemaVersion } : {}),
           actorId: actorId ?? undefined,

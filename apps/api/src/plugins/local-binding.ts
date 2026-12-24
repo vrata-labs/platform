@@ -1,0 +1,80 @@
+import { createHash } from "node:crypto";
+import { readRoomSceneFile } from "@vrata/asset-pipeline";
+import { LOCAL_PLUGIN_CAPABILITIES, ROOM_PLUGIN_V2_CAPABILITY_SPECS, localPluginDescriptor,
+  type LocalPluginChoice, type LocalPluginPolicy } from "@vrata/room-plugin-sdk";
+import { roomSceneHashFromManifestPath, type SceneBundleIntegrity } from "@vrata/shared-types";
+import { activeRoomSceneHash, readVerifiedSceneArchive } from "../room-scene-files.js";
+import type { Storage } from "../storage-contracts.js";
+import { bindingDescriptorSha256, resolvePluginBinding, SceneResourceInventory } from "./access-policy.js";
+import { ROOM_PLUGIN_ACCESS_ROLES, RoomPluginStorageError, type RoomPluginPackage, type RoomPluginTransaction,
+  type StoredRoomPluginBinding } from "./contracts.js";
+import { validateRoomPluginBindingDescriptor } from "./format.js";
+import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
+
+const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+const availableCapabilities = LOCAL_PLUGIN_CAPABILITIES.map(capability => ({ capability,
+  versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
+const policyFingerprint = digest(JSON.stringify({ roles: ROOM_PLUGIN_ACCESS_ROLES, availableCapabilities }));
+export interface PluginScene extends SceneBundleIntegrity {
+  hash: string;
+  inventory: SceneResourceInventory;
+}
+// Only immutable checked metadata is reused. Every admission still checks the locked room pointer.
+const inventories = new Map<string, PluginScene | null>();
+function remember(key: string, scene: PluginScene | null) {
+  if (inventories.size >= ROOM_PLUGIN_STORAGE_LIMITS.cachedSceneInventories) inventories.delete(inventories.keys().next().value!);
+  inventories.set(key, scene);
+  return scene ?? undefined;
+}
+export async function loadPluginScene(storage: Storage, roomId: string): Promise<PluginScene | undefined> {
+  try {
+    const room = await storage.getRoom(roomId);
+    const hash = room && activeRoomSceneHash(room);
+    if (!room || !hash) return;
+    const key = JSON.stringify([room.tenantId, roomId, hash]);
+    const hit = inventories.get(key);
+    if (hit !== undefined) return hit ?? undefined;
+    const archive = await readVerifiedSceneArchive(storage, room, hash);
+    const bytes = archive && readRoomSceneFile(archive, "scene.json");
+    if (!archive || !bytes) return;
+    const manifest = JSON.parse(bytes.toString("utf8"));
+    if (manifest.sceneResources === undefined) return remember(key, null);
+    if (typeof manifest.glbPath !== "string") return;
+    const model = readRoomSceneFile(archive, manifest.glbPath);
+    if (!model) return;
+    const scene = { hash, manifestSha256: digest(bytes), assetSha256: digest(model),
+      inventory: new SceneResourceInventory({ version: hash, contentHash: hash }, manifest, model) };
+    return remember(key, scene);
+  } catch { return undefined; } // Loss of the scene must not block revocation or v1.
+}
+
+export function localPolicy(tx: RoomPluginTransaction, roomId: string, scene?: PluginScene): LocalPluginPolicy {
+  const active = scene && roomSceneHashFromManifestPath(roomId, tx.sceneBundleUrl) === scene.hash ? scene : undefined;
+  return { roles: ROOM_PLUGIN_ACCESS_ROLES, policyFingerprint, targets: active?.inventory.targets() ?? [],
+    scene: active ? { version: active.hash, contentHash: active.hash } : null };
+}
+
+export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPolicy, scene?: PluginScene, choice?: LocalPluginChoice) {
+  if (!choice || pkg.manifest.schemaVersion !== 2) throw new RoomPluginStorageError("plugin_invalid_binding");
+  const descriptor = validateRoomPluginBindingDescriptor(localPluginDescriptor(pkg.manifest, policy, choice), pkg.manifest);
+  return resolvePluginBinding(() => ({ descriptor, availableCapabilities, currentScene: policy.scene,
+    sceneInventory: scene?.inventory, availableResources: descriptor.resources, availableCatalogRefs: [] }), pkg);
+}
+
+export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage, scene?: PluginScene | null) {
+  const descriptor = binding.descriptor;
+  if (tx.pluginSchemaVersion !== 2 || !descriptor || descriptor.owner !== "client"
+    || !tx.sessionRoles?.some(role => descriptor.readRoles.includes(role))) return false;
+  // The locked room still points at the approved archive, but the lookup failed or raced a scene change.
+  if (scene !== undefined && descriptor.scene?.contentHash && descriptor.scene.contentHash !== scene?.hash
+    && roomSceneHashFromManifestPath(pkg.roomId, tx.sceneBundleUrl) === descriptor.scene.contentHash) {
+    throw new RoomPluginStorageError("plugin_package_not_ready");
+  }
+  try {
+    const policy = localPolicy(tx, pkg.roomId, scene ?? undefined);
+    const assignments = Object.fromEntries(descriptor.resources.map(ref => [ref.logicalName, policy.targets.findIndex(target =>
+      target.capability === ref.capability && target.hostResource === ref.hostResource && target.property === ref.property)]));
+    const current = resolveLocalPlugin(pkg, policy, scene ?? undefined, { readRoles: descriptor.readRoles, assignments });
+    return bindingDescriptorSha256(current) === bindingDescriptorSha256(descriptor);
+  } catch { return false; }
+}

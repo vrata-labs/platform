@@ -360,7 +360,7 @@ export class MemoryStorage implements Storage {
         if (actor.actorType === "room-session") {
           const current = this.identityAdapter.assertCurrentEffect(pluginSessionGuard(actor, author));
           if (author) assertPluginAuthor(current, room.roomType);
-          return current.identity.identityId;
+          return current;
         } else if (actor.actorType === "page-session") {
           if (!author) throw new IdentityStorageError("identity_forbidden");
           return this.roomPageSessions.assertPluginAuthor(actor);

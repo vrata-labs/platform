@@ -97,8 +97,8 @@ export class RoomPluginAuthorSession {
       : intent.type === "unbind" ? "Behavior removed from this room." : "Package version deleted.";
     await this.write("write", done, async () => {
       if (plan.operation === "bind") await this.input.http.bind(plan.pluginId, plan.expectedRevision, plan.write, plan.approval);
-      else if (plan.operation === "unbind") await this.input.http.unbind(plan.pluginId, plan.expectedRevision);
-      else await this.input.http.remove(plan.packageId);
+      else if (plan.operation === "unbind") await this.input.http.unbind(plan.pluginId, plan.expectedRevision, plan.format);
+      else await this.input.http.remove(plan.packageId, plan.format);
     });
   }
 

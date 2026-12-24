@@ -23,6 +23,7 @@ export type {
   RoomPluginJson
 } from "./data.js";
 export * from "./capabilities.js";
+export * from "./local-binding.js";
 export * from "./config.js";
 export * from "./messages.js";
 export { isRoomPluginPlainText } from "./text.js";

@@ -1,4 +1,4 @@
-import { ROOM_PLUGIN_LIMITS, validateRoomPluginConfig, type RoomPluginCapability, type RoomPluginConfigSchema } from "@vrata/room-plugin-sdk";
+import { localPluginDescriptor, type LocalPluginChoice, ROOM_PLUGIN_LIMITS, validateRoomPluginConfig, type RoomPluginCapability, type RoomPluginConfigSchema } from "@vrata/room-plugin-sdk";
 import type { RoomPluginAuthorBinding, RoomPluginAuthorFailure, RoomPluginAuthorLibrary, RoomPluginAuthorPackage,
   RoomPluginBindingWrite } from "./author-http.js";
 
@@ -17,15 +17,15 @@ export interface RoomPluginAuthorEntry {
   versions: readonly RoomPluginAuthorPackage[];
 }
 export type RoomPluginAuthorIntent =
-  | { type: "enable"; pluginId: string; packageId: string; approved: readonly RoomPluginCapability[]; config: Readonly<Record<string, unknown>> }
+  | { type: "enable"; choice?: LocalPluginChoice; confirmed?: boolean; pluginId: string; packageId: string; approved: readonly RoomPluginCapability[]; config: Readonly<Record<string, unknown>> }
   | { type: "disable"; pluginId: string }
   | { type: "unbind"; pluginId: string }
   | { type: "delete"; packageId: string };
-export type RoomPluginAuthorRefusal = "stale" | "not-ready" | "config-invalid" | "capability-unknown" | "bound" | "enabled" | "quota";
+export type RoomPluginAuthorRefusal = "approval-required" | "local-unavailable" | "stale" | "not-ready" | "config-invalid" | "capability-unknown" | "bound" | "enabled" | "quota";
 export type RoomPluginAuthorPlan =
   | { ok: true; operation: "bind"; pluginId: string; expectedRevision: number; write: RoomPluginBindingWrite; approval: readonly RoomPluginCapability[] | null }
-  | { ok: true; operation: "unbind"; pluginId: string; expectedRevision: number }
-  | { ok: true; operation: "delete"; packageId: string }
+  | { ok: true; operation: "unbind"; format: 1 | 2; pluginId: string; expectedRevision: number }
+  | { ok: true; operation: "delete"; format: 1 | 2; packageId: string }
   | { ok: false; reason: RoomPluginAuthorRefusal };
 
 const release = (value: string) => value.split(".").map(Number);
@@ -50,7 +50,7 @@ export function roomPluginAuthorEntries(library: RoomPluginAuthorLibrary): RoomP
 
 /** The author's explicit choice for this exact package; additional capabilities start unchecked. */
 export function initialRoomPluginApproval(entry: RoomPluginAuthorEntry, value: RoomPluginAuthorPackage): RoomPluginCapability[] {
-  if (!entry.binding) return [];
+  if (!entry.binding || value.manifest.schemaVersion !== 1) return [];
   return value.manifest.requestedCapabilities.filter(capability => entry.binding!.approvedCapabilities.includes(capability));
 }
 export function initialRoomPluginConfigForm(entry: RoomPluginAuthorEntry, schema: RoomPluginConfigSchema): Record<string, string | boolean> {
@@ -81,30 +81,43 @@ export function planRoomPluginAuthorAction(library: RoomPluginAuthorLibrary, int
     const value = library.packages.find(item => item.packageId === intent.packageId);
     if (!value) return { ok: false, reason: "stale" };
     if (library.bindings.some(item => item.packageId === value.packageId)) return { ok: false, reason: "bound" };
-    return { ok: true, operation: "delete", packageId: value.packageId };
+    return { ok: true, operation: "delete", format: value.manifest.schemaVersion, packageId: value.packageId };
   }
   const current = binding(intent.pluginId);
   if (intent.type === "unbind") {
     if (!current) return { ok: false, reason: "stale" };
     if (current.enabled) return { ok: false, reason: "enabled" };
-    return { ok: true, operation: "unbind", pluginId: current.pluginId, expectedRevision: library.revision };
+    return { ok: true, operation: "unbind", format: current.descriptor ? 2 : 1, pluginId: current.pluginId, expectedRevision: library.revision };
   }
   if (intent.type === "disable") {
     if (!current) return { ok: false, reason: "stale" };
     return { ok: true, operation: "bind", pluginId: current.pluginId, expectedRevision: library.revision, approval: null,
-      write: { packageId: current.packageId, version: current.version, artifactSha256: current.artifactSha256, enabled: false,
+      write: { ...(current.descriptor ? { schemaVersion: 2 } : {}), packageId: current.packageId, version: current.version, artifactSha256: current.artifactSha256, enabled: false,
         config: current.config, approvedCapabilities: current.approvedCapabilities } };
   }
   const value = library.packages.find(item => item.packageId === intent.packageId && item.pluginId === intent.pluginId);
   if (!value) return { ok: false, reason: "stale" };
   if (!roomPluginPackageUsable(value)) return { ok: false, reason: "not-ready" };
   const approved = [...new Set(intent.approved)];
-  if (approved.some(capability => !value.manifest.requestedCapabilities.includes(capability))) return { ok: false, reason: "capability-unknown" };
+  const manifest = value.manifest;
+  if (approved.some(capability => manifest.schemaVersion !== 1 || !manifest.requestedCapabilities.includes(capability))) return { ok: false, reason: "capability-unknown" };
   let config;
   try { config = validateRoomPluginConfig(value.manifest.configSchema, intent.config); }
   catch { return { ok: false, reason: "config-invalid" }; }
   const others = library.bindings.filter(item => item.enabled && item.pluginId !== value.pluginId).length;
   if (others >= ROOM_PLUGIN_LIMITS.enabledPluginsPerRoom) return { ok: false, reason: "quota" };
+  if (manifest.schemaVersion === 2) {
+    if (!library.local || !intent.choice) return { ok: false, reason: "local-unavailable" };
+    if (!intent.confirmed) return { ok: false, reason: "approval-required" };
+    const choice = structuredClone(intent.choice);
+    try {
+      const descriptor = localPluginDescriptor(manifest, library.local, choice);
+      return { ok: true, operation: "bind", pluginId: value.pluginId, expectedRevision: library.revision, approval: null,
+        write: { schemaVersion: 2, local: { choice, descriptor }, packageId: value.packageId, version: value.version,
+          artifactSha256: value.artifactSha256, enabled: true, config, approvedCapabilities: [] } };
+    } catch { return { ok: false, reason: "local-unavailable" }; }
+  }
+  if (current?.descriptor) return { ok: false, reason: "bound" };
   // Always explicit: the author has just confirmed these capabilities for this exact artifact hash.
   return { ok: true, operation: "bind", pluginId: value.pluginId, expectedRevision: library.revision, approval: approved,
     write: { packageId: value.packageId, version: value.version, artifactSha256: value.artifactSha256, enabled: true, config, approvedCapabilities: approved } };
@@ -114,6 +127,7 @@ export function roomPluginAuthorMessage(reason: RoomPluginAuthorFailure | RoomPl
   switch (reason) {
     case "stale": case "conflict": return "Room behaviors changed meanwhile. The list was refreshed; check it and try again.";
     case "not-ready": case "pending": return "This package is still being stored. Try again in a moment.";
+    case "local-unavailable": return "Check the selected roles and scene resources. This room may not support the requested capabilities.";
     case "config-invalid": return "Check the settings: a required value is missing or out of range.";
     case "capability-unknown": return "This version does not request one of the selected permissions.";
     case "approval-required": return "Confirm the permissions requested by this exact version before enabling it.";

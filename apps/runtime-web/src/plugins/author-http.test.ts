@@ -18,7 +18,7 @@ test("writes use the caller's own bearer, exact paths and explicit artifact appr
   const s = server((url, init) => url.pathname.endsWith("/packages") && init.method === "GET"
     ? json(200, { revision: 1, packages: [pkg], bindings: [] }) : json(init.method === "POST" ? 201 : 200, { ok: true, revision: 2, package: pkg }));
   await s.http.library();
-  await s.http.upload(new Uint8Array([1, 2]));
+  await s.http.upload(new TextEncoder().encode(JSON.stringify({ manifest })));
   assert.equal(await s.http.bind("external.http", 1, { packageId: pkg.packageId, version: "1.0.0", artifactSha256: pkg.artifactSha256,
     enabled: true, config: { greeting: "hi" }, approvedCapabilities: ["status.set"] }, ["status.set"]), 2);
   assert.equal(await s.http.unbind("external.http", 2), 2);

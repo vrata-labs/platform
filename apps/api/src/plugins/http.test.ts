@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { canonicalPluginDescriptor, localPluginDescriptor } from "@vrata/room-plugin-sdk";
+import { createRoomPluginV2Artifact, roomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
+import { roomSceneManifestPath } from "@vrata/shared-types";
+import { resourceGlb } from "@vrata/shared-types/testing/scene-resources";
+import { createStoredZip } from "../stored-zip.js";
 import { createRoomPluginArtifact, validateRoomPluginV2ClientArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { clientModuleReader, roomModuleReader } from "./access.js";
 import { releasePackagePart } from "./package-http-service.js";
@@ -93,7 +98,10 @@ for (const threshold of [1, 2] as const) {
     assert.ok(!f.calls.includes("config"));
     for (const { record } of fixture.packages) {
       const retry = await call(f, "DELETE", `packages/${record.packageId}?schemaVersion=2`);
-      if (record.state !== "cleanup-pending") assert.equal(retry.captured.statusCode, 404);
+      if (record.manifest.schemaVersion === 2 && record.state === "ready" && threshold === 2) {
+        assert.equal(retry.captured.statusCode, 409);
+        assert.equal(retry.json().error, "plugin_package_bound");
+      } else if (record.state !== "cleanup-pending") assert.equal(retry.captured.statusCode, 404);
       else assert.equal(retry.captured.statusCode, threshold === 2 ? 200 : 409);
       assert.equal(f.objects.has(record.storageKey), !(threshold === 2 && record.state === "cleanup-pending"));
     }
@@ -261,4 +269,86 @@ test("HTTP content rejects a session for another room before blob access", async
   assert.equal(result.captured.statusCode, 401);
   assert.ok(!f.calls.includes("config"));
   noSource(result.captured);
+});
+
+test("local author consent covers role and checked scene target; runtime rechecks both and the exact generation", async () => {
+  const f = pluginHttpFixture();
+  const manifest = { glbPath: "scene.glb", sceneResources: [
+    { id: "part", node: "Handle", actions: ["pick"], properties: { visibility: "boolean" } }
+  ] };
+  const model = resourceGlb([{ name: "Handle" }]);
+  const archive = createStoredZip([{ name: "scene.json", content: JSON.stringify(manifest) }, { name: "scene.glb", content: model }]);
+  const room = { tenantId: "tenant", roomId: "room", templateSnapshot: {}, sceneBundleUrl: roomSceneManifestPath("room", roomPluginSha256(archive)) };
+  let role: "host" | "member" = "host";
+  let demoteDuringRead = false;
+  const adapter = createMemoryRoomPlugins(() => room, { minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check: () => {
+      if (demoteDuringRead) {
+        demoteDuringRead = false;
+        queueMicrotask(() => { role = "member"; });
+      }
+      return { identity: { tenantId: "tenant", roomId: "room", identityId: "identity", participantId: "participant", authEpoch: 1 },
+        role, permissions: [], isOwner: false };
+    } });
+  let reads = 0;
+  const plain = createStoredZip([{ name: "scene.json", content: JSON.stringify({ glbPath: "scene.glb" }) },
+    { name: "scene.glb", content: model }]);
+  const plainUrl = roomSceneManifestPath("room", roomPluginSha256(plain));
+  let roomUnavailable = false;
+  Object.defineProperties(f.deps.storage, { roomPluginAccess: { value: adapter.access }, getRoom: { value: async () => {
+    if (roomUnavailable) throw new Error("temporary scene lookup failure");
+    return room;
+  } },
+    readRoomSceneArchive: { value: async () => { reads++; return room.sceneBundleUrl === plainUrl ? plain : archive; } } });
+  const pkg = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "local.scene", version: "1.0.0",
+    displayName: "Local", configSchema: {}, capabilities: [
+      { name: "select", capability: "input.scene", version: 1, access: "read", required: true },
+      { name: "show", capability: "view.scene", version: 1, access: "write", required: true }
+    ] }, "export function init() {}");
+  const uploaded = (await call(f, "POST", "packages?schemaVersion=2", pkg.bytes)).json().package;
+  const { local } = (await call(f, "GET", "packages?schemaVersion=2")).json();
+  assert.deepEqual(local.targets.map((target: { capability: string }) => target.capability), ["input.scene", "view.scene"]);
+  const choice = { readRoles: ["host"], assignments: { select: 0, show: 1 } };
+  const descriptor = localPluginDescriptor(pkg.artifact.manifest, local, choice);
+  const descriptorSha256 = roomPluginSha256(Buffer.from(canonicalPluginDescriptor(descriptor)));
+  const body = { schemaVersion: 2, expectedRevision: 0, packageId: uploaded.packageId, version: uploaded.version,
+    artifactSha256: pkg.artifactSha256, config: {}, approvedCapabilities: [], enabled: true };
+  const approve = { ...body, choice, bindingApproval: { artifactSha256: pkg.artifactSha256, descriptorSha256 } };
+  const put = (value: unknown) => call(f, "PUT", "bindings/local.scene", encode(value));
+  assert.equal((await put({ ...approve, choice: { ...choice, readRoles: ["member"] } })).captured.statusCode, 403);
+  assert.equal((await put({ ...approve, choice: { ...choice, assignments: { select: 0, show: 5 } } })).captured.statusCode, 400);
+  const installed = await put(approve);
+  assert.equal(installed.captured.statusCode, 200);
+  const runtime = async () => (await call(f, "GET", "runtime?schemaVersion=2")).json().bindings[0];
+  const read = f.blobs.read;
+  f.blobs.read = async () => { throw new Error("temporary package read failure"); };
+  const failed = await call(f, "GET", "runtime?schemaVersion=2");
+  assert.equal(failed.captured.statusCode, 503);
+  assert.deepEqual(failed.json(), { error: "plugin_package_not_ready" });
+  f.blobs.read = read;
+  const grant = await runtime();
+  assert.equal(grant.available, true);
+  assert.equal(grant.generation, installed.json().revision);
+  assert.equal(grant.scene.assetSha256, roomPluginSha256(model));
+  assert.deepEqual(grant.scene.resources, descriptor.resources);
+  const path = grant.contentUrl.split("/plugins/")[1];
+  roomUnavailable = true;
+  assert.equal((await call(f, "GET", "runtime?schemaVersion=2")).captured.statusCode, 503);
+  assert.equal((await call(f, "GET", path)).captured.statusCode, 503);
+  assert.equal((await call(f, "GET", "runtime")).captured.statusCode, 200);
+  roomUnavailable = false;
+  assert.deepEqual(await runtime(), grant);
+  assert.equal((await call(f, "GET", path)).captured.statusCode, 200);
+  assert.equal((await call(f, "GET", path.replace(/generation=\d+$/, "generation=99"))).captured.statusCode, 403);
+  demoteDuringRead = true;
+  assert.equal((await runtime()).available, false);
+  assert.equal((await call(f, "GET", path)).captured.statusCode, 403);
+  role = "host";
+  room.sceneBundleUrl = plainUrl;
+  const previousReads = reads;
+  assert.equal((await runtime()).available, false);
+  assert.equal((await call(f, "GET", path)).captured.statusCode, 403);
+  assert.equal(reads, previousReads + 1);
+  room.sceneBundleUrl = "";
+  assert.equal((await put({ ...body, expectedRevision: 1, enabled: false })).captured.statusCode, 200);
 });

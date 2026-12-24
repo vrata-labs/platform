@@ -563,6 +563,21 @@ test("content denial cancels neighbouring v2 and pending renewal only for room o
   }
 });
 
+test("a 503 during package lookup lets the same v2 generation restart after lease expiry", async t => {
+  const h = harness(); t.after(() => h.controller.stop());
+  const first = clientFixture();
+  h.config(first.snapshot); h.bytes(first.bytes); h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  h.snapshotTask(createRoomPluginHttp({ apiBaseUrl: "https://app.invalid", roomId: "room",
+    fetch: async () => Response.json({ error: "plugin_package_not_ready" }, { status: 503 }) }).snapshot);
+  await h.advance(ROOM_PLUGIN_LIMITS.bindingLeaseMs + 1);
+  assert.ok(h.counters.snapshots > 1);
+  assert.equal(h.controller.diagnostics().running, 0);
+  h.snapshotTask(null); h.controller.kick();
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.equal(h.counters.starts, 2);
+});
+
 test("v2 withdrawal survives retries and reconnects until a newer generation is granted", async t => {
   const h = harness(); t.after(() => h.controller.stop());
   const first = clientFixture(), next = clientFixture(3);

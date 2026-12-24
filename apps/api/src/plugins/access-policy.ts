@@ -1,3 +1,4 @@
+import { canonicalPluginDescriptor, type LocalPluginTarget } from "@vrata/room-plugin-sdk";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { checkSceneGlb, type SceneResource } from "@vrata/shared-types";
@@ -21,6 +22,15 @@ export class SceneResourceInventory {
     }
   }
 
+  targets(): LocalPluginTarget[] {
+    const targets: LocalPluginTarget[] = [];
+    for (const [hostResource, node] of this.#nodes) {
+      if (node.actions.includes("pick")) targets.push({ capability: "input.scene", hostResource });
+      for (const property of Object.keys(node.properties)) targets.push({ capability: "view.scene", hostResource, property });
+    }
+    return targets;
+  }
+
   allows(scene: RoomPluginBindingDescriptor["scene"], ref: RoomPluginBindingResourceRef): boolean {
     if (!isDeepStrictEqual(this.#pin, scene)) return false;
     const node = this.#nodes.get(ref.hostResource);
@@ -40,11 +50,7 @@ export type RoomPluginBindingPolicy = (key: Pick<RoomPluginPackage, "tenantId" |
 
 /** JSONB may reorder object keys. Arrays retain the exact order presented for approval. */
 export function bindingDescriptorSha256(descriptor: RoomPluginBindingDescriptor): string {
-  const json = JSON.stringify(descriptor, (_key, value) => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
-  });
-  return createHash("sha256").update(json).digest("hex");
+  return createHash("sha256").update(canonicalPluginDescriptor(descriptor)).digest("hex");
 }
 
 export function resolvePluginBinding(policy: RoomPluginBindingPolicy, pkg: RoomPluginPackage): RoomPluginBindingDescriptor {

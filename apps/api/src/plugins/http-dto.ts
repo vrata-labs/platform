@@ -5,7 +5,7 @@ import type { RoomPluginAuthorLibrary, RoomPluginRuntimeSnapshot } from "./acces
 import { RoomPluginStorageError, type RoomPluginBindingInput, type RoomPluginPackage, type StoredRoomPluginBinding } from "./contracts.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
 
-export const ROOM_PLUGIN_BINDING_HTTP_BYTES = ROOM_PLUGIN_STORAGE_LIMITS.bindingEnvelopeBytes + 128;
+export const ROOM_PLUGIN_BINDING_HTTP_BYTES = ROOM_PLUGIN_STORAGE_LIMITS.bindingEnvelopeBytes + ROOM_PLUGIN_STORAGE_LIMITS.choiceBytes + 128;
 
 function record(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new RoomPluginStorageError("plugin_invalid_binding");
@@ -24,7 +24,7 @@ export function parseRoomPluginBindingHttpBody(bytes: Uint8Array): { expectedRev
   const body = record(parseRoomPluginJson(bytes, { maxBytes: ROOM_PLUGIN_BINDING_HTTP_BYTES }));
   const v2 = body.schemaVersion === 2;
   fields(body, ["expectedRevision", "packageId", "version", "artifactSha256", "enabled", "config", "approvedCapabilities"],
-    v2 ? ["schemaVersion", "bindingApproval"] : ["capabilityApproval"]);
+    v2 ? ["schemaVersion", "bindingApproval", "choice"] : ["capabilityApproval"]);
   const expectedRevision = revision(body.expectedRevision);
   if (typeof body.packageId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.packageId)
     || typeof body.version !== "string" || body.version.length > 32 || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(body.version)
@@ -40,6 +40,15 @@ export function parseRoomPluginBindingHttpBody(bytes: Uint8Array): { expectedRev
   if (v2) {
     if (input.approvedCapabilities.length) throw new RoomPluginStorageError("plugin_invalid_binding");
     input.schemaVersion = 2;
+    if (body.choice !== undefined) {
+      const choice = record(body.choice);
+      fields(choice, ["readRoles", "assignments"]);
+      if (!input.enabled || !Array.isArray(choice.readRoles) || !choice.readRoles.every(role => typeof role === "string")) {
+        throw new RoomPluginStorageError("plugin_invalid_binding");
+      }
+      const assignments = Object.fromEntries(Object.entries(record(choice.assignments)).map(([key, index]) => [key, revision(index)]));
+      input.choice = { readRoles: choice.readRoles, assignments };
+    }
     if (body.bindingApproval !== undefined) {
       const approval = record(body.bindingApproval);
       fields(approval, ["artifactSha256", "descriptorSha256"]);
@@ -51,7 +60,7 @@ export function parseRoomPluginBindingHttpBody(bytes: Uint8Array): { expectedRev
     input.capabilityApproval = { artifactSha256: validateRoomPluginSha256(approval.artifactSha256),
       capabilities: validateRoomPluginCapabilities(approval.capabilities) };
   }
-  validateRoomPluginData(input, { maxBytes: ROOM_PLUGIN_STORAGE_LIMITS.bindingEnvelopeBytes });
+  validateRoomPluginData(input, { maxBytes: ROOM_PLUGIN_STORAGE_LIMITS.bindingEnvelopeBytes + (input.choice ? ROOM_PLUGIN_STORAGE_LIMITS.choiceBytes : 0) });
   return { expectedRevision, input };
 }
 export function parseRoomPluginUnbindHttpBody(bytes: Uint8Array): number {
@@ -79,16 +88,25 @@ export function roomPluginBindingHttpDto(value: StoredRoomPluginBinding) {
 export function roomPluginLibraryHttpDto(value: RoomPluginAuthorLibrary, format: 1 | 2 = 1) {
   const packages = value.packages.filter(pkg => pkg.manifest.schemaVersion === 1 || format === 2);
   const bindings = value.bindings.filter(binding => !binding.descriptor || format === 2);
-  return { ...(format === 2 ? { schemaVersion: format } : {}), packages: packages.map(roomPluginPackageHttpDto),
+  return { ...(format === 2 ? { schemaVersion: format, ...(value.local ? { local: value.local } : {}) } : {}), packages: packages.map(roomPluginPackageHttpDto),
     bindings: bindings.map(binding => ({ ...roomPluginBindingHttpDto(binding),
       ...(binding.descriptor ? { descriptor: structuredClone(binding.descriptor) } : {}) })),
     revision: value.revision };
 }
-export function roomPluginRuntimeHttpDto(roomId: string, value: RoomPluginRuntimeSnapshot, format: 1 | 2 = 1) {
+export function roomPluginRuntimeHttpDto(roomId: string, value: RoomPluginRuntimeSnapshot, format: 1 | 2 = 1, parts?: ReadonlyMap<string, string>) {
   return { schemaVersion: format, sdkApiVersion: format === 2 ? ROOM_PLUGIN_V2_SDK_API_VERSION : 1,
     revision: value.revision, leaseExpiresAtMs: value.leaseExpiresAtMs,
     bindings: value.bindings.filter(binding => binding.enabled && (!binding.descriptor || format === 2)).map(binding => {
-      // R can identify an installation, but grants no v2 execution, configuration or content access.
+      const local = value.local?.get(binding.packageId), clientPartSha256 = parts?.get(binding.artifactSha256);
+      if (binding.descriptor && local) {
+        // A missing hash after re-admission is retryable. An unavailable entry withdraws this generation.
+        if (!clientPartSha256) throw new RoomPluginStorageError("plugin_package_not_ready");
+        const ui = binding.descriptor.capabilities.filter(id => id === "input.ui" || id === "view.ui");
+        const { enabled: _enabled, ...identity } = roomPluginBindingHttpDto(binding);
+        return { ...identity, schemaVersion: 2, available: true, clientPartSha256, clientSha256: local.clientSha256, ui,
+          ...(local.scene ? { scene: { ...local.scene, resources: binding.descriptor.resources } } : {}),
+          contentUrl: `/api/rooms/${encodeURIComponent(roomId)}/plugins/packages/${binding.packageId}/content?schemaVersion=2&bindingId=${binding.bindingId}&generation=${binding.generation}` };
+      }
       if (binding.descriptor) return { schemaVersion: 2, bindingId: binding.bindingId, pluginId: binding.pluginId,
         packageId: binding.packageId, version: binding.version, generation: binding.generation,
         bindingRevision: binding.bindingRevision, artifactSha256: binding.artifactSha256, available: false };

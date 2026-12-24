@@ -134,6 +134,7 @@ export interface StoredRoomPluginBinding extends RoomPluginBinding, RoomPluginSc
 export interface RoomPluginBindings { revision: number; bindings: StoredRoomPluginBinding[] }
 export interface RoomPluginBindingInput {
   schemaVersion?: 2;
+  choice?: import("@vrata/room-plugin-sdk").LocalPluginChoice;
   bindingApproval?: { artifactSha256: string; descriptorSha256: string };
   packageId: string;
   version: string;
@@ -180,6 +181,7 @@ export interface RoomPluginRoomState {
   cleanupPackageIds: string[];
 }
 export interface RoomPluginTransaction {
+  sceneBundleUrl?: string;
   state: RoomPluginRoomState;
   /** Active plugin schema threshold read from API policy when the transaction holds access admission. */
   pluginSchemaVersion?: RoomPluginSchemaVersion;

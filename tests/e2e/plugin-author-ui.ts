@@ -2,7 +2,7 @@ import { expect, type Locator, type Page } from "@playwright/test";
 import type { ExternalArtifact } from "./plugin-author-scenarios";
 import { openMeetingPanel } from "./meeting-tools-acceptance";
 
-export async function uploadThroughUi(page: Page, artifact: ExternalArtifact) {
+export async function uploadThroughUi(page: Page, artifact: Pick<ExternalArtifact, "pluginId" | "version" | "bytes">) {
   if (!new URL(page.url()).pathname.endsWith("/admin")) await openMeetingPanel(page, "room");
   await page.locator(".room-plugin-upload-input").setInputFiles({ name: `${artifact.pluginId}-${artifact.version}.vrata-plugin.json`,
     mimeType: "application/json", buffer: artifact.bytes });
