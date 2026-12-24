@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import type { TestContext } from "node:test";
@@ -316,6 +316,20 @@ export async function downloadPublicSdk(request: APIRequestContext | string, ver
 type CliSummary = { ok: boolean; command: string; artifactSha256?: string; entrySha256: string; bytes: number };
 export type ExternalArtifact = { bytes: Buffer; artifactSha256: string; entrySha256: string; pluginId: string; version: string; capabilities: string[] };
 
+/** Until the v2 SDK release, exercise exactly the examples shipped by pnpm pack. */
+export async function buildLocalTrainer() {
+  const directory = await mkdtemp(join(tmpdir(), "vrata-trainer-sdk-"));
+  try {
+    const cwd = resolve("packages/room-plugin-sdk");
+    const { version } = JSON.parse(await readFile(join(cwd, "package.json"), "utf8"));
+    execFileSync("pnpm", ["pack", "--pack-destination", directory], { cwd, stdio: "ignore" });
+    const sdk = await readFile(join(directory, `vrata-room-plugin-sdk-${version}.tgz`));
+    const author = await createExternalAuthorProject(sdk, version);
+    try { return await author.buildTrainer(); }
+    finally { await author.close(); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
 export async function createExternalAuthorProject(sdk: Buffer, sdkVersion = "0.1.0") {
   const root = await mkdtemp(join(tmpdir(), "vrata-plugin-author-external-"));
   const close = () => rm(root, { recursive: true, force: true });
@@ -327,12 +341,12 @@ export async function createExternalAuthorProject(sdk: Buffer, sdkVersion = "0.1
     await writeFile(join(root, "package.json"), JSON.stringify({ name: "external-room-author", private: true, type: "module",
       dependencies: { "@vrata/room-plugin-sdk": "file:./sdk.tgz" } }));
 
-    async function run(command: string, args: string[], json: boolean): Promise<CliSummary | undefined> {
+    async function run(command: string, args: string[], json: boolean, cwd = root): Promise<CliSummary | undefined> {
       // No inherited platform secrets, install scripts, private registry or monorepo resolution.
       const env = { PATH: process.env.PATH, HOME: root, TMPDIR: root, npm_config_cache: join(root, ".npm-cache"),
         npm_config_ignore_scripts: "true", npm_config_audit: "false", npm_config_fund: "false", npm_config_update_notifier: "false" };
       return new Promise((resolveResult, reject) => {
-        const child = spawn(command, args, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
         let stdout = "", settled = false;
         const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
         child.stderr.resume();
@@ -350,7 +364,8 @@ export async function createExternalAuthorProject(sdk: Buffer, sdkVersion = "0.1
       });
     }
 
-    await run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/"], false);
+    const install = ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/"];
+    await run("npm", install, false);
     const lock = JSON.parse(await readFile(join(root, "package-lock.json"), "utf8"));
     expect(Object.entries(lock.packages).every(([name, row]) => {
       const pkg = row as { resolved?: string; link?: boolean };
@@ -410,7 +425,25 @@ export function dispose() {}`}
         + "\n" + stripImports(await readFile(`${directory}/entry.ts`, "utf8"));
       return build("auto-seat-scaffold", "1.0.0", ["seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim", "status.set"], body, {});
     }
-    return { build, buildAutoSeat, close, assertNotExecuted };
+    async function buildTrainer() {
+      const example = join(root, "local-trainer");
+      await cp(join(root, "node_modules/@vrata/room-plugin-sdk/examples/local-trainer"), example, { recursive: true });
+      // Install the example's own dependency; npm run alone also finds the parent's CLI.
+      await writeFile(join(example, `vrata-room-plugin-sdk-${sdkVersion}.tgz`), sdk);
+      await run("npm", install, false, example);
+      const trainerCli = join(example, "node_modules/.bin/vrata-room-plugin");
+      await access(trainerCli);
+      await run("npm", ["run", "build"], false, example);
+      const file = join(example, "trainer.vrata-plugin.json");
+      const summary = await run(trainerCli, ["validate", file], true, example) as CliSummary & { roomSha256: string | null; roomBytes: number | null };
+      const bytes = await readFile(file);
+      expect(summary.artifactSha256).toBe(sha256(bytes));
+      expect(summary.roomSha256).toBeNull();
+      expect(summary.roomBytes).toBeNull();
+      const { id, version } = JSON.parse(await readFile(join(example, "manifest.json"), "utf8"));
+      return { bytes, pluginId: id, version };
+    }
+    return { build, buildAutoSeat, buildTrainer, close, assertNotExecuted };
   } catch {
     await close();
     throw new Error("plugin_author_external_project_setup_failed");
