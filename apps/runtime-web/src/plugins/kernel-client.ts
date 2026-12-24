@@ -1,7 +1,7 @@
 import { parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
   validateRoomPluginResponse, roomPluginUtf8ByteLength,
   type RoomPluginCapability, type RoomPluginConfig, type RoomPluginRequest, type RoomPluginResponse } from "@vrata/room-plugin-sdk";
-import { validateSandboxEvent, validateSandboxRequest, type SandboxEvent } from "./ui-protocol.js";
+import { allowsLocalEvent, allowsLocalRequest, validateSandboxEvent, validateSandboxRequest, type SandboxEvent } from "./ui-protocol.js";
 import { SANDBOX_FAILURES, SANDBOX_LIMITS, SandboxError, type SandboxFailure, type SandboxHostPhase, type SandboxStartupTiming } from "./limits.js";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
 import { KERNEL_EFFECT_MARGIN_MS, KERNEL_TERMINATE_ACK_MS, KERNEL_TRANSPORT_TIMEOUT_MS,
@@ -83,9 +83,9 @@ export class PluginKernelClient {
     return this.preparing;
   }
   private ui = false;
-  private scene?: import("./ui-protocol.js").SceneAccess;
+  private access?: import("./ui-protocol.js").LocalAccess;
   async init(wasm: WebAssembly.Module, source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1,
-    startDeadline?: () => number | undefined, ui = false, scene?: import("./ui-protocol.js").SceneAccess): Promise<PluginActionResult> {
+    startDeadline?: () => number | undefined, ui = false, access?: import("./ui-protocol.js").LocalAccess): Promise<PluginActionResult> {
     if (this.submitted || this.closed()) throw new SandboxError("instance_closed"); this.submitted = true;
     let safe: RoomPluginConfig;
     try {
@@ -126,8 +126,8 @@ export class PluginKernelClient {
     }
     try {
       this.ui = sdkApiVersion === 2 && ui === true;
-      this.scene = sdkApiVersion === 2 ? scene : undefined;
-      return (await this.send({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, ui: this.ui, scene: this.scene, startDeadlineMs,
+      this.access = sdkApiVersion === 2 ? access : undefined;
+      return (await this.send({ version: 1, id: ++this.nextId, type: "init", sdkApiVersion, ui: this.ui, scene: this.access, startDeadlineMs,
         startPort: channel?.port2, source, config: safe }))!;
     } finally { channel?.port1.close(); }
   }
@@ -135,8 +135,7 @@ export class PluginKernelClient {
     if (this.currentState !== "ready") return Promise.reject(new SandboxError("instance_closed"));
     let safe: SandboxEvent;
     try { safe = validateSandboxEvent(event); } catch { return Promise.reject(new SandboxError("invalid_input")); }
-    if (safe.type === "ui.action" && !this.ui) return Promise.reject(new SandboxError("capability_denied"));
-    if (safe.type === "scene.pick" && !this.scene?.pick) return Promise.reject(new SandboxError("capability_denied"));
+    if (!allowsLocalEvent(safe, this.ui, this.access)) return Promise.reject(new SandboxError("capability_denied"));
     const index = safe.sdkApiVersion === 2 ? -1 : this.events.findIndex(value => value.event.type === safe.type);
     if (index >= 0) { const [queued] = this.events.splice(index, 1); queued.event = safe; this.events.push(queued); return queued.promise; }
     if (this.events.length >= SANDBOX_LIMITS.requestQueueSize) { this.fail(new SandboxError("host_queue_limit")); return Promise.reject(new SandboxError("host_queue_limit")); }
@@ -190,7 +189,7 @@ export class PluginKernelClient {
     for (const request of requests) {
       const id = Number(request.requestId);
       if (!Number.isSafeInteger(id) || id <= lastId || String(id) !== request.requestId
-        || (request.sdkApiVersion === 2 ? !(request.operation === "scene.set" ? this.scene?.write : this.ui)
+        || (request.sdkApiVersion === 2 ? !allowsLocalRequest(request, this.ui, this.access)
           : !this.approved.includes(request.operation))) throw new RoomPluginRuntimeError("kernel-protocol");
       lastId = id;
     }

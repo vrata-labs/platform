@@ -47,7 +47,8 @@ export function createRoomPluginBroker(input: {
     lastNow = now;
     const proof = input.proof();
     if (!proof || now >= proof.deadlineMs) return denied("lease-expired");
-    const capability = request.sdkApiVersion === 2 ? (request.operation === "scene.set" ? "view.scene" : "view.ui") : request.operation;
+    const capability = request.sdkApiVersion === 2 ? (request.operation === "scene.set" ? "view.scene"
+      : request.operation === "series.set" ? "view.series" : "view.ui") : request.operation;
     if (request.sdkApiVersion === 1 && (!binding.approvedCapabilities.includes(request.operation)
       || !expected.approvedCapabilities.includes(request.operation))) return denied("capability-denied");
     if (!input.lease.authorize(binding, capability)) return denied("lease-expired");
@@ -63,6 +64,13 @@ export function createRoomPluginBroker(input: {
         const result = input.scene?.set(request.payload);
         if (result === "lease-expired") return denied(result);
         if (!result) return denied("capability-denied");
+        return { sdkApiVersion: 1, requestId: request.requestId, ok: true, result: null };
+      }
+      if (request.operation === "series.set") {
+        const { name, points } = request.payload;
+        if (input.ui?.selection.byName[name]?.capability !== "view.series") return denied("capability-denied");
+        if (!canCommit() || signal.aborted || !input.available() || !input.proof() || !input.lease.isCurrent(permit)) return denied("lease-expired");
+        input.ui.view.series(name, points);
         return { sdkApiVersion: 1, requestId: request.requestId, ok: true, result: null };
       }
       const ui = input.ui, { panel } = request.payload;

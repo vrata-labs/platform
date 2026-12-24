@@ -15,7 +15,8 @@ export default defineConfig({
   },
   worker: {
     format: "es",
-    rollupOptions: { output: { entryFileNames: chunk => chunk.name === "supervisor-worker"
+    rollupOptions: { output: { entryFileNames: chunk => chunk.name === "public-reader"
+      ? "assets/room-plugin-public-reader-[hash].js" : chunk.name === "supervisor-worker"
       ? "assets/room-plugin-kernel-[hash].js" : "assets/room-plugin-worker-[hash].js", inlineDynamicImports: true } }
   }
 });

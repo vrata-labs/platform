@@ -342,7 +342,8 @@ test("only the admitted host receives its assigned input; catalog changes revoke
   Object.defineProperty(f.deps.storage, "roomPluginAccess", { value: adapter.access });
   const pkg = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "local.feed", version: "1.0.0",
     displayName: "Local", configSchema: {}, capabilities: [
-      { name: "prices", capability: "data.public.read", version: 1, access: "read", required: true }
+      { name: "prices", capability: "data.public.read", version: 1, access: "read", required: true },
+      { name: "chart", capability: "view.series", version: 1, access: "write", required: true }
     ] }, "export function init() {}");
   const uploaded = (await call(f, "POST", "packages?schemaVersion=2", pkg.bytes)).json().package;
   const library = async () => (await call(f, "GET", "packages?schemaVersion=2")).json();
@@ -363,6 +364,7 @@ test("only the admitted host receives its assigned input; catalog changes revoke
   assert.equal((await call(f, "GET", `${path}&periodMs=1`)).captured.statusCode, 400);
   assert.equal((await call(f, "GET", "runtime?schemaVersion=2")).json().bindings[0].available, false);
   const current = await grant();
+  assert.deepEqual(current.ui, ["view.series"]);
   assert.deepEqual(current.publicInputs, [{ ...feed, logicalName: "prices", targetFingerprint: local.publicTargets[0].targetFingerprint }]);
   const content = current.contentUrl.split("/plugins/")[1];
   process.env.ROOM_PLUGIN_PUBLIC_INPUTS = JSON.stringify(JSON.parse(process.env.ROOM_PLUGIN_PUBLIC_INPUTS!).reverse());

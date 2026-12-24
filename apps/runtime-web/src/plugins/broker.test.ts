@@ -68,7 +68,7 @@ test("v2 validates the whole panel before rendering, checks named grants and bou
   assert.ok(lease.accept(lease.beginRequest(proof())!, { schemaVersion: 2, sdkApiVersion: 2, revision: 1,
     serverTimeUpperMs: 1, leaseExpiresAtMs: 5001, bindings: [binding] }));
   const broker = createRoomPluginBroker({ binding, currentBinding: () => binding, available: () => true, lease, proof,
-    clock: () => now, status: assert.fail, ui: { selection, view: { activate() {}, set() { renders++; }, focus: assert.fail } } });
+    clock: () => now, status: assert.fail, ui: { selection, view: { activate() {}, series: assert.fail, publicSource: assert.fail, set() { renders++; }, focus: assert.fail } } });
   const signal = new AbortController().signal;
   const item = { kind: "number", name: "speed", input: "edit", label: "Speed", min: 0, max: 10, value: 5 } as const;
   const set = (panel = "tools", input = "edit"): UiRequest => ({ sdkApiVersion: 2, requestId: "1", operation: "ui.set",

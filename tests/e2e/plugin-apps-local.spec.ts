@@ -64,7 +64,7 @@ function observe(roomId: string) {
         if (url.origin === new URL(page.url()).origin) {
           const room = `/api/rooms/${roomId}`;
           if (request.method() === "GET") {
-            if (url.pathname === runtime && url.search === "?schemaVersion=2") return;
+            if (url.pathname === runtime && url.search === "?schemaVersion=2&publicInputs=1") return;
             if (!url.search && [room + "/session-control", room + "/presence"].includes(url.pathname)) return;
           }
           if (request.method() === "PUT" && url.pathname === `${room}/presence/${participantId}` &&

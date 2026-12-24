@@ -1,6 +1,6 @@
 import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, isRoomPluginPlainText, roomPluginUtf8ByteLength,
   validateRoomPluginData, validateRoomPluginEvent, validateRoomPluginLogicalName, validateRoomPluginRequest,
-  type RoomPluginEvent, type RoomPluginRequest } from "@vrata/room-plugin-sdk";
+  type RoomPluginJson, type RoomPluginEvent, type RoomPluginRequest } from "@vrata/room-plugin-sdk";
 import { SandboxError } from "./limits.js";
 
 export type UiControl = { name: string; label: string } & (
@@ -19,7 +19,10 @@ export interface UiAction {
   value: string | number | null; token: string;
 }
 export interface ScenePick { sdkApiVersion: 2; type: "scene.pick"; input: string }
-export interface SceneAccess { pick: boolean; write: boolean }
+export interface LocalAccess { pick: boolean; write: boolean; series?: boolean; publicNames?: readonly string[] }
+export interface PublicEvent {
+  sdkApiVersion: 2; type: "data.public"; input: string; stale: boolean; value: RoomPluginJson;
+}
 type Position = [number, number, number];
 type Rotation = [number, number, number, number];
 export type SceneUpdate = { name: string } & (
@@ -30,8 +33,25 @@ export type SceneUpdate = { name: string } & (
   | { property: "pose"; value: { position: Position; rotation: Rotation } }
 );
 interface SceneRequest { sdkApiVersion: 2; requestId: string; operation: "scene.set"; payload: SceneUpdate }
-export type SandboxRequest = RoomPluginRequest | UiRequest | SceneRequest;
-export type SandboxEvent = RoomPluginEvent | UiAction | ScenePick;
+interface SeriesRequest { sdkApiVersion: 2; requestId: string; operation: "series.set"; payload: { name: string; points: number[] } }
+export type SandboxRequest = RoomPluginRequest | UiRequest | SceneRequest | SeriesRequest;
+export type SandboxEvent = RoomPluginEvent | UiAction | ScenePick | PublicEvent;
+
+export function allowsLocalEvent(event: SandboxEvent, ui: boolean, access?: LocalAccess) {
+  if (event.sdkApiVersion === 1) return true;
+  switch (event.type) {
+    case "ui.action": return ui;
+    case "scene.pick": return access?.pick;
+    case "data.public": return access?.publicNames?.includes(event.input);
+  }
+}
+export function allowsLocalRequest(request: UiRequest | SceneRequest | SeriesRequest, ui: boolean, access?: LocalAccess) {
+  switch (request.operation) {
+    case "ui.set": case "ui.focus": return ui;
+    case "scene.set": return access?.write;
+    case "series.set": return access?.series;
+  }
+}
 
 function check(valid: unknown): asserts valid {
   if (!valid) throw new SandboxError("invalid_input");
@@ -95,10 +115,18 @@ function sceneUpdate(update: SceneUpdate) {
 
 export function validateSandboxRequest(raw: unknown): SandboxRequest {
   if ((raw as UiRequest | null)?.sdkApiVersion !== 2) return validateRoomPluginRequest(raw);
-  const request = validateRoomPluginData(raw) as unknown as UiRequest | SceneRequest;
+  const request = validateRoomPluginData(raw) as unknown as UiRequest | SceneRequest | SeriesRequest;
   exact(request, ["sdkApiVersion", "requestId", "operation", "payload"]);
   check(request.sdkApiVersion === 2 && typeof request.requestId === "string" && /^[1-9]\d*$/.test(request.requestId)
     && Number.isSafeInteger(Number(request.requestId)));
+  if (request.operation === "series.set") {
+    exact(request.payload, ["name", "points"]);
+    validateRoomPluginLogicalName(request.payload.name);
+    const { points } = request.payload;
+    check(Array.isArray(points) && points.length <= ROOM_PLUGIN_V2_LIMITS.arrayItems
+      && points.every(value => Number.isFinite(value) && Number.isFinite(Math.fround(value))));
+    return request;
+  }
   if (request.operation === "scene.set") {
     sceneUpdate(request.payload);
     return request;
@@ -123,7 +151,13 @@ export function validateSandboxRequest(raw: unknown): SandboxRequest {
 
 export function validateSandboxEvent(raw: unknown): SandboxEvent {
   if ((raw as UiAction | null)?.sdkApiVersion !== 2) return validateRoomPluginEvent(raw);
-  const event = validateRoomPluginData(raw) as unknown as UiAction | ScenePick;
+  const event = validateRoomPluginData(raw) as unknown as UiAction | ScenePick | PublicEvent;
+  if (event.type === "data.public") {
+    exact(event, ["sdkApiVersion", "type", "input", "stale", "value"]);
+    validateRoomPluginLogicalName(event.input);
+    check(typeof event.stale === "boolean" && (!event.stale || event.value === null));
+    return event;
+  }
   if (event.type === "scene.pick") {
     exact(event, ["sdkApiVersion", "type", "input"]);
     validateRoomPluginLogicalName(event.input);

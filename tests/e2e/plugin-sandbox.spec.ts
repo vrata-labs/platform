@@ -71,7 +71,7 @@ test.describe("local v2 client", () => {
         }, mode.startsWith("XR"));
         await context.route("**/pick/scene.json", route => route.fulfill({ contentType: "application/json", body: manifest }));
         await context.route("**/pick/scene.glb", route => route.fulfill({ body: model }));
-        await context.route("**/plugins/runtime?schemaVersion=2", route => {
+        await context.route("**/plugins/runtime?schemaVersion=2&publicInputs=1", route => {
           const path = new URL(route.request().url()).pathname.replace(/runtime$/, `packages/${packageId}/content`);
           const binding = available ? { ...identity, available, config: {}, approvedCapabilities: [], scene,
             contentUrl: `${path}?schemaVersion=2&bindingId=${bindingId}&generation=1`,
@@ -298,7 +298,7 @@ test.describe("local v2 client", () => {
             }
           };
         });
-        await context.route(url => url.pathname.endsWith("/plugins/runtime") && url.search === "?schemaVersion=2", route => {
+        await context.route(url => url.pathname.endsWith("/plugins/runtime") && url.search === "?schemaVersion=2&publicInputs=1", route => {
           snapshots++;
           const path = new URL(route.request().url()).pathname.replace(/runtime$/, `packages/${packageId}/content`);
           const binding = available ? { ...identity, available, config: {}, approvedCapabilities: [], ui: ["view.ui", "input.ui"],

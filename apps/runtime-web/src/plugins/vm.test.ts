@@ -71,6 +71,32 @@ test("v2 lifecycle receives only local configuration and connection, without v1 
   } finally { vm.close(); module.assertNoMemoryAllocated(); }
 });
 
+test("public data and local selection only produce series writes; the guest has no reader or URL", () => {
+  const vm = new PluginVm(module, { approvedCapabilities: [], clock: () => 0 });
+  try {
+    vm.init(`
+      let prices;
+      export function init({sdk}) {
+        if (typeof fetch !== "undefined" || sdk.input || sdk.data || sdk.view.refresh) throw 1;
+      }
+      export function onEvent(e, {sdk}) {
+        if (e.url || e.periodMs || e.catalogId) throw 2;
+        if (e.type === "data.public") prices = e.value;
+        return sdk.view.series("chart", prices[e.type === "ui.action" ? 1 : 0], "https://other.invalid", 1).catch(() => {});
+      }
+    `, {}, 2, performance.timeOrigin + 5000, true, { pick: false, write: false, publicNames: ["prices"], series: true });
+    const quotes = { sdkApiVersion: 2, type: "data.public", input: "prices", stale: false, value: [[1, 2], [3, 4]] };
+    const select = { sdkApiVersion: 2, type: "ui.action", panel: "menu", name: "stock", input: "pick", token: "1", value: "B" };
+    for (const [i, event] of [quotes, select].entries()) {
+      const { requests } = vm.event(JSON.stringify(event));
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].operation, "series.set");
+      assert.deepEqual({ ...requests[0].payload }, { name: "chart", points: quotes.value[i] });
+    }
+    assert.throws(() => vm.event(JSON.stringify({ ...quotes, input: "other" })), { code: "capability_denied" });
+  } finally { vm.close(); module.assertNoMemoryAllocated(); }
+});
+
 test("two independent VM instances and ambient globals do not share authority", () => {
   const companion = new PluginVm(module, { approvedCapabilities, clock: () => 0 });
   const hostile = new PluginVm(module, { approvedCapabilities, clock: () => 0 });

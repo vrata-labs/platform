@@ -117,7 +117,7 @@ export function createRoomPluginHttp(input: { apiBaseUrl: string; roomId: string
     async snapshot(proof: RoomPluginTokenProof, signal: AbortSignal, onSnapshotMissing?: () => void): Promise<RoomPluginRuntimeSnapshot> {
       const path = `/api/rooms/${encodeURIComponent(input.roomId)}/plugins/runtime`;
       try {
-        const { bytes, date } = await load(`${path}?schemaVersion=2`, proof, signal, ROOM_PLUGIN_RUNTIME_CONFIG_BYTES, false, onSnapshotMissing);
+        const { bytes, date } = await load(`${path}?schemaVersion=2&publicInputs=1`, proof, signal, ROOM_PLUGIN_RUNTIME_CONFIG_BYTES, false, onSnapshotMissing);
         const snapshot = parseRoomPluginRuntimeSnapshot(bytes, input.roomId);
         const timestamp = date ? Date.parse(date) : NaN;
         // HTTP dates truncate fractional seconds. Reserve the entire second.

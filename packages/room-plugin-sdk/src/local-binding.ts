@@ -3,6 +3,20 @@ import type { RoomPluginV2Manifest } from "./contracts.js";
 import { fail } from "./errors.js";
 
 export const LOCAL_PLUGIN_CAPABILITIES = ["input.ui", "view.ui", "input.scene", "view.scene"] as const;
+/** Additional offers are covered by the selected capabilities in the approved descriptor. */
+export function localPluginCapabilities(publicInputs: boolean) {
+  const outputs = [...LOCAL_PLUGIN_CAPABILITIES, "view.series"] as const;
+  return publicInputs ? [...outputs, "data.public.read" as const] : outputs;
+}
+/** Exact canonical DNS endpoint shared by the operator catalog and the browser host. */
+export function isPluginPublicUrl(url: unknown): url is string {
+  if (typeof url !== "string" || !URL.canParse(url)) return false;
+  const address = new URL(url);
+  return address.protocol === "https:" && address.href === url && !address.username && !address.password && !/[?#]/.test(url)
+    && address.port !== "0" && address.hostname.length <= 253 && /^[a-z0-9.-]+$/.test(address.hostname)
+    && address.hostname.includes(".") && !/(?:\.localhost|\.local|\.\d+)$/.test(address.hostname)
+    && address.hostname.split(".").every(label => label && !label.startsWith("-") && !label.endsWith("-") && label.length <= 63);
+}
 export interface LocalPluginTarget {
   capability: "input.scene" | "view.scene";
   hostResource: string;
@@ -50,7 +64,7 @@ export function localPluginDescriptor(manifest: RoomPluginV2Manifest, policy: Lo
   });
   if (resources.length + catalogRefs.length !== Object.keys(choice.assignments).length) fail("invalid_data");
   const assignments = [...resources, ...catalogRefs.map(ref => ({ ...ref, capability: "data.public.read" as const }))];
-  const capabilities = catalogRefs.length ? [...LOCAL_PLUGIN_CAPABILITIES, "data.public.read" as const] : LOCAL_PLUGIN_CAPABILITIES;
+  const capabilities = localPluginCapabilities(catalogRefs.length > 0);
   const offers = capabilities.map(capability => {
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
     return { capability, versions: spec.supportedVersions, access: spec.access,

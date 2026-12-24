@@ -1,4 +1,4 @@
-import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, RoomPluginValidationError, parseRoomPluginArtifactEnvelope,
+import { canonicalPluginDescriptor, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, RoomPluginValidationError, parseRoomPluginArtifactEnvelope,
   parseRoomPluginV2ClientArtifactEnvelope, selectRoomPluginV2Capabilities, validateRoomPluginConfig,
   type RoomPluginArtifact, type RoomPluginV2ClientArtifact, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import { localOfferings, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
@@ -32,6 +32,11 @@ export async function verifyRoomPluginArtifact(bytes: Uint8Array, binding: RoomP
       // Only local resources are available. No shared owners yet.
       if (manifest.channels?.length) throw new RoomPluginRuntimeError("unsupported-version");
       const selection = selectRoomPluginV2Capabilities(manifest.capabilities ?? [], localOfferings(binding));
+      for (const { logicalName, targetFingerprint, ...target } of binding.client.publicInputs ?? []) {
+        if (selection.byName[logicalName]?.capability !== "data.public.read"
+          || await sha256(new TextEncoder().encode(canonicalPluginDescriptor(target))) !== targetFingerprint)
+          throw new RoomPluginRuntimeError("invalid-artifact");
+      }
       if (binding.client.scene?.resources.some(ref => selection.byName[ref.logicalName]?.capability !== ref.capability))
         throw new RoomPluginRuntimeError("invalid-artifact");
       if (binding.client.ui?.some(id => !selection.enabledCapabilities.includes(id))) throw new RoomPluginRuntimeError("invalid-artifact");

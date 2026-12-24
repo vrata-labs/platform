@@ -5,7 +5,8 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, extractRoomPluginV2ClientArtifact } from "@vrata/room-plugin-sdk/artifact";
-import { ROOM_PLUGIN_LIMITS, type RoomPluginEvent } from "@vrata/room-plugin-sdk";
+import { canonicalPluginDescriptor, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, type RoomPluginEvent } from "@vrata/room-plugin-sdk";
+import { createHash } from "node:crypto";
 import type { SandboxRequest, UiAction } from "./ui-protocol.js";
 import { RoomPluginBindingLease } from "./lease.js";
 import type { createRoomPluginBroker } from "./broker.js";
@@ -56,9 +57,15 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
   let pendingContent: (() => Promise<Uint8Array>) | null = null;
   let pendingStart: (() => Promise<Instance>) | null = null;
   let sendUi!: (event: UiAction) => Promise<boolean>;
+  const charts: number[][] = [], sources: string[] = [];
   const controller = new RoomPluginController({ apiBaseUrl: "https://app.invalid", roomId: "room", context: () => context, seating,
     scene: () => scene,
-    createUi: (_title, _signal, send) => { sendUi = send; return { activate() {}, set() {}, focus: () => false }; },
+    createUi: (_title, _signal, send) => {
+      sendUi = send;
+      return { activate() {}, set() {}, focus: () => false,
+        series(_name, points) { charts.push(points); },
+        publicSource(_name, url) { sources.push(url); return { onConsent() {}, update() {} }; } };
+    },
     proof: () => ({ ...proof }), identityRequired: reason => identityReasons.push(reason), clock: clock ?? (() => now),
     timers: { schedule(callback, ms) { const handle = ++id; timers.set(handle, { at: now + ms, callback }); return handle; }, cancel(handle) { timers.delete(handle as number); } },
     http: { async snapshot(...args) { counters.snapshots++; return { serverTimeUpperMs: Date.now(), ...await (pendingSnapshot ? pendingSnapshot(...args) : current) }; },
@@ -77,7 +84,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
     },
     render(rows) { renderings.push(rows.map(row => ({ ...row }))); }
   });
-  return { controller, counters, context, instances, dispatches, signals, renderings, identityReasons, proof,
+  return { controller, counters, context, instances, dispatches, signals, renderings, identityReasons, proof, charts, sources,
     action: () => sendUi({ sdkApiVersion: 2, type: "ui.action", name: "go", panel: "tools", input: "edit", value: null, token: "1" }),
     config(value: RoomPluginRuntimeSnapshot) { current = value; }, bytes(value: Uint8Array) { content = value; }, failStart(error: Error) { startsError = error; },
     snapshotTask(value: typeof pendingSnapshot) { pendingSnapshot = value; },
@@ -110,6 +117,42 @@ function clientFixture(revision = 1, clientId = bindingId, pluginId = "external.
     leaseExpiresAtMs: Date.now() + 60_000, bindings: [binding] }), "room");
   return { snapshot, bytes: client.bytes };
 }
+
+test("public grant binds the consent URL and limits series output to the named chart and active launch", async t => {
+  const h = harness();
+  t.after(() => h.controller.stop());
+  const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "external.client", version: "1.0.0",
+    displayName: "Local", configSchema: artifact.artifact.manifest.configSchema, capabilities: [
+      { name: "prices", capability: "data.public.read", version: 1, access: "read", required: true },
+      { name: "chart", capability: "view.series", version: 1, access: "write", required: true }
+    ] }, "export function init() {} // v1");
+  const client = extractRoomPluginV2ClientArtifact(built);
+  const target = { url: "https://market.example.org/prices", periodMs: 1000, maxBytes: 512, catalogId: "market",
+    protocolVersion: 1, schema: { type: "boolean" } };
+  const input = { ...target, logicalName: "prices",
+    targetFingerprint: createHash("sha256").update(canonicalPluginDescriptor(target)).digest("hex") };
+  const { snapshot } = clientFixture();
+  const { client: _client, enabled: _enabled, ...identity } = snapshot.bindings[0];
+  const grant = (url: string) => parseRoomPluginRuntimeSnapshot(JSON.stringify({ ...snapshot, bindings: [{
+    ...identity, available: true, schemaVersion: 2, artifactSha256: built.artifactSha256, ui: ["view.series"],
+    clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256, publicInputs: [{ ...input, url }]
+  }] }), "room");
+  assert.throws(() => grant(target.url + "?symbol=B"));
+  h.config(grant(target.url)); h.bytes(client.bytes);
+  h.controller.start(2);
+  await until(() => h.controller.diagnostics().running === 1);
+  assert.deepEqual(h.sources, [target.url]);
+  const draw = (points: number[], name = "chart") => h.dispatches[0]({ sdkApiVersion: 2, operation: "series.set",
+    requestId: "1", payload: { name, points } }, new AbortController().signal);
+  assert.throws(() => draw(Array(ROOM_PLUGIN_V2_LIMITS.arrayItems + 1).fill(1)));
+  assert.throws(() => draw([Infinity]));
+  draw([10], "other"); draw([1, 2]);
+  h.config(grant(target.url + "/other"));
+  await h.advance(2100);
+  draw([3]);
+  assert.deepEqual(h.charts, [[1, 2]]);
+  assert.ok(h.signals[0].aborted);
+});
 
 function sceneHarness() {
   const pin = { manifestSha256: "c".repeat(64), assetSha256: "d".repeat(64) };
@@ -392,7 +435,7 @@ test("a missing, closed or paused room cancels a download without v1 retry; only
     h.config(first.snapshot); h.controller.start(2); await until(() => h.signals.length === 1);
     h.snapshotTask(() => http.snapshot(h.proof, new AbortController().signal));
     h.controller.kick(); await until(() => !h.controller.diagnostics().fetchPending);
-    assert.deepEqual(calls, ["?schemaVersion=2"]);
+    assert.deepEqual(calls, ["?schemaVersion=2&publicInputs=1"]);
     assert.ok(h.signals[0].aborted); assert.equal(h.controller.diagnostics().remainingLeaseMs, 0);
     release(); await delay(1); assert.equal(h.counters.starts, 0);
     h.snapshotTask(null); h.contentTask(null); h.bytes(first.bytes);
@@ -438,9 +481,9 @@ test("snapshot 404 headers cancel v2 before the body confirms whether v1 is avai
     release(); await delay(1);
     assert.ok(h.signals[0].aborted); assert.equal(h.counters.starts, 0);
     assert.equal(h.controller.diagnostics().remainingLeaseMs, 0);
-    assert.deepEqual(calls, ["?schemaVersion=2"]);
+    assert.deepEqual(calls, ["?schemaVersion=2&publicInputs=1"]);
     finish(); await until(() => !h.controller.diagnostics().fetchPending);
-    assert.deepEqual(calls, error === "not_found" ? ["?schemaVersion=2", ""] : ["?schemaVersion=2"]);
+    assert.deepEqual(calls, error === "not_found" ? ["?schemaVersion=2&publicInputs=1", ""] : ["?schemaVersion=2&publicInputs=1"]);
     assert.equal(h.controller.diagnostics().revision, error === "not_found" ? 2 : 1);
   }
 });

@@ -2,6 +2,7 @@ import { ROOM_PLUGIN_LIMITS, parseRoomPluginJson, validateRoomPluginCapabilities
   validateAnyRoomPluginManifest, canonicalPluginDescriptor, ROOM_PLUGIN_V2_LIMITS, validateRoomPluginLogicalName,
   validateRoomPluginSha256, type RoomPluginCapability, type RoomPluginConfig, type AnyRoomPluginManifest,
   type LocalPluginChoice, type LocalPluginPolicy, type LocalPluginTarget, type localPluginDescriptor } from "@vrata/room-plugin-sdk";
+import { publicTarget } from "./runtime-dto.js";
 import { isSceneEffectId } from "@vrata/shared-types";
 import { boundedRoomPluginBody } from "./http.js";
 
@@ -18,7 +19,11 @@ export interface RoomPluginAuthorBinding {
   packageId: string; pluginId: string; version: string; artifactSha256: string; enabled: boolean;
   /** Changes with every write of this binding; a form draft based on an older value is stale. */
   bindingRevision: number;
-  descriptor?: { readRoles: string[]; resources: Array<LocalPluginTarget & { logicalName: string }> };
+  descriptor?: {
+    readRoles: string[];
+    resources: Array<LocalPluginTarget & { logicalName: string }>;
+    catalogRefs?: Array<ReturnType<typeof publicTarget> & { logicalName: string }>;
+  };
   config: RoomPluginConfig; approvedCapabilities: readonly RoomPluginCapability[];
 }
 export interface RoomPluginAuthorLibrary {
@@ -75,13 +80,18 @@ function target(raw: unknown): LocalPluginTarget {
 function policy(raw: unknown): LocalPluginPolicy {
   const value = record(raw), scene = value.scene === null ? null : record(value.scene);
   if (!Array.isArray(value.targets) || (!scene && value.targets.length)) invalid();
-  return { roles: roles(value.roles), targets: value.targets.map(target), policyFingerprint: validateRoomPluginSha256(value.policyFingerprint),
+  if (value.publicTargets !== undefined && (!Array.isArray(value.publicTargets)
+    || value.publicTargets.length > ROOM_PLUGIN_V2_LIMITS.capabilities)) invalid();
+  return { ...(value.publicTargets ? { publicTargets: value.publicTargets.map(publicTarget) } : {}),
+    roles: roles(value.roles), targets: value.targets.map(target), policyFingerprint: validateRoomPluginSha256(value.policyFingerprint),
     scene: scene && { version: validateRoomPluginSha256(scene.version), contentHash: validateRoomPluginSha256(scene.contentHash) } };
 }
 function assignment(raw: unknown) {
   const value = record(raw);
   if (!Array.isArray(value.resources)) invalid();
-  return { readRoles: roles(value.readRoles), resources: value.resources.flatMap(item => {
+  const catalogRefs = Array.isArray(value.catalogRefs) ? value.catalogRefs.filter(ref => ref.kind === "public-data")
+    .map(ref => ({ ...publicTarget(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName) })) : [];
+  return { ...(catalogRefs.length ? { catalogRefs } : {}), readRoles: roles(value.readRoles), resources: value.resources.flatMap(item => {
     const ref = record(item);
     if (ref.capability !== "input.scene" && ref.capability !== "view.scene") return [];
     return [{ ...target(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName) }];

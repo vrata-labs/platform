@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readRoomSceneFile } from "@vrata/asset-pipeline";
-import { LOCAL_PLUGIN_CAPABILITIES, ROOM_PLUGIN_V2_CAPABILITY_SPECS, localPluginDescriptor,
+import { LOCAL_PLUGIN_CAPABILITIES, localPluginCapabilities, ROOM_PLUGIN_V2_CAPABILITY_SPECS, localPluginDescriptor,
   type LocalPluginChoice, type LocalPluginPolicy } from "@vrata/room-plugin-sdk";
 import { roomSceneHashFromManifestPath, type SceneBundleIntegrity } from "@vrata/shared-types";
 import { activeRoomSceneHash, readVerifiedSceneArchive } from "../room-scene-files.js";
@@ -64,8 +64,8 @@ export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPo
     publicInputs().resolve(ref);
     return ref;
   });
-  const capabilities = availableCatalogRefs.length ? [...availableCapabilities, { capability: "data.public.read" as const,
-    versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS["data.public.read"].supportedVersions }] : availableCapabilities;
+  const capabilities = localPluginCapabilities(availableCatalogRefs.length > 0).map(capability => ({ capability,
+    versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
   return resolvePluginBinding(() => ({ descriptor, availableCapabilities: capabilities, currentScene: policy.scene,
     sceneInventory: scene?.inventory, availableResources: descriptor.resources, availableCatalogRefs }), pkg);
 }

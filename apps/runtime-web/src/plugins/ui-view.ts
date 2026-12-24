@@ -21,6 +21,8 @@ function canReuseRow(a: UiControl, b: UiControl): boolean {
 /** One private set of nodes per launch. Guest names never become DOM ids, selectors or markup. */
 export function createPluginUiView(root: HTMLElement, title: string, signal: AbortSignal, send: (action: UiAction) => Promise<boolean>) {
   const document = root.ownerDocument;
+  const charts = new Map<string, HTMLCanvasElement>();
+  const sources: HTMLElement[] = [];
   const panels = new Map<string, { node: HTMLFieldSetElement; rows: Map<string, Row> }>();
   let active = false;
   let gesture: { token: string; panel: string; source: Field; time: number } | undefined;
@@ -28,6 +30,9 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
     gesture = undefined;
     for (const panel of panels.values()) panel.node.remove();
     panels.clear();
+    for (const chart of charts.values()) chart.remove();
+    charts.clear();
+    for (const source of sources) source.remove();
   }, { once: true });
 
   function makeRow(panel: string, spec: UiControl): Row {
@@ -104,6 +109,53 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
   }
 
   return {
+    publicSource(name: string, url: string) {
+      const label = document.createElement("label"), box = document.createElement("input");
+      const status = document.createElement("span");
+      label.className = "attributions-panel";
+      box.type = "checkbox"; box.checked = false; box.autocomplete = "off";
+      label.append(box, ` Разрешить передачу моего IP-адреса источнику ${url} для плагина «${title}» (${name}). `, status);
+      root.prepend(label);
+      sources.push(label);
+      return {
+        onConsent(change: (enabled: boolean) => void) {
+          box.addEventListener("change", event => {
+            if (!event.isTrusted || signal.aborted) return;
+            status.textContent = box.checked ? "Загрузка…" : "Чтение остановлено. Данные устарели.";
+            change(box.checked);
+          }, { signal });
+        },
+        update(stale: boolean) {
+          if (box.checked) status.textContent = stale ? "Данные устарели" : "Данные получены";
+        }
+      };
+    },
+    series(name: string, points: number[]) {
+      if (signal.aborted) return;
+      let chart = charts.get(name);
+      if (!points.length) { chart?.remove(); charts.delete(name); return; }
+      if (!chart) {
+        chart = document.createElement("canvas");
+        chart.className = "attributions-panel";
+        chart.setAttribute("role", "img");
+        root.append(chart);
+        charts.set(name, chart);
+      }
+      const ctx = chart.getContext("2d");
+      if (!ctx) throw new Error("canvas-unavailable");
+      const min = Math.min(...points), max = Math.max(...points), { width, height } = chart;
+      chart.setAttribute("aria-label", `${title}: ${name}, точек: ${points.length}, минимум: ${min}, максимум: ${max}, последнее: ${points.at(-1)}`);
+      ctx.fillStyle = "#102235"; ctx.fillRect(0, 0, width, height);
+      ctx.strokeStyle = ctx.fillStyle = "#6bedd9"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      points.forEach((value, i) => {
+        const x = points.length === 1 ? width / 2 : 4 + (width - 8) * i / (points.length - 1);
+        const y = min === max ? height / 2 : 4 + (height - 8) * (max - value) / (max - min);
+        ctx.lineTo(x, y);
+        if (i === points.length - 1) ctx.fillRect(x - 2, y - 2, 4, 4);
+      });
+      ctx.stroke();
+    },
     activate() {
       active = true;
       for (const panel of panels.values()) panel.node.disabled = false;

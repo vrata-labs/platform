@@ -3,7 +3,8 @@ import { validateRoomPluginConfig, type RoomPluginArtifact, type RoomPluginV2Cli
 import type { IdentityRequirementReason } from "@vrata/shared-types";
 import { createRoomPluginHttp, RoomPluginHttpError, ROOM_PLUGIN_SNAPSHOT_TIMEOUT_MS } from "./http.js";
 import { verifyRoomPluginArtifact, type VerifiedRoomPluginArtifact } from "./artifact-verify.js";
-import type { SandboxEvent, SceneAccess, ScenePick, UiAction } from "./ui-protocol.js";
+import type { SandboxEvent, PublicEvent, LocalAccess, ScenePick, UiAction } from "./ui-protocol.js";
+import { publicFeed } from "./public-feed.js";
 import type { PluginSceneAdapter } from "./scene-adapter.js";
 import type { createPluginUiView } from "./ui-view.js";
 import { RoomPluginBindingLease } from "./lease.js";
@@ -60,7 +61,7 @@ type Failure = RoomPluginRuntimeFailure | SandboxFailure;
 type StopReason = "session-stop" | "controller-restart" | "inactive-context" | "unsupported-protocol" | "framework-failure";
 type PauseReason = "availability-changed" | "lease-expired" | "refresh-unavailable" | "snapshot-rejected" | "refresh-failed" | "route-probe";
 type RetirementReason = StopReason | PauseReason | "binding-removed" | "binding-replaced" | "instance-closed"
-  | "start-budget" | "start-failed" | "connection-event-failed" | "seating-event-failed" | "ui-event-failed" | "scene-event-failed";
+  | "start-budget" | "start-failed" | "connection-event-failed" | "seating-event-failed" | "ui-event-failed" | "scene-event-failed" | "public-event-failed";
 
 /** Native room owner. No await from this controller belongs in room boot, a
  * frame, or a room-state callback. Only its bounded status broker commits effects. */
@@ -107,7 +108,7 @@ export class RoomPluginController {
     proof(): RoomPluginTokenProof | null;
     start(source: string, config: RoomPluginConfig, approved: readonly RoomPluginCapability[],
       dispatch: ReturnType<typeof createRoomPluginBroker>, signal: AbortSignal, sdkApiVersion: 1 | 2,
-      startDeadline?: () => number | undefined, ui?: boolean, scene?: SceneAccess): Promise<RoomPluginInstance>;
+      startDeadline?: () => number | undefined, ui?: boolean, access?: LocalAccess): Promise<RoomPluginInstance>;
     scene?: () => PluginSceneAdapter | undefined;
     createUi?: (title: string, signal: AbortSignal, send: (action: UiAction) => Promise<boolean>) => ReturnType<typeof createPluginUiView>;
     render(rows: readonly RoomPluginStatusRow[]): void;
@@ -418,9 +419,9 @@ export class RoomPluginController {
       };
       signal.addEventListener("abort", () => this.input.sceneEffects?.retire(owner), { once: true });
       const effectLive = () => current() && entry.state === "running" && this.available() && this.lease.diagnostics().remainingMs > 0;
-      const send = async (event: UiAction | ScenePick, attached = () => true) => {
+      const send = async (event: UiAction | ScenePick | PublicEvent, attached = () => true) => {
         const panel = event.type === "ui.action";
-        const permit = this.lease.authorize(binding, panel ? "input.ui" : "input.scene"), token = entry.admittedToken;
+        const permit = this.lease.authorize(binding, panel ? "input.ui" : event.type === "data.public" ? "data.public.read" : "input.scene"), token = entry.admittedToken;
         if (!entry.instance || entry.state !== "running" || !localLive() || !permit
           || (panel && !this.lease.authorize(binding, "view.ui"))) return false;
         try {
@@ -430,14 +431,16 @@ export class RoomPluginController {
         } catch (error) {
           if (error instanceof RoomPluginRuntimeError && error.code === "lease-expired") return false;
           if (current()) this.failEntry(entry, error instanceof SandboxError ? error.code : "host-unavailable",
-            panel ? "ui-event-failed" : "scene-event-failed");
+            panel ? "ui-event-failed" : event.type === "data.public" ? "public-event-failed" : "scene-event-failed");
           return false;
         }
       };
-      const ui = selection?.enabledCapabilities.includes("view.ui") && this.input.createUi ? {
+      const inputs = binding.client?.publicInputs;
+      const needsView = selection?.enabledCapabilities.some(id => id === "view.ui" || id === "input.ui" || id === "view.series" || id === "data.public.read");
+      const ui = selection && needsView && this.input.createUi ? {
         selection, view: this.input.createUi(entry.name, signal, send)
       } : undefined;
-      if (!ui && selection?.enabledCapabilities.some(id => id === "view.ui" || id === "input.ui"))
+      if (!ui && needsView)
         throw new RoomPluginRuntimeError("unsupported-version");
       const grant = binding.client?.scene;
       const scene = grant && this.input.scene?.()?.bind(grant, signal,
@@ -445,8 +448,10 @@ export class RoomPluginController {
       if (grant && !scene) throw new RoomPluginRuntimeError("unsupported-version");
       entry.discardPendingScene = scene?.discardPending;
       if (scene) signal.addEventListener("abort", () => { entry.discardPendingScene = undefined; }, { once: true });
-      const access = scene && selection ? { pick: selection.enabledCapabilities.includes("input.scene"),
-        write: selection.enabledCapabilities.includes("view.scene") } : undefined;
+      const access = selection && (scene || inputs || selection.enabledCapabilities.includes("view.series")) ? {
+        pick: selection.enabledCapabilities.includes("input.scene"), write: selection.enabledCapabilities.includes("view.scene"),
+        series: selection.enabledCapabilities.includes("view.series"), publicNames: inputs?.map(input => input.logicalName)
+      } : undefined;
       const broker = createRoomPluginBroker({ binding: entry.binding, lease: this.lease, clock: this.clock,
         ui, scene,
         currentBinding: () => current() && (entry.state === "loading" || entry.state === "running") ? entry.binding : null,
@@ -477,7 +482,7 @@ export class RoomPluginController {
         return reply;
       };
       const instance = await this.input.start("client" in artifact ? artifact.client : artifact.entry, config, binding.approvedCapabilities,
-        dispatch, signal, artifact.manifest.sdkApiVersion, binding.client ? startDeadline : undefined, !!ui, access);
+        dispatch, signal, artifact.manifest.sdkApiVersion, binding.client ? startDeadline : undefined, selection?.enabledCapabilities.includes("view.ui") ?? false, access);
       if (startDeadline() === undefined) {
         instance.terminate();
         if (current() && binding.client) entry.abort.abort();
@@ -485,6 +490,18 @@ export class RoomPluginController {
       }
       this.startupTiming = instance.startupTiming ? { ...instance.startupTiming } : null;
       entry.instance = instance; entry.state = "running"; ui?.view.activate(); scene?.activate();
+      if (inputs && ui) {
+        for (const input of inputs) {
+          const status = ui.view.publicSource(input.logicalName, input.url);
+          status.onConsent(publicFeed(input, signal, () => {
+            const permit = localLive() && this.lease.authorize(binding, "data.public.read");
+            return permit ? Math.min(permit.deadlineMs, this.input.proof()?.deadlineMs ?? 0) - this.clock() : 0;
+          }, (event, attached) => {
+            status.update(event.stale);
+            void send(event, attached);
+          }));
+        }
+      }
       this.notifyConnection(entry); this.notifySeating(entry, false); this.render();
     } catch (error) {
       if (!current()) return;

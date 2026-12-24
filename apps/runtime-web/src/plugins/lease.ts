@@ -12,7 +12,7 @@ export interface RoomPluginEffectPermit extends Identity {
 const same = (left: Identity, right: Identity) => left.bindingId === right.bindingId && left.generation === right.generation
   && left.bindingRevision === right.bindingRevision && left.artifactSha256 === right.artifactSha256;
 const contentKey = (binding: RoomPluginRuntimeBinding) => JSON.stringify([binding.packageId, binding.pluginId, binding.version,
-  binding.client?.clientPartSha256, binding.client?.clientSha256, binding.client?.ui, binding.client?.scene,
+  binding.client?.clientPartSha256, binding.client?.clientSha256, binding.client?.ui, binding.client?.scene, binding.client?.publicInputs,
   [...binding.approvedCapabilities].sort(), Object.keys(binding.config).sort().map(key => [key, binding.config[key]])]);
 
 /** Native authority fence. Inputs are already parsed/authenticated DTOs, never VM
@@ -102,9 +102,10 @@ export class RoomPluginBindingLease {
     this.permits.add(permit); return permit;
   }
 
-  authorize(binding: RoomPluginRuntimeBinding, capability: RoomPluginCapability | "view.ui" | "input.ui" | "view.scene" | "input.scene"): RoomPluginEffectPermit | null {
+  authorize(binding: RoomPluginRuntimeBinding, capability: RoomPluginCapability | "view.ui" | "view.series" | "data.public.read" | "input.ui" | "view.scene" | "input.scene"): RoomPluginEffectPermit | null {
     const known = this.contents.get(binding.bindingId);
-    const granted = capability === "view.ui" || capability === "input.ui"
+    const granted = capability === "data.public.read" ? !!binding.client?.publicInputs?.length
+      : capability === "view.series" || capability === "view.ui" || capability === "input.ui"
       ? binding.client?.ui?.includes(capability)
       : capability === "view.scene" || capability === "input.scene"
         ? binding.client?.scene?.resources.some(ref => ref.capability === capability)

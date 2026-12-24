@@ -141,15 +141,20 @@ export const VM_BOOTSTRAP = `(() => {
   }
   let facade;
   return freeze({
-    configure(json, capabilitiesJson, version, uiEnabled, sceneEnabled) {
+    configure(json, capabilitiesJson, version, uiEnabled, sceneEnabled, seriesEnabled) {
       const config = freeze(parse(json));
       if (version === "2") {
         const ui = record(["set", (panel, controls) => request("ui.set", { panel, controls }),
           "focus", (panel, name, token) => request("ui.focus", { panel, name, token })]);
         const scene = record(["set", (name, property, value) => request("scene.set", { name, property, value })]);
-        context = { version: 2, allowed: record(["ui.set", true, "ui.focus", true, "scene.set", sceneEnabled === "true"]) };
+        context = { version: 2, allowed: record(["ui.set", true, "ui.focus", true, "scene.set", sceneEnabled === "true",
+          "series.set", seriesEnabled === "true"]) };
         const fields = uiEnabled === "true" ? ["ui", ui] : [];
         if (sceneEnabled === "true") { fields[fields.length] = "scene"; fields[fields.length] = scene; }
+        if (seriesEnabled === "true") {
+          fields[fields.length] = "view";
+          fields[fields.length] = record(["series", (name, points) => request("series.set", { name, points })]);
+        }
         facade = record(["config", config, "sdkApiVersion", 2, "sdk", record(fields)]);
         return;
       }
@@ -179,7 +184,7 @@ export const VM_BOOTSTRAP = `(() => {
       if (name !== "onEvent") return apply(fn, undefined, [facade]);
       const event = parse(json);
       if (facade.sdkApiVersion === 2) {
-        if (event.type === "ui.action" || event.type === "scene.pick") return apply(fn, undefined, [freeze(event), facade]);
+        if (event.type === "ui.action" || event.type === "scene.pick" || event.type === "data.public") return apply(fn, undefined, [freeze(event), facade]);
         if (event.type !== "room.connection") fail("invalid_lifecycle");
         return apply(fn, undefined, [record(["sdkApiVersion", 2, "type", event.type, "state", event.state]), facade]);
       }

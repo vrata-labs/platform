@@ -100,10 +100,11 @@ export function roomPluginRuntimeHttpDto(roomId: string, value: RoomPluginRuntim
     revision: value.revision, leaseExpiresAtMs: value.leaseExpiresAtMs,
     bindings: value.bindings.filter(binding => binding.enabled && (!binding.descriptor || format === 2)).map(binding => {
       const local = value.local?.get(binding.packageId), clientPartSha256 = parts?.get(binding.artifactSha256);
-      if (binding.descriptor && local && (withPublicInputs || !binding.descriptor.catalogRefs.length)) {
+      if (binding.descriptor && local && (withPublicInputs
+        || (!binding.descriptor.catalogRefs.length && !binding.descriptor.capabilities.includes("view.series")))) {
         // A missing hash after re-admission is retryable. An unavailable entry withdraws this generation.
         if (!clientPartSha256) throw new RoomPluginStorageError("plugin_package_not_ready");
-        const ui = binding.descriptor.capabilities.filter(id => id === "input.ui" || id === "view.ui");
+        const ui = binding.descriptor.capabilities.filter(id => id === "input.ui" || id === "view.ui" || id === "view.series");
         const { enabled: _enabled, ...identity } = roomPluginBindingHttpDto(binding);
         return { ...identity, schemaVersion: 2, available: true, clientPartSha256, clientSha256: local.clientSha256, ui,
           ...(binding.descriptor.catalogRefs.length ? { publicInputs: binding.descriptor.catalogRefs.map(publicInputs().resolve) } : {}),

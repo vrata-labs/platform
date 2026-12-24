@@ -132,6 +132,10 @@ export function createRoomPluginAuthorPanel(input: Elements & {
           && target.hostResource === ref.hostResource && target.property === ref.property);
         if (index >= 0) assignments[ref.logicalName] = index;
       }
+      for (const ref of previous?.catalogRefs ?? []) {
+        const index = policy.publicTargets?.findIndex(target => target.targetFingerprint === ref.targetFingerprint);
+        if (index !== undefined && index >= 0) assignments[ref.logicalName] = policy.targets.length + index;
+      }
       current.local = { assignments, readRoles: policy.roles.filter(role => previous?.readRoles.includes(role)) };
     }
     const choice = current.local;
@@ -152,14 +156,20 @@ export function createRoomPluginAuthorPanel(input: Elements & {
         "room-plugin-author-field");
       if (req.resource) row.append(document.createTextNode(`Suggested resource: ${req.resource}`));
       if (req.fallback) row.append(document.createTextNode(` · fallback: ${req.fallback.mode} ${req.fallback.capability ?? ""}`));
-      if ([req.capability, req.fallback?.capability].some(id => id === "input.scene" || id === "view.scene")) {
+      if ([req.capability, req.fallback?.capability].some(id => id === "input.scene" || id === "view.scene" || id === "data.public.read")) {
         const select = element("select"); select.dataset.resource = req.name; select.disabled = !writable();
-        const empty = element("option", "No scene resource"); empty.value = ""; select.append(empty);
+        const empty = element("option", "No resource"); empty.value = ""; select.append(empty);
         policy.targets.forEach((target, index) => {
           if (target.capability !== req.capability && target.capability !== req.fallback?.capability) return;
           const option = element("option", `${target.hostResource} · ${target.property ?? "pick"}`);
           option.value = String(index); select.append(option);
         });
+        if (req.capability === "data.public.read" || req.fallback?.capability === "data.public.read") {
+          policy.publicTargets?.forEach((target, index) => {
+            const option = element("option", `${target.catalogId} · ${target.targetFingerprint}`);
+            option.value = String(policy.targets.length + index); select.append(option);
+          });
+        }
         select.value = Object.hasOwn(choice.assignments, req.name) ? String(choice.assignments[req.name]) : "";
         select.addEventListener("change", () => {
           if (!select.value) delete choice.assignments[req.name]; else choice.assignments[req.name] = Number(select.value);

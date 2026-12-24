@@ -11,7 +11,7 @@ export function loadTrustedPluginWasm(): Promise<WebAssembly.Module> { return tr
 type StatusSink = (request: Extract<RoomPluginRequest, { operation: "status.set" }>) => void;
 export interface PluginSandboxStartOptions extends SupervisorOptions {
   signal?: AbortSignal; sdkApiVersion?: 1 | 2; startDeadline?: () => number | undefined; ui?: boolean;
-  scene?: import("./ui-protocol.js").SceneAccess;
+  scene?: import("./ui-protocol.js").LocalAccess;
 }
 export type PluginSandbox = Pick<PluginKernelClient, "init" | "event" | "dispose" | "terminate" | "state" | "failure" | "exceptionHint" | "wasmMemoryBytes" | "busy" | "startupTiming">;
 

@@ -1,6 +1,6 @@
 import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_SDK_API_VERSION, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
   ROOM_PLUGIN_V2_CAPABILITY_SPECS, ROOM_PLUGIN_V2_LIMITS, validateRoomPluginLogicalName, type RoomPluginV2HostCapability,
-  validateRoomPluginSha256, type RoomPluginBinding, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
+  isPluginPublicUrl, validateRoomPluginDataSchema, validateRoomPluginSha256, type RoomPluginBinding, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
 import { isSceneEffectId, type SceneBundleIntegrity, type SceneResource } from "@vrata/shared-types";
 
@@ -13,9 +13,27 @@ export interface SceneGrant extends SceneBundleIntegrity { resources: readonly S
 export const ROOM_PLUGIN_RUNTIME_CONFIG_BYTES = 64 * 1024;
 export interface RoomPluginRuntimeBinding extends RoomPluginBinding {
   packageId: string; contentUrl: string;
-  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant }>;
+  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant; publicInputs?: readonly PublicInput[] }>;
 }
-type UiCapability = "view.ui" | "input.ui";
+type UiCapability = "view.ui" | "input.ui" | "view.series";
+export type PublicInput = ReturnType<typeof parsePublicInput>;
+
+export function publicTarget(raw: unknown) {
+  const { catalogId, protocolVersion, targetFingerprint } = record(raw);
+  if (typeof catalogId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(catalogId)
+    || /^(?:https?|wss?|ftp|file|data):/i.test(catalogId) || typeof protocolVersion !== "number"
+    || !ROOM_PLUGIN_V2_CAPABILITY_SPECS["data.public.read"].supportedVersions.includes(protocolVersion)) invalid();
+  return { catalogId, protocolVersion, targetFingerprint: validateRoomPluginSha256(targetFingerprint) };
+}
+function parsePublicInput(raw: unknown) {
+  const ref = record(raw);
+  fields(ref, ["catalogId", "protocolVersion", "targetFingerprint", "logicalName", "url", "periodMs", "maxBytes", "schema"]);
+  const { url } = ref, periodMs = counter(ref.periodMs), maxBytes = counter(ref.maxBytes);
+  if (!isPluginPublicUrl(url) || periodMs < ROOM_PLUGIN_LIMITS.timerMinIntervalMs || periodMs > 0x7fffffff
+    || !maxBytes || maxBytes > ROOM_PLUGIN_V2_LIMITS.messageBytes) invalid();
+  return Object.freeze({ ...publicTarget(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName),
+    url, periodMs, maxBytes, schema: validateRoomPluginDataSchema(ref.schema) });
+}
 export function localOfferings(binding: RoomPluginRuntimeBinding) {
   const offerings: RoomPluginV2HostCapability[] = (binding.client?.ui ?? []).map(capability => {
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
@@ -27,6 +45,12 @@ export function localOfferings(binding: RoomPluginRuntimeBinding) {
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
     offerings.push({ capability, versions: spec.supportedVersions, access: spec.access,
       resources: resources.map(({ logicalName: name, access, protocolVersion }) => ({ name, access, protocolVersion })) });
+  }
+  const inputs = binding.client?.publicInputs;
+  if (inputs?.length) {
+    const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS["data.public.read"];
+    offerings.push({ capability: "data.public.read", versions: spec.supportedVersions, access: spec.access,
+      resources: inputs.map(({ logicalName: name, protocolVersion }) => ({ name, protocolVersion, access: spec.access })) });
   }
   return offerings;
 }
@@ -88,7 +112,7 @@ export function roomPluginClientPath(roomId: string, packageId: string, bindingI
 /** Host-only DTO. Never pass the native binding identity or URL into the VM. */
 export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomId: string): RoomPluginRuntimeSnapshot {
   try {
-    const root = record(parseRoomPluginJson(bytes, { maxBytes: ROOM_PLUGIN_RUNTIME_CONFIG_BYTES }));
+    const root = record(parseRoomPluginJson(bytes, { maxBytes: ROOM_PLUGIN_RUNTIME_CONFIG_BYTES, maxDepth: ROOM_PLUGIN_V2_LIMITS.artifactDepth }));
     const { schemaVersion, sdkApiVersion } = root;
     if (schemaVersion === undefined) invalid();
     if (schemaVersion !== 1 && schemaVersion !== 2) throw new RoomPluginRuntimeError("unsupported-version");
@@ -123,11 +147,19 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
       let ui: readonly UiCapability[] | undefined;
       if (format === 2 && Object.hasOwn(value, "ui")) {
         delivery.push("ui");
-        if (!Array.isArray(value.ui) || value.ui.some(id => id !== "view.ui" && id !== "input.ui")
+        if (!Array.isArray(value.ui) || value.ui.some(id => id !== "view.ui" && id !== "input.ui" && id !== "view.series")
           || new Set(value.ui).size !== value.ui.length) invalid();
         ui = Object.freeze([...value.ui].sort());
       }
       const scene = format === 2 && Object.hasOwn(value, "scene") ? parseScene(value.scene) : undefined;
+      let publicInputs: readonly PublicInput[] | undefined;
+      if (format === 2 && Object.hasOwn(value, "publicInputs")) {
+        delivery.push("publicInputs");
+        const refs = value.publicInputs;
+        if (!Array.isArray(refs) || !refs.length || refs.length > ROOM_PLUGIN_V2_LIMITS.capabilities) invalid();
+        publicInputs = Object.freeze(refs.map(parsePublicInput).sort((a, b) => a.logicalName < b.logicalName ? -1 : 1));
+        if (new Set(publicInputs.map(ref => ref.logicalName)).size !== refs.length) invalid();
+      }
       if (scene) delivery.push("scene");
       fields(value, [...identity, ...delivery, "config", "approvedCapabilities", "contentUrl"]);
       const contentUrl = format === 2 ? roomPluginClientPath(roomId, value.packageId, value.bindingId, generation)
@@ -142,7 +174,7 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
         version: value.version, artifactSha256, enabled: true, generation, bindingRevision, config: config as RoomPluginConfig,
         approvedCapabilities, contentUrl, ...(format === 2 ? { client: Object.freeze({
           clientSha256: validateRoomPluginSha256(value.clientSha256), clientPartSha256: validateRoomPluginSha256(value.clientPartSha256),
-          ...(ui ? { ui } : {}), ...(scene ? { scene } : {})
+          ...(publicInputs ? { publicInputs } : {}), ...(ui ? { ui } : {}), ...(scene ? { scene } : {})
         }) } : {}) }));
     }
     return Object.freeze({ schemaVersion, sdkApiVersion, revision, leaseExpiresAtMs, bindings: Object.freeze(bindings),

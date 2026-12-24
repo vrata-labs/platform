@@ -77,7 +77,7 @@ test("runtime requests v2 explicitly, keeps mixed v1, and only retries a missing
       assert.deepEqual(snapshot.bindings, [binding]);
       assert.deepEqual(snapshot.unavailable, mode === "mixed" ? ["external.local"] : undefined);
     }
-    assert.deepEqual(calls, mode === "legacy" || mode === "missing-route" ? ["?schemaVersion=2", ""] : ["?schemaVersion=2"]);
+    assert.deepEqual(calls, mode === "legacy" || mode === "missing-route" ? ["?schemaVersion=2&publicInputs=1", ""] : ["?schemaVersion=2&publicInputs=1"]);
   }
 });
 
