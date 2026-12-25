@@ -216,6 +216,30 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         }
       };
       return {
+        async authorize(request) {
+          const { roomInstance, revision, bindingId, generation, packageId, artifactSha256, descriptorSha256,
+            leaseExpiresAtMs, action } = structuredClone(request);
+          if (!actor.serverAuthority || !Number.isSafeInteger(leaseExpiresAtMs) || now() >= leaseExpiresAtMs
+            || (action.kind !== "command" && action.kind !== "subscribe" && action.kind !== "outcome")
+            || (action.kind === "outcome" && action.senderIdentityId !== actor.proof.identityId)) return false;
+          const allowed = await transact(async tx => {
+            if (tx.roomInstance !== roomInstance || tx.state.revision !== revision) return false;
+            const pkg = await tx.getPackage(packageId);
+            if (!pkg || pkg.artifactSha256 !== artifactSha256) return false;
+            const binding = await tx.getBinding(pkg.pluginId);
+            if (!binding?.descriptor || binding.bindingId !== bindingId || binding.generation !== generation
+              || !bound(binding, pkg) || bindingDescriptorSha256(binding.descriptor) !== descriptorSha256
+              || (action.kind === "outcome" && !binding.descriptor.capabilities.includes("shared.command.send"))
+              || !binding.descriptor.channels.some(c => c.name === action.channel && c.owner === "room")
+              || !eligible(tx, binding, pkg)) return false;
+            // Memory authority can change during either read. No await between the fence and the matrix.
+            check(tx);
+            return now() < leaseExpiresAtMs && leaseExpiresAtMs <= leaseLimit(tx)
+              && allowsPluginChannel(binding, tx.sessionRoles ?? [], action.kind === "command"
+                ? action : { kind: "read", channel: action.channel });
+          });
+          return allowed && now() < leaseExpiresAtMs;
+        },
         snapshot: send => transact(async tx => {
           const candidates: { binding: StoredRoomPluginBinding; pkg: RoomPluginPackage }[] = [];
           const bindings: ServerPluginSnapshot["bindings"] = [];

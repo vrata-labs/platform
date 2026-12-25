@@ -104,7 +104,10 @@ export function assertPluginIdentityFloor(minimum: number): void {
 export function pluginSessionGuard(actor: RoomPluginSessionActor, author = false): RoomEffectGuard {
   if (actor?.actorType !== "room-session" || !actor.proof) throw new RoomPluginAccessError("plugin_identity_not_active");
   return { ...actor.proof, expiresAtSeconds: actor.expiresAtSeconds, permission: "room.join",
-    roomAdministratorAssignmentId: author ? actor.roomAdministratorAssignmentId : undefined };
+    expectedRole: actor.serverAuthority?.role, expectedIsOwner: actor.serverAuthority?.isOwner,
+    expectedAuthorityRevision: actor.serverAuthority?.revision,
+    expectNoRoomAdministratorAssignment: !!actor.serverAuthority && actor.roomAdministratorAssignmentId === undefined,
+    roomAdministratorAssignmentId: author || actor.serverAuthority ? actor.roomAdministratorAssignmentId : undefined };
 }
 
 export function assertPluginAuthor(current: RoomEffectActor, roomType: RoomRecord["roomType"], demo = false): void {

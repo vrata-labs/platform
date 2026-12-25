@@ -97,7 +97,7 @@ export async function revokePostgresAdministratorIdentities(client: PoolClient, 
 export async function assertPostgresEffect(client: PoolClient, guard: RoomEffectGuard, now: () => number = Date.now,
   options: { pollingRead?: boolean; serverAdmission?: boolean } = {}): Promise<RoomEffectActor> {
   const state = await load(client, guard, { identityIds: [guard.identityId],
-    roomAdministrators: guard.roomAdministratorAssignmentId !== undefined,
+    roomAdministrators: guard.roomAdministratorAssignmentId !== undefined || guard.expectNoRoomAdministratorAssignment,
     serverIdentityId: options.serverAdmission ? guard.identityId : undefined,
     checkManagedAccess: options.pollingRead ? "nowait" : true }, false, new Date().toISOString());
   if (!state || state.minimumProtocol < 2) throw new IdentityStorageError("room_not_found");

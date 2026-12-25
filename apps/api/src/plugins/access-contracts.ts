@@ -9,6 +9,8 @@ export interface RoomPluginSessionActor {
   proof: RoomIdentityProof;
   expiresAtSeconds: number;
   roomAdministratorAssignmentId?: string;
+  /** Resolved by Identity v2, never copied from the plugin request. */
+  serverAuthority?: Pick<import("../identity/effect-write-guard.js").RoomEffectActor, "role" | "isOwner"> & { revision: number };
 }
 export interface RoomPluginAdministratorActor {
   actorType: "administrator";
@@ -95,8 +97,24 @@ export interface ServerPluginSnapshot {
   bindings: Array<Pick<StoredRoomPluginBinding, "bindingId" | "generation" | "packageId" | "artifactSha256" | "config">
     & { roomSha256: string; descriptorSha256: string }>;
 }
+export type ServerPluginAction =
+  | { kind: "command"; channel: string; operation: string }
+  | { kind: "subscribe"; channel: string }
+  | { kind: "outcome"; channel: string; senderIdentityId: string };
+export interface ServerPluginAuthorization {
+  roomInstance: string;
+  bindingId: string;
+  generation: number;
+  revision: number;
+  packageId: string;
+  artifactSha256: string;
+  descriptorSha256: string;
+  leaseExpiresAtMs: number;
+  action: ServerPluginAction;
+}
 export interface RoomPluginAccessFactory {
   server(actor: RoomPluginSessionActor, handler: PluginHandler, scene?: PluginScene): {
+    authorize(request: ServerPluginAuthorization): Promise<boolean>;
     snapshot(send: (value: ServerPluginSnapshot) => undefined): Promise<void>;
     module(target: { roomInstance: string; bindingId: string; generation: number; revision: number; leaseExpiresAtMs: number }):
       RoomPluginContentAccess<{ bytes: Uint8Array; roomSha256: string }>;

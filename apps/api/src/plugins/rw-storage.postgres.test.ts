@@ -18,7 +18,7 @@ import { createStoredZip } from "../stored-zip.js";
 import { ROOM_PLUGIN_LIMITS, RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { clientModuleReader, createRoomPluginAccess, roomModuleReader } from "./access.js";
-import { PluginHandlerReplaced, type RoomPluginSessionActor, type ServerPluginSnapshot } from "./access-contracts.js";
+import { PluginHandlerReplaced, type RoomPluginSessionActor, type ServerPluginAction, type ServerPluginSnapshot } from "./access-contracts.js";
 import { allowsPluginChannel, bindingDescriptorSha256, resolvePluginBinding, SceneResourceInventory, type RoomPluginBindingPolicy } from "./access-policy.js";
 import { parseRoomPluginBindingHttpBody } from "./http-dto.js";
 import { createRoomPluginStorage } from "./storage.js";
@@ -319,11 +319,13 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
   const chess = fixture.byKey.v2RoomChess;
   const { manifest } = chess.record;
   assert.ok(manifest.schemaVersion === 2);
-  const base: RoomPluginBindingDescriptorV2 = { ...fixture.bindings.find(item => item.packageId === chess.record.packageId)!.descriptor!,
+  const chessDescriptor = fixture.bindings.find(item => item.packageId === chess.record.packageId)!.descriptor!;
+  const base: RoomPluginBindingDescriptorV2 = { ...chessDescriptor,
+    capabilities: chessDescriptor.capabilities.filter(id => id !== "shared.command.send"),
     policyFingerprint: serverPolicyFingerprint, scene: { version: RW_FIXTURE_SCENE_HASH, contentHash: RW_FIXTURE_SCENE_HASH } };
   const external = fixture.bindings.find(item => item.descriptor?.owner === "external")!.descriptor!;
   const chart = fixture.bindings.find(item => item.descriptor?.capabilities.includes("data.public.read"))!.descriptor!;
-  const capabilities = manifest.capabilities!.map(req => req.capability === "room.execute"
+  const capabilities = manifest.capabilities!.filter(req => req.capability !== "shared.command.send").map(req => req.capability === "room.execute"
     ? { ...req, required: false, fallback: { mode: "hidden" } } : req);
   const expected = { ...manifest, capabilities, configSchema: {
     ...manifest.configSchema, offset: { type: "number" as const, required: false, minimum: -1, maximum: 1 }
@@ -386,7 +388,8 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
   assert.match(delivered[0], /chess-client/);
   assert.match(delivered[1], /export function decide/);
 
-  const actor = { actorType: "room-session" as const, proof, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 };
+  const actor = { actorType: "room-session" as const, proof, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60,
+    serverAuthority: { role: "guest" as const, isOwner: false, revision: 0 } };
   const instanceId = randomUUID();
   const handler = postgres ? { instanceId, generation: (await postgres.activateSurfaceHandler("0", instanceId))! } : null;
   const runtime = createRoomPluginAccess(repository);
@@ -403,6 +406,10 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
   assert.match(snapshot.roomInstance, /^[a-f0-9]{32}$/);
   const target = { ...snapshot.bindings[0], roomInstance: snapshot.roomInstance, revision: snapshot.revision,
     leaseExpiresAtMs: snapshot.leaseExpiresAtMs };
+  const read = { ...target, action: { kind: "subscribe" as const, channel: "board" } };
+  assert.equal(await server.authorize(read), true);
+  assert.equal(await server.authorize({ ...target, action: { kind: "outcome", channel: "board", senderIdentityId: proof.identityId } }), false);
+  assert.equal(await server.authorize({ ...target, action: { kind: "command", channel: "board", operation: "move" } }), false);
   const denied = () => assert.fail("stale server release");
   await assert.rejects(server.module({ ...target, roomInstance: "other" }).prepareBoundContent(packageId));
   await assert.rejects(server.module({ ...target, generation: binding.generation + 1 }).prepareBoundContent(packageId));
@@ -456,6 +463,8 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
     assert.ok(next && next !== handler.generation);
     await assert.rejects(readerForServer.releaseBoundContent(prepared, bytes, denied), PluginHandlerReplaced);
     await assert.rejects(server.snapshot(denied), PluginHandlerReplaced);
+    await assert.rejects(server.authorize({ ...read, leaseExpiresAtMs: Date.now() + ROOM_PLUGIN_LIMITS.bindingLeaseMs }),
+      PluginHandlerReplaced);
   }
 
   const missingResource = isolatedBindingWriter(repository, () => ({ ...policy(), availableResources: [] }))
@@ -482,6 +491,7 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
     const disabled = await disable(after);
     const stored = (await reader.readBindings(scope)).bindings[0];
     assert.equal(stored.enabled, false);
+    if (!postgres) assert.equal(await server.authorize({ ...read, revision: disabled.revision, generation: stored.generation }), false);
     assert.deepEqual(stored.config, { offset: 0 });
     assert.deepEqual(stored.descriptor, base);
     revision = disabled.revision;
@@ -501,6 +511,147 @@ test("Memory validates room grants and delivers both modules for raw negative-ze
 });
 
 for (const backend of ["Memory", "PostgreSQL"]) {
+  test(`${backend} fences plugin commands, subscriptions and private outcomes against the original session`,
+    { skip: backend === "PostgreSQL" && skipPostgres }, async t => {
+      const pool = backend === "PostgreSQL" ? (await createIsolatedPostgres(fn => t.after(fn))).pool : undefined;
+      const storage = pool ? new PostgresStorage(pool) : new MemoryStorage();
+      if (storage instanceof PostgresStorage) await storage.init();
+      await storage.identityProtocol.raise(2);
+      if (pool) await pool.query("update room_identity_protocol_policy set room_plugin_schema_version=2 where singleton");
+      if (storage instanceof MemoryStorage) t.mock.method(storage["identityPolicy"], "currentRoomPluginSchemaVersion", () => 2);
+      const repository = storage instanceof MemoryStorage
+        ? storage["pluginAdapter"].repository : createPostgresRoomPluginAdapter(pool!).repository;
+      const personal = await storage.createPersonalOwnedRoom({
+        tenantId: "demo-tenant", templateId: "personal-workspace-basic", displayName: "Owner"
+      });
+      const { tenantId, roomId } = personal.room;
+      const scope = { tenantId, roomId };
+      const owner = { actorType: "room-session" as const, proof: personal.identity, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 };
+      const member = await storage.roomIdentities.create({ ...scope, displayName: "Player", baseRole: "member",
+        provenance: { kind: "invite", inviteId: randomUUID(), role: "member" } });
+      const { participantId, identityId } = member;
+      const secret = randomUUID();
+      const { sessionToken } = await createRoomIdentityService(storage.roomIdentities, secret)
+        .issueSession(createRoomIdentityCodec(secret).sign(member), scope);
+      const verify = async () => {
+        const session = await resolveRoomRequestV2({ storage, secret, token: sessionToken });
+        assert.ok(session?.roomInstance);
+        return session;
+      };
+      const fixture = await seedMixedLibraryFixture(repository, scope);
+      const binding = fixture.bindings.find(b => b.packageId === fixture.byKey.v2RoomChess.record.packageId)!;
+      const descriptor = binding.descriptor!;
+      let policy = trustedPolicy(descriptor);
+      const access = isolatedBindingWriter(repository, () => policy);
+      t.mock.method(storage.roomPluginAccess, "server", access.server);
+      const instanceId = randomUUID();
+      const handler = storage instanceof PostgresStorage
+        ? { instanceId, generation: (await storage.activateSurfaceHandler("0", instanceId))! } : null;
+      const initial = await verify();
+      const target = { bindingId: binding.bindingId, generation: binding.generation, packageId: binding.packageId,
+        artifactSha256: binding.artifactSha256, descriptorSha256: bindingDescriptorSha256(descriptor), revision: fixture.revision };
+      const request = async (session: typeof initial, action: ServerPluginAction, expected: number,
+        changes: Record<string, unknown> = {}, sessionId = session.sessionId) => {
+        const leaseExpiresAtMs = Date.now() + ROOM_PLUGIN_LIMITS.bindingLeaseMs;
+        const response = pluginHttpResponse();
+        await releaseServerPlugins(storage, session, { handler, roomInstance: session.roomInstance, sessionId,
+          authorize: { ...target, identityId, authorityRevision: session.authority.revision,
+            roomAdministratorAssignmentId: session.roomAdministratorAssignmentId ?? null, leaseExpiresAtMs, action, ...changes }
+        }, response.response, () => assert.fail("authorization cannot read code"));
+        assert.equal(response.captured.statusCode, expected, response.captured.bytes.toString());
+        assert.equal(response.captured.sends, 1);
+        if (expected === 200) assert.deepEqual(response.json(), { allowed: true, leaseExpiresAtMs });
+        else assert.equal(response.json().allowed, undefined);
+      };
+      const command = { kind: "command" as const, channel: "board", operation: "piece.move" };
+      const reset = { ...command, operation: "reset" };
+      const subscribe = { kind: "subscribe" as const, channel: "board" };
+      const outcome = { kind: "outcome" as const, channel: "board", senderIdentityId: identityId };
+      await request(initial, command, 200);
+      await request(initial, subscribe, 200);
+      await request(initial, outcome, 200);
+      await request(initial, reset, 403);
+      await request(initial, { ...outcome, senderIdentityId: owner.proof.identityId }, 403);
+      await request(initial, { ...subscribe, channel: RW_MAX_CHANNEL }, 403);
+      await request(initial, { ...outcome, channel: RW_MAX_CHANNEL }, 403);
+      await request(initial, command, 400, {}, randomUUID());
+      await request(initial, command, 400, { role: "host" });
+      await request(initial, command, 403, { authorityRevision: initial.authority.revision + 1 });
+      await request({ ...initial, expiresAtSeconds: Math.floor(Date.now() / 1000) }, command, 403);
+      if (handler) {
+        const generation = handler.generation;
+        handler.generation = String(BigInt(generation) + 1n);
+        await request(initial, command, 409);
+        handler.generation = generation;
+      }
+      let unlock!: () => void;
+      const held = new Promise<void>(resolve => { unlock = resolve; });
+      let locked!: () => void;
+      const ready = new Promise<void>(resolve => { locked = resolve; });
+      const writer = repository.transaction(scope, async () => { locked(); await held; });
+      await ready;
+      try {
+        await request(initial, command, 403, { leaseExpiresAtMs: Date.now() + 50 });
+      } finally { unlock(); await writer; }
+      for (const change of [{ identityId: owner.proof.identityId }, { generation: binding.generation + 1 },
+        { revision: fixture.revision - 1 }, { packageId: randomUUID() }, { descriptorSha256: "0".repeat(64) },
+        { artifactSha256: "0".repeat(64) }, { leaseExpiresAtMs: Date.now() }]) await request(initial, command, 403, change);
+      policy = { ...policy, currentScene: null };
+      await request(initial, command, 403);
+      policy = trustedPolicy(descriptor);
+      // Pause after the session check, before acquiring the room lock, so the first assignment wins.
+      let entered!: () => void;
+      const waiting = new Promise<void>(resolve => { entered = resolve; });
+      let resume!: () => void;
+      const gate = new Promise<void>(resolve => { resume = resolve; });
+      const delayed = isolatedBindingWriter({ ...repository, async transaction(...args) {
+        entered();
+        await gate;
+        return repository.transaction(...args);
+      } }, () => policy);
+      const pause = t.mock.method(storage.roomPluginAccess, "server", delayed.server);
+      const queued = request(initial, command, 403);
+      await waiting;
+      const assigned = await storage.roomAdministrators.execute(owner, { type: "assign", participantId, expectedRevision: 0 })
+        .finally(() => { pause.mock.restore(); resume(); });
+      await queued;
+      assert.ok(assigned.type === "assign");
+      const delegated = await verify();
+      assert.equal(delegated.authority.revision, initial.authority.revision);
+      await request(delegated, command, 200);
+      assert.equal(await access.author({ ...owner, proof: member, roomAdministratorAssignmentId: assigned.assignment.assignmentId })
+        .authorize(), identityId);
+      await request(delegated, { ...command, channel: "board.piece", operation: "move" }, 403);
+      await request(delegated, reset, 200);
+      const revoked = await storage.roomAdministrators.execute(owner, { type: "revoke",
+        assignmentId: assigned.assignment.assignmentId, expectedRevision: assigned.revision });
+      await request(delegated, reset, 403);
+      await storage.roomAdministrators.execute(owner, { type: "assign", participantId, expectedRevision: revoked.revision });
+      const renewed = await verify();
+      await request(delegated, reset, 403);
+      await request(renewed, reset, 403, { roomAdministratorAssignmentId: delegated.roomAdministratorAssignmentId });
+      await request(renewed, reset, 200);
+      await storage.roomIdentities.transition(scope, owner, renewed.authority.revision,
+        { type: "grant-presenter", targetParticipantId: participantId });
+      await request(renewed, command, 403);
+      await request(renewed, subscribe, 403);
+      const presenter = await verify();
+      await request(presenter, command, 403);
+      await request(presenter, subscribe, 200);
+      await request(presenter, reset, 200);
+      await request(presenter, outcome, 200);
+      await storage.roomIdentities.transition(scope, owner, presenter.authority.revision,
+        { type: "revoke-presenter", targetParticipantId: participantId });
+      const restored = await verify();
+      assert.equal(restored.role, renewed.role);
+      await request(renewed, command, 403);
+      await request(restored, command, 200);
+      await storage.roomIdentities.revoke(scope, identityId, member.authEpoch);
+      await request(restored, reset, 403);
+      await request(restored, subscribe, 403);
+      await request(restored, outcome, 403);
+    });
+
   test(`${backend} rechecks private guest access before server snapshot, preparation and release`,
     { skip: backend === "PostgreSQL" && skipPostgres }, async t => {
       const pool = backend === "PostgreSQL" ? (await createIsolatedPostgres(fn => t.after(fn))).pool : undefined;

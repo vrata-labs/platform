@@ -11,12 +11,16 @@ export interface RoomEffectGuard extends RoomIdentityProof {
   ownerOnly?: boolean;
   hostOrOwner?: boolean;
   roomAdministratorAssignmentId?: string;
+  /** An unassigned participant must still be unassigned when the effect runs. */
+  expectNoRoomAdministratorAssignment?: boolean;
   roomWrite?: boolean;
   /** Periodic read: skip a backed-up connection queue or a busy parent row. */
   pollingRead?: boolean;
   /** Exact current role and ownership of the original proof, when set; false is enforced, never treated as unset. */
   expectedRole?: RoomRole;
   expectedIsOwner?: boolean;
+  /** Reject intervening authority transitions even when the original role has been restored. */
+  expectedAuthorityRevision?: number;
   /** Media issuance: the boundary and room generation the prepared grant names. The fence holds the
    * policy row FOR SHARE, so a codec raise waits for it and a grant naming a retired codec is refused. */
   media?: MediaGrantPin;
@@ -73,6 +77,9 @@ export function assertCurrentEffect(guard: RoomEffectGuard, current: RoomEffectA
     || guard.expectedIsOwner !== undefined && current.isOwner !== guard.expectedIsOwner) {
     throw new IdentityStorageError("identity_role_changed");
   }
+  if (guard.expectNoRoomAdministratorAssignment && current.roomAdministratorAssignmentId !== undefined) {
+    throw new IdentityStorageError("identity_forbidden");
+  }
   const delegated = assertRoomAdministratorPin(guard.roomAdministratorAssignmentId, current.roomAdministratorAssignmentId);
   const allowed = (permission: RoomPermission) => hasRoomPermission(current.permissions, permission)
     || delegated && hasRoomPermission(roomAdministratorResourcePermissions, permission);
@@ -95,5 +102,8 @@ export function assertMemoryEffect(state: IdentityTransaction, guard: RoomEffect
     managedAccess: state.managedAccess,
     roomAdministratorAssignmentId: runtimeRoomAdministratorAssignment(state, identity) };
   assertCurrentEffect(guard, actor, nowMs);
+  if (guard.expectedAuthorityRevision !== undefined && guard.expectedAuthorityRevision !== state.authority.revision) {
+    throw new IdentityStorageError("identity_role_changed");
+  }
   return actor;
 }

@@ -3,7 +3,8 @@ import { IdentityStorageError } from "../identity/contracts.js";
 import type { VerifiedRoomRequestV2 } from "../identity/http-authority.js";
 import type { Storage } from "../storage-contracts.js";
 import { json } from "../http-responses.js";
-import { PluginHandlerReplaced, type PluginHandler } from "./access-contracts.js";
+import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
+import { PluginHandlerReplaced, type PluginHandler, type ServerPluginAuthorization } from "./access-contracts.js";
 import type { RoomPluginBlobStorage } from "./blob-storage.js";
 import { loadPluginScene } from "./local-binding.js";
 import { releasePackagePart } from "./package-http-service.js";
@@ -13,15 +14,36 @@ interface ServerRequest {
   handler: PluginHandler;
   roomInstance: string;
   sessionId: string;
+  authorize?: Omit<ServerPluginAuthorization, "roomInstance"> & {
+    identityId: string; authorityRevision: number; roomAdministratorAssignmentId: string | null;
+  };
   module?: { bindingId: string; generation: number; packageId: string; revision: number; leaseExpiresAtMs: number };
+}
+
+function validAuthorization(value: NonNullable<ServerRequest["authorize"]>) {
+  const hash = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  if (!uuid(value?.bindingId) || !uuid(value.packageId) || !hash(value.artifactSha256) || !hash(value.descriptorSha256)
+    || Object.keys(value).some(key => !["bindingId", "packageId", "artifactSha256", "descriptorSha256",
+      "generation", "revision", "leaseExpiresAtMs", "identityId", "authorityRevision", "roomAdministratorAssignmentId", "action"].includes(key))
+    || !Number.isSafeInteger(value.generation) || !Number.isSafeInteger(value.revision)
+    || !Number.isSafeInteger(value.leaseExpiresAtMs) || !Number.isSafeInteger(value.authorityRevision)
+    || typeof value.identityId !== "string" || typeof value.action?.channel !== "string") return false;
+  const action = value.action;
+  switch (action.kind) {
+    case "subscribe": return Object.keys(action).length === 2;
+    case "outcome": return Object.keys(action).length === 3 && typeof action.senderIdentityId === "string";
+    case "command": return Object.keys(action).length === 3 && typeof action.operation === "string";
+    default: return false;
+  }
 }
 
 /** Entered only after service authentication and resolution of the original RS2 session. */
 export async function releaseServerPlugins(storage: Storage, session: VerifiedRoomRequestV2, input: unknown,
   response: ServerResponse, getBlobs: () => RoomPluginBlobStorage) {
   response.setHeader("cache-control", "no-store");
-  const { handler, roomInstance, sessionId, module } = (input ?? {}) as ServerRequest;
+  const { handler, roomInstance, sessionId, module, authorize } = (input ?? {}) as ServerRequest;
   if (!roomInstance || roomInstance !== session.roomInstance || sessionId !== session.sessionId
+    || (authorize !== undefined && (module !== undefined || !validAuthorization(authorize)))
     || (handler !== null && (!uuid(handler?.instanceId) || typeof handler.generation !== "string"
       || !/^[1-9]\d{0,18}$/.test(handler.generation)))
     || (module !== undefined && (!uuid(module?.bindingId) || !uuid(module?.packageId)
@@ -31,9 +53,33 @@ export async function releaseServerPlugins(storage: Storage, session: VerifiedRo
   }
   const { tenantId, roomId } = session.room;
   const { identityId, participantId, authEpoch } = session.identity;
+  const actor = { actorType: "room-session" as const, proof: { tenantId, roomId, identityId, participantId, authEpoch },
+    expiresAtSeconds: session.expiresAtSeconds };
+  const denied = () => json(response, 403, { error: "plugin_action_denied" });
   try {
-    const server = storage.roomPluginAccess.server({ actorType: "room-session",
-      proof: { tenantId, roomId, identityId, participantId, authEpoch }, expiresAtSeconds: session.expiresAtSeconds,
+    if (authorize) {
+      if (authorize.identityId !== identityId || authorize.authorityRevision !== session.authority.revision
+        || authorize.roomAdministratorAssignmentId !== (session.roomAdministratorAssignmentId ?? null)) return denied();
+      const { leaseExpiresAtMs } = authorize;
+      const remaining = leaseExpiresAtMs - Date.now();
+      if (remaining <= 0 || remaining > ROOM_PLUGIN_LIMITS.bindingLeaseMs) return denied();
+      const decide = async () => {
+        const scene = await loadPluginScene(storage, roomId);
+        if (Date.now() >= leaseExpiresAtMs || response.destroyed) return false;
+        return storage.roomPluginAccess.server({ ...actor,
+          serverAuthority: { role: session.role, isOwner: session.isOwner, revision: session.authority.revision },
+          roomAdministratorAssignmentId: session.roomAdministratorAssignmentId
+        }, handler, scene).authorize({ ...authorize, roomInstance });
+      };
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const timeout = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), remaining); });
+        const allowed = await Promise.race([decide(), timeout]);
+        if (!allowed || Date.now() >= leaseExpiresAtMs || response.destroyed) return denied();
+        return json(response, 200, { allowed: true, leaseExpiresAtMs });
+      } finally { clearTimeout(timer); }
+    }
+    const server = storage.roomPluginAccess.server({ ...actor,
       roomAdministratorAssignmentId: session.role !== "host" && !session.isOwner ? session.roomAdministratorAssignmentId : undefined
     }, handler, await loadPluginScene(storage, roomId));
     if (module) {
@@ -53,6 +99,7 @@ export async function releaseServerPlugins(storage: Storage, session: VerifiedRo
     if (error instanceof IdentityStorageError && error.code === "room_blocked") {
       return json(response, 403, { error: "room_access_denied" });
     }
+    if (authorize && error instanceof IdentityStorageError) return denied();
     json(response, 503, { error: "plugin_configuration_unavailable" });
   }
 }

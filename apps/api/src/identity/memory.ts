@@ -162,7 +162,7 @@ export function createMemoryRoomIdentities(getRoom: (roomId: string) => (Identit
     assertCurrentEffect(guard: RoomEffectGuard) {
       const room = getRoom(guard.roomId);
       const state = room && snapshot(room, { identityIds: [guard.identityId],
-        roomAdministrators: guard.roomAdministratorAssignmentId !== undefined });
+        roomAdministrators: guard.roomAdministratorAssignmentId !== undefined || guard.expectNoRoomAdministratorAssignment });
       if (!state || state.minimumProtocol < 2) throw new IdentityStorageError("room_not_found");
       return assertMemoryEffect(state, guard, now());
     },
