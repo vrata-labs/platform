@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { RoomPluginAccessError, type RoomPluginAccessFactory, type RoomPluginAuthorActor, type RoomPluginCleanupTicket,
   type RoomPluginContentAccess, type RoomPluginContentTicket, type RoomPluginRuntimeSnapshot,
   type RoomPluginSessionActor, type RoomPluginUploadTicket } from "./access-contracts.js";
-import { RoomPluginStorageError, type RoomPluginPackage, type RoomPluginRepository, type RoomPluginScope,
+import { ROOM_PLUGIN_ACCESS_ROLES, RoomPluginStorageError, type RoomPluginPackage, type RoomPluginRepository, type RoomPluginScope,
   type RoomPluginTransaction, type StoredRoomPluginBinding } from "./contracts.js";
 import { allowsPluginChannel, bindingDescriptorSha256, pluginSessionGuard, resolvePluginBinding,
   type RoomPluginBindingPolicy } from "./access-policy.js";
@@ -243,7 +243,8 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         snapshot: send => transact(async tx => {
           const candidates: { binding: StoredRoomPluginBinding; pkg: RoomPluginPackage }[] = [];
           const bindings: ServerPluginSnapshot["bindings"] = [];
-          for (const binding of await tx.listBindings()) {
+          const installed = await tx.listBindings();
+          for (const binding of installed) {
             if (!binding.enabled || !binding.descriptor?.capabilities.includes("room.execute")) continue;
             const pkg = await tx.getPackage(binding.packageId);
             if (bound(binding, pkg)) candidates.push({ binding, pkg });
@@ -252,10 +253,19 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           for (const { binding, pkg } of candidates) {
             if (!binding.descriptor || pkg.manifest.schemaVersion !== 2 || !eligible(tx, binding, pkg)) continue;
             const { bindingId, generation, packageId, artifactSha256, config } = binding;
-            bindings.push({ bindingId, generation, packageId, artifactSha256, config,
+            bindings.push({ bindingId, generation, packageId, artifactSha256, config, manifest: pkg.manifest,
+              channels: binding.descriptor.channels.filter(c => c.owner === "room").map(({ name: channel, permissions }) => ({
+                name: channel,
+                readers: ROOM_PLUGIN_ACCESS_ROLES.filter(role => allowsPluginChannel(binding, [role], { kind: "read", channel })),
+                commands: Object.keys(permissions.operationRoles).sort().map(operation => ({
+                  name: operation, roles: ROOM_PLUGIN_ACCESS_ROLES.filter(role =>
+                    allowsPluginChannel(binding, [role], { kind: "command", channel, operation }))
+                }))
+              })),
               roomSha256: pkg.manifest.roomSha256!, descriptorSha256: bindingDescriptorSha256(binding.descriptor) });
           }
           release(tx, send, { roomInstance: tx.roomInstance!, revision: tx.state.revision, bindings,
+            installedBindingIds: installed.map(binding => binding.bindingId),
             leaseExpiresAtMs: leaseLimit(tx) });
         }),
         module(target) {

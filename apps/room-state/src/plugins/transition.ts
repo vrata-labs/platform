@@ -11,6 +11,8 @@ import type { ServerBinding } from "./configuration.js";
 // Host-only inputs. A process restart also loses the in-memory room state.
 const aliasKey = randomBytes(32);
 export interface TransitionHost {
+  /** Origin of a transferred state; authorization always uses binding.generation. */
+  actorGeneration?: number;
   tenantId: string;
   roomInstance: string;
   binding: Pick<ServerBinding, "bindingId" | "generation" | "config" | "roomSha256">;
@@ -76,7 +78,7 @@ export async function runTransition(host: TransitionHost, request: Transition, s
   const { channel, participantId, hostTimeMs, kind } = request;
   const manifest = validateRoomPluginV2Manifest(host.manifest);
   const definition = manifest.channels?.find(item => item.name === channel);
-  const scope = [tenantId, roomInstance, bindingId, generation, participantId];
+  const scope = [tenantId, roomInstance, bindingId, host.actorGeneration ?? generation, participantId];
   if (definition?.owner !== "room" || !Number.isSafeInteger(generation) || generation <= 0
     || !Number.isSafeInteger(hostTimeMs) || hostTimeMs < 0 || (kind !== "init" && kind !== "decide")
     || ![tenantId, roomInstance, bindingId, participantId].every(id => typeof id === "string" && id.trim())

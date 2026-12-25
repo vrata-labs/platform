@@ -1,11 +1,18 @@
 import { createHash } from "node:crypto";
-import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, type RoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
 import type { createDocumentSurfaceGuard } from "../document-surface-guard.js";
 import { verificationTimeoutMs, verifySessionPath, type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
 
 export class RoomAccessDenied extends Error {}
 
+export type PluginAction =
+  | { kind: "command"; channel: string; operation: string }
+  | { kind: "subscribe"; channel: string }
+  | { kind: "outcome"; channel: string; senderIdentityId: string };
+
 export interface ServerBinding {
+  manifest: RoomPluginV2Manifest;
+  channels: { name: string; readers: string[]; commands: { name: string; roles: string[] }[] }[];
   bindingId: string;
   generation: number;
   packageId: string;
@@ -24,9 +31,14 @@ interface Snapshot {
   sessionId: string;
   handler: Handler;
   revision: number;
+  installedBindingIds: string[];
   bindings: ServerBinding[];
   issuedAtMs: number;
   leaseExpiresAtMs: number;
+}
+
+function validRoles(roles: string[]) {
+  return Array.isArray(roles) && roles.every(role => typeof role === "string");
 }
 
 function valid(snapshot: Snapshot, session: VerifiedRoomSessionV2, handler: Handler) {
@@ -39,9 +51,14 @@ function valid(snapshot: Snapshot, session: VerifiedRoomSessionV2, handler: Hand
     && Number.isSafeInteger(snapshot.revision) && snapshot.revision >= 0
     && Number.isSafeInteger(snapshot.issuedAtMs) && Number.isSafeInteger(snapshot.leaseExpiresAtMs)
     && snapshot.leaseExpiresAtMs <= session.expiresAtSeconds * 1000 && snapshot.leaseExpiresAtMs > snapshot.issuedAtMs
+    && Array.isArray(snapshot.installedBindingIds) && snapshot.installedBindingIds.every(uuid)
     && Array.isArray(snapshot.bindings) && snapshot.bindings.every(b => uuid(b.bindingId) && uuid(b.packageId)
+      && snapshot.installedBindingIds.includes(b.bindingId) && Array.isArray(b.channels)
+      && b.channels.every(c => typeof c.name === "string" && validRoles(c.readers) && Array.isArray(c.commands)
+        && c.commands.every(command => typeof command.name === "string" && validRoles(command.roles)))
       && Number.isSafeInteger(b.generation) && b.generation > 0 && b.generation <= snapshot.revision
       && hash(b.artifactSha256) && hash(b.roomSha256) && hash(b.descriptorSha256)
+      && b.manifest?.roomSha256 === b.roomSha256
       && b.config && typeof b.config === "object" && !Array.isArray(b.config))
     && new Set(snapshot.bindings.map(b => b.bindingId)).size === snapshot.bindings.length;
 }
@@ -51,18 +68,24 @@ export function createConfigurationReader(options: {
 }) {
   const endpoint = new URL(verifySessionPath, options.baseUrl);
   return async (session: VerifiedRoomSessionV2, sessionToken: string, lifetime: AbortSignal) => {
-    const { roomId, participantId, sessionId, roomInstance } = session;
+    const { roomId, roomInstance } = session;
     const { internalToken, guard } = options;
     if (!internalToken || !roomInstance) throw new Error("plugin_authority_required");
     const handler = await guard.registration();
     const signal = AbortSignal.any([lifetime, AbortSignal.timeout(verificationTimeoutMs)]);
-    async function request(requestSignal: AbortSignal, module?: Pick<ServerBinding, "bindingId" | "generation" | "packageId">
-      & { revision: number; leaseExpiresAtMs: number }) {
+    async function request(requestSignal: AbortSignal, optionsForRequest: {
+      module?: Pick<ServerBinding, "bindingId" | "generation" | "packageId"> & { revision: number; leaseExpiresAtMs: number };
+      actor?: VerifiedRoomSessionV2;
+      token?: string;
+      authorize?: object;
+    } = {}) {
+      const { actor = session, token = sessionToken, module, authorize } = optionsForRequest;
       requestSignal.throwIfAborted();
       const response = await (options.fetch ?? fetch)(endpoint, {
         method: "POST", cache: "no-store", redirect: "error", signal: requestSignal,
         headers: { "content-type": "application/json", "x-vrata-internal-token": internalToken! },
-        body: JSON.stringify({ roomId, participantId, sessionToken, pluginRequest: { roomInstance, sessionId, handler, module } })
+        body: JSON.stringify({ roomId, participantId: actor.participantId, sessionToken: token,
+          pluginRequest: { roomInstance, sessionId: actor.sessionId, handler, module, authorize } })
       });
       if (response.status === 410 || response.status === 423) {
         void response.body?.cancel().catch(() => undefined);
@@ -81,10 +104,46 @@ export function createConfigurationReader(options: {
     const snapshot = await (await request(signal)).json() as Snapshot;
     if (!valid(snapshot, session, handler)) throw new Error("invalid_plugin_configuration");
     const { revision, leaseExpiresAtMs } = snapshot;
+    const deadline = started + Math.min(ROOM_PLUGIN_LIMITS.bindingLeaseMs, leaseExpiresAtMs - snapshot.issuedAtMs);
+    const sessionDeadline = (actor: VerifiedRoomSessionV2) =>
+      Math.min(deadline, started + (actor.expiresAtSeconds * 1000 - snapshot.issuedAtMs));
     return {
-      snapshot, deadline: started + Math.min(ROOM_PLUGIN_LIMITS.bindingLeaseMs, leaseExpiresAtMs - snapshot.issuedAtMs),
+      snapshot, deadline, sessionDeadline,
+      async authorize(binding: ServerBinding, actor: VerifiedRoomSessionV2, token: string, action: PluginAction,
+        cancelled: AbortSignal) {
+        const { bindingId, generation, packageId, artifactSha256, descriptorSha256 } = binding;
+        const { identityId, authorityRevision, roomAdministratorAssignmentId } = actor;
+        const expires = Math.min(leaseExpiresAtMs, actor.expiresAtSeconds * 1000);
+        // Both timestamps come from the API, including when the sender expires before the renewing socket.
+        const until = Math.min(sessionDeadline(actor), performance.now() + verificationTimeoutMs);
+        if (actor.tenantId !== snapshot.tenantId || actor.roomId !== roomId || actor.roomInstance !== roomInstance
+          || performance.now() >= until) return 0;
+        // A renewal may have been requested by a different socket. Use only the sender's proof.
+        const controller = new AbortController();
+        const signal = AbortSignal.any([cancelled, controller.signal]);
+        const timer = setTimeout(() => controller.abort(), Math.ceil(until - performance.now()));
+        try {
+          const decision = async () => {
+            const response = await request(signal, { actor, token, authorize: {
+              bindingId, generation, packageId, artifactSha256, descriptorSha256, revision, leaseExpiresAtMs: expires,
+              identityId, authorityRevision, roomAdministratorAssignmentId: roomAdministratorAssignmentId ?? null, action
+            } });
+            const result = await response.json() as { allowed: boolean; leaseExpiresAtMs: number };
+            return result.allowed === true && result.leaseExpiresAtMs === expires && !signal.aborted
+              && performance.now() < until ? until : 0;
+          };
+          return await Promise.race([decision(), new Promise<number>(resolve => {
+            signal.addEventListener("abort", () => resolve(0), { once: true });
+          })]);
+        } finally {
+          clearTimeout(timer);
+          controller.abort();
+        }
+      },
       async load({ bindingId, generation, packageId, roomSha256 }: ServerBinding, loading: AbortSignal) {
-        const response = await request(AbortSignal.any([signal, loading]), { bindingId, generation, packageId, revision, leaseExpiresAtMs });
+        const response = await request(AbortSignal.any([signal, loading]), {
+          module: { bindingId, generation, packageId, revision, leaseExpiresAtMs }
+        });
         const bytes = new Uint8Array(await response.arrayBuffer());
         if (response.headers.get("x-room-sha256") !== roomSha256 || createHash("sha256").update(bytes).digest("hex") !== roomSha256) {
           throw new Error("invalid_plugin_module");

@@ -1,7 +1,7 @@
-import type { LocalPluginPolicy } from "@vrata/room-plugin-sdk";
+import type { LocalPluginPolicy, RoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
 import type { PluginScene } from "./local-binding.js";
 import type { RoomIdentityProof } from "../identity/contracts.js";
-import type { RoomPluginBindingInput, RoomPluginBindings, RoomPluginPackage, RoomPluginScope, StoredRoomPluginBinding } from "./contracts.js";
+import type { RoomPluginAccessRole, RoomPluginBindingInput, RoomPluginBindings, RoomPluginPackage, RoomPluginScope, StoredRoomPluginBinding } from "./contracts.js";
 
 /** Server-verified admission only. Body/query role, IDs or deadlines are never actors. */
 export interface RoomPluginSessionActor {
@@ -94,8 +94,10 @@ export interface ServerPluginSnapshot {
   roomInstance: string;
   revision: number;
   leaseExpiresAtMs: number;
+  installedBindingIds: string[];
   bindings: Array<Pick<StoredRoomPluginBinding, "bindingId" | "generation" | "packageId" | "artifactSha256" | "config">
-    & { roomSha256: string; descriptorSha256: string }>;
+    & { manifest: RoomPluginV2Manifest; roomSha256: string; descriptorSha256: string;
+      channels: { name: string; readers: RoomPluginAccessRole[]; commands: { name: string; roles: RoomPluginAccessRole[] }[] }[] }>;
 }
 export type ServerPluginAction =
   | { kind: "command"; channel: string; operation: string }

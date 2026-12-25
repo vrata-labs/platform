@@ -403,6 +403,8 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
   const [snapshot] = snapshots;
   assert.equal(snapshot.bindings.length, 1);
   assert.equal(snapshot.bindings[0].roomSha256, manifest.roomSha256);
+  assert.deepEqual(snapshot.bindings[0].manifest, expected);
+  assert.deepEqual(snapshot.bindings[0].channels[0].commands.filter(c => c.roles.length), []);
   assert.match(snapshot.roomInstance, /^[a-f0-9]{32}$/);
   const target = { ...snapshot.bindings[0], roomInstance: snapshot.roomInstance, revision: snapshot.revision,
     leaseExpiresAtMs: snapshot.leaseExpiresAtMs };
@@ -754,6 +756,15 @@ test("Memory rechecks the scene after reading the last server package", async ()
   const snapshots: string[][] = [];
   const capture = () => server.snapshot(value => {
     assert.equal(value.leaseExpiresAtMs, window.cutoffMs);
+    assert.deepEqual(value.installedBindingIds, [chess.bindingId, hybrid.bindingId]);
+    if (!switchScene) {
+      const channels = value.bindings[0].channels;
+      const board = channels.find(c => c.name === "board")!;
+      assert.ok(board.readers.includes("member"));
+      assert.deepEqual(board.commands.find(c => c.name === "reset")?.roles, ["host", "owner", "administrator"]);
+      assert.deepEqual(board.commands.find(c => c.name === "piece.move")?.roles, ["member"]);
+      assert.deepEqual(channels.find(c => c.name === "board.piece")?.commands, [{ name: "move", roles: ["host"] }]);
+    }
     snapshots.push(value.bindings.map(b => b.bindingId));
   });
   await capture();

@@ -1722,10 +1722,12 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
         // Reuse the bounded ordered socket bridge; v2 authorization is checked
         // against the real floor AND fresh API authority before every effect.
         readPolicy: async () => {
-          const current = latestVerifiedRoomSession(lastVerified, await verifyV2Session(roomId, participantId, token!,
-            !authority.socketParticipants.has(socket)));
+          const incoming = await verifyV2Session(roomId, participantId, token!, !authority.socketParticipants.has(socket));
+          const current = latestVerifiedRoomSession(lastVerified, incoming);
           if (socket.readyState !== socket.OPEN) throw new SocketAuthorityError(1008, "invalid_session_token");
           lastVerified = current;
+          if (pluginSession) pluginSession.updateSession(current);
+          else plugins.observe(current); // Revoke pending work even while this socket waits for admission.
           const accessUpdate = { ...current,
             sceneMediaSurfaces: current.sceneMediaSurfaces ?? verifiedAccess?.sceneMediaSurfaces,
             roomTemplate: current.roomTemplate ?? verifiedAccess?.roomTemplate };

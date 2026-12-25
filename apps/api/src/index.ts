@@ -2726,6 +2726,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       participantId: session.identity.participantId, displayName: session.identity.displayName,
       authEpoch: session.identity.authEpoch, sessionId: session.sessionId,
       expiresAtSeconds: session.expiresAtSeconds, authorityRevision: session.authority.revision,
+      ...(session.isOwner ? { isOwner: true } : {}),
       role: session.role, permissions: session.permissions,
       ...(session.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: session.roomAdministratorRevision }),
       ...(session.roomAdministratorAssignmentId ? { roomAdministratorAssignmentId: session.roomAdministratorAssignmentId } : {}),

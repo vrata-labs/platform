@@ -1,22 +1,44 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
-import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, type RoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
 import { getRoomPermissions } from "@vrata/shared-types";
 import { createDocumentSurfaceGuard, SurfaceHandlerReplaced } from "../document-surface-guard.js";
 import { latestVerifiedRoomSession, type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
-import { createConfigurationReader } from "./configuration.js";
-import { createRoomBindings, type ActiveBinding } from "./room-bindings.js";
+import { createConfigurationReader, type PluginAction, type ServerBinding } from "./configuration.js";
+import { createRoomBindings, type ActiveBinding, type Member } from "./room-bindings.js";
 
 const session: VerifiedRoomSessionV2 = {
   roomId: "room", tenantId: "tenant", roomInstance: "a".repeat(32), participantId: "member", identityId: "id",
   sessionId: "session", authEpoch: 1, authorityRevision: 1, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60,
   displayName: "Member", role: "member", permissions: getRoomPermissions("member")
 };
-const source = "export function decide() {}";
+const source = `
+  export function init() {
+    return {status:"accepted", state:{count:0, hidden:"private-state"}, publicView:0};
+  }
+  export function decide(state, command, context) {
+    if (command.payload === 2 && state.lastActor !== context.actor) return {status:"rejected", reason:"actor_changed"};
+    state.lastActor = context.actor;
+    if (command.payload === 99) while (true) {}
+    if (command.payload === 0) return {status:"rejected", reason:"illegal", response:77};
+    state.count += command.payload;
+    return {status:"accepted", state, publicView:state.count, response:88};
+  }`;
 const roomSha256 = createHash("sha256").update(source).digest("hex");
-const binding = { bindingId: randomUUID(), packageId: randomUUID(), generation: 2, config: {},
-  roomSha256, descriptorSha256: "b".repeat(64), artifactSha256: "c".repeat(64) };
+const number = { type: "number", minimum: 0, maximum: 100 } as const;
+const counter: RoomPluginV2Manifest = {
+  schemaVersion: 2, sdkApiVersion: 2, id: "counter", version: "1.0.0", displayName: "Counter",
+  configSchema: { speed: { ...number, required: false } }, clientSha256: "0".repeat(64), roomSha256,
+  channels: [{ owner: "room", name: "count", stateVersion: 1,
+    commands: ["add", "reset"].map(name => ({ name, schemaVersion: 1, payloadSchema: number, outcomeSchema: number })),
+    publicSnapshot: { schemaVersion: 1, schema: number } }]
+};
+const binding: ServerBinding = { bindingId: randomUUID(), packageId: randomUUID(), generation: 2, config: {},
+  channels: [{ name: "count", readers: ["member", "host"], commands: [
+    { name: "add", roles: ["member", "host"] }, { name: "reset", roles: ["host", "owner", "administrator"] }
+  ] }],
+  manifest: counter, roomSha256, descriptorSha256: "b".repeat(64), artifactSha256: "c".repeat(64) };
 
 function fixture(t: TestContext, automatic = false) {
   let time = 0;
@@ -24,8 +46,12 @@ function fixture(t: TestContext, automatic = false) {
   t.mock.timers.enable({ apis: automatic ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const advance = (ms: number) => { time += ms; t.mock.timers.tick(ms); };
   const starts: ActiveBinding[] = [];
-  const api = { revision: 3, bindings: [binding], unavailable: false, replaced: false, corrupt: false,
-    activations: 0, snapshots: 0, modules: 0, lease: (_sessionId: string) => 4000,
+  const api = { revision: 3, bindings: [binding], source, unavailable: false, replaced: false, corrupt: false,
+    hidden: [] as string[],
+    authorize: async (_body: { sessionToken: string; participantId: string; pluginRequest: {
+      sessionId: string; authorize: { action: PluginAction; generation: number; revision: number; identityId: string; authorityRevision: number }
+    } }, _signal: AbortSignal): Promise<Response | void> => {},
+    activations: 0, snapshots: 0, modules: 0, issuedAt: () => Date.now(), lease: (_sessionId: string) => 4000,
     waitSnapshot: async (_sessionId: string, _signal: AbortSignal): Promise<Response | void> => {},
     wait: async (_id: string, _signal: AbortSignal): Promise<Response | void> => {} };
   const baseUrl = "http://localhost";
@@ -38,18 +64,25 @@ function fixture(t: TestContext, automatic = false) {
     }
     if (api.replaced) return Response.json({ error: "surface_handler_replaced" }, { status: 409 });
     if (api.unavailable) throw new Error("offline");
-    const { sessionId, roomInstance, handler, module } = body.pluginRequest;
+    const { sessionId, roomInstance, handler, module, authorize } = body.pluginRequest;
+    if (authorize) {
+      const refusal = await api.authorize(body, init!.signal!);
+      return refusal ?? Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs });
+    }
     if (module) {
       api.modules++;
       const refusal = await api.wait(module.bindingId, init!.signal!);
       if (refusal) return refusal;
-      return new Response(api.corrupt ? "bad" : source, { headers: { "x-room-sha256": roomSha256 } });
+      return new Response(api.corrupt ? "bad" : api.source, {
+        headers: { "x-room-sha256": createHash("sha256").update(api.source).digest("hex") }
+      });
     }
     api.snapshots++;
     const refusal = await api.waitSnapshot(sessionId, init!.signal!);
     if (refusal) return refusal;
-    const issuedAtMs = Date.now();
+    const issuedAtMs = api.issuedAt();
     return Response.json({ sessionId, roomInstance, handler, roomId: body.roomId, tenantId: session.tenantId,
+      installedBindingIds: [...api.hidden, ...api.bindings.map(b => b.bindingId)],
       revision: api.revision, bindings: api.bindings, issuedAtMs, leaseExpiresAtMs: issuedAtMs + api.lease(sessionId) });
   };
   const guard = createDocumentSurfaceGuard({ baseUrl, fetch: request, token: "test", onReplaced: () => rooms.dispose() });
@@ -197,7 +230,7 @@ test("a join before the last close event needs a fresh grant but retains state",
   let open = true;
   const first = rooms.join(session, "first", () => open)!;
   await first.refresh();
-  starts[0].state.set("turn", 4);
+  const saved = await advanceCounter(starts[0], first.member);
   open = false;
   const next = rooms.join(session, "next")!;
   assert.equal(starts[0].current(), false);
@@ -206,7 +239,7 @@ test("a join before the last close event needs a fresh grant but retains state",
   first.close();
   assert.equal(api.snapshots, 2);
   assert.ok(starts[1].current());
-  assert.equal(starts[1].state.get("turn"), 4);
+  assert.deepEqual(await starts[1].openQueue().read(next.member, "count"), saved);
 });
 
 test("a closing socket cannot replace the current room with a late snapshot", async t => {
@@ -415,7 +448,7 @@ test("room plugins share registration and one live binding across concurrent joi
   assert.equal(api.modules, 1);
   assert.equal(starts[0].binding.generation, 2);
   assert.equal((await guard.registration())?.generation, "7");
-  starts[0].state.set("turn", 4);
+  const saved = await advanceCounter(starts[0], first.member);
   first.close();
   advance(2200);
   api.revision++;
@@ -427,7 +460,7 @@ test("room plugins share registration and one live binding across concurrent joi
   assert.ok(starts[0].signal.aborted);
   const reconnect = rooms.join(session, "again")!;
   await reconnect.refresh();
-  assert.equal(starts[1].state.get("turn"), 4);
+  assert.deepEqual(await starts[1].openQueue().read(reconnect.member, "count"), saved);
   advance(2200);
   api.replaced = true;
   await reconnect.refresh();
@@ -513,7 +546,7 @@ test("room plugins discard late modules and old state after recreation under the
   const { api, rooms, starts, advance } = fixture(t);
   const original = rooms.join(session, "first")!;
   await original.refresh();
-  starts[0].state.set("turn", 1);
+  const saved = await advanceCounter(starts[0], original.member);
   const recreated = { ...session, roomInstance: "d".repeat(32) };
   assert.throws(() => latestVerifiedRoomSession(session, recreated));
   const next = rooms.join(recreated, "second")!;
@@ -525,7 +558,10 @@ test("room plugins discard late modules and old state after recreation under the
   api.corrupt = false;
   advance(2200);
   await next.refresh();
-  assert.equal(starts[1].state.size, 0);
+  const fresh = await starts[1].openQueue().read(next.member, "count");
+  assert.equal(fresh.status, "snapshot");
+  assert.equal(fresh.snapshot.payload, 0);
+  assert.notEqual(fresh.snapshot.epoch, saved.snapshot.epoch);
   assert.equal(starts[1].scope.roomInstance, recreated.roomInstance);
   const delayed = rooms.join(session, "late")!;
   api.unavailable = true;
@@ -542,4 +578,406 @@ test("room plugins discard late modules and old state after recreation under the
   assert.equal(starts.length, 2);
   await original.refresh();
   assert.equal(api.modules, 4);
+});
+
+const add = (epoch: number, expectedRevision = 0, payload = 1) => ({
+  sdkApiVersion: 2, kind: "command", direction: "host->room", channel: "count", name: "add",
+  schemaVersion: 1, commandId: randomUUID(), epoch, expectedRevision, payload
+} as const);
+
+async function advanceCounter(binding: ActiveBinding, member: Member) {
+  const queue = binding.openQueue();
+  const initial = await queue.read(member, "count");
+  assert.equal(initial.status, "snapshot");
+  const changed = await queue.command(member, add(initial.snapshot.epoch, 0, 4));
+  assert.equal(changed.status, "accepted");
+  assert.equal(changed.snapshot.payload, 4);
+  return { status: "snapshot", snapshot: changed.snapshot };
+}
+
+async function running(t: TestContext) {
+  const f = fixture(t);
+  const first = f.rooms.join(session, "first")!;
+  await first.refresh();
+  const queue = f.starts[0].openQueue();
+  const initial = await queue.read(first.member, "count");
+  assert.equal(initial.status, "snapshot");
+  return { ...f, first, member: first.member, queue, epoch: initial.snapshot.epoch };
+}
+
+test("one binding commits revision 18 once and separates the sender's outcome from the current view", async t => {
+  const { queue, starts, rooms, member, epoch, api } = await running(t);
+  for (let revision = 0; revision < 17; revision++) {
+    assert.equal((await queue.command(member, add(epoch, revision))).status, "accepted");
+  }
+  const other = rooms.join({ ...session, identityId: "bob", sessionId: "second", participantId: "B" }, "second-token")!;
+  const actions: PluginAction[] = [];
+  api.authorize = async body => {
+    const { authorize, sessionId } = body.pluginRequest;
+    actions.push(authorize.action);
+    if (authorize.action.kind === "subscribe") return;
+    assert.deepEqual([sessionId, body.participantId, body.sessionToken, authorize.identityId,
+      authorize.generation, authorize.revision], ["second", "B", "second-token", "bob", 2, 3]);
+  };
+  const rejected = await queue.command(other.member, add(epoch, 17, 0));
+  assert.equal(rejected.status, "rejected");
+  assert.equal(rejected.personal.reason, "illegal");
+  assert.equal(rejected.personal.payload, 77);
+  assert.equal(rejected.personal.revision, 17);
+  actions.length = 0;
+  const [success, conflict] = await Promise.all([
+    queue.command(other.member, add(epoch, 17)), starts[0].openQueue().command(member, add(epoch, 17))
+  ]);
+  assert.equal(success.status, "accepted");
+  assert.equal(conflict.status, "conflict");
+  assert.deepEqual(actions, [{ kind: "outcome", channel: "count", senderIdentityId: "bob" },
+    { kind: "command", channel: "count", operation: "add" }, { kind: "subscribe", channel: "count" }]);
+  assert.equal(success.personal.payload, 88);
+  assert.deepEqual(success.snapshot, { sdkApiVersion: 2, kind: "snapshot", direction: "host->client",
+    channel: "count", schemaVersion: 1, epoch, revision: 18, payload: 18 });
+  assert.deepEqual(conflict, { status: "conflict", snapshot: success.snapshot });
+  assert.doesNotMatch(JSON.stringify([success, conflict, rejected]), /private-state|"state"/);
+  api.authorize = async () => Response.json({}, { status: 403 });
+  assert.deepEqual(await queue.command(member, add(epoch, 17)), { status: "denied" });
+});
+
+test("a read-only binding denies even a hanging command before guest execution and authorization", async t => {
+  const { api, rooms, starts } = fixture(t);
+  api.bindings = [{ ...binding, channels: [{ ...binding.channels[0], commands: [] }] }];
+  const first = rooms.join(session, "first")!;
+  await first.refresh();
+  const queue = starts[0].openQueue();
+  const initial = await queue.read(first.member, "count");
+  assert.equal(initial.status, "snapshot");
+  let requests = 0;
+  api.authorize = async () => { requests++; };
+  assert.deepEqual(await queue.command(first.member, add(initial.snapshot.epoch, 0, 99)), { status: "denied" });
+  assert.equal(requests, 0);
+});
+
+test("a verified role change cancels queued commands and allows new actions on the same socket", async t => {
+  const { queue, api, first, member, epoch, advance } = await running(t);
+  const revisions: number[] = [];
+  let entered!: () => void;
+  const blocked = new Promise<void>(resolve => { entered = resolve; });
+  api.authorize = async body => {
+    const { action, authorityRevision } = body.pluginRequest.authorize;
+    revisions.push(authorityRevision);
+    if (action.kind === "command" && authorityRevision === 1) {
+      entered();
+      await new Promise(() => {});
+    }
+  };
+  const reset = { ...add(epoch), name: "reset" };
+  assert.deepEqual(await queue.command(member, { ...reset, payload: 99 }), { status: "denied" });
+  assert.deepEqual(revisions, []);
+  const pending = [queue.command(member, add(epoch)), queue.command(member, add(epoch))];
+  await blocked;
+  const original = member.authority;
+  first.updateSession({ ...session });
+  assert.ok(!original.aborted);
+  first.updateSession({ ...session, role: "host", permissions: getRoomPermissions("host"), authorityRevision: 2 });
+  assert.ok(original.aborted);
+  assert.deepEqual(await Promise.all(pending), [{ status: "denied" }, { status: "denied" }]);
+  advance(2100);
+  await first.refresh();
+  first.updateSession(session); // A late verification must not restore the former role.
+  const view = await queue.read(member, "count");
+  assert.equal(view.status, "snapshot");
+  assert.equal(view.snapshot.revision, 0);
+  assert.equal((await queue.command(member, reset)).status, "accepted");
+  assert.deepEqual(revisions, [1, 1, 2, 2, 2]);
+});
+
+test("a second socket revokes a delayed read and queued command across the participant's sessions", async t => {
+  const { queue, api, first, member, epoch, rooms } = await running(t);
+  const host = { ...session, role: "host" as const, permissions: getRoomPermissions("host"), authorityRevision: 2 };
+  first.updateSession(host);
+  const second = rooms.join(host, "second")!;
+  const other = rooms.join({ ...host, sessionId: "other", expiresAtSeconds: host.expiresAtSeconds + 10 }, "third")!;
+  let entered!: () => void, release!: () => void;
+  const blocked = new Promise<void>(resolve => { entered = resolve; });
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  const proofs: unknown[] = [];
+  api.authorize = async ({ sessionToken, pluginRequest }) => {
+    proofs.push([sessionToken, pluginRequest.sessionId, pluginRequest.authorize.authorityRevision]);
+    entered();
+    await delayed;
+  };
+  const reset = { ...add(epoch), name: "reset" };
+  const pending = [queue.read(member, "count"), queue.command(member, reset), queue.command(other.member, reset)];
+  await blocked;
+  second.updateSession({ ...session, authorityRevision: 3 });
+  release();
+  assert.deepEqual(await Promise.all(pending), pending.map(() => ({ status: "denied" })));
+  second.close();
+  first.updateSession(host);
+  assert.equal((await queue.command(member, reset)).status, "denied");
+  assert.equal(other.member.session.expiresAtSeconds, host.expiresAtSeconds + 10);
+  for (const sender of [member, other.member]) {
+    const view = await queue.read(sender, "count");
+    assert.equal(view.status, "snapshot");
+    assert.equal(view.snapshot.revision, 0);
+  }
+  assert.deepEqual(proofs, [["first", "session", 2], ["first", "session", 3], ["third", "other", 3]]);
+});
+
+test("admission observes assignment revocation independently of role and never renews an old login", async t => {
+  const { queue, rooms, member, epoch } = await running(t);
+  const assigned = { ...session, roomAdministratorRevision: 1, roomAdministratorAssignmentId: randomUUID() };
+  const proof = { ...assigned, sessionId: "admin", roomAdministratorAdmission: true as const };
+  const admin = rooms.join(proof, "admin")!;
+  const reset = { ...add(epoch), name: "reset" };
+  const grant = member.authority;
+  rooms.observe({ ...session, roomAdministratorRevision: 2 });
+  assert.ok(grant.aborted);
+  assert.equal((await queue.read(admin.member, "count")).status, "denied");
+  admin.updateSession(proof);
+  assert.equal((await queue.command(member, reset)).status, "denied");
+  const fresh = rooms.join({ ...session, sessionId: "fresh", authEpoch: 2 }, "fresh")!;
+  assert.equal((await queue.read(member, "count")).status, "denied");
+  assert.equal((await queue.read(fresh.member, "count")).status, "snapshot");
+});
+
+test("local filter, guest failure, revocation and expired final grant leave the original position intact", async t => {
+  const { queue, api, member, epoch, rooms, delayTimers, starts } = await running(t);
+  const foreign = rooms.join({ ...session, roomId: "other" }, "other")!;
+  assert.equal((await queue.command(foreign.member, add(epoch))).status, "denied");
+  foreign.close();
+  assert.equal((await queue.command(member, { ...add(epoch), epoch: undefined })).status, "invalid");
+  assert.equal((await queue.command(member, { ...add(epoch), name: "unknown" })).status, "invalid");
+  assert.equal((await queue.command(member, add(epoch, 0, 101))).status, "invalid");
+  assert.equal((await queue.command(member, add(epoch, 0, 99))).status, "failed");
+  api.authorize = async body => {
+    if (body.pluginRequest.authorize.action.kind === "outcome") return Response.json({}, { status: 403 });
+  };
+  assert.deepEqual(await queue.command(member, add(epoch)), { status: "denied" });
+  let revoked = false;
+  api.authorize = async body => {
+    if (revoked && body.pluginRequest.authorize.action.kind === "command") return Response.json({}, { status: 403 });
+  };
+  const pending = queue.command(member, add(epoch));
+  await new Promise(resolve => setImmediate(resolve));
+  revoked = true;
+  assert.deepEqual(await pending, { status: "denied" });
+  api.authorize = async body => {
+    if (body.pluginRequest.authorize.action.kind === "command") delayTimers(4000);
+  };
+  assert.deepEqual(await queue.command(member, add(epoch)), { status: "denied" });
+  api.authorize = async () => {};
+  const reconnect = rooms.join(session, "fresh")!;
+  await reconnect.refresh();
+  assert.equal((await queue.command(member, add(epoch))).status, "denied");
+  const accepted = await starts[1].openQueue().command(reconnect.member, add(epoch));
+  assert.equal(accepted.status, "accepted");
+  assert.equal(accepted.snapshot.payload, 1);
+});
+
+test("authorization uses the API clock and bounds the grant by the sender's shorter session", async t => {
+  const { api, rooms, starts, delayTimers } = fixture(t);
+  const now = Math.floor(Date.now() / 1000);
+  const issued = now - 10;
+  api.issuedAt = () => issued * 1000;
+  const first = rooms.join(session, "first")!;
+  await first.refresh();
+  const queue = starts[0].openQueue();
+  const initial = await queue.read(first.member, "count");
+  assert.equal(initial.status, "snapshot");
+  const ahead = rooms.join({ ...session, sessionId: "ahead", expiresAtSeconds: issued + 5 }, "ahead")!;
+  const clock = t.mock.method(Date, "now", () => issued * 1000 + 4500);
+  const actions: string[] = [];
+  api.authorize = async body => {
+    actions.push(body.pluginRequest.authorize.action.kind);
+    if (actions.length === 2) {
+      delayTimers(600);
+      clock.mock.mockImplementation(() => issued * 1000 + 5100);
+    }
+  };
+  const result = await queue.command(ahead.member, add(initial.snapshot.epoch));
+  assert.deepEqual(actions, ["outcome", "command"]);
+  assert.equal(result.status, "accepted");
+  clock.mock.restore();
+  ahead.close();
+  first.close();
+
+  api.issuedAt = () => (now + 10) * 1000;
+  const next = rooms.join(session, "next")!;
+  await next.refresh();
+  const sender = rooms.join({ ...session, sessionId: "short", expiresAtSeconds: now + 11 }, "short")!;
+  api.authorize = async () => { delayTimers(1000); };
+  const resumed = starts[1].openQueue();
+  assert.equal((await resumed.read(sender.member, "count")).status, "denied");
+  assert.equal((await resumed.command(sender.member, add(initial.snapshot.epoch, 1))).status, "denied");
+  assert.equal((await resumed.read(next.member, "count")).status, "snapshot");
+});
+
+test("a full queue and a hung grant do not block another room; timeout cancels without a write", async t => {
+  const { queue, member, starts, rooms, api, epoch, advance, first } = await running(t);
+  const neighbor = rooms.join({ ...session, roomId: "neighbor", roomInstance: "b".repeat(32) }, "neighbor")!;
+  await neighbor.refresh();
+  const otherQueue = starts[1].openQueue();
+  let entered!: (signal: AbortSignal) => void;
+  const blocked = new Promise<AbortSignal>(resolve => { entered = resolve; });
+  api.authorize = async (body, signal) => {
+    if (body.pluginRequest.authorize.action.kind === "command") {
+      entered(signal);
+      await new Promise(() => {});
+    }
+  };
+  const work = Array.from({ length: ROOM_PLUGIN_LIMITS.requestQueueSize }, () => queue.command(member, add(epoch)));
+  const signal = await blocked;
+  assert.equal((await queue.command(member, add(epoch))).status, "busy");
+  assert.equal((await otherQueue.read(neighbor.member, "count")).status, "snapshot");
+  advance(4001);
+  assert.ok(signal.aborted);
+  assert.ok((await Promise.all(work)).every(r => r.status === "denied"));
+  await first.refresh();
+  const resumed = await starts.at(-1)!.openQueue().read(member, "count");
+  assert.equal(resumed.status, "snapshot");
+  assert.equal(resumed.snapshot.revision, 0);
+  assert.equal(resumed.snapshot.epoch, epoch);
+});
+
+test("returning after a gap in server ownership requires reset; a new binding starts independently", async t => {
+  const { queue, member, starts, api, epoch, advance, first } = await running(t);
+  assert.equal((await queue.command(member, add(epoch))).status, "accepted");
+  api.bindings = [];
+  api.hidden = [binding.bindingId];
+  api.revision++;
+  advance(2100);
+  await first.refresh();
+  assert.ok(starts[0].signal.aborted);
+  api.hidden = [];
+  api.bindings = [{ ...binding, generation: ++api.revision }, { ...binding, bindingId: randomUUID(), generation: ++api.revision }];
+  advance(2100);
+  await first.refresh();
+  const returned = starts.find(s => s.binding.generation === 5)!;
+  const fresh = starts.find(s => s.binding.generation === 6)!;
+  const change = { fromGeneration: 2, toGeneration: 5, decision: "transfer" } as const;
+  assert.throws(() => returned.openQueue(), /confirmation/);
+  assert.throws(() => returned.openQueue(change), /missing_state/);
+  assert.throws(() => fresh.openQueue({ ...change, toGeneration: 6 }), /missing_state/);
+  assert.equal((await fresh.openQueue().read(member, "count")).status, "snapshot");
+  const reset = returned.openQueue({ ...change, decision: "reset" });
+  const view = await reset.read(member, "count");
+  assert.equal(view.status, "snapshot");
+  assert.notEqual(view.snapshot.epoch, epoch);
+  assert.equal(view.snapshot.revision, 0);
+  assert.equal((await reset.command(member, add(epoch, 1))).status, "conflict");
+
+  // Delete one hidden and one visible binding. Reuse IDs in the double to detect retained reset markers.
+  api.hidden = [binding.bindingId];
+  api.bindings = [fresh.binding];
+  api.revision++;
+  advance(2100);
+  await first.refresh();
+  api.hidden = [];
+  api.bindings = [];
+  api.revision++;
+  advance(2100);
+  await first.refresh();
+  api.bindings = [binding, fresh.binding].map(b => ({ ...b, generation: ++api.revision }));
+  advance(2100);
+  await first.refresh();
+  assert.equal(starts.length, 5);
+  for (const active of starts.slice(-2)) assert.doesNotThrow(() => active.openQueue());
+});
+
+test("disable and re-enable between polls cannot restore the position after the last socket leaves", async t => {
+  const { queue, member, starts, api, epoch, first, rooms } = await running(t);
+  assert.equal((await queue.command(member, add(epoch))).status, "accepted");
+  first.close();
+  api.bindings = [];
+  api.revision++;
+  api.bindings = [{ ...binding, generation: ++api.revision }];
+  const next = rooms.join(session, "next")!;
+  await next.refresh();
+  const change = { fromGeneration: binding.generation, toGeneration: api.revision, decision: "transfer" } as const;
+  assert.throws(() => starts[1].openQueue(), /confirmation/);
+  assert.throws(() => starts[1].openQueue(change), /missing_state/);
+  const reset = starts[1].openQueue({ ...change, decision: "reset" });
+  const view = await reset.read(next.member, "count");
+  assert.equal(view.status, "snapshot");
+  assert.notEqual(view.snapshot.epoch, epoch);
+  assert.equal(view.snapshot.revision, 0);
+  assert.equal(view.snapshot.payload, 0);
+});
+
+const channel = counter.channels![0];
+const incompatiblePackages: Record<string, RoomPluginV2Manifest> = {
+  application: { ...counter, id: "another" },
+  owner: { ...counter, channels: [{ ...channel, owner: "external", connection: "remote" }, { ...channel, name: "local" }] },
+  state: { ...counter, channels: [{ ...channel, stateVersion: 2 }] },
+  snapshot: { ...counter, channels: [{ ...channel, publicSnapshot: { ...channel.publicSnapshot, schemaVersion: 2 } }] }
+};
+for (const [kind, manifest] of Object.entries(incompatiblePackages)) {
+  test(`equal module bytes cannot hide a change of ${kind} in the active package`, async t => {
+    const { member, starts, api, epoch, first, advance } = await running(t);
+    api.bindings = [{ ...binding, packageId: randomUUID(), artifactSha256: "d".repeat(64), generation: ++api.revision, manifest }];
+    advance(2100);
+    await first.refresh();
+    const change = { fromGeneration: binding.generation, toGeneration: api.revision, decision: "transfer" } as const;
+    assert.throws(() => starts[1].openQueue(change), /incompatible_channel/);
+    if (kind === "snapshot") {
+      const reset = starts[1].openQueue({ ...change, decision: "reset" });
+      const view = await reset.read(member, "count");
+      assert.equal(view.status, "snapshot");
+      assert.equal(view.snapshot.schemaVersion, 2);
+      assert.notEqual(view.snapshot.epoch, epoch);
+    } else {
+      api.bindings = [{ ...binding, generation: ++api.revision }];
+      advance(2100);
+      await first.refresh();
+      assert.throws(() => starts[2].openQueue({ ...change, toGeneration: api.revision }), /missing_state/);
+    }
+  });
+}
+
+test("upgrade, rollback and config change fence pending work and require a compatible transfer or reset", async t => {
+  const { queue, member, starts, api, epoch, advance, first } = await running(t);
+  assert.equal((await queue.command(member, add(epoch))).status, "accepted");
+  let entered!: () => void, resume!: () => void;
+  const blocked = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { resume = resolve; });
+  api.authorize = async body => {
+    if (body.pluginRequest.authorize.action.kind === "command") {
+      entered();
+      await held;
+    }
+  };
+  const pending = [queue.command(member, add(epoch, 1)), queue.command(member, add(epoch, 1))];
+  await blocked;
+  async function replace(next: typeof binding) {
+    api.bindings = [{ ...next, generation: ++api.revision }];
+    advance(2100);
+    await first.refresh();
+    return starts.at(-1)!;
+  }
+  api.source = source + "\n// next";
+  const next = { ...counter, version: "2.0.0", roomSha256: createHash("sha256").update(api.source).digest("hex") };
+  const upgraded = await replace({ ...binding, packageId: randomUUID(), manifest: next, roomSha256: next.roomSha256 });
+  resume();
+  assert.ok((await Promise.all(pending)).every(r => r.status === "denied"));
+  assert.throws(() => upgraded.openQueue(), /confirmation/);
+  const transfer = { fromGeneration: 2, toGeneration: 4, decision: "transfer" } as const;
+  const updated = upgraded.openQueue(transfer);
+  assert.equal((await updated.command(member, add(epoch, 1, 2))).status, "accepted");
+  api.source = source;
+  const rollback = await replace(binding);
+  assert.throws(() => rollback.openQueue(transfer), /confirmation/);
+  const restored = rollback.openQueue({ fromGeneration: 4, toGeneration: 5, decision: "transfer" });
+  const view = await restored.read(member, "count");
+  assert.equal(view.status, "snapshot");
+  assert.equal(view.snapshot.payload, 3);
+  assert.equal(view.snapshot.epoch, epoch);
+  assert.equal((await restored.command(member, add(epoch, 2, 2))).status, "accepted");
+  const reconfigured = await replace({ ...binding, config: { speed: 2 } });
+  assert.throws(() => reconfigured.openQueue(), /confirmation/);
+  const reset = reconfigured.openQueue({ fromGeneration: 5, toGeneration: 6, decision: "reset" });
+  const stale = await reset.read(member, "count");
+  assert.equal(stale.status, "snapshot");
+  assert.notEqual(stale.snapshot.epoch, epoch);
+  assert.equal(stale.snapshot.revision, 0);
+  assert.equal((await reset.command(member, add(epoch))).status, "conflict");
+  assert.equal((await restored.command(member, add(epoch, 2))).status, "denied");
 });

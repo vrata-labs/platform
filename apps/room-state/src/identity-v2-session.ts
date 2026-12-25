@@ -13,6 +13,7 @@ export interface VerifiedRoomSessionV2 {
   sessionId: string;
   expiresAtSeconds: number;
   authorityRevision: number;
+  isOwner?: true;
   role: RoomRole;
   permissions: RoomPermission[];
   roomAdministratorAssignmentId?: string;
@@ -98,6 +99,7 @@ function validSession(value: unknown, roomId: string, participantId: string): va
   const result = value as VerifiedRoomSessionV2;
   const permissions = isRoomRole(result.role) ? getRoomPermissions(result.role) : null;
   return result.roomId === roomId && result.participantId === participantId
+    && (result.isOwner === undefined || result.isOwner === true)
     && (result.roomInstance === undefined || typeof result.roomInstance === "string" && /^[a-f0-9]{32}$/.test(result.roomInstance))
     && (result.roomAdministratorRevision === undefined ? result.roomAdministratorAssignmentId === undefined
       : Number.isSafeInteger(result.roomAdministratorRevision) && result.roomAdministratorRevision >= 0

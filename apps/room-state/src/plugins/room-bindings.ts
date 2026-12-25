@@ -1,7 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { identityPollIntervalMs } from "../identity-boundary.js";
-import type { VerifiedRoomSessionV2 } from "../identity-v2-session.js";
+import { latestVerifiedParticipantAuthority, latestVerifiedRoomSession, type VerifiedParticipantAuthority,
+  type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
 import { RoomAccessDenied, type createConfigurationReader, type ServerBinding } from "./configuration.js";
+import { BindingMemory } from "./binding-queue.js";
 
 type ReadConfiguration = ReturnType<typeof createConfigurationReader>;
 type Configuration = Awaited<ReturnType<ReadConfiguration>>;
@@ -12,35 +14,72 @@ export interface ActiveBinding {
   scope: Scope;
   binding: ServerBinding;
   module: Uint8Array;
-  state: Map<string, unknown>;
   signal: AbortSignal;
   current(): boolean;
+  openQueue: ReturnType<BindingMemory["attach"]>;
 }
 
 interface Slot {
   binding: ServerBinding;
-  state: ActiveBinding["state"];
+  memory: BindingMemory;
   loading?: AbortController;
   active?: { lifetime: AbortController; instance: ActiveBinding };
 }
 
-interface Member {
-  session: VerifiedRoomSessionV2;
-  token: string;
-  socket: AbortSignal;
+export interface Member {
+  readonly session: VerifiedRoomSessionV2;
+  readonly authority: AbortSignal;
+  readonly token: string;
+  readonly socket: AbortSignal;
   alive(): boolean;
   close(): void;
 }
 
+class ParticipantAuthority {
+  private current?: VerifiedParticipantAuthority & { isOwner?: true };
+  private lifetime = new AbortController();
+  sockets = 0;
+
+  observe(incoming: VerifiedRoomSessionV2) {
+    const previous = this.current;
+    const latest = latestVerifiedParticipantAuthority(previous, incoming);
+    const isOwner = latest.authorityRevision === incoming.authorityRevision ? incoming.isOwner : previous?.isOwner;
+    this.current = { ...latest, isOwner };
+    if (previous && (previous.authEpoch !== latest.authEpoch || previous.authorityRevision !== latest.authorityRevision
+      || previous.isOwner !== isOwner || previous.roomAdministratorAssignmentId !== latest.roomAdministratorAssignmentId)) {
+      const old = this.lifetime;
+      this.lifetime = new AbortController();
+      old.abort();
+    }
+  }
+
+  // Keep the socket's proof and expiry. A new login or administrator assignment cannot renew that proof.
+  session(proof: VerifiedRoomSessionV2) {
+    const current = this.current!;
+    if (proof.authEpoch !== current.authEpoch) return proof;
+    return { ...proof, ...current, roomAdministratorAssignmentId: current.roomAdministratorAssignmentId };
+  }
+
+  signal(proof: VerifiedRoomSessionV2, expiry: AbortSignal) {
+    const current = this.current!;
+    if (proof.authEpoch !== current.authEpoch || (proof.roomAdministratorAdmission
+      && proof.roomAdministratorAssignmentId !== current.roomAdministratorAssignmentId)) return AbortSignal.abort();
+    return AbortSignal.any([this.lifetime.signal, expiry]);
+  }
+}
+
 class RoomBindings {
+  private configuration?: Configuration;
   private revision = -1;
   private readonly slots = new Map<string, Slot>();
+  private readonly detached = new Map<string, BindingMemory>();
   private deadline = 0;
   private leaseExpiresAtMs = 0;
   private expiry?: NodeJS.Timeout;
   private pending?: { controller: AbortController; socket: AbortSignal; early: boolean };
   private renewAt = 0;
   private readonly members = new Set<Member>();
+  private readonly participants = new Map<string, ParticipantAuthority>();
   private renewal?: NodeJS.Timeout;
   private disposed = false;
 
@@ -55,6 +94,7 @@ class RoomBindings {
   }
 
   private suspend() {
+    this.configuration = undefined;
     clearTimeout(this.expiry);
     this.deadline = 0;
     this.leaseExpiresAtMs = 0;
@@ -75,17 +115,30 @@ class RoomBindings {
     this.forget();
     clearInterval(this.renewal);
     this.members.clear();
+    this.participants.clear();
     this.pending?.controller.abort();
     this.suspend();
     this.slots.clear();
+    this.detached.clear();
+  }
+
+  observe(session: VerifiedRoomSessionV2) {
+    this.participants.get(session.participantId)?.observe(session);
   }
 
   join(session: VerifiedRoomSessionV2, token: string, alive: () => boolean) {
+    const { participantId } = session;
+    const participant = this.participants.get(participantId) ?? new ParticipantAuthority();
+    participant.observe(session);
+    participant.sockets++;
+    this.participants.set(participantId, participant);
     const socket = new AbortController();
     const close = () => {
       if (socket.signal.aborted) return;
       socket.abort();
       this.members.delete(member);
+      participant.sockets--;
+      if (!participant.sockets) this.participants.delete(participantId);
       // The cancelled fetch may settle after the old grant expires. Hand off now;
       // its aborted signal prevents a late response from replacing the new snapshot.
       if (this.pending?.socket === socket.signal) {
@@ -100,7 +153,24 @@ class RoomBindings {
         if (this.owner.current !== this) this.dispose();
       }
     };
-    const member: Member = { session, token, socket: socket.signal, alive, close };
+    let expiry = new AbortController();
+    const member: Member = {
+      get session() { return participant.session(session); },
+      get authority() { return participant.signal(session, expiry.signal); },
+      token, socket: socket.signal, alive, close
+    };
+    const updateSession = (incoming: VerifiedRoomSessionV2) => {
+      if (socket.signal.aborted || this.disposed) return;
+      const next = latestVerifiedRoomSession(session, incoming);
+      participant.observe(next);
+      const changed = next.expiresAtSeconds !== session.expiresAtSeconds;
+      session = next;
+      if (changed) {
+        const previous = expiry;
+        expiry = new AbortController();
+        previous.abort();
+      }
+    };
     this.members.add(member);
     // Socket policy polls can block on document mutations. The configuration API
     // verifies the selected member's session again on each independent renewal.
@@ -116,7 +186,7 @@ class RoomBindings {
     }, identityPollIntervalMs).unref();
     // A longer session can arrive after the short grant's alternate search but before renewAt.
     let firstRefresh = true;
-    return { refresh: () => {
+    return { member, updateSession, refresh: () => {
       const alternate = firstRefresh && performance.now() < this.renewAt && this.leaseExpiresAtMs > 0
         && session.expiresAtSeconds * 1000 > this.leaseExpiresAtMs && this.needsEarlyRenewal();
       firstRefresh = false;
@@ -223,9 +293,29 @@ class RoomBindings {
       const module = await config.load(slot.binding, loading.signal);
       if (loading.signal.aborted || !this.isLive(member) || performance.now() >= Math.min(config.deadline, this.deadline)) return;
       const lifetime = new AbortController();
-      const instance = {
-        scope: this.scope, binding: slot.binding, module, state: slot.state, signal: lifetime.signal,
-        current: () => !lifetime.signal.aborted && performance.now() < this.deadline && this.hasOpenSocket()
+      const { bindingId, generation } = slot.binding;
+      const current = () => !lifetime.signal.aborted && this.slots.get(bindingId) === slot
+        && slot.binding.generation === generation && performance.now() < this.deadline && this.hasOpenSocket();
+      const instance: ActiveBinding = {
+        scope: this.scope, binding: slot.binding, module, signal: lifetime.signal,
+        current,
+        openQueue: slot.memory.attach({
+          ...this.scope, roomInstance: this.scope.roomInstance!, binding: slot.binding, module,
+          signal: lifetime.signal, current,
+          member: member => this.members.has(member) && this.isLive(member)
+            && !!this.configuration && performance.now() < this.configuration.sessionDeadline(member.session),
+          authorize: async (member, action, signal) => {
+            const grant = this.configuration;
+            if (!grant || !current()) return 0;
+            try {
+              const until = await grant.authorize(slot.binding, member.session, member.token, action, signal);
+              return this.revision === grant.snapshot.revision ? until : 0;
+            } catch (error) {
+              if (error instanceof RoomAccessDenied && !signal.aborted) this.revokeAccess();
+              return 0;
+            }
+          }
+        })
       };
       slot.active = { lifetime, instance };
       try { this.start?.(instance); }
@@ -237,7 +327,8 @@ class RoomBindings {
     }
   }
 
-  private reconcile({ snapshot, deadline }: Configuration) {
+  private reconcile(config: Configuration) {
+    const { snapshot, deadline } = config;
     const { revision, bindings } = snapshot;
     if (revision < this.revision) throw new Error("stale_plugin_configuration");
     const incoming = new Map<string, ServerBinding>();
@@ -250,14 +341,33 @@ class RoomBindings {
       }
       incoming.set(binding.bindingId, binding);
     }
-    if (performance.now() >= this.deadline) this.suspend();
+    if (performance.now() >= this.deadline || !isDeepStrictEqual(this.configuration?.snapshot.handler, snapshot.handler)) {
+      this.suspend();
+    }
+    this.configuration = config;
+    const installed = new Set(snapshot.installedBindingIds);
+    for (const id of this.detached.keys()) {
+      if (!installed.has(id)) this.detached.delete(id);
+    }
     for (const [id, slot] of this.slots) {
       if (incoming.get(id)?.generation === slot.binding.generation) continue;
       this.stop(slot);
-      this.slots.delete(id);
+      const next = incoming.get(id);
+      if (next) {
+        slot.memory.replace(slot.binding.generation, this.revision, next.generation);
+        this.slots.set(id, { binding: next, memory: slot.memory });
+      } else {
+        if (installed.has(id)) {
+          slot.memory.detach(slot.binding.generation);
+          this.detached.set(id, slot.memory);
+        }
+        this.slots.delete(id);
+      }
     }
     for (const [id, binding] of incoming) {
-      if (!this.slots.has(id)) this.slots.set(id, { binding, state: new Map() });
+      if (this.slots.has(id)) continue;
+      this.slots.set(id, { binding, memory: this.detached.get(id) ?? new BindingMemory() });
+      this.detached.delete(id);
     }
     this.revision = revision;
     this.deadline = deadline;
@@ -274,11 +384,15 @@ export function createRoomBindings(read: ReadConfiguration, start?: (binding: Ac
   const rooms = new Map<string, RoomBindings>();
   const owners = new Map<string, { current?: RoomBindings }>();
   let closed = false;
+  const roomKey = ({ tenantId, roomId, roomInstance }: Scope) => JSON.stringify([tenantId, roomId, roomInstance]);
   return {
+    observe(session: VerifiedRoomSessionV2) {
+      rooms.get(roomKey(session))?.observe(session);
+    },
     join(session: VerifiedRoomSessionV2, token: string, alive = () => true) {
       const { tenantId, roomId, roomInstance } = session;
       if (closed || !roomInstance) return;
-      const key = JSON.stringify([tenantId, roomId, roomInstance]);
+      const key = roomKey(session);
       // Removing the last socket can dispose a room awaiting its first snapshot.
       rooms.get(key)?.removeClosingMembers();
       const existing = rooms.get(key);
