@@ -3,6 +3,7 @@ import type { RawData, WebSocket } from "ws";
 import { isAvatarReliableStatePayload } from "./schema.js";
 
 export interface IdentityProtocolPolicy { minimumProtocolVersion: number; roomRequiresV2: boolean }
+export const identityPollIntervalMs = 1000;
 export type ReadIdentityProtocolPolicy = (roomId: string) => Promise<IdentityProtocolPolicy>;
 export interface IdentityBoundaryDenial { code: number; reason: string; queuedMessages: number; queuedBytes: number; errorKind?: string }
 
@@ -177,7 +178,7 @@ export function guardLegacySocket(input: {
     timer = setInterval(() => {
       if (poll || checkingCommand || !open()) return;
       poll = check().finally(() => { poll = undefined; });
-    }, input.pollIntervalMs ?? 1000);
+    }, input.pollIntervalMs ?? identityPollIntervalMs);
     timer.unref();
     await drain();
   })();

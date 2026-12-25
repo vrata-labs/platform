@@ -108,7 +108,7 @@ import {
 import {
   assertLegacyControlLease, captureLegacyRoomControl, reduceLegacyRoomControl, type LegacyRoomControlInput, type LegacyRoomControlOptions
 } from "./identity/legacy-room-control.js";
-import { isRoomDisabled, sanitizeSessionControlState } from "./room-session-control.js";
+import { isRoomDisabled, managedRoomCutoffMs, sanitizeSessionControlState } from "./room-session-control.js";
 import { createRoomEffectFacade } from "./identity/effect-facade.js";
 import { createMemoryTelemetryStage, type MemoryTelemetrySink } from "./identity/memory-telemetry-stage.js";
 import { assertVirtualRoomDeadline, captureVirtualRoomGuard, runVirtualRoomEffect } from "./identity/virtual-effect-facade.js";
@@ -126,6 +126,7 @@ import { IdentityStorageError, type RoomIdentityRecord } from "./identity/contra
 import { createMemoryIdentityProtocol, createPostgresIdentityProtocol } from "./identity/protocol.js";
 import { createMemoryRoomPlugins } from "./plugins/memory.js";
 import { createPostgresRoomPluginAdapter, preparePostgresRoomPluginRemoval } from "./plugins/postgres.js";
+import { isPrivateGuestIdentity, privateRoomGuestGrantActive } from "./private-room-guest-access.js";
 import { installRoomPluginSchema } from "./plugins/postgres-schema.js";
 import { assertPluginAuthor, pluginSessionGuard } from "./plugins/access-policy.js";
 import { MemoryIntegrationOperations, PostgresIntegrationOperations } from "./storage-integration-operations.js";
@@ -349,16 +350,26 @@ export class MemoryStorage implements Storage {
       (roomId, command) => this.roomReadKeys.manage(roomId, command),
       (roomId, change) => this.roomMonitorChanges.set(roomId, change), this);
     this.pluginAdapter = createMemoryRoomPlugins(roomId => this.rooms.get(roomId), {
+      roomInstance: roomId => this.mediaIncarnation(roomId),
+      managedWindow: roomId => {
+        const room = this.rooms.get(roomId);
+        return room?.managed ? { status: room.managed.status, cutoffMs: managedRoomCutoffMs(room)! } : undefined;
+      },
       minimum: () => this.identityPolicy.current(),
       pluginSchemaVersion: () => this.identityPolicy.currentRoomPluginSchemaVersion(),
       now: identityNow,
       recordPageChange: (roomId, change) => this.roomMonitorChanges.set(roomId, change),
-      check: (actor, author) => {
+      check: (actor, author, server) => {
         const scope = actor.actorType === "room-session" ? actor.proof : actor.scope;
         const room = this.rooms.get(scope.roomId);
         if (!room || room.tenantId !== scope.tenantId) throw new IdentityStorageError("room_not_found");
         if (actor.actorType === "room-session") {
           const current = this.identityAdapter.assertCurrentEffect(pluginSessionGuard(actor, author));
+          const { provenance } = current.identity;
+          if (server && isPrivateGuestIdentity(room, provenance)
+            && !privateRoomGuestGrantActive(room, this.managedRooms.currentGrant(provenance.grantId))) {
+            throw new IdentityStorageError("identity_forbidden");
+          }
           if (author) assertPluginAuthor(current, room.roomType);
           return current;
         } else if (actor.actorType === "page-session") {
@@ -1659,7 +1670,7 @@ export class PostgresStorage implements Storage {
         assertMediaGrantPin(guard.media, { codec: policy?.media_codec, namespace: policy?.media_namespace, incarnation,
           accessEpoch: await this.lockedAccessEpoch(client, guard.roomId) });
       }
-      const current = await assertPostgresEffect(client, guard, this.identityNow, pollingRead);
+      const current = await assertPostgresEffect(client, guard, this.identityNow, { pollingRead });
       // The parent lock pins role/epoch, but awaited SQL can outlive the original
       // session deadline: recheck it before each operation and before COMMIT.
       const check = () => { checkAlive(); assertCurrentEffect(guard, current, this.identityNow()); };

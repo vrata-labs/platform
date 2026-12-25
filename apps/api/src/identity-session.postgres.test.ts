@@ -309,7 +309,32 @@ test("internal room-state verifier trusts v2 possession and current authority, n
       displayName: "Old Host", role: "host", permissions: [], sessionId: randomUUID(), iat: Math.floor(Date.now() / 1000),
       exp: Math.floor(Date.now() / 1000) + 900, jti: randomUUID() }, secret);
     assert.equal((await fetch(`${baseUrl}/api/rooms/${room.roomId}/manifest`, { headers: { authorization: `Bearer ${oldSignedState}` } })).status, 409);
-    const before = await first.json() as { role: string; permissions: string[]; identityId: string; authEpoch: number; sessionId: string };
+    const before = await first.json() as { role: string; permissions: string[]; identityId: string; authEpoch: number; sessionId: string; roomInstance: string };
+    assert.equal(before.roomInstance, await storage.roomIdentities.mediaIncarnation(scope));
+    const pluginRequest = (handler: unknown, roomInstance = before.roomInstance, authorized = true) =>
+      fetch(`${baseUrl}/api/internal/identity-session/verify`, { method: "POST",
+        headers: { "content-type": "application/json", ...(authorized ? { "x-vrata-internal-token": internalToken } : {}) },
+        body: JSON.stringify({ roomId: scope.roomId, participantId: identity.participantId, sessionToken,
+          pluginRequest: { handler, roomInstance, sessionId: before.sessionId } }) });
+    const instanceId = randomUUID();
+    const handler = { instanceId, generation: await storage.activateSurfaceHandler("0", instanceId) };
+    assert.ok(handler.generation);
+    assert.equal((await pluginRequest(handler, before.roomInstance, false)).status, 403);
+    assert.equal((await pluginRequest(handler, "other")).status, 400);
+    assert.equal((await pluginRequest(handler)).status, 503, "schema v1 does not authorize room modules");
+    await pool.query("update room_identity_protocol_policy set room_plugin_schema_version=2 where singleton");
+    assert.equal((await pluginRequest(null)).status, 503);
+    const plugins = await pluginRequest(handler);
+    assert.equal(plugins.status, 200);
+    const snapshot = await plugins.json() as { roomInstance: string; bindings: unknown[]; handler: unknown; leaseExpiresAtMs: number; issuedAtMs: number };
+    assert.deepEqual(snapshot.handler, handler);
+    assert.equal(snapshot.roomInstance, before.roomInstance);
+    assert.deepEqual(snapshot.bindings, []);
+    assert.ok(snapshot.leaseExpiresAtMs > snapshot.issuedAtMs);
+    await storage.activateSurfaceHandler(handler.generation, randomUUID());
+    const replaced = await pluginRequest(handler);
+    assert.equal(replaced.status, 409);
+    assert.deepEqual(await replaced.json(), { error: "surface_handler_replaced" });
     assert.equal(before.role, "member");
     assert.equal(before.identityId, identity.identityId);
     assert.equal(before.authEpoch, 1);

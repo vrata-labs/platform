@@ -7,6 +7,7 @@ import { createRoomPluginStorage } from "./storage.js";
 import { createRoomPluginAccess } from "./access.js";
 import { assertPluginIdentityFloor, pluginSessionRoles } from "./access-policy.js";
 import type { RoomEffectActor } from "../identity/effect-write-guard.js";
+import { assertManagedAccessWindow } from "../identity/authority.js";
 import type { RoomPluginAuthorActor } from "./access-contracts.js";
 import type { RoomMonitorChange } from "@vrata/shared-types";
 
@@ -17,7 +18,10 @@ interface MemoryRoomPlugins extends RoomPluginRoomState {
 interface MemoryRoomLock { tail: Promise<void>; readers: Set<Promise<void>>; writers: number }
 
 export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId: string; sceneBundleUrl?: string } | undefined,
-  access?: { minimum(): number; pluginSchemaVersion?(): RoomPluginSchemaVersion; check(actor: RoomPluginAuthorActor, author: boolean): string | void | RoomEffectActor; now(): number;
+  access?: { minimum(): number; pluginSchemaVersion?(): RoomPluginSchemaVersion;
+    check(actor: RoomPluginAuthorActor, author: boolean, server: boolean): string | void | RoomEffectActor; now(): number;
+    roomInstance?(roomId: string): string | undefined;
+    managedWindow?(roomId: string): RoomEffectActor["managedAccess"];
     recordPageChange?(roomId: string, change: RoomMonitorChange): void }) {
   const rooms = new Map<string, MemoryRoomPlugins>();
   const locks = new Map<string, MemoryRoomLock>();
@@ -39,14 +43,20 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
       try {
         let pluginSchemaVersion: RoomPluginSchemaVersion | undefined;
         let sessionRoles: RoomPluginTransaction["sessionRoles"];
+        const roomInstance = access?.roomInstance?.(scope.roomId);
         const checkAccess = () => {
           if (!options?.access) return;
+          if ("handler" in options.access) {
+            if (options.access.handler !== null || !roomInstance
+              || roomInstance !== access?.roomInstance?.(scope.roomId)) throw new Error("plugin_instance_changed");
+            assertManagedAccessWindow(access.managedWindow?.(scope.roomId), access.now());
+          }
           const minimum = access?.minimum() ?? 1;
           assertPluginIdentityFloor(minimum);
           pluginSchemaVersion = assertValidPluginSchemaThreshold(access?.pluginSchemaVersion?.() ?? 1, minimum);
           if (options.access.actor) {
             if (!access) throw new Error("plugin_access_not_configured");
-            const current = access.check(options.access.actor, options.access.author === true);
+            const current = access.check(options.access.actor, options.access.author === true, "handler" in options.access);
             if (typeof current !== "object") return current;
             if (options.access.channel && options.access.actor.actorType === "room-session") sessionRoles = pluginSessionRoles(current);
             return current.identity.identityId;
@@ -67,6 +77,8 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         };
         let pageChange: RoomMonitorChange | undefined;
         const tx: RoomPluginTransaction = {
+          roomInstance,
+          get managedCutoffMs() { return access?.managedWindow?.(scope.roomId)?.cutoffMs; },
           get sceneBundleUrl() { return getRoom(scope.roomId)?.sceneBundleUrl; },
           state,
           ...(pluginSchemaVersion !== undefined ? { pluginSchemaVersion } : {}),

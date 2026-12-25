@@ -1,4 +1,6 @@
 import type { Pool, PoolClient } from "pg";
+import { privateRoomGuestGrantActive, type PrivateRoomGuestAccess } from "../private-room-guest-access.js";
+import type { ManagedRoomKind, ManagedRoomGrantRecord } from "../storage-contracts.js";
 import { IdentityStorageError, isAssignmentOnlyAdministratorIdentity, type IdentityPersistence, type IdentitySelection, type IdentityTransaction, type RoomIdentityPending, type RoomIdentityProof, type RoomIdentityRecord, type RoomIdentityRecovery, type RoomIdentityScope } from "./contracts.js";
 import { createRoomIdentityStorage, emptyIdentityAuthority, provisionStandaloneAdministrator, revokeIdentityInTransaction } from "./store.js";
 import { defaultSessionControl } from "../storage-room-records.js";
@@ -93,15 +95,17 @@ export async function revokePostgresAdministratorIdentities(client: PoolClient, 
 
 /** Caller already holds the room fence on this same connection. The clock is read after the awaited load. */
 export async function assertPostgresEffect(client: PoolClient, guard: RoomEffectGuard, now: () => number = Date.now,
-  pollingRead = false): Promise<RoomEffectActor> {
+  options: { pollingRead?: boolean; serverAdmission?: boolean } = {}): Promise<RoomEffectActor> {
   const state = await load(client, guard, { identityIds: [guard.identityId],
     roomAdministrators: guard.roomAdministratorAssignmentId !== undefined,
-    checkManagedAccess: pollingRead ? "nowait" : true }, false, new Date().toISOString());
+    serverIdentityId: options.serverAdmission ? guard.identityId : undefined,
+    checkManagedAccess: options.pollingRead ? "nowait" : true }, false, new Date().toISOString());
   if (!state || state.minimumProtocol < 2) throw new IdentityStorageError("room_not_found");
   return assertMemoryEffect(state, guard, now());
 }
 
-async function load(client: PoolClient, scope: RoomIdentityScope, selection: IdentitySelection, lock: boolean, currentAt: string): Promise<IdentityTransaction | null> {
+async function load(client: PoolClient, scope: RoomIdentityScope, selection: IdentitySelection & { serverIdentityId?: string },
+  lock: boolean, currentAt: string): Promise<IdentityTransaction | null> {
   const binding = await client.query(`select r.tenant_id, r.room_id, room_type, owner_participant_id, visibility, guest_allowed, r.status, disabled_at, session_control,
     r.xmin::text as media_observation_version, media_incarnation, d.enabled as shared_demo_enabled,
     (${standaloneStandardRoomSql}) as standalone_standard,
@@ -188,13 +192,31 @@ async function load(client: PoolClient, scope: RoomIdentityScope, selection: Ide
   const assignmentOnly = accountRoster && [...identities.values()].some(isAssignmentOnlyAdministratorIdentity);
   // Effects already hold a parent-room lock; transitions acquire it in load.
   // Access settings can change independently of that lock.
-  const checkManagedAccess = managedRoster && (managedCustom && selection.roomAdministrators || assignmentOnly) && selection.checkManagedAccess;
+  const checkManagedAccess = (selection.serverIdentityId !== undefined && room.managed
+    || managedRoster && (managedCustom && selection.roomAdministrators || assignmentOnly)) && selection.checkManagedAccess;
   const managedAccess = checkManagedAccess
-    ? (await client.query<{ status: string; cutoff: Date; owner_subject: string | null }>(`select status, owner_subject, access_until + grace_seconds * interval '1 second' as cutoff
+    ? (await client.query<{ status: string; cutoff: Date; owner_subject: string | null; kind: ManagedRoomKind; guest_access: PrivateRoomGuestAccess }>(
+      `select status, owner_subject, kind, guest_access, access_until + grace_seconds * interval '1 second' as cutoff
         from integration_rooms where room_id=$1 and tenant_id=$2 for share${checkManagedAccess === "nowait" ? " nowait" : ""}`,
       [scope.roomId, scope.tenantId])).rows[0]
     : undefined;
   if (checkManagedAccess && !managedAccess) throw new IdentityStorageError("room_blocked");
+  const provenance = selection.serverIdentityId && identities.get(selection.serverIdentityId)?.provenance;
+  if (managedAccess?.kind === "custom" && provenance && provenance.kind === "grant" && provenance.role === "guest") {
+    // The room and its access mode are pinned. A grant can be withdrawn before the
+    // enforcer revokes the identity, so pin the guest grant through release as well.
+    const { rows: [grant] } = await client.query<Pick<ManagedRoomGrantRecord, "role" | "purpose" | "tenantId" | "roomId" | "revokedAt">
+      & { publishedVersionId: string }>(`select g.role, g.purpose, g.tenant_id as "tenantId", g.room_id as "roomId",
+        g.revoked_at::text as "revokedAt", v.version_id::text as "publishedVersionId"
+        from integration_grants g join integration_private_room_versions v using (tenant_id, room_id)
+        where g.grant_id=$1 and g.room_id=$2 and g.tenant_id=$3 and v.published for share of g, v`,
+      [provenance.grantId, scope.roomId, scope.tenantId]);
+    if (!privateRoomGuestGrantActive({ tenantId: scope.tenantId, roomId: scope.roomId, roomType: room.room_type,
+      managed: { kind: managedAccess.kind, guestAccess: managedAccess.guest_access,
+        ownerSubject: managedAccess.owner_subject, publishedVersionId: grant?.publishedVersionId } }, grant ?? null)) {
+      throw new IdentityStorageError("identity_forbidden");
+    }
+  }
   const roomAdministratorAssignments = selectedAdministrators ?? (((selection.roomAdministrators || selection.pageAdministrators) && personalV2
     || standardPageRoster || assignmentOnly) && identities.size
     ? await loadAssignments(client, scope, [...identities.keys()]) : undefined);

@@ -16,6 +16,24 @@ const digest = (data: Buffer | string) => createHash("sha256").update(data).dige
 const availableCapabilities = LOCAL_PLUGIN_CAPABILITIES.map(capability => ({ capability,
   versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
 const policyFingerprint = digest(JSON.stringify({ roles: ROOM_PLUGIN_ACCESS_ROLES, availableCapabilities }));
+// Internal delivery only. The installer still advertises local capabilities exclusively.
+const roomCapabilities = [...LOCAL_PLUGIN_CAPABILITIES, "shared.snapshot.read", "shared.command.send", "room.execute"] as const;
+const serverCapabilities = roomCapabilities.map(capability => ({ capability,
+  versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
+export const serverPolicyFingerprint = digest(JSON.stringify({ roles: ROOM_PLUGIN_ACCESS_ROLES, availableCapabilities: serverCapabilities }));
+
+export function serverBindingPolicy(tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, scene?: PluginScene) {
+  const descriptor = binding.descriptor;
+  if (!descriptor || descriptor.policyFingerprint !== serverPolicyFingerprint) return null;
+  // A transient archive read failure must not look like permanent removal of this generation.
+  if (descriptor.scene?.contentHash && descriptor.scene.contentHash !== scene?.hash
+    && roomSceneHashFromManifestPath(binding.roomId, tx.sceneBundleUrl) === descriptor.scene.contentHash) {
+    throw new RoomPluginStorageError("plugin_package_not_ready");
+  }
+  const currentScene = localPolicy(tx, binding.roomId, scene).scene;
+  return { descriptor, currentScene, availableCapabilities: serverCapabilities, availableCatalogRefs: [],
+    availableResources: descriptor.resources, sceneInventory: scene?.inventory };
+}
 export interface PluginScene extends SceneBundleIntegrity {
   hash: string;
   inventory: SceneResourceInventory;

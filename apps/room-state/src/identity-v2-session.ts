@@ -3,6 +3,7 @@ import { SocketAuthorityError, type ReadIdentityProtocolPolicy } from "./identit
 import type { ParticipantAccessState } from "./state.js";
 
 export interface VerifiedRoomSessionV2 {
+  roomInstance?: string;
   tenantId: string;
   roomId: string;
   identityId: string;
@@ -72,7 +73,9 @@ export function latestVerifiedParticipantAuthority(previous: VerifiedParticipant
 /** Concurrent poll and command checks must never restore an older grant. */
 export function latestVerifiedRoomSession(previous: VerifiedRoomSessionV2 | null, incoming: VerifiedRoomSessionV2): VerifiedRoomSessionV2 {
   if (!previous) return incoming;
-  if (incoming.identityId !== previous.identityId || incoming.participantId !== previous.participantId
+  if (incoming.tenantId !== previous.tenantId || incoming.roomId !== previous.roomId
+    || incoming.roomInstance !== previous.roomInstance
+    || incoming.identityId !== previous.identityId || incoming.participantId !== previous.participantId
     || incoming.authEpoch !== previous.authEpoch || incoming.sessionId !== previous.sessionId
     || incoming.roomAdministratorAdmission !== previous.roomAdministratorAdmission
     || (previous.roomAdministratorAdmission && incoming.roomAdministratorAssignmentId !== previous.roomAdministratorAssignmentId)) {
@@ -95,6 +98,7 @@ function validSession(value: unknown, roomId: string, participantId: string): va
   const result = value as VerifiedRoomSessionV2;
   const permissions = isRoomRole(result.role) ? getRoomPermissions(result.role) : null;
   return result.roomId === roomId && result.participantId === participantId
+    && (result.roomInstance === undefined || typeof result.roomInstance === "string" && /^[a-f0-9]{32}$/.test(result.roomInstance))
     && (result.roomAdministratorRevision === undefined ? result.roomAdministratorAssignmentId === undefined
       : Number.isSafeInteger(result.roomAdministratorRevision) && result.roomAdministratorRevision >= 0
         && (result.roomAdministratorAssignmentId === undefined || isRoomAdministratorAssignmentId(result.roomAdministratorAssignmentId)))
@@ -118,6 +122,9 @@ function validSession(value: unknown, roomId: string, participantId: string): va
     && result.permissions.length === permissions.length && permissions.every(permission => result.permissions.includes(permission));
 }
 
+export const verifySessionPath = "/api/internal/identity-session/verify";
+export const verificationTimeoutMs = 5000;
+
 /** A verified session is resolved by API storage; the room-state never trusts JWT role claims. */
 export function createRoomSessionV2Verifier(input: {
   baseUrl: string; internalToken: string | null; readPolicy: ReadIdentityProtocolPolicy; fetch?: typeof fetch;
@@ -127,9 +134,9 @@ export function createRoomSessionV2Verifier(input: {
     if (policy.minimumProtocolVersion < 2) throw new SocketAuthorityError(4406, "identity_upgrade_required");
     if (!sessionToken.startsWith("rs2.") || sessionToken.length > 4096) throw new SocketAuthorityError(1008, "invalid_session_token");
     if (!input.internalToken) throw new SocketAuthorityError(1013, "identity_authority_unavailable");
-    const response = await (input.fetch ?? fetch)(new URL("/api/internal/identity-session/verify", input.baseUrl), {
+    const response = await (input.fetch ?? fetch)(new URL(verifySessionPath, input.baseUrl), {
       method: "POST", headers: { "content-type": "application/json", "x-vrata-internal-token": input.internalToken },
-      body: JSON.stringify({ roomId, participantId, sessionToken, includeSceneContext }), signal: AbortSignal.timeout(5000), cache: "no-store"
+      body: JSON.stringify({ roomId, participantId, sessionToken, includeSceneContext }), signal: AbortSignal.timeout(verificationTimeoutMs), cache: "no-store"
     });
     if (response.status === 401 || response.status === 403) throw new SocketAuthorityError(1008, "invalid_session_token");
     if (response.status === 409) throw new SocketAuthorityError(4406, "identity_upgrade_required");

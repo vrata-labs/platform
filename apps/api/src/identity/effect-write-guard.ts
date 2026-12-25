@@ -86,12 +86,14 @@ export function assertCurrentEffect(guard: RoomEffectGuard, current: RoomEffectA
 
 /** The in-memory adapter runs the check synchronously, before invoking a
  * callback that immediately performs its in-memory DB mutation. */
-export function assertMemoryEffect(state: IdentityTransaction, guard: RoomEffectGuard, nowMs = Date.now()): RoomEffectActor {
+export function assertMemoryEffect(state: IdentityTransaction, guard: RoomEffectGuard, nowMs = Date.now()) {
   assertRoomActive(state);
   const identity = activeIdentity(state, guard);
   const role = runtimeIdentityRole(state, identity);
-  return assertCurrentEffect(guard, { identity, role,
+  const actor = { identity, role,
     permissions: getRoomPermissions(role), isOwner: isRuntimeOwner(state, identity.identityId),
     managedAccess: state.managedAccess,
-    roomAdministratorAssignmentId: runtimeRoomAdministratorAssignment(state, identity) }, nowMs);
+    roomAdministratorAssignmentId: runtimeRoomAdministratorAssignment(state, identity) };
+  assertCurrentEffect(guard, actor, nowMs);
+  return actor;
 }

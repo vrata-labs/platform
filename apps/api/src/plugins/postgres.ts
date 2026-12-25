@@ -1,6 +1,8 @@
 import type { Pool, PoolClient } from "pg";
 import type { RoomPluginSchemaVersion } from "@vrata/room-plugin-sdk";
 import { roomFenceTransaction } from "../identity/fence-transaction.js";
+import { isCurrentHandler } from "../document-surface-guard-storage.js";
+import { PluginHandlerReplaced } from "./access-contracts.js";
 import { assertPostgresEffect } from "../identity/postgres.js";
 import { IdentityStorageError, type IdentityManagedAccessWindow } from "../identity/contracts.js";
 import { assertManagedAccessWindow } from "../identity/authority.js";
@@ -77,7 +79,7 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
     },
     transaction: (scope, operation, options) => roomFenceTransaction(pool, { lockTimeoutMs: options?.lockTimeoutMs }, async (client, checkAlive) => {
       // Admission, quotas, CAS, room deletion and authority transitions share the authoritative parent lock.
-      const parent = await client.query(`select room_type,status,disabled_at,session_control,scene_bundle_url,
+      const parent = await client.query(`select room_type,status,disabled_at,session_control,scene_bundle_url,media_incarnation,
         exists(select 1 from integration_rooms m where m.room_id=r.room_id and m.kind='demo-instance') as demo
         from rooms r where tenant_id=$1 and room_id=$2 ${options?.readOnly ? "for share" : "for update"}`, [scope.tenantId, scope.roomId]);
       if (!parent.rowCount) throw new RoomPluginStorageError("room_not_found");
@@ -94,7 +96,9 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
       let pageAccess: RoomPagePluginAccess | undefined;
       if (actor?.actorType === "room-session") {
         const guard = pluginSessionGuard(actor, options?.access?.author || options?.access?.channel);
-        const current = await assertPostgresEffect(client, guard, now);
+        const current = await assertPostgresEffect(client, guard, now, {
+          serverAdmission: options?.access && "handler" in options.access
+        });
         if (options?.access?.channel) sessionRoles = pluginSessionRoles(current);
         managedAccess = current.managedAccess;
         if (options?.access?.author) {
@@ -124,6 +128,11 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
           throw new IdentityStorageError("room_blocked");
         }
       }
+      if (options?.access && "handler" in options.access) {
+        const handler = options.access.handler;
+        if (!handler?.instanceId || !handler.generation) throw new Error("plugin_registration_required");
+        if (!await isCurrentHandler(client, handler.generation, handler.instanceId)) throw new PluginHandlerReplaced();
+      }
       const checkAccess = () => {
         checkAlive(); assertPluginClock(actor, now); assertManagedAccessWindow(managedAccess, now()); pageAccess?.assertCurrent();
       };
@@ -148,6 +157,8 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
         return query(sql, values);
       };
       const tx: RoomPluginTransaction = {
+        roomInstance: parent.rows[0].media_incarnation,
+        managedCutoffMs: managedAccess?.cutoffMs,
         sceneBundleUrl: parent.rows[0].scene_bundle_url ?? undefined,
         state,
         ...(pluginSchemaVersion !== undefined ? { pluginSchemaVersion } : {}),

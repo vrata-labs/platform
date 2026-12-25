@@ -7,6 +7,7 @@ import { createRoomIdentityService } from "./service.js";
 import { IdentityBoundaryError } from "./legacy-boundary.js";
 
 export interface VerifiedRoomRequestV2 {
+  roomInstance?: string;
   room: RoomRecord;
   identity: RoomIdentityRecord;
   authority: RoomIdentityAuthority;
@@ -69,7 +70,7 @@ export async function resolveRoomRequestV2(input: {
   if (managedBlock) throw new ManagedRoomAccessBlocked(managedBlock);
   if (!latest || !await identityMayUsePrivateRoom(input.storage, latest, current.identity.provenance)) return null;
   if (now() >= current.expiresAtSeconds * 1000) throw new IdentityBoundaryError(401, "identity_session_expired");
-  return { room: latest, identity: current.identity, authority: current.authority, role: current.role,
+  return { room: latest, roomInstance: current.roomInstance, identity: current.identity, authority: current.authority, role: current.role,
     privateGuest: isPrivateGuestIdentity(latest, current.identity.provenance),
     permissions: current.permissions, isOwner: current.isOwner, roomAdministratorAssignmentId: current.roomAdministratorAssignmentId,
     roomAdministratorRevision: current.roomAdministratorRevision,

@@ -12,11 +12,13 @@ import { deleteDocumentBytes, readDocumentBytes } from "../document-storage.js";
 import { Client, Pool } from "pg";
 import { inspectRoomSceneZip, unpackPersonalScene } from "@vrata/asset-pipeline";
 import { sceneResourceCases } from "@vrata/shared-types/testing/scene-resources";
+import { roomSceneManifestPath } from "@vrata/shared-types";
+import { serverPolicyFingerprint } from "./local-binding.js";
 import { createStoredZip } from "../stored-zip.js";
 import { ROOM_PLUGIN_LIMITS, RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { clientModuleReader, createRoomPluginAccess, roomModuleReader } from "./access.js";
-import type { RoomPluginSessionActor } from "./access-contracts.js";
+import { PluginHandlerReplaced, type RoomPluginSessionActor, type ServerPluginSnapshot } from "./access-contracts.js";
 import { allowsPluginChannel, bindingDescriptorSha256, resolvePluginBinding, SceneResourceInventory, type RoomPluginBindingPolicy } from "./access-policy.js";
 import { parseRoomPluginBindingHttpBody } from "./http-dto.js";
 import { createRoomPluginStorage } from "./storage.js";
@@ -43,14 +45,19 @@ import { createMemoryRoomPlugins } from "./memory.js";
 import { roomPluginLibraryHttpDto } from "./http-dto.js";
 import { createPostgresRoomPluginAdapter } from "./postgres.js";
 import { activateRoomPluginsV2 } from "./activate-v2.js";
-import { pluginHttpFixture } from "./http-test-helper.js";
+import { pluginHttpFixture, pluginHttpResponse } from "./http-test-helper.js";
+import { releaseServerPlugins } from "./server-http.js";
 import { createRoomPluginHttpPackageService, RoomPluginHttpOperationPending } from "./package-http-service.js";
 import { RoomPluginBlobIoError } from "./blob-errors.js";
 import { createRoomPluginBlobStorage, isUnrecoverableBlobRead } from "./blob-storage.js";
 import { IdentityStorageError } from "../identity/contracts.js";
+import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
+import { createRoomIdentityService } from "../identity/service.js";
+import { resolveRoomRequestV2 } from "../identity/http-authority.js";
 import {
   RW_FIXTURE_BACKEND_FINGERPRINT,
   RW_FIXTURE_POLICY_FINGERPRINT,
+  RW_FIXTURE_SCENE_HASH,
   RW_FIXTURE_ROOM_MARKERS,
   RW_MAX_CHANNEL,
   RW_MAX_OPERATION,
@@ -307,12 +314,13 @@ async function exercisePassiveAlias(repository: RoomPluginRepository, scope: Roo
 }
 
 async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: RoomPluginScope,
-  proof: RoomPluginSessionActor["proof"]) {
+  proof: RoomPluginSessionActor["proof"], postgres?: PostgresStorage) {
   const fixture = createMixedLibraryFixture(scope);
   const chess = fixture.byKey.v2RoomChess;
   const { manifest } = chess.record;
   assert.ok(manifest.schemaVersion === 2);
-  const base = fixture.bindings.find(item => item.packageId === chess.record.packageId)!.descriptor!;
+  const base: RoomPluginBindingDescriptorV2 = { ...fixture.bindings.find(item => item.packageId === chess.record.packageId)!.descriptor!,
+    policyFingerprint: serverPolicyFingerprint, scene: { version: RW_FIXTURE_SCENE_HASH, contentHash: RW_FIXTURE_SCENE_HASH } };
   const external = fixture.bindings.find(item => item.descriptor?.owner === "external")!.descriptor!;
   const chart = fixture.bindings.find(item => item.descriptor?.capabilities.includes("data.public.read"))!.descriptor!;
   const capabilities = manifest.capabilities!.map(req => req.capability === "room.execute"
@@ -378,6 +386,78 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
   assert.match(delivered[0], /chess-client/);
   assert.match(delivered[1], /export function decide/);
 
+  const actor = { actorType: "room-session" as const, proof, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 };
+  const instanceId = randomUUID();
+  const handler = postgres ? { instanceId, generation: (await postgres.activateSurfaceHandler("0", instanceId))! } : null;
+  const runtime = createRoomPluginAccess(repository);
+  if (!postgres) await assert.rejects(runtime.server(actor, null).snapshot(() => assert.fail()), hasStorageError("plugin_package_not_ready"));
+  const server = postgres ? access.server(actor, handler) : runtime.server(actor, null, {
+    hash: RW_FIXTURE_SCENE_HASH, manifestSha256: RW_FIXTURE_SCENE_HASH, assetSha256: RW_FIXTURE_SCENE_HASH,
+    inventory: policy().sceneInventory!
+  });
+  const snapshots: ServerPluginSnapshot[] = [];
+  await server.snapshot(value => { snapshots.push(value); });
+  const [snapshot] = snapshots;
+  assert.equal(snapshot.bindings.length, 1);
+  assert.equal(snapshot.bindings[0].roomSha256, manifest.roomSha256);
+  assert.match(snapshot.roomInstance, /^[a-f0-9]{32}$/);
+  const target = { ...snapshot.bindings[0], roomInstance: snapshot.roomInstance, revision: snapshot.revision,
+    leaseExpiresAtMs: snapshot.leaseExpiresAtMs };
+  const denied = () => assert.fail("stale server release");
+  await assert.rejects(server.module({ ...target, roomInstance: "other" }).prepareBoundContent(packageId));
+  await assert.rejects(server.module({ ...target, generation: binding.generation + 1 }).prepareBoundContent(packageId));
+  await assert.rejects(server.module({ ...target, leaseExpiresAtMs: Date.now() }).prepareBoundContent(packageId));
+  await assert.rejects(server.module({ ...target, leaseExpiresAtMs: actor.expiresAtSeconds * 1000 }).prepareBoundContent(packageId));
+  await assert.rejects(server.module({ ...target, revision: target.revision - 1 }).prepareBoundContent(packageId));
+  const readerForServer = server.module(target);
+  const prepared = await readerForServer.prepareBoundContent(packageId);
+  await readerForServer.releaseBoundContent(prepared, bytes, part => { assert.equal(part.roomSha256, manifest.roomSha256); });
+  let clock = target.leaseExpiresAtMs - 1;
+  let expireDuringPolicy = false;
+  const timed = createRoomPluginAccess(repository, () => clock, undefined, () => {
+    if (expireDuringPolicy) clock = target.leaseExpiresAtMs + 1;
+    return policy();
+  }).server(actor, handler).module(target);
+  const timedTicket = await timed.prepareBoundContent(packageId);
+  expireDuringPolicy = true;
+  await assert.rejects(timed.releaseBoundContent(timedTicket, bytes, denied), /plugin_binding_changed/);
+  assert.equal(clock, target.leaseExpiresAtMs + 1);
+  if (postgres && handler) {
+    await assert.rejects(access.server(actor, null).snapshot(denied), /plugin_registration_required/);
+    await assert.rejects(access.server(actor, { ...handler, instanceId: randomUUID() }).snapshot(denied), PluginHandlerReplaced);
+    const cutoff = Date.now() + 3000;
+    await postgres.updateManagedRoomAccess(scope.roomId, 0, {
+      accessUntil: new Date(cutoff - 1000).toISOString(), graceSeconds: 1
+    }, randomUUID());
+    await server.snapshot(value => { assert.equal(value.leaseExpiresAtMs, cutoff); });
+    await assert.rejects(readerForServer.releaseBoundContent(prepared, bytes, denied), /plugin_binding_changed/);
+    const limited = server.module({ ...target, leaseExpiresAtMs: cutoff });
+    const ticket = await limited.prepareBoundContent(packageId);
+    const secret = randomUUID();
+    const { sessionToken } = await createRoomIdentityService(postgres.roomIdentities, secret)
+      .issueSession(createRoomIdentityCodec(secret).sign(proof), scope);
+    const verify = () => resolveRoomRequestV2({ storage: postgres, secret, token: sessionToken });
+    const verified = await verify();
+    assert.ok(verified);
+    const admitted = access.server({ ...actor, proof: verified.identity, expiresAtSeconds: verified.expiresAtSeconds }, handler);
+    await postgres.updateManagedRoomAccess(scope.roomId, 1, { status: "paused" }, randomUUID());
+    await assert.rejects(admitted.snapshot(denied), /room_blocked/);
+    await assert.rejects(limited.releaseBoundContent(ticket, bytes, denied), /room_blocked/);
+    const reply = pluginHttpResponse();
+    await releaseServerPlugins(postgres, verified, { handler, roomInstance: verified.roomInstance, sessionId: verified.sessionId },
+      reply.response, denied);
+    assert.equal(reply.captured.statusCode, 403);
+    assert.deepEqual(reply.json(), { error: "room_access_denied" });
+    await assert.rejects(verify(), /room_paused/);
+    await postgres.updateManagedRoomAccess(scope.roomId, 2, {
+      status: "active", accessUntil: new Date(actor.expiresAtSeconds * 1000).toISOString()
+    }, randomUUID());
+    const next = await postgres.activateSurfaceHandler(handler.generation, randomUUID());
+    assert.ok(next && next !== handler.generation);
+    await assert.rejects(readerForServer.releaseBoundContent(prepared, bytes, denied), PluginHandlerReplaced);
+    await assert.rejects(server.snapshot(denied), PluginHandlerReplaced);
+  }
+
   const missingResource = isolatedBindingWriter(repository, () => ({ ...policy(), availableResources: [] }))
     .author({ actorType: "administrator", scope });
   const reader = createRoomPluginStorage(repository);
@@ -390,6 +470,7 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
       bindingApproval: { artifactSha256, descriptorSha256: bindingDescriptorSha256(base) }
     }, revision);
     assert.equal(config.offset, before);
+    if (!postgres) await assert.rejects(readerForServer.releaseBoundContent(prepared, bytes, denied), /plugin_binding_changed/);
     assert.deepEqual(enabled.bindings[0].config, { offset: 0 });
     const saved = (await reader.readBindings(scope)).bindings[0];
     assert.deepEqual(saved.config, { offset: 0 });
@@ -411,11 +492,125 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
 test("Memory validates room grants and delivers both modules for raw negative-zero metadata", async () => {
   const scope = { tenantId: "tenant", roomId: "room-metadata" };
   const proof = { ...scope, identityId: "identity", participantId: "participant", authEpoch: 1 };
-  const adapter = createMemoryRoomPlugins(() => scope, {
+  const adapter = createMemoryRoomPlugins(() => ({ ...scope, sceneBundleUrl: roomSceneManifestPath(scope.roomId, RW_FIXTURE_SCENE_HASH) }), {
+    roomInstance: () => "1".repeat(32),
     minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
     check: () => ({ identity: proof, role: "guest" as const, permissions: [], isOwner: false })
   });
   await exerciseRoomMetadata(adapter.repository, scope, proof);
+});
+
+for (const backend of ["Memory", "PostgreSQL"]) {
+  test(`${backend} rechecks private guest access before server snapshot, preparation and release`,
+    { skip: backend === "PostgreSQL" && skipPostgres }, async t => {
+      const pool = backend === "PostgreSQL" ? (await createIsolatedPostgres(fn => t.after(fn))).pool : undefined;
+      const storage = pool ? new PostgresStorage(pool) : new MemoryStorage();
+      if (storage instanceof PostgresStorage) await storage.init();
+      await storage.identityProtocol.raise(2);
+      if (pool) await pool.query("update room_identity_protocol_policy set room_plugin_schema_version=2 where singleton");
+      const repository = storage instanceof MemoryStorage
+        ? storage["pluginAdapter"].repository : createPostgresRoomPluginAdapter(pool!).repository;
+      if (storage instanceof MemoryStorage) t.mock.method(storage["identityPolicy"], "currentRoomPluginSchemaVersion", () => 2);
+      const tenantId = `pt_${"A".repeat(26)}`, ownerSubject = `acct_${"B".repeat(26)}`, roomId = randomUUID();
+      const scope = { tenantId, roomId }, managedBy = "portal:test";
+      await storage.upsertIntegrationTenant({ tenantId, managedBy, displayName: "Private" });
+      const scene = await storage.registerPrivateSceneVersion({
+        tenantId, bundleId: "private", version: "v1", bundleVersionId: randomUUID(), archiveSha256: "a".repeat(64),
+        contentHash: `sha256:${"b".repeat(64)}`, sizeBytes: 2, state: "candidate", createdAt: new Date().toISOString(),
+        validation: { issues: [] }, files: [{ path: "scene.json", contentType: "application/json", sha256: "c".repeat(64), sizeBytes: 2 }]
+      });
+      assert.ok(scene);
+      const previous = process.env.VRATA_PRIVATE_SCENE_APPROVAL;
+      t.after(() => {
+        if (previous === undefined) delete process.env.VRATA_PRIVATE_SCENE_APPROVAL;
+        else process.env.VRATA_PRIVATE_SCENE_APPROVAL = previous;
+      });
+      process.env.VRATA_PRIVATE_SCENE_APPROVAL = JSON.stringify({ tenantId, ownerSubject, guestAccessRoomId: roomId,
+        bundleId: scene.bundleId, version: scene.version, archiveSha256: scene.archiveSha256 });
+      const accessUntil = new Date(Date.now() + 120_000).toISOString();
+      await storage.createManagedRoom({ ...scope, name: "Private" }, { managedBy, kind: "custom", customVersion: scene,
+        ownerSubject, accessUntil, graceSeconds: 0, operationId: randomUUID() });
+      assert.ok(await storage.publishPrivateScene(roomId, scene.bundleVersionId, null, randomUUID()));
+      const mode = async (guestAccess: "public" | "owner") => {
+        const revision = (await storage.getRoom(roomId))!.managed!.revision;
+        const updated = await storage.updateManagedRoomAccess(roomId, revision, { guestAccess }, randomUUID());
+        assert.ok(updated && typeof updated === "object");
+        return updated.managed!.revision;
+      };
+      const grantId = randomUUID();
+      const grant = await storage.issueManagedRoomGrant({ roomId, grantId, purpose: "visit", role: "guest", maxUses: 1,
+        expiresAt: accessUntil, operationId: randomUUID(), codeHash: "d".repeat(64), expectedRoomRevision: await mode("public") });
+      assert.ok(grant && typeof grant === "object");
+      const identity = await storage.roomIdentities.create({ ...scope, displayName: "Guest", baseRole: "guest",
+        provenance: { kind: "grant", role: "guest", grantId } });
+      const secret = randomUUID();
+      const { sessionToken } = await createRoomIdentityService(storage.roomIdentities, secret)
+        .issueSession(createRoomIdentityCodec(secret).sign(identity), scope);
+      const verified = await resolveRoomRequestV2({ storage, secret, token: sessionToken });
+      assert.ok(verified?.privateGuest);
+      const fixture = await seedMixedLibraryFixture(repository, scope);
+      const chess = fixture.byKey.v2RoomChess;
+      const binding = fixture.bindings.find(b => b.packageId === chess.record.packageId)!;
+      const instanceId = randomUUID();
+      const handler = storage instanceof PostgresStorage
+        ? { instanceId, generation: (await storage.activateSurfaceHandler("0", instanceId))! } : null;
+      const server = isolatedBindingWriter(repository, () => trustedPolicy(binding.descriptor!)).server({
+        actorType: "room-session", proof: verified.identity, expiresAtSeconds: verified.expiresAtSeconds
+      }, handler);
+      const snapshots: ServerPluginSnapshot[] = [];
+      await server.snapshot(value => { snapshots.push(value); });
+      const reader = server.module({ ...binding, ...snapshots[0] });
+      const ticket = await reader.prepareBoundContent(binding.packageId);
+      await mode("owner");
+      assert.ok(await storage.roomIdentities.resolve(identity));
+      const denied = () => assert.fail("withdrawn guest access");
+      await assert.rejects(server.snapshot(denied), /identity_forbidden/);
+      await assert.rejects(reader.prepareBoundContent(binding.packageId), /identity_forbidden/);
+      await mode("public");
+      await assert.rejects(reader.releaseBoundContent(ticket, chess.artifact.bytes, denied), /identity_forbidden/);
+    });
+}
+
+test("Memory rechecks the scene after reading the last server package", async () => {
+  const scope = { tenantId: "tenant", roomId: "server-scene" };
+  const proof = { ...scope, identityId: "identity", participantId: "participant", authEpoch: 1 };
+  let sceneBundleUrl = roomSceneManifestPath(scope.roomId, RW_FIXTURE_SCENE_HASH);
+  const window = { status: "active", cutoffMs: Date.now() + 3000 };
+  const { repository } = createMemoryRoomPlugins(() => ({ ...scope, sceneBundleUrl }), {
+    managedWindow: () => window,
+    roomInstance: () => "1".repeat(32), minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check: () => ({ identity: proof, role: "guest" as const, permissions: [], isOwner: false })
+  });
+  const fixture = await seedMixedLibraryFixture(repository, scope);
+  const [chess, hybrid] = fixture.bindings.filter(b => b.descriptor?.capabilities.includes("room.execute"));
+  const descriptor = { ...chess.descriptor!, policyFingerprint: serverPolicyFingerprint,
+    scene: { version: RW_FIXTURE_SCENE_HASH, contentHash: RW_FIXTURE_SCENE_HASH } };
+  let switchScene = false;
+  const server = createRoomPluginAccess({
+    transaction: (scope, operation, options) => repository.transaction(scope, tx => {
+      tx.listBindings = async () => [{ ...chess, descriptor }, { ...hybrid, enabled: true }];
+      const read = tx.getPackage;
+      tx.getPackage = async id => {
+        if (switchScene && id === hybrid.packageId) sceneBundleUrl = roomSceneManifestPath(scope.roomId, "f".repeat(64));
+        return read(id);
+      };
+      return operation(tx);
+    }, options)
+  }).server({ actorType: "room-session", proof, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 }, null, {
+    hash: RW_FIXTURE_SCENE_HASH, manifestSha256: RW_FIXTURE_SCENE_HASH, assetSha256: RW_FIXTURE_SCENE_HASH,
+    inventory: trustedPolicy(descriptor).sceneInventory!
+  });
+  const snapshots: string[][] = [];
+  const capture = () => server.snapshot(value => {
+    assert.equal(value.leaseExpiresAtMs, window.cutoffMs);
+    snapshots.push(value.bindings.map(b => b.bindingId));
+  });
+  await capture();
+  switchScene = true;
+  await capture();
+  assert.deepEqual(snapshots, [[chess.bindingId], []]);
+  window.status = "paused";
+  await assert.rejects(capture(), /room_blocked/);
 });
 
 test("Memory replays named scene and public assignments independently for primary and fallback modes", async () => {
@@ -455,10 +650,14 @@ test("PostgreSQL upgrades the old manifest CHECK once and reads negotiated W bin
     const aliases = await storage.createRoom({ tenantId, templateId: "meeting-room-basic", name: "Passive alias" });
     const aliasScope = { tenantId, roomId: aliases.roomId };
     await exercisePassiveAlias(repository, aliasScope);
-    const metadata = await storage.createRoom({ tenantId, templateId: "meeting-room-basic", name: "Room metadata" });
-    const metadataScope = { tenantId, roomId: metadata.roomId };
+    const managed = { tenantId: randomUUID(), managedBy: "portal:test" };
+    await storage.upsertIntegrationTenant({ ...managed, displayName: "Metadata" });
+    const metadata = await storage.createManagedRoom({ tenantId: managed.tenantId, templateId: "meeting-room-basic", name: "Room metadata" },
+      { managedBy: managed.managedBy, kind: "reference", accessUntil: new Date(Date.now() + 120_000).toISOString(),
+        graceSeconds: 0, operationId: randomUUID() });
+    const metadataScope = { tenantId: metadata.tenantId, roomId: metadata.roomId };
     const guest = await storage.roomIdentities.admit({ ...metadataScope, displayName: "Guest" });
-    await exerciseRoomMetadata(repository, metadataScope, guest);
+    await exerciseRoomMetadata(repository, metadataScope, guest, storage);
     const reader = createRoomPluginStorage(repository);
     const snapshot = await reader.readBindings({ tenantId, roomId });
     const aliasSnapshot = await reader.readBindings(aliasScope);

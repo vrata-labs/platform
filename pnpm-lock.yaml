@@ -95,6 +95,9 @@ importers:
 
   apps/room-state:
     dependencies:
+      '@vrata/room-plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/room-plugin-sdk
       '@vrata/shared-types':
         specifier: workspace:*
         version: link:../../packages/shared-types

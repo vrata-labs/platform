@@ -119,6 +119,7 @@ import { createApiMetrics, incrementCounter } from "./api-metrics.js";
 import { createUploadStorageConfig } from "./upload-storage-config.js";
 import { configuredRoomPluginBlobStorage, deleteRoomWithPluginCleanup, roomPluginDeletionFailure, isRoomDeletionRequest } from "./plugins/index.js";
 import { handleRoomPluginHttp } from "./plugins/http.js";
+import { releaseServerPlugins } from "./plugins/server-http.js";
 import { RoomPluginHttpError } from "./plugins/http-errors.js";
 import type { RoomPluginAuthorActor } from "./plugins/access-contracts.js";
 
@@ -2693,7 +2694,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
 
   if (method === "POST" && url.pathname === "/api/internal/identity-session/verify") {
     if (!isAuthorizedInternalRequest(request)) return json(response, 403, { error: "forbidden" });
-    const payload = await parseBody<{ roomId?: unknown; participantId?: unknown; sessionToken?: unknown; includeSceneContext?: unknown }>(request);
+    const payload = await parseBody<{ roomId?: unknown; participantId?: unknown; sessionToken?: unknown; includeSceneContext?: unknown;
+      pluginRequest?: unknown }>(request);
     if (typeof payload?.roomId !== "string" || typeof payload?.participantId !== "string"
       || typeof payload?.sessionToken !== "string" || payload.sessionToken.length > 4096) {
       return json(response, 400, { error: "invalid_identity_session_request" });
@@ -2710,12 +2712,17 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       return json(response, 401, { error: "identity_required", reason: "identity_recovery_required" });
     }
     const { room, identity } = session;
+    if (payload.pluginRequest !== undefined) {
+      if (!getInternalServiceToken()) return json(response, 403, { error: "forbidden" });
+      return releaseServerPlugins(storage, session, payload.pluginRequest, response,
+        () => configuredRoomPluginBlobStorage(runtimePublicRoot, request, publicBaseUrlFromRequest));
+    }
     const assignmentOnly = isAssignmentOnlyAdministratorIdentity(identity);
     managedRoomEnforcer.observe(room, session.identity.identityId);
     const context = payload.includeSceneContext === true ? roomTemplateSessionContext(room) : null;
     const mediaPolicy = effectiveRoomMediaPolicy(room);
     const body = {
-      tenantId: room.tenantId, roomId: room.roomId, identityId: session.identity.identityId,
+      tenantId: room.tenantId, roomId: room.roomId, roomInstance: session.roomInstance, identityId: session.identity.identityId,
       participantId: session.identity.participantId, displayName: session.identity.displayName,
       authEpoch: session.identity.authEpoch, sessionId: session.sessionId,
       expiresAtSeconds: session.expiresAtSeconds, authorityRevision: session.authority.revision,

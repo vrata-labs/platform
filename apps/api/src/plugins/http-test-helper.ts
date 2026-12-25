@@ -64,7 +64,7 @@ export function pluginHttpFixture() {
       if (revision !== saved.revision) throw new RoomPluginAccessError("plugin_binding_changed");
       send(validated.bytes); }
   };
-  const access: RoomPluginAccessFactory = { author: () => author, runtime: () => runtime, continuation: {
+  const access: RoomPluginAccessFactory = { server() { throw new Error("unexpected_server_access"); }, author: () => author, runtime: () => runtime, continuation: {
     async settleUpload(_ticket, outcome) { calls.push(`settle-${outcome}`); value.uploadSettled = true;
       if (outcome === "acked") return null;
       if (value.state === "ready") return null;

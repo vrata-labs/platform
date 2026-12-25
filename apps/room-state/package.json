@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "dependencies": {
+    "@vrata/room-plugin-sdk": "workspace:*",
     "@vrata/shared-types": "workspace:*",
     "ws": "^8.18.3"
   },
@@ -14,7 +15,7 @@
     "dev": "node --watch src/index.ts",
     "build": "tsc -p tsconfig.json",
     "lint": "tsc -p tsconfig.json --noEmit",
-    "test": "VRATA_DISABLE_AUTOSTART=1 node --test dist/**/*.test.js",
+    "test": "VRATA_DISABLE_AUTOSTART=1 node --test \"dist/**/*.test.js\"",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   }
 }

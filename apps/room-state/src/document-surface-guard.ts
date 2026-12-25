@@ -102,9 +102,11 @@ export function createDocumentSurfaceGuard(options: { baseUrl?: string; token: s
   }
 
   function superseded(): never {
-    replaced = true;
-    dispose();
-    options.onReplaced?.();
+    if (!replaced) {
+      replaced = true;
+      dispose();
+      options.onReplaced?.();
+    }
     throw new SurfaceHandlerReplaced();
   }
 
@@ -296,6 +298,13 @@ export function createDocumentSurfaceGuard(options: { baseUrl?: string; token: s
 
   return {
     warmUp: authority,
+    // Shares registration (including an in-flight activation), never the document queue.
+    async registration() {
+      const current = await authority();
+      if (replaced) throw new SurfaceHandlerReplaced();
+      return current ? { instanceId, generation: current } : null;
+    },
+    superseded,
     dispose,
     authorizeAdministrator,
     mutate<T>(roomId: string, get: () => RoomState | undefined,

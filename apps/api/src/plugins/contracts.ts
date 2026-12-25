@@ -181,6 +181,8 @@ export interface RoomPluginRoomState {
   cleanupPackageIds: string[];
 }
 export interface RoomPluginTransaction {
+  roomInstance?: string;
+  managedCutoffMs?: number;
   sceneBundleUrl?: string;
   state: RoomPluginRoomState;
   /** Active plugin schema threshold read from API policy when the transaction holds access admission. */
@@ -214,5 +216,6 @@ export interface RoomPluginTransactionOptions {
   /** Records a completed deletion that was already authorized before deleting the blob. */
   pageDeletion?: boolean;
   /** Internal server admission, never a caller/body-selected scope or role. */
-  access?: { actor?: import("./access-contracts.js").RoomPluginAuthorActor; author?: boolean; channel?: boolean };
+  access?: { actor?: import("./access-contracts.js").RoomPluginAuthorActor; author?: boolean; channel?: boolean;
+    handler?: { instanceId: string; generation: string } | null };
 }

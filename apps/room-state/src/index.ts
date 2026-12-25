@@ -35,6 +35,8 @@ import { getRoomSessionTokenSecret, isRotatedDevelopmentSession, verifyRoomSessi
 import { createIdentityProtocolReader, guardLegacySocket, SocketAuthorityError, type ReadIdentityProtocolPolicy } from "./identity-boundary.js";
 import { createRoomSessionV2Verifier, latestVerifiedRoomSession, latestVerifiedParticipantAuthority,
   type VerifiedParticipantAuthority, type VerifiedRoomSessionV2 } from "./identity-v2-session.js";
+import { createConfigurationReader } from "./plugins/configuration.js";
+import { createRoomBindings } from "./plugins/room-bindings.js";
 import { createDocumentSurfaceGuard, guardedSelectAssignment, guardedStopBinding, SurfaceGuardUnavailable, SurfaceHandlerReplaced,
   SurfaceAdministratorDenied, SurfaceSelectionChanged, surfaceGuardInternalPath, type DelegatedSurfaceEffect } from "./document-surface-guard.js";
 
@@ -1224,12 +1226,14 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
   // With no explicit endpoint or service token, keep standalone development mutations local.
   const surfaceGuard = createDocumentSurfaceGuard({ baseUrl: internalToken ? apiBaseUrl : configuredApiUrl, token: internalToken,
     onReplaced: () => {
+      plugins.dispose();
       for (const roomClients of authority.clients.values()) {
         for (const socket of roomClients) socket.close(1012, "room_state_replaced");
       }
     }
   });
   authority.surfaceGuard = surfaceGuard;
+  const plugins = createRoomBindings(createConfigurationReader({ baseUrl: apiBaseUrl, internalToken, guard: surfaceGuard }));
   void surfaceGuard.warmUp().catch(() => undefined); // API may start after room-state; the next use retries registration.
   const guardedMutation = <T>(roomId: string, project: (room: RoomState | undefined) => RoomState | undefined, commit: () => T,
     options?: Parameters<typeof surfaceGuard.mutate>[4]) =>
@@ -1429,6 +1433,11 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
       const admission = assignmentAdmissionEffect(lastVerified);
       if (admission) return guardedMutation(roomId, room => room, apply, { alive, delegatedEffect: () => admission });
       apply();
+    };
+    let pluginSession: ReturnType<typeof plugins.join>;
+    const closeSocket = (code: number, reason: string) => {
+      pluginSession?.close();
+      socket.close(code, reason);
     };
     const dispatch = async (raw: RawData, receivedAssignmentId?: string) => {
       try {
@@ -1659,15 +1668,15 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
         }
       } catch (error) {
         if (error instanceof SurfaceAdministratorDenied) {
-          socket.close(1008, "invalid_session_token");
+          closeSocket(1008, "invalid_session_token");
           return;
         }
         if (error instanceof SurfaceHandlerReplaced) {
-          socket.close(1012, "room_state_replaced");
+          closeSocket(1012, "room_state_replaced");
           return;
         }
         if (error instanceof SurfaceGuardUnavailable) {
-          socket.close(1013, "surface_guard_unavailable");
+          closeSocket(1013, "surface_guard_unavailable");
           return;
         }
         logEvent({
@@ -1681,8 +1690,10 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
         });
       }
     };
-    const onDenied = (event: { code: number; reason: string; queuedMessages: number; queuedBytes: number; errorKind?: string }) =>
+    const onDenied = (event: { code: number; reason: string; queuedMessages: number; queuedBytes: number; errorKind?: string }) => {
+      pluginSession?.close();
       logEvent({ service: "room-state", event: "identity_boundary_denied", roomId, participantId, ...event });
+    };
     const admit = async (admittedAccess: ParticipantAccessState) => {
       const admission = assignmentAdmissionEffect(lastVerified);
       try {
@@ -1741,12 +1752,17 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
         admit: async () => {
           if (!verifiedAccess) throw new Error("identity_authority_unavailable");
           await admit(verifiedAccess);
+          if (lastVerified && alive()) {
+            pluginSession = plugins.join(lastVerified, token!, alive);
+            void pluginSession?.refresh();
+          }
         }
       });
     } else guardLegacySocket({ socket, roomId, readPolicy: readIdentityPolicy, onDenied,
       admit: () => admit(access!), dispatch });
 
     socket.on("close", () => {
+      pluginSession?.close();
       metrics.socketDisconnectsTotal += 1;
       releaseVerifiedParticipantSocket(authority, socket);
       if (authority.socketParticipants.has(socket)) disconnectParticipant(authority, roomId, participantId, socket);
@@ -1766,6 +1782,7 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
   });
 
   httpServer.once("close", surfaceGuard.dispose);
+  httpServer.once("close", plugins.dispose);
   return httpServer.listen(port, () => {
     logEvent({ service: "room-state", event: "listening", env: process.env.NODE_ENV ?? "development", port, timestamp: new Date().toISOString() });
   });

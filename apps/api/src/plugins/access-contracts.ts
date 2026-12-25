@@ -86,7 +86,21 @@ export interface RoomPluginContinuation {
   abandonUnpublished(ticket: RoomPluginUploadTicket): Promise<RoomPluginCleanupTicket | null>;
   confirmDeletion(ticket: RoomPluginCleanupTicket): Promise<void>;
 }
+export class PluginHandlerReplaced extends Error {}
+export type PluginHandler = { instanceId: string; generation: string } | null;
+export interface ServerPluginSnapshot {
+  roomInstance: string;
+  revision: number;
+  leaseExpiresAtMs: number;
+  bindings: Array<Pick<StoredRoomPluginBinding, "bindingId" | "generation" | "packageId" | "artifactSha256" | "config">
+    & { roomSha256: string; descriptorSha256: string }>;
+}
 export interface RoomPluginAccessFactory {
+  server(actor: RoomPluginSessionActor, handler: PluginHandler, scene?: PluginScene): {
+    snapshot(send: (value: ServerPluginSnapshot) => undefined): Promise<void>;
+    module(target: { roomInstance: string; bindingId: string; generation: number; revision: number; leaseExpiresAtMs: number }):
+      RoomPluginContentAccess<{ bytes: Uint8Array; roomSha256: string }>;
+  };
   readonly uploadPolicy?: import("./storage.js").RoomPluginUploadPolicy;
   author(actor: RoomPluginAuthorActor): RoomPluginAuthorAccess;
   /** undefined skips scene lookup (v1); null means v2 could not obtain an inventory. */

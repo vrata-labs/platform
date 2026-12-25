@@ -1,5 +1,7 @@
 import { extractRoomPluginV2ClientArtifact, validateRoomPluginArtifact, validateRoomPluginV2Artifact } from "@vrata/room-plugin-sdk/artifact";
-import { admitsLocalPlugin, localPolicy, type PluginScene } from "./local-binding.js";
+import { admitsLocalPlugin, localPolicy, serverBindingPolicy, type PluginScene } from "./local-binding.js";
+import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
+import type { ServerPluginSnapshot } from "./access-contracts.js";
 import { isDeepStrictEqual } from "node:util";
 import { RoomPluginAccessError, type RoomPluginAccessFactory, type RoomPluginAuthorActor, type RoomPluginCleanupTicket,
   type RoomPluginContentAccess, type RoomPluginContentTicket, type RoomPluginRuntimeSnapshot,
@@ -17,9 +19,10 @@ interface Cleanup { scope: RoomPluginScope; package: RoomPluginPackage; pageDele
 function invalidTicket(): never { throw new RoomPluginAccessError("plugin_ticket_invalid"); }
 const open = (tx: RoomPluginTransaction) => { if (tx.state.deleting) throw new RoomPluginStorageError("room_plugin_cleanup_pending"); };
 const check = (tx: RoomPluginTransaction) => tx.checkAccess?.();
-function release<T>(tx: RoomPluginTransaction, send: (value: T) => undefined, value: T): void {
+function release<T>(tx: RoomPluginTransaction, send: (value: T) => undefined, value: T, current?: () => boolean): void {
   if (typeof send !== "function" || send.constructor.name === "AsyncFunction") throw new Error("plugin_release_callback_not_synchronous");
   check(tx);
+  if (current && !current()) throw new RoomPluginAccessError("plugin_binding_changed");
   if (send(value) !== undefined) throw new Error("plugin_release_callback_not_synchronous");
 }
 function samePackage(current: RoomPluginPackage, admitted: RoomPluginPackage): boolean {
@@ -57,7 +60,7 @@ type ContentTransaction = <T>(operation: (tx: RoomPluginTransaction) => Promise<
 
 function boundContent<T>(transact: ContentTransaction,
   allowed: (tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage) => boolean,
-  select: (bytes: Uint8Array, pkg: RoomPluginPackage) => T): RoomPluginContentAccess<T> {
+  select: (bytes: Uint8Array, pkg: RoomPluginPackage) => T, current?: () => boolean): RoomPluginContentAccess<T> {
   // Each reader owns a separate ticket namespace, including readers for different parts of one package.
   const tickets = new WeakSet<RoomPluginContentTicket>();
   return {
@@ -90,7 +93,7 @@ function boundContent<T>(transact: ContentTransaction,
           || !isDeepStrictEqual(pkg.manifest, ticket.package.manifest) || !allowed(tx, binding, pkg)) {
           throw new RoomPluginAccessError("plugin_binding_changed");
         }
-        release(tx, send, part);
+        release(tx, send, part, current);
       });
     }
   };
@@ -139,11 +142,13 @@ export function roomModuleReader(repository: RoomPluginRepository, policy: RoomP
     const { tenantId, roomId, bindingId, generation, descriptor } = binding;
     return descriptor!.capabilities.includes("room.execute") && descriptor!.channels.some(channel => channel.owner === "room")
       && active({ tenantId, roomId, bindingId, generation }) === true;
-  }, (bytes, pkg) => {
-    const { artifact, roomSha256 } = validateRoomPluginV2Artifact(bytes, pkg.artifactSha256);
-    if (!artifact.room || !roomSha256 || !isDeepStrictEqual(structuredClone(artifact.manifest), pkg.manifest)) invalidTicket();
-    return { bytes: new TextEncoder().encode(artifact.room), roomSha256 };
-  });
+  }, roomPart);
+}
+
+function roomPart(bytes: Uint8Array, pkg: RoomPluginPackage) {
+  const { artifact, roomSha256 } = validateRoomPluginV2Artifact(bytes, pkg.artifactSha256);
+  if (!artifact.room || !roomSha256 || !isDeepStrictEqual(structuredClone(artifact.manifest), pkg.manifest)) invalidTicket();
+  return { bytes: new TextEncoder().encode(artifact.room), roomSha256 };
 }
 
 export function createRoomPluginAccess(repository: RoomPluginRepository, now = Date.now,
@@ -188,6 +193,56 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
   };
   return {
     uploadPolicy,
+    server(original, registration, scene) {
+      pluginSessionGuard(original);
+      const actor = structuredClone(original), scope = actorScope(actor), handler = structuredClone(registration);
+      const leaseLimit = (tx: RoomPluginTransaction) => Math.min(now() + ROOM_PLUGIN_LIMITS.bindingLeaseMs,
+        actor.expiresAtSeconds * 1000, tx.managedCutoffMs ?? Infinity);
+      const transact: ContentTransaction = operation => repository.transaction(scope, async tx => {
+        open(tx);
+        if (!tx.roomInstance || tx.pluginSchemaVersion !== 2) throw new RoomPluginAccessError("plugin_content_not_bound");
+        return operation(tx);
+      }, { readOnly: true, access: { actor, channel: true, handler } });
+      const eligible = (tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage) => {
+        const descriptor = binding.descriptor;
+        if (!descriptor?.capabilities.includes("room.execute") || !descriptor.channels.some(c => c.owner === "room")
+          || pkg.manifest.schemaVersion !== 2 || !pkg.manifest.roomSha256) return false;
+        const policy = bindingPolicy ?? (() => serverBindingPolicy(tx, binding, scene));
+        try {
+          return bindingDescriptorSha256(resolvePluginBinding(policy, pkg)) === bindingDescriptorSha256(descriptor);
+        } catch (error) {
+          if (error instanceof RoomPluginStorageError && error.code === "plugin_invalid_binding") return false;
+          throw error;
+        }
+      };
+      return {
+        snapshot: send => transact(async tx => {
+          const candidates: { binding: StoredRoomPluginBinding; pkg: RoomPluginPackage }[] = [];
+          const bindings: ServerPluginSnapshot["bindings"] = [];
+          for (const binding of await tx.listBindings()) {
+            if (!binding.enabled || !binding.descriptor?.capabilities.includes("room.execute")) continue;
+            const pkg = await tx.getPackage(binding.packageId);
+            if (bound(binding, pkg)) candidates.push({ binding, pkg });
+          }
+          // In memory the scene can change across awaits. Check every grant synchronously up to release.
+          for (const { binding, pkg } of candidates) {
+            if (!binding.descriptor || pkg.manifest.schemaVersion !== 2 || !eligible(tx, binding, pkg)) continue;
+            const { bindingId, generation, packageId, artifactSha256, config } = binding;
+            bindings.push({ bindingId, generation, packageId, artifactSha256, config,
+              roomSha256: pkg.manifest.roomSha256!, descriptorSha256: bindingDescriptorSha256(binding.descriptor) });
+          }
+          release(tx, send, { roomInstance: tx.roomInstance!, revision: tx.state.revision, bindings,
+            leaseExpiresAtMs: leaseLimit(tx) });
+        }),
+        module(target) {
+          const { roomInstance, revision, bindingId, generation, leaseExpiresAtMs } = target;
+          return boundContent(transact, (tx, binding, pkg) => tx.roomInstance === roomInstance && tx.state.revision === revision
+            && binding.bindingId === bindingId && binding.generation === generation && now() < leaseExpiresAtMs
+            && leaseExpiresAtMs <= leaseLimit(tx)
+            && eligible(tx, binding, pkg), roomPart, () => now() < leaseExpiresAtMs);
+        }
+      };
+    },
     author(original) {
       const actor = structuredClone(original), scope = actorScope(actor), owner = {};
       const transact = <T>(operation: (tx: RoomPluginTransaction) => Promise<T>, readOnly = false) =>
@@ -296,7 +351,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
                 ...(binding.descriptor?.scene && scene ? { scene: { manifestSha256: scene.manifestSha256, assetSha256: scene.assetSha256 } } : {}) });
             }
           }
-          const leaseExpiresAtMs = Math.min(now() + 5000, actor.expiresAtSeconds * 1000);
+          const leaseExpiresAtMs = Math.min(now() + ROOM_PLUGIN_LIMITS.bindingLeaseMs, actor.expiresAtSeconds * 1000);
           release(tx, send, { revision: tx.state.revision, bindings: candidates.map(item => item.binding),
             leaseExpiresAtMs, ...(local.size ? { local } : {}) });
         }),
