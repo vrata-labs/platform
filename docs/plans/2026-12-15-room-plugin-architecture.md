@@ -216,8 +216,8 @@
 
 ### Task 21: Поставить серверный исполнитель внутри штатного образа
 
-- [ ] В `apps/room-state/Dockerfile` и `tools/plugin-runtime-assets.mjs` проверить наличие исполняемых зависимостей, Worker и WASM после prune. Дополнить `infra/docker/plugin-runtime.lock.json` хешами серверного загрузчика и WASM. Не импортировать браузерную реализацию из сервера.
-- [ ] В `tools/check-plugin-image.mjs` собрать из текущего дерева образ с уникальной меткой через `apps/room-state/Dockerfile`, запустить без сети проверку корректного перехода и отказа при подмене WASM, убрать свои ресурсы даже после ошибки. Включить в CI. ROOM и `node tools/check-plugin-image.mjs` (`build`, `image`).
+- [x] В `apps/room-state/Dockerfile` и `tools/plugin-runtime-assets.mjs` проверить наличие исполняемых зависимостей, Worker и WASM после prune. Дополнить `infra/docker/plugin-runtime.lock.json` хешами серверного загрузчика и WASM. Не импортировать браузерную реализацию из сервера.
+- [x] В `tools/check-plugin-image.mjs` собрать из текущего дерева образ с уникальной меткой через `apps/room-state/Dockerfile`, запустить без сети проверку корректного перехода и отказа при подмене WASM, убрать свои ресурсы даже после ошибки. Включить в CI. ROOM и `node tools/check-plugin-image.mjs` (`build`, `image`).
 
 ### Task 22: Авторизовать конкретную команду и чтение результата
 

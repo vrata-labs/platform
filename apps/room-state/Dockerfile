@@ -29,6 +29,9 @@ COPY --from=build /app/packages/shared-types/package.json ./packages/shared-type
 COPY --from=build /app/packages/shared-types/dist ./packages/shared-types/dist
 COPY --from=build /app/packages/shared-types/package.json ./node_modules/@vrata/shared-types/package.json
 COPY --from=build /app/packages/shared-types/dist ./node_modules/@vrata/shared-types/dist
+COPY --from=build /app/infra/docker/plugin-runtime.lock.json ./infra/docker/plugin-runtime.lock.json
+RUN --mount=type=bind,from=build,source=/app/tools,target=/app/tools \
+    node tools/plugin-runtime-assets.mjs --verify-server
 
 EXPOSE 2567
 

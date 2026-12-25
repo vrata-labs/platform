@@ -3,6 +3,8 @@ import { readFile, readdir, mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import { once } from "node:events";
 
 const require = createRequire(new URL("../apps/runtime-web/package.json", import.meta.url));
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -16,7 +18,27 @@ export async function pinnedPluginInputs() {
   const files = { wasm: pkg.exports["./wasm"], ffi: pkg.exports["./ffi"].import, loader: pkg.exports["./emscripten-module"].browser };
   const inputs = {};
   for (const [name, path] of Object.entries(files)) inputs[name] = hash(await readFile(resolve(dirname(packagePath), path)));
-  return { schemaVersion: 1, quickjsVersion: pkg.version, inputs };
+  const room = createRequire(new URL("../apps/room-state/package.json", import.meta.url));
+  const serverPath = room.resolve("@jitl/quickjs-wasmfile-release-sync/package.json");
+  const variant = JSON.parse(await readFile(serverPath, "utf8"));
+  const server = {
+    loader: hash(await readFile(resolve(dirname(serverPath), variant.exports["./emscripten-module"].import))),
+    wasm: hash(await readFile(room.resolve("@jitl/quickjs-wasmfile-release-sync/wasm")))
+  };
+  if (variant.version !== pkg.version || server.wasm !== inputs.wasm) throw new Error("plugin_runtime_variant_mismatch");
+  return { schemaVersion: 1, quickjsVersion: pkg.version, inputs, server };
+}
+
+async function verifyServer() {
+  const plugins = new URL("../apps/room-state/dist/plugins/", import.meta.url);
+  await import(new URL("transition.js", plugins));
+  const worker = new Worker(new URL("transition-worker.js", plugins));
+  try {
+    const [message] = await once(worker, "message", { signal: AbortSignal.timeout(10000) });
+    if (message !== "ready") throw new Error("plugin_runtime_worker_not_ready");
+  } finally {
+    await worker.terminate();
+  }
 }
 
 export async function pluginRuntimeAssets(dist, verify = false) {
@@ -58,5 +80,6 @@ export async function pluginRuntimeAssets(dist, verify = false) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes("--write-lock")) await writeFile(lockFile, `${JSON.stringify(await pinnedPluginInputs(), null, 2)}\n`);
+  else if (process.argv.includes("--verify-server")) await verifyServer();
   else await pluginRuntimeAssets(resolve(root, "apps/runtime-web/dist"), process.argv.includes("--verify"));
 }

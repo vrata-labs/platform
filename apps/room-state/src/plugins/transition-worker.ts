@@ -1,13 +1,26 @@
 import { parentPort } from "node:worker_threads";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { ROOM_PLUGIN_LIMITS as limits } from "@vrata/room-plugin-sdk";
 import { DefaultIntrinsics, newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
-import { QuickJSFFI } from "@jitl/quickjs-wasmfile-release-sync/ffi";
-import moduleLoader from "@jitl/quickjs-wasmfile-release-sync/emscripten-module";
+
+const lock = JSON.parse(await readFile(new URL("../../../../infra/docker/plugin-runtime.lock.json", import.meta.url), "utf8"));
+async function verifiedInput(specifier: string, digest: string) {
+  const data = await readFile(new URL(import.meta.resolve(specifier)));
+  if (createHash("sha256").update(data).digest("hex") !== digest) throw new Error("plugin_runtime_input_digest_mismatch");
+  return data;
+}
+
+const [bytes] = await Promise.all([
+  verifiedInput("@jitl/quickjs-wasmfile-release-sync/wasm", lock.server.wasm),
+  verifiedInput("@jitl/quickjs-wasmfile-release-sync/emscripten-module", lock.server.loader),
+  verifiedInput("@jitl/quickjs-wasmfile-release-sync/ffi", lock.inputs.ffi)
+]);
+const { QuickJSFFI } = await import("@jitl/quickjs-wasmfile-release-sync/ffi");
+const { default: moduleLoader } = await import("@jitl/quickjs-wasmfile-release-sync/emscripten-module");
 
 // Each worker owns a single WASM instance. The pinned release needs 16 MiB at startup.
 const memory = new WebAssembly.Memory({ initial: 256, maximum: limits.wasmMaxMemoryBytes / 65536 });
-const bytes = await readFile(new URL(import.meta.resolve("@jitl/quickjs-wasmfile-release-sync/wasm")));
 const module = await newQuickJSWASMModuleFromVariant(newVariant({
   type: "sync" as const, importFFI: async () => QuickJSFFI, importModuleLoader: async () => moduleLoader
 }, { wasmMemory: memory, wasmBinary: Uint8Array.from(bytes).buffer }));

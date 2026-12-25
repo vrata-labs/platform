@@ -91,6 +91,9 @@ jobs:
       - name: Build
         run: pnpm build
 
+      - name: Verify isolated plugin transitions in the room-state image
+        run: node tools/check-plugin-image.mjs
+
       - name: Self-host compose config
         run: docker compose --env-file infra/docker/.env.selfhost.example -f infra/docker/compose.selfhost.yml config
 
