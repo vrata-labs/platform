@@ -17,6 +17,7 @@ ENV NODE_ENV=production
 WORKDIR /app
 
 COPY --from=build /app/package.json ./package.json
+# Includes the hoisted QuickJS core, @jitl loader, FFI and WASM used by dist/plugins/transition-worker.js.
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/apps/room-state/package.json ./apps/room-state/package.json
 COPY --from=build /app/apps/room-state/dist ./apps/room-state/dist

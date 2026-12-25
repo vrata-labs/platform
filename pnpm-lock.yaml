@@ -95,12 +95,18 @@ importers:
 
   apps/room-state:
     dependencies:
+      '@jitl/quickjs-wasmfile-release-sync':
+        specifier: 0.32.0
+        version: 0.32.0
       '@vrata/room-plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/room-plugin-sdk
       '@vrata/shared-types':
         specifier: workspace:*
         version: link:../../packages/shared-types
+      quickjs-emscripten-core:
+        specifier: 0.32.0
+        version: 0.32.0
       ws:
         specifier: ^8.18.3
         version: 8.20.0

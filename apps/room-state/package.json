@@ -4,8 +4,10 @@
   "version": "0.1.0",
   "type": "module",
   "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "@vrata/room-plugin-sdk": "workspace:*",
     "@vrata/shared-types": "workspace:*",
+    "quickjs-emscripten-core": "0.32.0",
     "ws": "^8.18.3"
   },
   "devDependencies": {
