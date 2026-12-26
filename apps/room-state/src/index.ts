@@ -1448,7 +1448,7 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
       pluginSession?.close();
       socket.close(code, reason);
     };
-    const dispatch = async (raw: RawData, receivedAssignmentId?: string) => {
+    const dispatch = async (raw: RawData, receivedAssignmentId: string | undefined, receivedAtMs: number) => {
       let text: string, parsed: unknown;
       try {
         text = decodeSocketMessage(raw);
@@ -1461,6 +1461,7 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
       try {
         const payload = parsed as {
           type?: string;
+          probeId?: unknown;
           participant?: Partial<PresenceState>;
           reliableState?: unknown;
           poseFrame?: unknown;
@@ -1476,6 +1477,11 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
           effectId?: unknown;
           versionId?: unknown;
         };
+        if (payload.type === "room_clock") {
+          const probeId = Number.isSafeInteger(payload.probeId) ? payload.probeId : undefined;
+          sendToSocket(socket, { type: "room_clock", probeId, receivedAtMs, serverTimeMs: Date.now() });
+          return;
+        }
         if (payload.type === "room_plugin") {
           pluginMessages(payload, text, pluginSession, receivedAssignmentId);
           return;

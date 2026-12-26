@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BoxGeometry, BufferGeometry, DataTexture, Float32BufferAttribute, Group, LineSegments, Mesh, PerspectiveCamera, Points, Ray, Raycaster,
+import { AnimationClip, BoxGeometry, BufferGeometry, DataTexture, Float32BufferAttribute, Group, LineSegments, Mesh, PerspectiveCamera, Points, Ray, Raycaster, VectorKeyframeTrack,
   Scene, SkinnedMesh, Sprite, Vector2, Vector3, type WebGLRenderer } from "three";
 import { createRoomMirror } from "../room-mirror.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
@@ -411,14 +411,118 @@ test("a skinned triangle follows a managed joint on draw and release", async () 
   assert.equal(pick(0)?.kind, "scene-pick");
 });
 
-test("checked GLB clip samples local seconds including the end, seeks backwards and restores the original position", async () => {
+test("failed clock and overflowing cubic samples reject the draw and allow a fresh snapshot", async () => {
+  const { model, manifest } = sceneResourceCases().find(item => item.name === "cubic rotation")!;
+  // Stretch the two keys to nine seconds and give the outgoing tangent a
+  // finite component whose Hermite contribution overflows Float32 halfway.
+  const glb = Buffer.from(model);
+  const bin = 28 + glb.readUInt32LE(12);
+  const max = glb.indexOf('"max":[1]');
+  assert.ok(max > 0);
+  glb.write('"max":[9]', max);
+  glb.writeFloatLE(9, bin + 4);
+  glb.writeFloatLE(3.3e38, bin + 8 + 2 * 16 + 4);
+  const bytes = new TextEncoder().encode(JSON.stringify(manifest)), asset = new Uint8Array(glb);
+  const loaded = await loadSceneBundle({ bundleUrl: "https://example.com/scene.json",
+    roomFile: async url => new Response(url.endsWith(".glb") ? asset : bytes) });
+  const adapter = loaded.pluginScene!, node = loaded.group.getObjectByName("Part")!;
+  let discarded = 0;
+  const owner = adapter.bind({ manifestSha256: await sceneDigest(bytes.buffer), assetSha256: await sceneDigest(asset.buffer),
+    resources: [{ ...write, property: "clip" }] }, new AbortController().signal, () => true, assert.fail, () => discarded++);
+  owner.activate();
+  const clip = { name: "move", property: "clip" } as const;
+  assert.equal(owner.set({ ...clip, value: 4.5 }), false);
+  for (const now of [null, 1000]) {
+    assert.ok(owner.set({ ...clip, value: { anchorServerTimeMs: 0, positionMs: 4500, speed: 0 } }));
+    const drawn = owner.whenDrawn();
+    adapter.draw({ now: () => now, acquire: () => assert.fail() });
+    assert.equal(await drawn, false);
+    assert.equal(owner.whenDrawn(), false);
+    assert.deepEqual(node.quaternion.toArray(), [0, 0, 0, 1]);
+  }
+  assert.equal(discarded, 2);
+  assert.ok(owner.set({ ...clip, value: { anchorServerTimeMs: 0, positionMs: 0, speed: 0 } }));
+  const next = owner.whenDrawn();
+  adapter.draw({ now: () => 1000, acquire: () => assert.fail() });
+  assert.equal(await next, true);
+  assert.deepEqual(node.quaternion.toArray(), [1, 0, 0, 0]);
+  adapter.dispose();
+});
+
+test("a single key at zero is a static pose for both local seconds and room anchors", () => {
+  const node = new Group();
+  node.name = "Part";
+  const clip = new AnimationClip("move", -1, [new VectorKeyframeTrack("Part.position", [0], [1, 0, 0])]);
+  const adapter = new PluginSceneAdapter(node, [{ id: "part", node: node.name, clip: clip.name, actions: [],
+    properties: { clip: "s" } }], [clip], pin);
+  for (const value of [0, ...[0, 1, -1].map(speed => ({ anchorServerTimeMs: 100, positionMs: 0, speed }))]) {
+    const abort = new AbortController();
+    const owner = adapter.bind({ ...pin, resources: [{ ...write, property: "clip" }] },
+      abort.signal, () => true, assert.fail, assert.fail);
+    owner.activate();
+    assert.equal(owner.set({ name: "move", property: "clip", value }), true);
+    adapter.draw({ now: () => undefined, acquire: () => assert.fail() });
+    assert.equal(owner.whenDrawn(), true);
+    assert.equal(node.position.x, 1);
+    abort.abort();
+    assert.equal(node.position.x, 0);
+  }
+  adapter.dispose();
+});
+
+test("switching moving clips between bindings keeps the clock running in either draw order", () => {
+  const root = new Group();
+  const resources = ["first", "second"].map(id => {
+    const node = new Group();
+    node.name = id;
+    root.add(node);
+    return { id, node: id, clip: id, actions: [], properties: { clip: "s" as const } };
+  });
+  const adapter = new PluginSceneAdapter(root, resources, resources.map(({ id }) =>
+    new AnimationClip(id, 1, [new VectorKeyframeTrack(`${id}.position`, [0, 1], [0, 0, 0, 1, 0, 0])])), pin);
+  const owners = resources.map(({ id }) => {
+    const owner = adapter.bind({ ...pin, resources: [{ ...write, hostResource: `node:${id}`, property: "clip" }] },
+      new AbortController().signal, () => true, assert.fail, assert.fail);
+    owner.activate();
+    return owner;
+  });
+  let time: number | undefined, subscriptions = 0;
+  const clock = {
+    now: () => time,
+    acquire() { subscriptions++; return () => { if (!--subscriptions) time = undefined; }; }
+  };
+  const play = (index: number, speed: number) => assert.equal(owners[index].set({
+    name: "move", property: "clip", value: { anchorServerTimeMs: 0, positionMs: 0, speed }
+  }), true);
+  play(0, 1);
+  adapter.draw(clock);
+  time = 250;
+  adapter.draw(clock);
+  for (const [next, at] of [[1, 250], [0, 500]]) {
+    play(1 - next, 0);
+    play(next, 1);
+    adapter.draw(clock);
+    assert.equal(subscriptions, 1);
+    assert.equal(time, at);
+    time += 250;
+    adapter.draw(clock);
+    assert.equal(root.children[next].position.x, (at + 250) / 1000);
+  }
+  adapter.dispose();
+  assert.equal(subscriptions, 0);
+});
+
+test("checked GLB clip supports local seeks and room anchors across speed changes, pause, recovery and late join", async t => {
   const { model, manifest } = sceneResourceCases().find(item => item.name === "clip")!;
   const bytes = new TextEncoder().encode(JSON.stringify(manifest)), asset = new Uint8Array(model);
   const loaded = await loadSceneBundle({ bundleUrl: "https://example.com/scene.json",
     roomFile: async url => new Response(url.endsWith(".glb") ? asset : bytes) });
   const adapter = loaded.pluginScene!, node = loaded.group.getObjectByName("Part")!;
-  const owner = adapter.bind({ manifestSha256: await sceneDigest(bytes.buffer), assetSha256: await sceneDigest(asset.buffer),
-    resources: [{ ...write, property: "clip" }] }, new AbortController().signal, () => true, assert.fail);
+  let live = true;
+  const grant = { manifestSha256: await sceneDigest(bytes.buffer), assetSha256: await sceneDigest(asset.buffer),
+    resources: [{ ...write, property: "clip" as const }] };
+  const abort = new AbortController();
+  const owner = adapter.bind(grant, abort.signal, () => live, assert.fail);
   owner.activate();
   for (const value of [1, 0.25]) {
     assert.ok(owner.set({ name: "move", property: "clip", value }));
@@ -426,6 +530,103 @@ test("checked GLB clip samples local seconds including the end, seeks backwards 
     adapter.draw();
     assert.equal(node.position.x, value);
   }
+  const request = (value: unknown) => validateSandboxRequest({ sdkApiVersion: 2, requestId: "1", operation: "scene.set",
+    payload: { name: "move", property: "clip", value } });
+  const anchor = (anchorServerTimeMs: number, positionMs: number, speed: number) => {
+    const value = { anchorServerTimeMs, positionMs, speed };
+    request(value);
+    return { name: "move", property: "clip" as const, value };
+  };
+  const initial = anchor(10_000, 0, 1);
+  for (const invalid of [{ speed: "1" }, { positionMs: -1 }, { anchorServerTimeMs: 1.5 }, { node: "other" }]) {
+    assert.throws(() => request({ ...initial.value, ...invalid }));
+  }
+  assert.ok(owner.set(initial));
+  const drawn = owner.whenDrawn();
+  let time: number | null | undefined, subscriptions = 0;
+  const clock = {
+    now: () => time,
+    acquire() { subscriptions++; return () => { subscriptions--; }; }
+  };
+  adapter.draw(clock);
+  assert.equal(subscriptions, 1);
+  assert.equal(node.position.x, 0.25);
+  const frame = (ms: number, x: number) => {
+    time = ms;
+    adapter.draw(clock);
+    assert.equal(node.position.x, x);
+  };
+  frame(10_500, 0.5);
+  assert.equal(await drawn, true);
+  time = null;
+  assert.ok(owner.set(anchor(10_500, 250, 0)));
+  adapter.draw(clock);
+  assert.equal(subscriptions, 1);
+  assert.ok(owner.set(anchor(10_500, 500, 0)));
+  const paused = owner.whenDrawn();
+  adapter.draw(clock);
+  frame(10_750, 0.5);
+  assert.equal(await paused, true);
+  frame(10_875, 0.5);
+  assert.equal(subscriptions, 0);
+  assert.ok(owner.set(anchor(10_500, 500, 2)));
+  frame(10_500, 0.5);
+  frame(10_625, 0.75);
+  assert.ok(owner.set(anchor(10_625, 750, 0)));
+  frame(11_999, 0.75);
+  const refresh = t.mock.method(node, "updateMatrixWorld");
+  frame(12_000, 0.75);
+  assert.equal(refresh.mock.callCount(), 0);
+  refresh.mock.restore();
+  const resumed = anchor(12_000, 750, 1);
+  assert.ok(owner.set(resumed));
+  frame(12_250, 0);
+  frame(12_500, 0.25);
+  live = false;
+  frame(12_600, 0);
+  live = true;
+  frame(14_750, 0.5);
+  assert.equal(subscriptions, 1);
+  abort.abort();
+  assert.equal(subscriptions, 0);
+  assert.equal(node.position.x, 0);
+  const late = adapter.bind(grant, new AbortController().signal, () => live, assert.fail, assert.fail);
+  late.activate();
+  assert.ok(late.set(resumed));
+  frame(14_750, 0.5);
+  frame(42_000, 0.75);
+  assert.ok(late.set(anchor(42_000, 750, 0)));
+  frame(42_000, 0.75);
+  live = false;
+  frame(42_000, 0);
+  live = true;
+  const replay = late.whenDrawn();
+  time = null;
+  adapter.draw(clock);
+  assert.equal(node.position.x, 0.75);
+  assert.equal(subscriptions, 0);
+  assert.equal(await replay, true);
+  const reverse = anchor(42_000, 750, -1);
+  assert.ok(late.set(reverse));
+  frame(43_000, 0.75);
+  for (const [start, from, speed, end] of [[43_000, 0, 1, 1], [44_000, 1, -1, 0]]) {
+    const motion = anchor(start, from * 1000, speed);
+    const once = { ...motion.value, loop: false };
+    request(once);
+    assert.ok(late.set({ ...motion, value: once }));
+    frame(start, from);
+    assert.equal(subscriptions, 1);
+    frame(start + 500, 0.5);
+    frame(start + 1000, end);
+    assert.equal(subscriptions, 0);
+    time = null;
+    adapter.draw(clock);
+    assert.equal(node.position.x, end);
+    assert.equal(late.whenDrawn(), true);
+  }
+  assert.ok(late.set({ ...reverse, value: 0.25 }));
+  adapter.draw();
+  assert.equal(node.position.x, 0.25);
   adapter.dispose();
   assert.equal(node.position.x, 0);
 });

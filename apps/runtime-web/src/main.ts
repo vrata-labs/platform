@@ -8629,7 +8629,7 @@ renderer.setAnimationLoop(() => {
     }
   }
 
-  pluginScene?.draw();
+  pluginScene?.draw(roomStateClient?.clock);
   renderer.render(scene, camera);
 
   if (runtimeBootReady) {

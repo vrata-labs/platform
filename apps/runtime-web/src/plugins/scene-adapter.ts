@@ -6,6 +6,8 @@ import type { ScenePick, SceneUpdate } from "./ui-protocol.js";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
 import type { SceneTarget } from "../interaction/interaction-targets.js";
 import { isVisibleHit } from "../interaction/visible-hit.js";
+import { resolvePlaybackSeconds, type PlaybackAnchor } from "../media/video-playback-clock.js";
+import type { RoomClock } from "../room-state-client.js";
 
 interface PickListener { current(): boolean; confirm(): void }
 
@@ -76,14 +78,23 @@ function writer(node: Object3D, property: SceneUpdate["property"], clip: Animati
   changed: () => void) {
   const position = node.position.clone(), rotation = node.quaternion.clone(), visible = node.visible;
   const animation = property === "clip" ? bindClip(node, clip ?? deny()) : undefined;
-  let pending: (() => void) | undefined, displayed: (() => void) | undefined, applied = false;
+  type Frame = (() => void) | PlaybackAnchor;
+  let pending: Frame | undefined, displayed: Frame | undefined, applied = false;
+  let prepared: (() => void) | undefined;
+  let staticSample = false;
   return {
     set(update: SceneUpdate) {
       if (property !== update.property) return false;
       switch (update.property) {
         case "visibility": pending = () => { node.visible = update.value; }; break;
         case "clip": {
-          const apply = animation?.sample(update.value);
+          if (!clip || !(clip.duration >= 0)) return false;
+          if (typeof update.value !== "number" && clip.duration > 0) {
+            pending = update.value;
+            break;
+          }
+          // A zero-duration track has just one pose, independent of room time.
+          const apply = animation?.sample(typeof update.value === "number" ? update.value : 0);
           if (!apply) return false;
           pending = apply;
           break;
@@ -99,12 +110,32 @@ function writer(node: Object3D, property: SceneUpdate["property"], clip: Animati
       return true;
     },
     discardPending() { pending = undefined; },
+    playing() { return typeof displayed === "object"; },
+    prepare(roomNowMs?: number | null) {
+      prepared = undefined;
+      staticSample = false;
+      const frame = pending ?? displayed;
+      if (!frame) return true;
+      if (typeof frame === "function") {
+        if (pending || !applied) prepared = frame;
+        return true;
+      }
+      if (roomNowMs === undefined) return "waiting";
+      if (roomNowMs === null) return "unavailable";
+      if (!clip || !animation) return false;
+      const seconds = resolvePlaybackSeconds(frame, clip.duration * 1000, roomNowMs);
+      staticSample = frame.speed === 0 || frame.loop === false && (frame.speed > 0 && seconds === clip.duration
+        || frame.speed < 0 && seconds === 0);
+      prepared = animation.sample(seconds);
+      return !!prepared;
+    },
     draw() {
-      if (!pending && applied) return;
-      displayed = pending ?? displayed;
+      if (!prepared) return;
+      // Paused and finished clips can replay without a clock after grant renewal.
+      displayed = staticSample ? prepared : pending ?? displayed;
       pending = undefined;
-      if (!displayed) return;
-      displayed();
+      prepared();
+      prepared = undefined;
       if (property !== "visibility") changed();
       applied = true;
     },
@@ -129,7 +160,9 @@ function writer(node: Object3D, property: SceneUpdate["property"], clip: Animati
 export class PluginSceneAdapter {
   private readonly nodes = new Map<string, { resource: SceneResource; node: Object3D; clip?: AnimationClip }>();
   private readonly owners = new Set<string>();
-  private readonly sessions = new Set<{ draw(): void; release(): void }>();
+  private readonly sessions = new Set<{ draw(roomNowMs?: number | null, clock?: RoomClock): void; release(): void }>();
+  private readonly clockReleases: (() => void)[] = [];
+  private drawing = false;
   private readonly listeners = new Map<Object3D, Set<PickListener>>();
   private readonly raycaster = new Raycaster();
   private readonly skins = new Map<Object3D, Set<SkinnedMesh>>();
@@ -186,6 +219,7 @@ export class PluginSceneAdapter {
     const picks = new Map<Object3D, Set<PickListener>>();
     let active = false;
     let pending = false;
+    let rejected = false;
     // A paused launch can owe a redraw even with no new scene.set requests.
     let replay = false;
     const waiters = new Set<(drawn: boolean) => void>();
@@ -194,12 +228,12 @@ export class PluginSceneAdapter {
       for (const resolve of waiters) resolve(drawn);
       waiters.clear();
     };
-    const discardPending = () => {
-      if (!pending) return;
+    const rejectFrame = () => {
       for (const item of writers.values()) item.discardPending();
       settle(false);
       onDiscard?.();
     };
+    const discardPending = () => { if (pending) rejectFrame(); };
     const current = () => this.sessions.has(session) && active && !signal.aborted && live();
     const canPick = () => !replay && current();
     for (const ref of grant.resources) {
@@ -222,21 +256,64 @@ export class PluginSceneAdapter {
         }));
       }
     }
+    let subscribed: RoomClock | undefined;
+    let releaseClock: (() => void) | undefined;
+    let clockFailed = false;
+    const useClock = (clock?: RoomClock) => {
+      if (clock === subscribed) return;
+      if (releaseClock) {
+        if (this.drawing) this.clockReleases.push(releaseClock);
+        else releaseClock();
+      }
+      subscribed = clock;
+      clockFailed = false;
+      // A retry can finish before the next animation frame. Remember the
+      // failed round for each shared binding that was using this clock.
+      releaseClock = clock?.acquire(onDiscard ? () => { clockFailed = true; } : undefined);
+    };
     const session = {
-      draw: () => {
+      draw: (roomNowMs?: number | null, clock?: RoomClock) => {
         if (!current()) {
+          useClock();
           if (active) {
             for (const item of writers.values()) if (item.restore(true)) replay = true;
             discardPending();
           }
           return;
         }
-        for (const item of writers.values()) item.draw();
+        // Do not acknowledge a partial snapshot while the socket clock is pending.
+        const time = clockFailed ? null : roomNowMs;
+        clockFailed = false;
+        for (const item of writers.values()) {
+          const ready = item.prepare(time);
+          // Local clients have no snapshot replay. Keep their latest writes
+          // through a failed measurement while the same grant remains live.
+          if (ready === "waiting" || (ready === "unavailable" && !onDiscard)) {
+            useClock(clock);
+            return;
+          }
+          if (ready !== true) {
+            // A failed sample must not commit sibling writes or leave a
+            // snapshot waiting for a frame that may never become valid.
+            if (!rejected) {
+              rejected = true;
+              rejectFrame();
+            }
+            return;
+          }
+        }
+        let playing = false;
+        for (const item of writers.values()) {
+          item.draw();
+          playing ||= item.playing();
+        }
+        useClock(playing ? clock : undefined);
         replay = false;
         if (pending || waiters.size) settle(true);
       },
       release: () => {
         if (!this.sessions.delete(session)) return;
+        useClock();
         settle(false);
         signal.removeEventListener("abort", session.release);
         for (const key of keys) this.owners.delete(key);
@@ -264,11 +341,13 @@ export class PluginSceneAdapter {
       },
       discardPending,
       awaitingReplay: () => replay,
-      whenDrawn: () => pending || replay ? new Promise<boolean>(resolve => waiters.add(resolve)) : this.sessions.has(session),
+      whenDrawn: () => !rejected && this.sessions.has(session)
+        && (pending || replay ? new Promise<boolean>(resolve => waiters.add(resolve)) : true),
       set: (update: SceneUpdate) => {
         if (!this.sessions.has(session)) return false;
         if (!live()) return "lease-expired" as const;
         if (!writers.get(update.name)?.set(update)) return false;
+        rejected = false;
         pending = true;
         return true;
       }
@@ -315,8 +394,18 @@ export class PluginSceneAdapter {
       return { kind: "scene-pick", point: hit.point, actions };
     }
   }
-  draw() {
-    for (const session of this.sessions) session.draw();
+  draw(clock?: RoomClock) {
+    const roomNowMs = clock?.now();
+    // The last unsubscribe clears the estimate. Let all bindings acquire
+    // the clock for this frame before releasing the previous consumers.
+    this.drawing = true;
+    try {
+      for (const session of this.sessions) session.draw(roomNowMs, clock);
+    } finally {
+      this.drawing = false;
+      for (const release of this.clockReleases) release();
+      this.clockReleases.length = 0;
+    }
     this.refreshGeometry();
   }
   dispose() {

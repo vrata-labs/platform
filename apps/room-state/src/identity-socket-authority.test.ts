@@ -47,6 +47,14 @@ test("real sockets apply a demotion before a delayed initial verification and re
   try {
     const first = await connect("rs2.first");
     await wait(() => first.messages.some(message => message.type === "room_state"));
+    const before = Date.now();
+    first.socket.send(JSON.stringify({ type: "room_clock", probeId: 7, receivedAtMs: 1, serverTimeMs: 2 }));
+    await wait(() => first.messages.some(message => message.type === "room_clock"));
+    const clock = first.messages.find(message => message.type === "room_clock") as unknown as {
+      probeId: number; receivedAtMs: number; serverTimeMs: number;
+    };
+    assert.equal(clock.probeId, 7);
+    assert.ok(before <= clock.receivedAtMs && clock.receivedAtMs <= clock.serverTimeMs && clock.serverTimeMs <= Date.now());
     const startVideo = (commandId: string) => first.socket.send(JSON.stringify({
       type: "surface_create_object", commandId, surfaceId: "debug-main", objectType: "video-player", probeOnly: false
     }));

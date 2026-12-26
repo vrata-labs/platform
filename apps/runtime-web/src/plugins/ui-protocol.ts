@@ -2,6 +2,7 @@ import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, isRoomPluginPlainText, roomP
   validateRoomPluginData, validateRoomPluginEvent, validateRoomPluginLogicalName, validateRoomPluginRequest,
   type RoomPluginJson, type RoomPluginEvent, type RoomPluginRequest } from "@vrata/room-plugin-sdk";
 import { SandboxError } from "./limits.js";
+import type { PlaybackAnchor } from "../media/video-playback-clock.js";
 
 export type UiControl = { name: string; label: string } & (
   | { kind: "text" }
@@ -32,7 +33,7 @@ type Position = [number, number, number];
 type Rotation = [number, number, number, number];
 export type SceneUpdate = { name: string } & (
   | { property: "visibility"; value: boolean }
-  | { property: "clip"; value: number }
+  | { property: "clip"; value: number | PlaybackAnchor }
   | { property: "position"; value: Position }
   | { property: "rotation"; value: Rotation }
   | { property: "pose"; value: { position: Position; rotation: Rotation } }
@@ -121,7 +122,16 @@ function sceneUpdate(update: SceneUpdate) {
   };
   switch (update.property) {
     case "visibility": return check(typeof update.value === "boolean");
-    case "clip": return check(Number.isFinite(update.value) && update.value >= 0);
+    case "clip": {
+      const anchor = update.value;
+      if (typeof anchor === "number") return check(Number.isFinite(anchor) && anchor >= 0);
+      exact(anchor, anchor?.loop === undefined ? ["anchorServerTimeMs", "positionMs", "speed"]
+        : ["anchorServerTimeMs", "positionMs", "speed", "loop"]);
+      return check(Number.isSafeInteger(anchor.anchorServerTimeMs) && anchor.anchorServerTimeMs >= 0
+        && Number.isFinite(anchor.positionMs) && anchor.positionMs >= 0 && anchor.positionMs <= Number.MAX_SAFE_INTEGER
+        && Number.isFinite(anchor.speed) && Number.isFinite(Math.fround(anchor.speed))
+        && (anchor.loop === undefined || typeof anchor.loop === "boolean"));
+    }
     case "position": return vector(update.value, 3);
     case "rotation": return rotation(update.value);
     case "pose":

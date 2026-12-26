@@ -37,7 +37,7 @@ const maxQueuedMessages = 128;
 const bytes = (raw: RawData) => Array.isArray(raw) ? raw.reduce((sum, buffer) => sum + buffer.byteLength, 0) : raw.byteLength;
 type PoseMessage = { type: "participant_update"; participant: Record<string, unknown> | null }
   | { type: "avatar_reliable_state" | "avatar_pose_preview"; replaceable: boolean };
-type QueuedMessage = { raw: RawData; size: number; assignmentId?: string; pose?: PoseMessage };
+type QueuedMessage = { raw: RawData; receivedAtMs: number; size: number; assignmentId?: string; pose?: PoseMessage };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -82,7 +82,7 @@ function replacesPose(next: PoseMessage, previous: PoseMessage): boolean {
 /** Keeps a rollback server from accepting legacy writes after activation. */
 export function guardLegacySocket(input: {
   socket: WebSocket; roomId: string; readPolicy: ReadIdentityProtocolPolicy;
-  admit(): void | Promise<void>; dispatch(raw: RawData, assignmentId?: string): unknown;
+  admit(): void | Promise<void>; dispatch(raw: RawData, assignmentId: string | undefined, receivedAtMs: number): unknown;
   captureAssignment?(): string | undefined; coalescePose?(): boolean;
   pollIntervalMs?: number; onDenied?(event: IdentityBoundaryDenial): void;
 }): void {
@@ -125,7 +125,7 @@ export function guardLegacySocket(input: {
     draining = true;
     try {
       while (queue.length && open()) {
-        const { raw, assignmentId, size, pose } = queue.shift()!;
+        const { raw, assignmentId, size, pose, receivedAtMs } = queue.shift()!;
         queuedBytes -= size;
         // Pose traffic has a bounded session lease. Every effect-bearing command
         // performs a fresh policy read; it never reuses a cached protocol-1 result.
@@ -138,7 +138,7 @@ export function guardLegacySocket(input: {
           if (!authorized) break;
         }
         if (open()) {
-          const result = input.dispatch(raw, assignmentId);
+          const result = input.dispatch(raw, assignmentId, receivedAtMs);
           if (result instanceof Promise) await result;
         }
       }
@@ -147,6 +147,7 @@ export function guardLegacySocket(input: {
     } finally { draining = false; }
   };
   socket.on("message", raw => {
+    const receivedAtMs = Date.now();
     if (!open()) return;
     const size = bytes(raw);
     if (size > maxQueuedBytes) {
@@ -169,7 +170,7 @@ export function guardLegacySocket(input: {
     if (queue.length >= maxQueuedMessages || queuedBytes + size > maxQueuedBytes) {
       close(1009, "room_state_queue_limit"); return;
     }
-    queue.push({ raw, size, assignmentId, pose }); queuedBytes += size;
+    queue.push({ raw, size, assignmentId, pose, receivedAtMs }); queuedBytes += size;
     void drain();
   });
   socket.once("close", dispose);

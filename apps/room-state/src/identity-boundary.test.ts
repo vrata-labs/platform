@@ -21,21 +21,31 @@ class Socket extends EventEmitter {
 }
 const asSocket = (value: Socket) => value as unknown as WebSocket;
 
-test("socket closes after activation before executing a privileged command", async () => {
+test("socket closes after activation before executing a privileged command", async t => {
   const socket = new Socket(); let minimumProtocolVersion = 1, admitted = 0;
+  let now = 100;
+  t.mock.method(Date, "now", () => now);
+  const received: number[] = [];
   const executed: string[] = [];
   guardLegacySocket({ socket: asSocket(socket), roomId: "room", readPolicy: async () => ({ ...legacy, minimumProtocolVersion }),
-    admit: () => { admitted++; }, dispatch: raw => executed.push(JSON.parse(String(raw)).type) });
+    admit: () => { admitted++; }, dispatch: (raw, _, receivedAtMs) => {
+      received.push(receivedAtMs);
+      executed.push(JSON.parse(String(raw)).type);
+    } });
+  socket.incoming("room_clock");
+  now = 120;
   socket.incoming("participant_update");
+  now = 200;
   await tick();
   assert.equal(admitted, 1);
-  assert.deepEqual(executed, ["participant_update"]);
+  assert.deepEqual(received, [100, 120]);
+  assert.deepEqual(executed, ["room_clock", "participant_update"]);
   minimumProtocolVersion = 2;
   socket.incoming("surface_create_object");
   await tick();
   assert.equal(socket.code, 4406);
   assert.equal(socket.reason, "identity_upgrade_required");
-  assert.deepEqual(executed, ["participant_update"]);
+  assert.deepEqual(executed, ["room_clock", "participant_update"]);
 });
 
 test("pending admission has a bounded queue and authority failures fail closed", async () => {
