@@ -266,6 +266,33 @@ test("room admin revocation: sockets fence applying commands and never rebase qu
       assignmentOnlySocket!.once("error", reject);
       assignmentOnlySocket!.on("message", bytes => { if (JSON.parse(String(bytes)).type === "room_state") resolve(); });
     });
+    // Hold the first update until both subsequent samples are queued for coalescing.
+    const admin = assignmentOnlySocket;
+    let lastSeq: number | undefined;
+    let drained = false;
+    admin.on("message", bytes => {
+      const frame = JSON.parse(String(bytes));
+      if (frame.type === "room_state") lastSeq = frame.room.participants.find(
+        (p: { participantId: string }) => p.participantId === "replaced")?.seq;
+      if (frame.type === "room_plugin" && frame.requestId === "after-pose") drained = true;
+    });
+    releaseHeldEffect = undefined;
+    holdNextEffect = true;
+    const pose = (seq: number) => JSON.stringify({ type: "participant_update", participant: { seq }, note: "marker" });
+    admin.send(pose(1));
+    await wait(() => !!releaseHeldEffect);
+    admin.send(pose(42));
+    const malformed = Buffer.from(pose(43));
+    malformed[malformed.indexOf("marker")] = 0xff;
+    admin.send(malformed);
+    admin.send(JSON.stringify({ type: "room_plugin", version: 1, kind: "hello", requestId: "after-pose" }));
+    const pong = once(admin, "pong");
+    admin.ping();
+    await pong;
+    releaseHeldEffect!();
+    await wait(() => drained);
+    assert.equal(lastSeq, 42);
+
     // Even an inconsistent verifier returning a different assignment with the
     // same identity, epoch and token cannot rebase an assignment-only socket.
     assignmentId = nextAssignment;

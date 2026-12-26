@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { Duplex } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { WebSocket } from "ws";
 import test, { type TestContext } from "node:test";
 import { ROOM_PLUGIN_LIMITS, type RoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
 import { getRoomPermissions } from "@vrata/shared-types";
@@ -7,6 +12,8 @@ import { createDocumentSurfaceGuard, SurfaceHandlerReplaced } from "../document-
 import { latestVerifiedRoomSession, type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
 import { createConfigurationReader, type PluginAction, type ServerBinding } from "./configuration.js";
 import { createRoomBindings, type ActiveBinding, type Member } from "./room-bindings.js";
+import { createPluginMessages } from "./messages.js";
+import { startRoomStateService } from "../index.js";
 
 const session: VerifiedRoomSessionV2 = {
   roomId: "room", tenantId: "tenant", roomInstance: "a".repeat(32), participantId: "member", identityId: "id",
@@ -239,7 +246,9 @@ test("a join before the last close event needs a fresh grant but retains state",
   first.close();
   assert.equal(api.snapshots, 2);
   assert.ok(starts[1].current());
-  assert.deepEqual(await starts[1].openQueue().read(next.member, "count"), saved);
+  const restored = await starts[1].openQueue().read(next.member, "count");
+  assert.equal(restored.status, "snapshot");
+  assert.deepEqual(restored.snapshot, saved.snapshot);
 });
 
 test("a closing socket cannot replace the current room with a late snapshot", async t => {
@@ -460,7 +469,9 @@ test("room plugins share registration and one live binding across concurrent joi
   assert.ok(starts[0].signal.aborted);
   const reconnect = rooms.join(session, "again")!;
   await reconnect.refresh();
-  assert.deepEqual(await starts[1].openQueue().read(reconnect.member, "count"), saved);
+  const restored = await starts[1].openQueue().read(reconnect.member, "count");
+  assert.equal(restored.status, "snapshot");
+  assert.deepEqual(restored.snapshot, saved.snapshot);
   advance(2200);
   api.replaced = true;
   await reconnect.refresh();
@@ -592,6 +603,299 @@ const add = (epoch: number, expectedRevision = 0, payload = 1, commandId: string
   schemaVersion: 1, commandId, epoch, expectedRevision, payload
 } as const);
 
+interface WireFrame {
+  type: string;
+  requestId?: string;
+  bindingId?: string;
+  status?: string;
+  commandId?: string;
+  epoch?: number;
+  snapshot?: { epoch: number; revision: number; payload: number };
+  personal?: { payload: number };
+  room?: { participants: { participantId: string; seq: number }[] };
+}
+
+async function wire(t: TestContext) {
+  const assignment = { roomAdministratorRevision: 1, roomAdministratorAssignmentId: randomUUID() };
+  let admitAdmin!: () => void;
+  const admission = new Promise<void>(resolve => { admitAdmin = resolve; });
+  const second = { ...binding, bindingId: randomUUID(), generation: 3 };
+  const bindings = [binding, second];
+  const checks = { denied: "", hold: "", release: undefined as (() => void) | undefined, verified: 0 };
+  const api = createServer((request, response) => {
+    if (request.url === "/api/internal/document-surface-guard") return void response.writeHead(404).end();
+    let data = "";
+    request.on("data", chunk => { data += chunk; });
+    request.on("end", () => {
+      const { participantId, pluginRequest } = JSON.parse(data);
+      const json = (body: object) => response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+      const sessionId = `session-${participantId}`;
+      if (!pluginRequest) {
+        checks.verified++;
+        if (participantId === "assigned") return void admission.then(() =>
+          json({ ...session, sessionId, participantId, identityId: `identity-${participantId}`, ...assignment }));
+        return json({ ...session, sessionId, participantId, identityId: `identity-${participantId}` });
+      }
+      if (pluginRequest.module) return response.writeHead(200, { "x-room-sha256": binding.roomSha256 }).end(source);
+      const grant = pluginRequest.authorize;
+      if (grant) {
+        const answer = () => json({ allowed: participantId !== checks.denied, leaseExpiresAtMs: grant.leaseExpiresAtMs });
+        if (grant.bindingId === binding.bindingId && grant.action.kind === checks.hold) {
+          checks.hold = "";
+          checks.release = answer;
+          return;
+        }
+        return answer();
+      }
+      const issuedAtMs = Date.now();
+      json({ tenantId: session.tenantId, roomId: session.roomId, roomInstance: session.roomInstance, sessionId,
+        handler: pluginRequest.handler, revision: 3, installedBindingIds: bindings.map(b => b.bindingId),
+        bindings, issuedAtMs, leaseExpiresAtMs: issuedAtMs + ROOM_PLUGIN_LIMITS.bindingLeaseMs });
+    });
+  });
+  api.listen(0, "127.0.0.1");
+  await once(api, "listening");
+  const env = { API_INTERNAL_URL: process.env.API_INTERNAL_URL, VRATA_INTERNAL_SERVICE_TOKEN: process.env.VRATA_INTERNAL_SERVICE_TOKEN };
+  process.env.API_INTERNAL_URL = `http://127.0.0.1:${(api.address() as { port: number }).port}`;
+  process.env.VRATA_INTERNAL_SERVICE_TOKEN = "wire-fixture";
+  const server = startRoomStateService(0, { readIdentityPolicy: async () => ({ minimumProtocolVersion: 2, roomRequiresV2: true }) });
+  const sockets: WebSocket[] = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.terminate();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    api.closeAllConnections();
+    await new Promise<void>(resolve => api.close(() => resolve()));
+    for (const [name, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  await once(server, "listening");
+  const wait = async (condition: () => boolean) => {
+    for (let i = 0; i < 300; i++) {
+      if (condition()) return;
+      await delay(10);
+    }
+    assert.fail("plugin socket timeout");
+  };
+  const connect = async (participantId: string) => {
+    let transport!: Duplex;
+    server.once("upgrade", (_, socket) => { transport = socket; });
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}?roomId=room&participantId=${participantId}`;
+    const socket = new WebSocket(`${url}&accessToken=rs2.fixture`);
+    sockets.push(socket);
+    const frames: WireFrame[] = [];
+    socket.on("message", data => frames.push(JSON.parse(String(data))));
+    await once(socket, "open");
+    let next = 0;
+    const send = (kind: string, target = binding, extra: object = {}) => {
+      const requestId = String(++next);
+      socket.send(JSON.stringify({ type: "room_plugin", version: 1, requestId, kind,
+        bindingId: target.bindingId, generation: target.generation, channel: "count", ...extra }));
+      return requestId;
+    };
+    const receive = async (id: string, index = 0) => {
+      const match = () => frames.filter(f => f.type === "room_plugin" && f.requestId === id)[index];
+      await wait(() => !!match());
+      return match();
+    };
+    if (participantId === "assigned") {
+      const hello = send("hello");
+      const early = send("subscribe");
+      await wait(() => checks.verified > 0);
+      admitAdmin();
+      assert.equal((await receive(hello)).status, "ready");
+      assert.equal((await receive(early)).status, "denied");
+    }
+    await wait(() => frames.some(frame => frame.type === "room_state"));
+    const subscribe = async (target = binding) => {
+      for (let i = 0; i < 50; i++) {
+        const frame = await receive(send("subscribe", target));
+        if (frame.status === "unavailable") { await delay(10); continue; }
+        assert.equal(frame.status, "snapshot");
+        return frame;
+      }
+      assert.fail("binding unavailable");
+    };
+    const command = async (target: ServerBinding, revision: number) => {
+      const issued = await receive(send("key", target));
+      assert.equal(issued.status, "issued");
+      assert.ok(!("until" in issued));
+      assert.ok(issued.commandId && issued.epoch !== undefined);
+      const input = add(issued.epoch, revision, 1, issued.commandId);
+      return { input, result: receive(send("command", target, { input })) };
+    };
+    return { socket, transport, frames, send, receive, subscribe, command };
+  };
+  return { connect, checks, second, wait };
+}
+
+test("plugin sockets: reject malformed bytes and JSON without logging the body", async t => {
+  const { connect } = await wire(t);
+  const writer = await connect("writer");
+  await writer.subscribe();
+  const { epoch, commandId } = await writer.receive(writer.send("key"));
+  assert.ok(epoch !== undefined && commandId);
+  const data = Buffer.from(JSON.stringify({ type: "room_plugin", version: 1, kind: "command", requestId: "bad",
+    bindingId: binding.bindingId, generation: binding.generation, channel: "count",
+    input: add(epoch, 0, 1, commandId), note: "marker" }));
+  data[data.indexOf("marker")] = 0xff;
+  const logs: string[] = [];
+  const stringify = JSON.stringify;
+  t.mock.method(JSON, "stringify", function(value: { service?: string }) {
+    const text = Reflect.apply(stringify, JSON, arguments);
+    if (value?.service === "room-state") logs.push(text);
+    return text;
+  });
+  writer.socket.send(data);
+  writer.socket.send('{"type":"room_plugin","input":{"payload":PRIVATE_MARKER}}');
+  assert.equal((await writer.subscribe()).snapshot?.revision, 0);
+  assert.equal((await writer.receive(writer.send("outcome", binding, { commandId }))).status, "unknown");
+  assert.doesNotMatch(logs.join(""), /PRIVATE_MARKER/);
+  assert.equal(logs.filter(line => line.includes("invalid_socket_json")).length, 2);
+});
+
+test("plugin sockets: validate every envelope before version selection and subscription changes", async t => {
+  const { connect } = await wire(t);
+  const writer = await connect("writer");
+  const initial = await writer.subscribe();
+  const move = await writer.command(binding, 0);
+  assert.equal((await move.result).status, "accepted");
+  for (const kind of ["hello", "subscribe", "unsubscribe", "key", "command", "outcome"]) {
+    const frame = JSON.stringify({ type: "room_plugin", version: 1, kind, requestId: kind,
+      bindingId: binding.bindingId, generation: binding.generation, channel: "count",
+      commandId: move.input.commandId, input: move.input });
+    writer.socket.send(`{"\\u0076ersion":999,${frame.slice(1)}`);
+    assert.equal((await writer.receive(kind)).status, "invalid");
+  }
+  const extra = { note: " ".repeat(2 * ROOM_PLUGIN_LIMITS.messageBytes) };
+  assert.equal((await writer.receive(writer.send("subscribe", binding, extra))).status, "invalid");
+  assert.equal((await (await writer.command(binding, 1)).result).status, "accepted");
+  assert.equal((await writer.receive(initial.requestId!, 2)).snapshot?.revision, 2);
+});
+
+test("plugin sockets: validate original command bytes before binding a key or advancing revision", async t => {
+  const { connect } = await wire(t);
+  const writer = await connect("writer");
+  await writer.subscribe();
+  const { epoch, commandId } = await writer.receive(writer.send("key"));
+  assert.ok(epoch !== undefined && commandId);
+  const input = JSON.stringify(add(epoch, 0, 1, commandId));
+  const padding = " ".repeat(ROOM_PLUGIN_LIMITS.messageBytes - Buffer.byteLength(input));
+  const sendRaw = (requestId: string, command: string) => {
+    const header = JSON.stringify({ type: "room_plugin", version: 1, kind: "command", requestId,
+      bindingId: binding.bindingId, generation: binding.generation, channel: "count" });
+    writer.socket.send(`${header.slice(0, -1)},"\\u0069nput" : ${command},"note":"} \\"input\\" {"}`);
+    return writer.receive(requestId);
+  };
+  const duplicate = await sendRaw("duplicate", input.replace('"payload":', '"payload":0,"payload":'));
+  const oversized = await sendRaw("oversized", `{ ${padding}${input.slice(1)}`);
+  assert.deepEqual([duplicate.status, oversized.status], ["invalid", "invalid"]);
+  assert.equal((await writer.subscribe()).snapshot?.revision, 0);
+  assert.equal((await writer.receive(writer.send("outcome", binding, { commandId }))).status, "unknown");
+  assert.equal((await sendRaw("boundary", `{${padding}${input.slice(1)}`)).snapshot?.revision, 1);
+});
+
+test("plugin sockets: early administrator hello and cancelled reads behind a blocked subscriber", async t => {
+  const { connect, checks, wait } = await wire(t);
+  const admin = await connect("assigned");
+  await admin.subscribe();
+  const other = await connect("other");
+  const reader = await connect("reader");
+  checks.hold = "subscribe";
+  const held = admin.send("subscribe");
+  await wait(() => !!checks.release);
+  for (let i = 1; i < ROOM_PLUGIN_LIMITS.requestQueueSize; i++) other.send("subscribe");
+  assert.equal((await other.receive(other.send("unsubscribe"))).status, "unsubscribed");
+  const next = reader.send("subscribe");
+  assert.equal((await reader.receive(reader.send("hello"))).status, "ready");
+  checks.release!();
+  assert.equal((await admin.receive(held)).status, "snapshot");
+  assert.equal((await reader.receive(next)).status, "snapshot");
+  assert.ok(!other.frames.some(frame => frame.status === "snapshot"));
+});
+
+test("plugin sockets: join during commit, independent presence and binding, private recovery, revocation", { timeout: 20000 }, async t => {
+  const { connect, checks, second, wait } = await wire(t);
+  const a = await connect("writer");
+  const b = await connect("reader");
+  const before = checks.verified;
+  assert.equal((await a.receive(a.send("hello", binding, { version: 999 }))).status, "unsupported");
+  assert.equal((await a.receive(a.send("hello"))).status, "ready");
+  assert.ok(checks.verified >= before + 2);
+  assert.equal((await a.receive(a.send("subscribe", binding, { generation: 1 }))).status, "unavailable");
+  const initial = await a.subscribe();
+  assert.equal(initial.snapshot?.revision, 0);
+  const other = await a.subscribe(second);
+  checks.hold = "command";
+  const move = await a.command(binding, 0);
+  await wait(() => !!checks.release);
+  const join = b.send("subscribe");
+  // This ack fences the preceding subscribe through the ordered socket bridge.
+  assert.equal((await b.receive(b.send("hello"))).status, "ready");
+  a.socket.send(JSON.stringify({ type: "participant_update", participant: { seq: 42 } }));
+  await wait(() => b.frames.some(f => f.room?.participants.some(p => p.participantId === "writer" && p.seq === 42)));
+  assert.equal((await (await a.command(second, 0)).result).status, "accepted");
+  assert.equal((await a.receive(other.requestId!, 1)).snapshot?.revision, 1);
+  assert.ok(!b.frames.some(f => f.type === "room_plugin" && f.bindingId));
+  checks.release!();
+  const accepted = await move.result;
+  assert.ok(!("until" in accepted));
+  assert.equal(accepted.personal?.payload, 88);
+  const joined = await b.receive(join);
+  assert.deepEqual(joined.snapshot, accepted.snapshot);
+  assert.equal(joined.snapshot?.revision, 1);
+  assert.equal(joined.snapshot?.epoch, initial.snapshot?.epoch);
+  assert.equal((await a.receive(initial.requestId!, 1)).snapshot?.revision, 1);
+  const commandId = move.input.commandId;
+  assert.equal((await b.receive(b.send("outcome", binding, { commandId }))).status, "invalid");
+  assert.equal((await a.receive(a.send("command", binding, { input: move.input }))).status, "accepted");
+  // A replaced subscribe must release its queue slot even if the API never answers.
+  checks.release = undefined;
+  checks.hold = "subscribe";
+  const replaced = b.send("subscribe");
+  await wait(() => !!checks.release);
+  const again = await b.subscribe();
+  assert.ok(!b.frames.some(f => f.requestId === replaced));
+  assert.deepEqual(again.snapshot, joined.snapshot);
+  assert.equal((await (await a.command(binding, 1)).result).status, "accepted");
+  assert.equal((await b.receive(again.requestId!, 1)).snapshot?.revision, 2);
+  assert.equal(b.frames.filter(f => f.requestId === join).length, 1);
+  checks.denied = "reader";
+  assert.equal((await (await a.command(binding, 2)).result).status, "accepted");
+  assert.equal((await b.receive(again.requestId!, 2)).status, "revoked");
+  assert.ok(!b.frames.some(f => f.personal || f.snapshot && f.snapshot.revision > 2));
+  assert.ok(!JSON.stringify(b.frames).includes("private-state"));
+  assert.ok(!b.frames.some(f => f.room && JSON.stringify(f.room).includes(binding.bindingId)));
+  const closed = once(a.socket, "close");
+  a.socket.close();
+  await closed;
+  const resumed = await connect("writer");
+  assert.equal((await resumed.subscribe()).snapshot?.revision, 3);
+  assert.equal((await resumed.receive(resumed.send("outcome", binding, { commandId }))).personal?.payload, 88);
+});
+
+test("plugin sockets: bound unfinished writes on a stalled subscriber and keep the other connection live", { timeout: 15000 }, async t => {
+  const { connect } = await wire(t);
+  const slow = await connect("slow");
+  const fast = await connect("fast");
+  await slow.subscribe();
+  const first = await fast.subscribe();
+  // Hold real server writes below ws, including their completion callbacks.
+  slow.transport.cork();
+  const closed = once(slow.socket, "close");
+  for (let i = 0; i < ROOM_PLUGIN_LIMITS.requestQueueSize; i++) slow.send("hello");
+  assert.equal((await (await fast.command(binding, 0)).result).status, "accepted");
+  await closed;
+  assert.equal((await fast.receive(first.requestId!, 1)).snapshot?.revision, 1);
+  assert.equal((await fast.subscribe()).snapshot?.revision, 1);
+  const id = fast.send("unsubscribe");
+  assert.equal((await fast.receive(id)).status, "unsubscribed");
+  assert.equal((await (await fast.command(binding, 1)).result).status, "accepted");
+  assert.equal((await fast.subscribe()).snapshot?.revision, 2);
+  assert.equal(fast.frames.filter(f => f.status === "snapshot").length, 4);
+});
+
 function send(queue: Queue, member: Member, epoch: number, revision = 0, payload = 1) {
   return queue.command(member, add(epoch, revision, payload, key(queue, member).commandId));
 }
@@ -614,6 +918,102 @@ async function running(t: TestContext) {
   const initial = await queue.read(first.member, "count");
   assert.equal(initial.status, "snapshot");
   return { ...f, first, member: first.member, queue, epoch: initial.snapshot.epoch };
+}
+
+function recordingSocket(onFrame: (frame: WireFrame) => void) {
+  return {
+    readyState: WebSocket.OPEN, OPEN: WebSocket.OPEN, bufferedAmount: 0,
+    send(data: string, done: () => void) { onFrame(JSON.parse(data)); done(); }
+  } as unknown as WebSocket;
+}
+
+for (const expiry of ["binding", "key"]) {
+  test(`plugin sockets: expire the ${expiry} while encoding issued`, async t => {
+    const { first, api, delayTimers } = await running(t);
+    const fields = { version: 1, bindingId: binding.bindingId, generation: binding.generation, channel: "count", requestId: "1" };
+    const active = first.resolve(binding.bindingId, binding.generation);
+    assert.ok(active);
+    // Isolate the ticket deadline from the shorter configuration lease.
+    if (expiry === "key") t.mock.method(first, "resolve", () => active);
+    const stringify = JSON.stringify;
+    t.mock.method(JSON, "stringify", function(value: WireFrame) {
+      const data = Reflect.apply(stringify, JSON, arguments);
+      if (value?.status === "issued") {
+        delayTimers(expiry === "key" ? ROOM_PLUGIN_LIMITS.bindingLeaseMs : api.lease(session.sessionId));
+      }
+      return data;
+    });
+    const frames: WireFrame[] = [];
+    const payload = { ...fields, kind: "key" };
+    createPluginMessages(recordingSocket(frame => frames.push(frame)))(payload, JSON.stringify(payload), first);
+    assert.deepEqual(frames, [{ type: "room_plugin", ...fields, status: "denied" }]);
+  });
+}
+
+const expiryCases = ["accepted", "rejected", "conflict", "outcome", "retry"]
+  .flatMap(scenario => ["read grant", "key"].map(expiry => ({ scenario, expiry })));
+for (const { scenario, expiry } of expiryCases) {
+  const recovery = scenario === "outcome" || scenario === "retry";
+  test(`plugin sockets: expire the ${scenario} ${expiry} during encoding despite renewal`, async t => {
+    const { first, queue, member, epoch, api, delayTimers } = await running(t);
+    const { commandId, validForMs } = key(queue, member);
+    const input = add(epoch, scenario === "conflict" ? 1 : 0, scenario === "rejected" ? 0 : 1, commandId);
+    if (recovery) {
+      assert.equal((await queue.command(member, input)).status, "accepted");
+    }
+    const deadline = expiry === "key" ? validForMs : api.lease(session.sessionId);
+    if (expiry === "key") {
+      delayTimers(validForMs / 2);
+      await first.refresh();
+    } else {
+      api.authorize = async () => { await first.refresh(); };
+    }
+    delayTimers(deadline - performance.now() - 1);
+    const stringify = JSON.stringify;
+    t.mock.method(JSON, "stringify", function(value: WireFrame) {
+      const data = Reflect.apply(stringify, JSON, arguments);
+      if (value?.type === "room_plugin" && value.requestId === "1" && (value.personal || value.snapshot)) {
+        delayTimers(1);
+      }
+      return data;
+    });
+    const fields = { version: 1, bindingId: binding.bindingId, generation: binding.generation, channel: "count" };
+    const request = scenario === "outcome" ? { kind: "outcome", commandId } : { kind: "command", input };
+    const frame = await new Promise<WireFrame>(resolve => {
+      const payload = { ...fields, requestId: "1", ...request };
+      createPluginMessages(recordingSocket(resolve))(payload, JSON.stringify(payload), first);
+    });
+    assert.equal(performance.now(), deadline);
+    assert.ok(first.resolve(binding.bindingId, binding.generation));
+    assert.deepEqual(frame, { type: "room_plugin", ...fields, requestId: "1", status: "denied" });
+    const recovered = await queue.outcome(member, "count", commandId);
+    assert.equal(recovered.status, expiry === "key" ? "invalid" : recovery ? "accepted" : scenario);
+  });
+}
+
+for (const phase of ["initial", "refresh"]) {
+  test(`plugin sockets: expire the grant while copying the ${phase} snapshot`, async t => {
+    const { first, queue, member, epoch, delayTimers } = await running(t);
+    const frames: WireFrame[] = [];
+    const socket = recordingSocket(frame => frames.push(frame));
+    const clone = structuredClone;
+    t.mock.method(globalThis, "structuredClone", (value: { status?: string; kind?: string }) => {
+      const copy = clone(value);
+      if ((phase === "initial" ? value.status : value.kind) === "snapshot") delayTimers(4000);
+      return copy;
+    });
+    const payload = { version: 1, kind: "subscribe", requestId: "1",
+      bindingId: binding.bindingId, generation: binding.generation, channel: "count" };
+    createPluginMessages(socket)(payload, JSON.stringify(payload), first);
+    await new Promise(resolve => setImmediate(resolve));
+    if (phase === "refresh") {
+      assert.equal(frames[0]?.status, "snapshot");
+      assert.equal((await send(queue, member, epoch)).status, "accepted");
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(first.resolve(binding.bindingId, binding.generation), undefined);
+    assert.deepEqual(frames.map(frame => frame.status), phase === "initial" ? ["revoked"] : ["snapshot", "revoked"]);
+  });
 }
 
 test("a joined retry receives an independent result even when the first caller mutates its reply", async t => {
@@ -646,7 +1046,7 @@ test("concurrent retries share one decision; recovery checks the reconnecting se
   const { queue, first, member, epoch, api, rooms, starts } = await running(t);
   const { commandId } = key(queue, member);
   const command = add(epoch, 0, 4, commandId);
-  assert.deepEqual(await queue.outcome(member, "count", commandId), { status: "unknown" });
+  assert.equal((await queue.outcome(member, "count", commandId)).status, "unknown");
   const other = rooms.join({ ...session, identityId: "bob", sessionId: "second", participantId: "B" }, "other")!;
   assert.deepEqual(await queue.command(other.member, command), { status: "invalid" });
   const actions: string[] = [];
@@ -701,8 +1101,8 @@ for (const status of ["denied", "failed"] as const) {
     const lookup = queue.outcome(reader, "count", commandId);
     assert.deepEqual(await attempt, { status });
     assert.deepEqual(await joined, { status });
-    assert.deepEqual(await lookup, { status: "unknown" });
-    assert.deepEqual(await queue.outcome(reader, "count", commandId), { status: "unknown" });
+    assert.equal((await lookup).status, "unknown");
+    assert.equal((await queue.outcome(reader, "count", commandId)).status, "unknown");
   });
 }
 
@@ -786,7 +1186,10 @@ test("full key storage preserves live outcomes and rejects expired keys before a
   advance(validForMs / 2);
   await first.refresh();
   advance(validForMs / 2 - 1);
-  assert.deepEqual(await queue.command(member, original), accepted);
+  const replay = await queue.command(member, original);
+  assert.equal(replay.status, "accepted");
+  assert.ok(replay.until > accepted.until);
+  assert.deepEqual(replay, { ...accepted, until: replay.until });
   advance(1);
   assert.deepEqual(await queue.outcome(member, "count", commandId), { status: "invalid" });
   assert.deepEqual(await queue.command(member, unused), { status: "invalid" });
@@ -849,7 +1252,7 @@ test("one binding commits revision 18 once and separates the sender's outcome fr
   assert.equal(success.personal.payload, 88);
   assert.deepEqual(success.snapshot, { sdkApiVersion: 2, kind: "snapshot", direction: "host->client",
     channel: "count", schemaVersion: 1, epoch, revision: 18, payload: 18 });
-  assert.deepEqual(conflict, { status: "conflict", snapshot: success.snapshot });
+  assert.deepEqual(conflict, { status: "conflict", snapshot: success.snapshot, until: success.until });
   assert.doesNotMatch(JSON.stringify([success, conflict, rejected]), /private-state|"state"/);
   api.authorize = async () => Response.json({}, { status: 403 });
   assert.deepEqual(await send(queue, member, epoch, 17), { status: "denied" });

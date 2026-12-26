@@ -186,7 +186,12 @@ class RoomBindings {
     }, identityPollIntervalMs).unref();
     // A longer session can arrive after the short grant's alternate search but before renewAt.
     let firstRefresh = true;
-    return { member, updateSession, refresh: () => {
+    const resolve = (bindingId: string, generation: number) => {
+      const active = this.slots.get(bindingId)?.active?.instance;
+      if (active?.binding.generation === generation && active.current() && this.isLive(member)
+        && this.configuration && performance.now() < this.configuration.sessionDeadline(member.session)) return active;
+    };
+    return { member, updateSession, resolve, refresh: () => {
       const alternate = firstRefresh && performance.now() < this.renewAt && this.leaseExpiresAtMs > 0
         && session.expiresAtSeconds * 1000 > this.leaseExpiresAtMs && this.needsEarlyRenewal();
       firstRefresh = false;

@@ -32,11 +32,12 @@ import {
   type RoomRole
 } from "@vrata/shared-types";
 import { getRoomSessionTokenSecret, isRotatedDevelopmentSession, verifyRoomSessionToken } from "@vrata/shared-types/session-token";
-import { createIdentityProtocolReader, guardLegacySocket, SocketAuthorityError, type ReadIdentityProtocolPolicy } from "./identity-boundary.js";
+import { createIdentityProtocolReader, decodeSocketMessage, guardLegacySocket, SocketAuthorityError, type ReadIdentityProtocolPolicy } from "./identity-boundary.js";
 import { createRoomSessionV2Verifier, latestVerifiedRoomSession, latestVerifiedParticipantAuthority,
   type VerifiedParticipantAuthority, type VerifiedRoomSessionV2 } from "./identity-v2-session.js";
 import { createConfigurationReader } from "./plugins/configuration.js";
 import { createRoomBindings } from "./plugins/room-bindings.js";
+import { createPluginMessages } from "./plugins/messages.js";
 import { createDocumentSurfaceGuard, guardedSelectAssignment, guardedStopBinding, SurfaceGuardUnavailable, SurfaceHandlerReplaced,
   SurfaceAdministratorDenied, SurfaceSelectionChanged, surfaceGuardInternalPath, type DelegatedSurfaceEffect } from "./document-surface-guard.js";
 
@@ -1435,13 +1436,23 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
       apply();
     };
     let pluginSession: ReturnType<typeof plugins.join>;
+    const pluginMessages = createPluginMessages(socket);
     const closeSocket = (code: number, reason: string) => {
       pluginSession?.close();
       socket.close(code, reason);
     };
     const dispatch = async (raw: RawData, receivedAssignmentId?: string) => {
+      let text: string, parsed: unknown;
       try {
-        const payload = JSON.parse(String(raw)) as {
+        text = decodeSocketMessage(raw);
+        parsed = JSON.parse(text);
+      } catch {
+        // JSON syntax errors can include excerpts from private commands.
+        logEvent({ service: "room-state", errorCode: "invalid_socket_json", roomId, participantId });
+        return;
+      }
+      try {
+        const payload = parsed as {
           type?: string;
           participant?: Partial<PresenceState>;
           reliableState?: unknown;
@@ -1458,6 +1469,10 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
           effectId?: unknown;
           versionId?: unknown;
         };
+        if (payload.type === "room_plugin") {
+          pluginMessages(payload, text, pluginSession, receivedAssignmentId);
+          return;
+        }
         if (payload.type === "participant_update") {
           const participant = payload.participant;
           if (participant) await applyAdmissionMutation(() => applyParticipantUpdate(authority, roomId, { ...participant, participantId }));

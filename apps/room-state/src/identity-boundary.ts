@@ -43,9 +43,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+const socketDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+// Coalescing must never replace a sample with bytes that dispatch cannot decode.
+export function decodeSocketMessage(raw: RawData): string {
+  return socketDecoder.decode(Array.isArray(raw) ? Buffer.concat(raw) : raw);
+}
+
 function readPoseMessage(raw: RawData): PoseMessage | undefined {
   try {
-    const payload = JSON.parse(String(raw));
+    const payload = JSON.parse(decodeSocketMessage(raw));
     if (payload?.type === "participant_update") {
       return { type: payload.type, participant: isRecord(payload.participant) ? payload.participant : null };
     }

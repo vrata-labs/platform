@@ -22,14 +22,16 @@ interface Position {
   state: RoomPluginJson;
   snapshot: RoomPluginV2SnapshotMessage;
 }
+type Notify = (channel: string, revision: number) => void;
 
 type Change = { fromGeneration: number; toGeneration: number; decision: "transfer" | "reset" };
 type Outcome =
   | { status: "conflict"; snapshot: RoomPluginV2SnapshotMessage }
   | { status: "accepted"; snapshot: RoomPluginV2SnapshotMessage; personal: RoomPluginV2CommandOutcomeMessage }
   | { status: "rejected"; personal: RoomPluginV2CommandOutcomeMessage };
-type Result = Outcome | { status: "busy" | "denied" | "failed" | "invalid" | "unknown" }
-  | { status: "snapshot"; snapshot: RoomPluginV2SnapshotMessage };
+type Result = (Outcome & { until: number }) | { status: "busy" | "denied" | "failed" | "invalid" }
+  | { status: "unknown"; until: number }
+  | { status: "snapshot"; snapshot: RoomPluginV2SnapshotMessage; until: number };
 
 // Reserve a full retry window at issuance, including keys whose command never arrives.
 const retryWindowMs = ROOM_PLUGIN_LIMITS.bindingLeaseMs;
@@ -58,8 +60,9 @@ class CommandKeys {
     if (this.tickets.size >= keyCapacity) return { status: "busy" } as const;
     const commandId = randomUUID();
     const { identityId, participantId } = member.session;
-    this.tickets.set(commandId, { identityId, participantId, channel, epoch, deadline: now + retryWindowMs });
-    return { status: "issued", commandId, epoch, validForMs: retryWindowMs } as const;
+    const deadline = now + retryWindowMs;
+    this.tickets.set(commandId, { identityId, participantId, channel, epoch, deadline });
+    return { status: "issued", commandId, epoch, validForMs: retryWindowMs, until: deadline } as const;
   }
 
   lookup(member: Member, channel: string, id: string) {
@@ -137,10 +140,21 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
   positions: Map<string, Position>, keys: CommandKeys, newEpoch: () => number) {
   const executor = { ...host, manifest, actorGeneration };
   const { sdkApiVersion } = manifest;
-  let tail = Promise.resolve();
-  let pending = 0;
+  const waiting = new Set<() => Promise<void>>();
+  let running = false;
   const inFlight = new Map<Ticket, Promise<Result>>();
+  const listeners = new Set<Notify>();
   let readingOutcomes = 0;
+
+  async function drain() {
+    if (running) return;
+    running = true;
+    for (const start of waiting) {
+      waiting.delete(start);
+      await start();
+    }
+    running = false;
+  }
 
   function allowed(member: Member, roles: string[]) {
     const { session } = member;
@@ -163,11 +177,12 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
   }
 
   async function submit(member: Member, channel: string,
-    request: { kind: "read" } | { kind: "command"; input: RoomPluginV2CommandMessage }
+    request: { kind: "read"; cancelled?: AbortSignal } | { kind: "command"; input: RoomPluginV2CommandMessage }
       | { kind: "outcome"; commandId: string }): Promise<Result> {
     const { session, socket, authority } = member;
     const { participantId, identityId, authorityRevision, roomAdministratorAssignmentId, sessionId, authEpoch } = session;
-    const live = () => host.current() && host.member(member) && !socket.aborted && !authority.aborted
+    const cancelled = request.kind === "read" ? request.cancelled : undefined;
+    const live = () => !cancelled?.aborted && host.current() && host.member(member) && !socket.aborted && !authority.aborted
       && session.roomId === host.roomId && session.tenantId === host.tenantId && session.roomInstance === host.roomInstance
       && session.participantId === participantId && session.identityId === identityId && session.sessionId === sessionId
       && session.authEpoch === authEpoch && session.authorityRevision === authorityRevision
@@ -193,7 +208,7 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
       } catch { return { status: "invalid" }; }
     }
 
-    const signal = AbortSignal.any([host.signal, socket, authority]);
+    const signal = AbortSignal.any([host.signal, socket, authority, ...(cancelled ? [cancelled] : [])]);
     const actor = { session, token: member.token };
     const id = request.kind === "outcome" ? request.commandId : command?.commandId;
     const ticket = id ? keys.lookup(member, channel, id) : undefined;
@@ -215,14 +230,19 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
         if (!current()) return { status: "denied" };
         // Pin a retry to its attempt. A separate lookup reads the latest outcome after authorization.
         const attempt = command ? completed ?? ticket.outcome : undefined;
-        const until = await host.authorize(actor, { kind: "outcome", channel, senderIdentityId: ticket.identityId }, signal);
+        const grant = await host.authorize(actor, { kind: "outcome", channel, senderIdentityId: ticket.identityId }, signal);
+        const until = Math.min(grant, ticket.deadline);
         if (!current() || !(performance.now() < until)) return { status: "denied" };
-        return structuredClone<Result>(attempt ?? ticket.outcome ?? { status: "unknown" });
+        const result = attempt ?? ticket.outcome;
+        if (!result || result.status === "unknown") return { status: "unknown", until };
+        if (!("personal" in result || "snapshot" in result)) return { status: result.status };
+        // Replace the first caller's deadline with this reader's bounded grant.
+        return { ...structuredClone(result), until };
       } catch { return { status: "denied" }; }
       finally { readingOutcomes--; }
     }
 
-    if (pending >= ROOM_PLUGIN_LIMITS.requestQueueSize) return { status: "busy" };
+    if (waiting.size + Number(running) >= ROOM_PLUGIN_LIMITS.requestQueueSize) return { status: "busy" };
     const execute = async (): Promise<Result> => {
       if (!current()) return { status: "denied" };
       const before = positions.get(channel);
@@ -233,13 +253,14 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
         const until = await host.authorize(actor, { kind: "subscribe", channel }, signal);
         if (!valid(until)) return { status: "denied" };
         if (before) {
-          if (!ticket) return { status: "snapshot", snapshot: before.snapshot };
+          if (!ticket) return { status: "snapshot", snapshot: before.snapshot, until };
           ticket.outcome = { status: "conflict", snapshot: before.snapshot };
-          return ticket.outcome;
+          return { ...ticket.outcome, until: Math.min(until, ticket.deadline) };
         }
         const initial = await runTransition(executor, { ...context, kind: "init", hostTimeMs: Date.now() }, signal);
         if (initial.status !== "accepted" || !live()) return { status: "denied" };
-        if (!valid(await host.authorize(actor, { kind: "subscribe", channel }, signal))) return { status: "denied" };
+        const renewed = await host.authorize(actor, { kind: "subscribe", channel }, signal);
+        if (!valid(renewed)) return { status: "denied" };
         const epoch = newEpoch();
         if (!Number.isSafeInteger(epoch)) return { status: "failed" };
         const snapshot: RoomPluginV2SnapshotMessage = {
@@ -248,7 +269,7 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
           revision: 0, payload: initial.publicView
         };
         positions.set(channel, { state: initial.state, snapshot });
-        return { status: "snapshot", snapshot };
+        return { status: "snapshot", snapshot, until: renewed };
       }
       const proposal = await runTransition(executor, {
         ...context, hostTimeMs: Date.now(), kind: "decide", state: before.state, command
@@ -274,24 +295,49 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
         const snapshot = { ...before.snapshot, revision, payload: proposal.publicView };
         positions.set(channel, { state: proposal.state, snapshot });
         ticket.outcome = { status: "accepted", snapshot, personal };
+        // Notify only on commit, never on a replay. Delivery cannot affect the recorded outcome.
+        for (const notify of listeners) queueMicrotask(() => notify(channel, revision));
       }
-      return ticket.outcome;
+      return { ...ticket.outcome, until: Math.min(readUntil, ticket.deadline) };
     };
-    pending++;
-    const work = tail.then(execute).catch((): Result => ({ status: live() ? "failed" : "denied" }));
-    if (ticket) inFlight.set(ticket, work);
-    tail = work.then(() => {
-      if (ticket) inFlight.delete(ticket);
-      pending--;
+    const work = new Promise<Result>(resolve => {
+      const cancel = () => {
+        if (waiting.delete(start)) resolve({ status: "denied" });
+      };
+      const start = async () => {
+        signal.removeEventListener("abort", cancel);
+        try { resolve(await execute()); }
+        catch { resolve({ status: live() ? "failed" : "denied" }); }
+        finally { if (ticket) inFlight.delete(ticket); }
+      };
+      waiting.add(start);
+      if (request.kind === "read") signal.addEventListener("abort", cancel, { once: true });
     });
+    if (ticket) inFlight.set(ticket, work);
+    if (!running) queueMicrotask(() => void drain());
     // Joined retries may still be awaiting authorization when the first caller gets its copy.
     return structuredClone(await work);
   }
 
   return {
     issueKey,
+    watch(notify: Notify) {
+      listeners.add(notify);
+      return () => listeners.delete(notify);
+    },
+    // A subscriber has already passed read() for this generation. Recheck its own
+    // proof outside the execution queue so a slow reader cannot stall writers.
+    async refreshSnapshot(member: Member, channel: string, cancelled: AbortSignal) {
+      const signal = AbortSignal.any([host.signal, member.socket, member.authority, cancelled]);
+      const position = positions.get(channel);
+      const live = () => !signal.aborted && host.current() && host.member(member);
+      if (!position || !live()) return;
+      const actor = { session: member.session, token: member.token };
+      const until = await host.authorize(actor, { kind: "subscribe", channel }, signal);
+      if (live() && performance.now() < until) return { snapshot: structuredClone(position.snapshot), until };
+    },
     outcome: (member: Member, channel: string, commandId: string) => submit(member, channel, { kind: "outcome", commandId }),
-    read: (member: Member, channel: string) => submit(member, channel, { kind: "read" }),
+    read: (member: Member, channel: string, cancelled?: AbortSignal) => submit(member, channel, { kind: "read", cancelled }),
     command: (member: Member, input: RoomPluginV2CommandMessage) => submit(member, input?.channel, { kind: "command", input })
   };
 }
