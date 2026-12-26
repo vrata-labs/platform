@@ -13,7 +13,22 @@ export interface SceneGrant extends SceneBundleIntegrity { resources: readonly S
 export const ROOM_PLUGIN_RUNTIME_CONFIG_BYTES = 64 * 1024;
 export interface RoomPluginRuntimeBinding extends RoomPluginBinding {
   packageId: string; contentUrl: string;
-  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant; publicInputs?: readonly PublicInput[] }>;
+  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant; publicInputs?: readonly PublicInput[]; shared?: readonly SharedGrant[] }>;
+}
+export interface SharedGrant { name: string; commands: readonly string[] }
+
+function parseShared(raw: unknown): readonly SharedGrant[] {
+  if (!Array.isArray(raw) || !raw.length || raw.length > ROOM_PLUGIN_V2_LIMITS.channels) invalid();
+  const grants = raw.map(item => {
+    const ref = record(item);
+    fields(ref, ["name", "commands"]);
+    if (!Array.isArray(ref.commands) || ref.commands.length > ROOM_PLUGIN_V2_LIMITS.messageDefinitions) invalid();
+    const commands = ref.commands.map(name => validateRoomPluginLogicalName(name)).sort();
+    if (new Set(commands).size !== commands.length) invalid();
+    return Object.freeze({ name: validateRoomPluginLogicalName(ref.name), commands: Object.freeze(commands) });
+  });
+  if (new Set(grants.map(ref => ref.name)).size !== grants.length) invalid();
+  return Object.freeze(grants.sort((a, b) => a.name < b.name ? -1 : 1));
 }
 type UiCapability = "view.ui" | "input.ui" | "view.series";
 export type PublicInput = ReturnType<typeof parsePublicInput>;
@@ -51,6 +66,13 @@ export function localOfferings(binding: RoomPluginRuntimeBinding) {
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS["data.public.read"];
     offerings.push({ capability: "data.public.read", versions: spec.supportedVersions, access: spec.access,
       resources: inputs.map(({ logicalName: name, protocolVersion }) => ({ name, protocolVersion, access: spec.access })) });
+  }
+  if (binding.client?.shared) {
+    // The host supports commands even when this participant can only read.
+    for (const capability of ["shared.snapshot.read", "shared.command.send", "room.execute"] as const) {
+      const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
+      offerings.push({ capability, versions: spec.supportedVersions, access: spec.access });
+    }
   }
   return offerings;
 }
@@ -152,6 +174,8 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
         ui = Object.freeze([...value.ui].sort());
       }
       const scene = format === 2 && Object.hasOwn(value, "scene") ? parseScene(value.scene) : undefined;
+      const shared = format === 2 && Object.hasOwn(value, "shared") ? parseShared(value.shared) : undefined;
+      if (shared) delivery.push("shared");
       let publicInputs: readonly PublicInput[] | undefined;
       if (format === 2 && Object.hasOwn(value, "publicInputs")) {
         delivery.push("publicInputs");
@@ -174,7 +198,7 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
         version: value.version, artifactSha256, enabled: true, generation, bindingRevision, config: config as RoomPluginConfig,
         approvedCapabilities, contentUrl, ...(format === 2 ? { client: Object.freeze({
           clientSha256: validateRoomPluginSha256(value.clientSha256), clientPartSha256: validateRoomPluginSha256(value.clientPartSha256),
-          ...(publicInputs ? { publicInputs } : {}), ...(ui ? { ui } : {}), ...(scene ? { scene } : {})
+          ...(publicInputs ? { publicInputs } : {}), ...(ui ? { ui } : {}), ...(scene ? { scene } : {}), ...(shared ? { shared } : {})
         }) } : {}) }));
     }
     return Object.freeze({ schemaVersion, sdkApiVersion, revision, leaseExpiresAtMs, bindings: Object.freeze(bindings),

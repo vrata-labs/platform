@@ -1,5 +1,5 @@
 import {
-  ROOM_PLUGIN_LIMITS, parseRoomPluginRequest,
+  ROOM_PLUGIN_LIMITS, validateRoomPluginRequest,
   validateRoomPluginData, validateRoomPluginCapabilities, validateRoomPluginResponse, parseRoomPluginJson, RoomPluginValidationError,
   roomPluginUtf8ByteLength, type RoomPluginConfig, type RoomPluginRequest, type RoomPluginCapability
 } from "@vrata/room-plugin-sdk";
@@ -9,6 +9,9 @@ import { ExecutionBudget, SANDBOX_FAILURES, SANDBOX_LIMITS, SandboxError, type S
 import { VM_BOOTSTRAP } from "./vm-bootstrap.js";
 
 export interface VmTurn {
+  /** Bits in shared grant order, acknowledged only after the lifecycle succeeds. */
+  deliveredSnapshots?: number;
+  deliveredResets?: number;
   requests: SandboxRequest[]; executionMs: number; jobs: number;
   lifecycle: "fulfilled" | "pending";
   /** Actual WASM buffer size, NOT VM heap usage or total Worker/browser memory. */
@@ -73,7 +76,7 @@ export class PluginVm {
           this.drain();
           const collected = this.call("collect");
           let requests: RoomPluginRequest[];
-          try { requests = (JSON.parse(this.vm.getString(collected)) as string[]).map(parseRoomPluginRequest); }
+          try { requests = JSON.parse(this.vm.getString(collected)).map(validateRoomPluginRequest); }
           finally { collected.dispose(); }
           if (requests.some(request => request.operation !== "status.set")) throw new SandboxError("capability_denied");
           if (requests.length) this.withStrings([JSON.stringify(requests.map(request => ({ sdkApiVersion: 1, requestId: request.requestId, ok: true, result: null })))],
@@ -86,8 +89,8 @@ export class PluginVm {
         const collected = this.call("collect");
         try {
           // Trusted program + the same budgeted VM serializer, never guest dump.
-          const requests = JSON.parse(this.vm.getString(collected)) as string[];
-          for (const request of requests) parseRoomPluginRequest(request);
+          const requests = JSON.parse(this.vm.getString(collected)) as unknown[];
+          for (const request of requests) validateRoomPluginRequest(request);
         } finally { collected.dispose(); }
         this.guard();
       }
@@ -123,7 +126,7 @@ export class PluginVm {
     try {
       const root = this.result(this.vm.evalCode(VM_BOOTSTRAP, "platform-bootstrap.js", { type: "global" }));
       try {
-        for (const name of ["configure", "bind", "begin", "invoke", "validateReturn", "collect", "pending", "deliver", "code", "exceptionCode"]) this.helpers.set(name, this.vm.getProp(root, name));
+        for (const name of ["configure", "bind", "begin", "invoke", "validateReturn", "collect", "deliveredSnapshots", "deliveredResets", "pending", "deliver", "code", "exceptionCode"]) this.helpers.set(name, this.vm.getProp(root, name));
       } finally { root.dispose(); }
       this.guard();
     } catch (error) {
@@ -147,7 +150,8 @@ export class PluginVm {
       this.ui = sdkApiVersion === 2 && ui === true;
       this.access = sdkApiVersion === 2 ? access : undefined;
       this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities), String(sdkApiVersion), String(this.ui),
-        String(this.access?.write), String(this.access?.series), String(this.access?.minPublicPeriodMs ?? 0)], (args) => {
+        String(this.access?.write), String(this.access?.series), String(this.access?.minPublicPeriodMs ?? 0),
+        JSON.stringify(this.access?.shared ?? [])], (args) => {
         this.call("configure", args).dispose();
       });
       this.begin();
@@ -234,9 +238,16 @@ export class PluginVm {
       const collected = this.call("collect");
       let json: string;
       try { this.guard(); json = this.vm.getString(collected); } finally { collected.dispose(); }
-      const requests = JSON.parse(json) as string[];
+      const requests = parseRoomPluginJson(json, { maxDepth: SANDBOX_LIMITS.dataDepth + 1 });
       if (!Array.isArray(requests) || requests.length > SANDBOX_LIMITS.requestQueueSize) throw new SandboxError("worker_protocol");
-      const parsed = requests.map(request => this.ui || this.access?.write || this.access?.series ? validateSandboxRequest(parseRoomPluginJson(request)) : parseRoomPluginRequest(request));
+      const parsed = requests.map(request => this.ui || this.access?.write || this.access?.series || this.access?.shared ? validateSandboxRequest(request) : validateRoomPluginRequest(request));
+      let deliveredSnapshots = 0, deliveredResets = 0;
+      if (this.access?.shared && lifecycle === "fulfilled") {
+        const snapshots = this.call("deliveredSnapshots");
+        try { deliveredSnapshots = this.vm.getNumber(snapshots); } finally { snapshots.dispose(); }
+        const bits = this.call("deliveredResets");
+        try { deliveredResets = this.vm.getNumber(bits); } finally { bits.dispose(); }
+      }
       const wasmMemoryBytes = this.module.getWasmMemory().buffer.byteLength;
       const ended = this.clock();
       this.guard(ended);
@@ -248,7 +259,9 @@ export class PluginVm {
         if (failure) throw new SandboxError(failure);
       }
       this.firstComputation = false;
-      const turn = { requests: parsed, executionMs, jobs: this.jobs, wasmMemoryBytes, lifecycle };
+      const turn = { requests: parsed, executionMs, jobs: this.jobs, wasmMemoryBytes, lifecycle,
+        ...(deliveredSnapshots ? { deliveredSnapshots } : {}),
+        ...(deliveredResets ? { deliveredResets } : {}) };
       if (this.phase === "disposed") this.close();
       return turn;
     } catch (error) {

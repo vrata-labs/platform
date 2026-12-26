@@ -24,8 +24,17 @@ const seatCommandId = (value: unknown) => typeof value === "string" && SEAT_COMM
 
 export interface RoomStateClient {
   socket: WebSocket;
+  plugins?: PluginSocket;
   close(): void;
 }
+
+export interface PluginSocket {
+  send(frame: object): boolean;
+  listen(receive: (frame: Record<string, unknown>) => void, signal: AbortSignal): void;
+}
+
+// Independent of the package schema and the version of the guest SDK.
+export const PLUGIN_SOCKET_VERSION = 1;
 
 type SendableSocket = Pick<WebSocket, "OPEN" | "readyState" | "send">;
 
@@ -83,6 +92,21 @@ export function connectRoomState(
   accessToken?: string
 ): RoomStateClient {
   const socket = new WebSocket(createRoomStateUrl(baseHost, roomId, participantId, accessToken));
+  const listeners = new Set<(frame: Record<string, unknown>) => void>();
+  const plugins: PluginSocket = {
+    send(frame) {
+      if (!canSend(socket)) return false;
+      try {
+        socket.send(JSON.stringify({ type: "room_plugin", version: PLUGIN_SOCKET_VERSION, ...frame }));
+        return true;
+      } catch { return false; }
+    },
+    listen(receive, signal) {
+      if (signal.aborted) return;
+      listeners.add(receive);
+      signal.addEventListener("abort", () => listeners.delete(receive), { once: true });
+    }
+  };
 
   socket.addEventListener("open", () => {
     handlers.onOpen?.();
@@ -119,6 +143,10 @@ export function connectRoomState(
           revision?: unknown;
         };
       };
+      if (payload.type === "room_plugin") {
+        if (canSend(socket)) for (const receive of listeners) receive(payload);
+        return;
+      }
       if (payload.type === "guest_scene_switch_access") {
         handlers.onGuestSceneSwitchAccess?.(isGuestSceneSwitchAccess(payload.access) ? payload.access : undefined);
         return;
@@ -203,6 +231,7 @@ export function connectRoomState(
 
   socket.addEventListener("error", handlers.onError);
   socket.addEventListener("close", (event) => {
+    listeners.clear();
     const reason = identityRequirementFromClose(event.code, event.reason);
     if (reason) handlers.onIdentityRequired?.(reason);
     handlers.onClose?.();
@@ -210,7 +239,9 @@ export function connectRoomState(
 
   return {
     socket,
+    plugins,
     close() {
+      listeners.clear();
       socket.close();
     }
   };

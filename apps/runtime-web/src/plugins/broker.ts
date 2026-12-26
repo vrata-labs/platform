@@ -24,6 +24,7 @@ export function createRoomPluginBroker(input: {
   status(text: string): void;
   ui?: { selection: RoomPluginV2CapabilitySelection; view: ReturnType<typeof createPluginUiView> };
   scene?: ReturnType<import("./scene-adapter.js").PluginSceneAdapter["bind"]>;
+  shared?: ReturnType<typeof import("./shared-client.js").sharedClient>;
   /** Absent when the room-state server cannot correlate claims: seating then stays capability-denied. */
   seating?: RoomPluginSeatingPort | null;
   setEffectEnabled?(effectId: string, enabled: boolean): boolean;
@@ -31,7 +32,8 @@ export function createRoomPluginBroker(input: {
 }) {
   const clock = input.clock ?? (() => performance.now());
   let requestTimes: number[] = [], statusTimes: number[] = [], lastNow = -Infinity;
-  return (raw: SandboxRequest, signal: AbortSignal, canCommit: () => boolean = () => true, actionToken?: string): RoomPluginResponse | Promise<RoomPluginResponse> => {
+  return (raw: SandboxRequest, signal: AbortSignal, canCommit: () => boolean = () => true, actionToken?: string,
+    remainingMs: number = ROOM_PLUGIN_LIMITS.bindingLeaseMs): RoomPluginResponse | Promise<RoomPluginResponse> => {
     let request: SandboxRequest;
     try { request = validateSandboxRequest(raw); } catch { throw new RoomPluginRuntimeError("host-unavailable"); }
     const denied = (error: Extract<RoomPluginResponse, { ok: false }>["error"]): RoomPluginResponse =>
@@ -47,10 +49,13 @@ export function createRoomPluginBroker(input: {
     lastNow = now;
     const proof = input.proof();
     if (!proof || now >= proof.deadlineMs) return denied("lease-expired");
-    const capability = request.sdkApiVersion === 2 ? (request.operation === "scene.set" ? "view.scene"
+    const capability = request.sdkApiVersion === 2 ? (request.operation === "shared.send" ? "shared.command.send"
+      : request.operation === "scene.set" ? "view.scene"
       : request.operation === "series.set" ? "view.series" : "view.ui") : request.operation;
     if (request.sdkApiVersion === 1 && (!binding.approvedCapabilities.includes(request.operation)
       || !expected.approvedCapabilities.includes(request.operation))) return denied("capability-denied");
+    if (request.operation === "shared.send" && !expected.client?.shared?.some(ref =>
+      ref.name === request.payload.channel && ref.commands.includes(request.payload.name))) return denied("capability-denied");
     if (!input.lease.authorize(binding, capability)) return denied("lease-expired");
     const permit = input.lease.authorize(expected, capability);
     if (!permit || !input.lease.isCurrent(permit)) return denied("lease-expired");
@@ -59,6 +64,18 @@ export function createRoomPluginBroker(input: {
       || request.operation === "status.set" && statusTimes.length >= ROOM_PLUGIN_LIMITS.statusUpdatesPerSecond) return denied("quota-exceeded");
     requestTimes.push(now);
     if (request.sdkApiVersion === 2) {
+      if (request.operation === "shared.send") {
+        const { payload, requestId } = request;
+        if (!input.shared) return denied("capability-denied");
+        const valid = () => !signal.aborted && canCommit() && input.available() && input.proof()?.token === proof.token
+          && clock() < proof.deadlineMs && input.lease.isCurrent(permit);
+        // Acknowledge dispatch only. The authoritative outcome arrives as a separate event,
+        // including after the original Worker has been replaced.
+        return input.shared.send(payload, valid, remainingMs).then((sent): RoomPluginResponse => {
+          if (!valid()) return denied("lease-expired");
+          return sent ? { sdkApiVersion: 1, requestId, ok: true, result: null } : denied("cancelled");
+        });
+      }
       if (request.operation === "scene.set") {
         if (!canCommit() || signal.aborted || !input.available() || !input.proof() || !input.lease.isCurrent(permit)) return denied("lease-expired");
         const result = input.scene?.set(request.payload);

@@ -4628,6 +4628,7 @@ const roomPluginSeatChoice = createRoomPluginSeatChoiceView({ root: document.que
   checkbox: document.querySelector<HTMLInputElement>("#room-plugin-seat-choice-input")!, optOut: roomPluginSeatOptOut,
   veto: () => roomPluginSeats.manualIntent() });
 const roomPluginRuntime = new RoomPluginController({ apiBaseUrl, roomId,
+  pluginSocket: () => roomStateClient?.plugins,
   scene: () => pluginScene,
   createUi: (title, signal, send) => createPluginUiView(document.querySelector<HTMLElement>("#room-plugin-panels")!, title, signal, send),
   sceneEffects: {

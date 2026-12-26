@@ -183,7 +183,8 @@ export class PluginKernelClient {
     const operation = this.operation;
     if (!operation || operation.id !== message.actionId || operation.type === "prepare" || operation.type === "dispose") throw new RoomPluginRuntimeError("kernel-protocol");
     if (!Number.isSafeInteger(message.batchId) || message.batchId <= operation.lastBatchId || operation.batches.size) throw new RoomPluginRuntimeError("kernel-protocol");
-    const raw = parseRoomPluginJson(message.requestsJson);
+    // Only the batch array is outside the individual request depth budget.
+    const raw = parseRoomPluginJson(message.requestsJson, { maxDepth: SANDBOX_LIMITS.dataDepth + 1 });
     if (!Array.isArray(raw) || !raw.length || raw.length > SANDBOX_LIMITS.requestQueueSize) throw new RoomPluginRuntimeError("kernel-protocol");
     const requests = raw.map(validateSandboxRequest); let lastId = this.lastRequestId;
     for (const request of requests) {
@@ -200,7 +201,8 @@ export class PluginKernelClient {
       const pending: Array<Promise<RoomPluginResponse>> = [];
       for (const request of requests) {
         const withinAction = () => this.live(operation) && !abort.signal.aborted;
-        const value = withinAction() ? this.dispatch(request, abort.signal, withinAction, operation.actionToken)
+        const value = withinAction() ? this.dispatch(request, abort.signal, withinAction, operation.actionToken,
+          operation.effectDeadline - this.clock())
           : { sdkApiVersion: 1 as const, requestId: request.requestId, ok: false as const, error: "cancelled" as const };
         const response = Promise.resolve(value); void response.catch(() => undefined); pending.push(response);
       }
@@ -261,6 +263,8 @@ export class PluginKernelClient {
       if (message.type !== "result" || operation.type === "prepare" || this.pendingStart) throw new RoomPluginRuntimeError("kernel-protocol");
       const result = message.result;
       if (!result || result.lifecycle !== "fulfilled" || !Array.isArray(result.requests) || result.requests.length > SANDBOX_LIMITS.requestQueueSize
+        || [result.deliveredSnapshots, result.deliveredResets].some(bits => bits !== undefined && (!Number.isSafeInteger(bits)
+          || bits <= 0 || bits >= 2 ** (this.access?.shared?.length ?? 0)))
         || !Number.isSafeInteger(result.turnCount) || result.turnCount < 1 || result.turnCount > 1000
         || !Number.isFinite(result.executionMs) || result.executionMs < 0 || result.executionMs > result.turnCount * SANDBOX_LIMITS.handlerBudgetMs
         || !Number.isFinite(result.maxTurnExecutionMs) || result.maxTurnExecutionMs < 0 || result.maxTurnExecutionMs > SANDBOX_LIMITS.handlerBudgetMs

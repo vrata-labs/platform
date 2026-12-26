@@ -15,6 +15,7 @@ export const VM_BOOTSTRAP = `(() => {
   const stringify = JSON.stringify, parse = JSON.parse;
   const charCodeAt = String.prototype.charCodeAt, StringValue = String;
   const forbiddenText = /[\\p{Cf}\\p{Cc}\\p{Zl}\\p{Zp}]/u, regexExec = RegExp.prototype.exec;
+  const nonAscii = /[^\\x00-\\x7f]/;
   const PromiseValue = Promise, promiseReject = Promise.reject;
   const internalErrorProto = typeof InternalError === "function" ? InternalError.prototype : null;
   const syntaxErrorProto = SyntaxError.prototype;
@@ -28,6 +29,7 @@ export const VM_BOOTSTRAP = `(() => {
   function append(array, value) { define(array, StringValue(array.length), { __proto__: null, value, writable: true, enumerable: true, configurable: true }); }
   function utf8(s) {
     if (s.length > ${SANDBOX_LIMITS.messageBytes}) fail("message_too_large");
+    if (apply(regexExec, nonAscii, [s]) === null) return s.length;
     let n = 0;
     for (let i = 0; i < s.length; i++) {
       const c = apply(charCodeAt, s, [i]);
@@ -140,16 +142,83 @@ export const VM_BOOTSTRAP = `(() => {
     return freeze(r);
   }
   let facade;
+  const snapshots = create(null);
+  const versions = new WeakMap(), versionOf = WeakMap.prototype.get, rememberVersion = WeakMap.prototype.set;
+  let deliveredSnapshots = 0, deliveredResets = 0, replays = 0;
+  function drawSnapshot(slot, event) {
+    event.reset = slot.reset;
+    freeze(event.version);
+    apply(rememberVersion, versions, [event.version, event.channel]);
+    // A nested subscription can immediately draw the same cached snapshot.
+    // Reserve the reset before entering guest code, even for a synchronous draw.
+    slot.reset = false;
+    try {
+      const result = apply(slot.subscription.callback, undefined, [freeze(event)]);
+      deliveredSnapshots |= slot.bit;
+      if (event.reset) deliveredResets |= slot.bit;
+      return result;
+    } catch (error) {
+      if (event.reset) slot.reset = true;
+      throw error;
+    }
+  }
+  // Registration returns an unsubscribe function, so join async redraws to
+  // the enclosing lifecycle even when the caller cannot await the callback.
+  async function finishReplay(result) {
+    replays++;
+    try { await result; }
+    catch { failure = failure || "guest_exception"; }
+    finally { replays--; }
+  }
   return freeze({
-    configure(json, capabilitiesJson, version, uiEnabled, sceneEnabled, seriesEnabled, minPublicPeriodMs) {
+    configure(json, capabilitiesJson, version, uiEnabled, sceneEnabled, seriesEnabled, minPublicPeriodMs, sharedJson) {
       const config = freeze(parse(json));
       if (version === "2") {
         const ui = record(["set", (panel, controls) => request("ui.set", { panel, controls }),
           "focus", (panel, name, token) => request("ui.focus", { panel, name, token })]);
         const scene = record(["set", (name, property, value) => request("scene.set", { name, property, value })]);
-        context = { version: 2, allowed: record(["ui.set", true, "ui.focus", true, "scene.set", sceneEnabled === "true",
+        const channels = parse(sharedJson);
+        const commands = create(null);
+        let writable = false;
+        for (let i = 0; i < channels.length; i++) {
+          const ref = channels[i], allowed = commands[ref.name] = create(null);
+          snapshots[ref.name] = { subscription: null, json: null, reset: false, bit: 1 << i };
+          for (let j = 0; j < ref.commands.length; j++) {
+            allowed[ref.commands[j]] = true;
+            writable = true;
+          }
+        }
+        context = { version: 2, allowed: record(["ui.set", true, "ui.focus", true, "scene.set", sceneEnabled === "true", "shared.send", writable,
           "series.set", seriesEnabled === "true"]) };
         const fields = uiEnabled === "true" ? ["ui", ui] : [];
+        if (channels.length) {
+          const shared = ["onSnapshot", (channel, callback) => {
+            if (typeof channel !== "string" || typeof callback !== "function") fail("invalid_input");
+            if (!apply(hasOwn, snapshots, [channel])) throw "capability-denied";
+            const slot = snapshots[channel];
+            const previous = slot.subscription;
+            const subscription = slot.subscription = { callback };
+            try {
+              if (slot.json) finishReplay(drawSnapshot(slot, parse(slot.json)));
+            } catch (error) {
+              if (slot.subscription === subscription) slot.subscription = previous;
+              throw error;
+            }
+            return () => { if (slot.subscription === subscription) slot.subscription = null; };
+          }];
+          if (writable) {
+            shared[2] = "send";
+            shared[3] = (channel, name, value, version) => {
+              if (typeof channel !== "string" || apply(versionOf, versions, [version]) !== channel)
+                return apply(promiseReject, PromiseValue, ["stale-generation"]);
+              if (typeof name !== "string" || !commands[channel][name])
+                return apply(promiseReject, PromiseValue, ["capability-denied"]);
+              return request("shared.send", { channel, name, value, version });
+            };
+          }
+          fields[fields.length] = "shared";
+          fields[fields.length] = record(shared);
+        }
         if (sceneEnabled === "true") { fields[fields.length] = "scene"; fields[fields.length] = scene; }
         if (seriesEnabled === "true") {
           fields[fields.length] = "view";
@@ -182,10 +251,20 @@ export const VM_BOOTSTRAP = `(() => {
     begin(timestamp) { now = timestamp; queue = []; },
     invoke(name, json) {
       const fn = callbacks[name];
+      const event = name === "onEvent" ? parse(json) : null;
+      if (event && event.type === "shared.snapshot") {
+        const slot = snapshots[event.channel];
+        slot.json = json;
+        slot.reset = slot.reset || event.reset;
+        return slot.subscription ? drawSnapshot(slot, event) : undefined;
+      }
       if (!fn) return undefined;
       if (name !== "onEvent") return apply(fn, undefined, [facade]);
-      const event = parse(json);
       if (facade.sdkApiVersion === 2) {
+        if (event.type === "shared.outcome" || event.type === "shared.conflict") {
+          freeze(event.version);
+          return apply(fn, undefined, [freeze(event), facade]);
+        }
         if (event.type === "ui.action" || event.type === "scene.pick" || event.type === "data.public") return apply(fn, undefined, [freeze(event), facade]);
         if (event.type !== "room.connection") fail("invalid_lifecycle");
         return apply(fn, undefined, [record(["sdkApiVersion", 2, "type", event.type, "state", event.state]), facade]);
@@ -195,7 +274,22 @@ export const VM_BOOTSTRAP = `(() => {
     validateReturn(value) {
       if (value !== undefined) { serialize(value); fail("invalid_lifecycle_result"); }
     },
-    collect() { if (failure) throw null; const out = serialize(queue); queue = []; return out; },
+    deliveredSnapshots() { const bits = deliveredSnapshots; deliveredSnapshots = 0; return bits; },
+    deliveredResets() { const bits = deliveredResets; deliveredResets = 0; return bits; },
+    collect() {
+      if (failure) throw null;
+      if (replays && !pendingCount) fail("pending_promise");
+      // Entries are already bounded JSON strings. Count the batch once,
+      // without charging the guest for escaping the same JSON a second time.
+      let out = "[", bytes = 2;
+      for (let i = 0; i < queue.length; i++) {
+        bytes += utf8(queue[i]) + (i ? 1 : 0);
+        if (bytes > ${SANDBOX_LIMITS.messageBytes}) fail("message_too_large");
+        out += (i ? "," : "") + queue[i];
+      }
+      queue = [];
+      return out + "]";
+    },
     pending() { return pendingCount; },
     deliver(json) {
       const responses = parse(json), seen = create(null);

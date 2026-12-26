@@ -5,6 +5,7 @@ type Field = HTMLButtonElement | HTMLSelectElement | HTMLInputElement;
 interface Row {
   node: HTMLElement; field?: Field; spec: UiControl;
   editState?: "editing" | "deferred";
+  admitEdit?: () => boolean;
   pendingToken?: string;
 }
 
@@ -25,6 +26,7 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
   const sources: HTMLElement[] = [];
   const panels = new Map<string, { node: HTMLFieldSetElement; rows: Map<string, Row> }>();
   let active = false;
+  let beginEdit: (() => () => boolean) | undefined;
   let gesture: { token: string; panel: string; source: Field; time: number } | undefined;
   signal.addEventListener("abort", () => {
     gesture = undefined;
@@ -67,6 +69,7 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
     }
     const row: Row = { node, field, spec };
     if (spec.kind === "number") field.addEventListener("input", () => {
+      if (!row.editState) row.admitEdit = beginEdit?.();
       row.editState ??= "editing";
       // A late focus change would commit this new edit on blur.
       if (gesture?.source === field) gesture = undefined;
@@ -74,6 +77,8 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
     field.addEventListener(spec.kind === "button" ? "click" : "change", async event => {
       const current = panels.get(panel);
       if (!event.isTrusted || event.target !== field || signal.aborted || current?.rows.get(spec.name) !== row) return;
+      const admitEdit = row.admitEdit;
+      row.admitEdit = undefined;
       row.editState = undefined;
       const restore = () => {
         if (!("value" in row.spec)) return;
@@ -91,6 +96,7 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
         value = (field as HTMLInputElement).valueAsNumber;
         if (!Number.isFinite(value) || value < spec.min || value > spec.max) return restore();
       }
+      if (admitEdit && !admitEdit()) return restore();
       const token = crypto.randomUUID();
       gesture = { token, panel, source: field, time: event.timeStamp };
       row.pendingToken = token;
@@ -102,6 +108,7 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
     field.addEventListener("blur", () => {
       // Returning to the last committed number can blur without another change.
       if (row.editState === "deferred" && row.spec.kind === "number") field.value = String(row.spec.value);
+      row.admitEdit = undefined;
       row.editState = undefined;
       if (gesture?.source === field) gesture = undefined;
     });
@@ -156,7 +163,8 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
       });
       ctx.stroke();
     },
-    activate() {
+    activate(capture?: () => () => boolean) {
+      beginEdit = capture;
       active = true;
       for (const panel of panels.values()) panel.node.disabled = false;
     },

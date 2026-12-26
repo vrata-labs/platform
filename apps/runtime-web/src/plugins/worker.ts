@@ -66,7 +66,7 @@ async function command(message: WorkerCommand): Promise<void> {
       else throw new SandboxError("worker_protocol");
     }
     const turnJson = JSON.stringify(turn);
-    if (roomPluginUtf8ByteLength(turnJson) > SANDBOX_LIMITS.messageBytes) throw new SandboxError("message_too_large");
+    if (roomPluginUtf8ByteLength(turnJson) > SANDBOX_LIMITS.workerTurnBytes) throw new SandboxError("message_too_large");
     scope.postMessage({ version: 1, type: "result", id, ok: true, turnJson });
     if (disposing && turn.lifecycle === "fulfilled") { failed = true; scope.close(); }
   } catch (error) {

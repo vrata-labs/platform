@@ -31,7 +31,8 @@ interface Action {
 export type InstanceState = "booting" | "ready" | "disposing" | "disposed" | "failed";
 export interface SupervisorOptions {
   clock?: () => number;
-  dispatch?: (request: SandboxRequest, signal: AbortSignal, canCommit: () => boolean, actionToken?: string) => RoomPluginResponse | Promise<RoomPluginResponse>;
+  dispatch?: (request: SandboxRequest, signal: AbortSignal, canCommit: () => boolean, actionToken?: string,
+    remainingMs?: number) => RoomPluginResponse | Promise<RoomPluginResponse>;
   onFailure?: (error: SandboxError) => void;
 }
 
@@ -207,7 +208,8 @@ export class PluginSupervisor {
           else {
             let response: Promise<RoomPluginResponse>;
             try { response = Promise.resolve(this.dispatch(request, abort.signal,
-              () => !this.isClosed() && Number.isFinite(this.clock()) && this.clock() < deadline)); }
+              () => !this.isClosed() && Number.isFinite(this.clock()) && this.clock() < deadline,
+              undefined, deadline - this.clock())); }
             catch { throw new SandboxError("host_error"); }
             void response.catch(() => undefined); pending.push(response);
           }
@@ -305,12 +307,17 @@ export class PluginSupervisor {
     if (!pending || pending.awaitingStart) { this.fail("worker_protocol"); return; }
     try {
       if (reply.ok !== true || typeof reply.turnJson !== "string") throw new SandboxError("worker_protocol");
-      const turn = parseRoomPluginJson(reply.turnJson) as unknown as VmTurn;
-      if (!turn || Object.keys(turn).length !== 5 || !["requests", "executionMs", "jobs", "wasmMemoryBytes", "lifecycle"].every(key => Object.hasOwn(turn, key))
+      // The turn object and requests array wrap each independently validated request.
+      const turn = parseRoomPluginJson(reply.turnJson, { maxBytes: SANDBOX_LIMITS.workerTurnBytes, maxDepth: SANDBOX_LIMITS.dataDepth + 2 }) as unknown as VmTurn;
+      if (!turn || Object.keys(turn).length !== 5 + Number(turn.deliveredResets !== undefined) + Number(turn.deliveredSnapshots !== undefined)
+        || !["requests", "executionMs", "jobs", "wasmMemoryBytes", "lifecycle"].every(key => Object.hasOwn(turn, key))
+        || [turn.deliveredSnapshots, turn.deliveredResets].some(bits => bits !== undefined && (turn.lifecycle !== "fulfilled"
+          || !Number.isSafeInteger(bits) || bits <= 0 || bits >= 2 ** (this.access?.shared?.length ?? 0)))
         || typeof turn.executionMs !== "number" || turn.executionMs < 0 || turn.executionMs > SANDBOX_LIMITS.handlerBudgetMs
         || !Number.isInteger(turn.jobs) || turn.jobs < 0 || turn.jobs > SANDBOX_LIMITS.jobsPerTurn || !this.validMemory(turn.wasmMemoryBytes)
         || !["pending", "fulfilled"].includes(turn.lifecycle) || !Array.isArray(turn.requests) || turn.requests.length > SANDBOX_LIMITS.requestQueueSize
         || (turn.requests.length > 0) !== (turn.lifecycle === "pending")) throw new SandboxError("worker_protocol");
+      roomPluginUtf8ByteLength(JSON.stringify(turn.requests), SANDBOX_LIMITS.messageBytes);
       const requests = turn.requests.map(validateSandboxRequest);
       let lastId = this.lastRequestId;
       for (const request of requests) {

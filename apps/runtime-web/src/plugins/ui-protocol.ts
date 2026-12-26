@@ -20,6 +20,7 @@ export interface UiAction {
 }
 export interface ScenePick { sdkApiVersion: 2; type: "scene.pick"; input: string }
 export interface LocalAccess {
+  shared?: readonly import("./runtime-dto.js").SharedGrant[];
   pick: boolean; write: boolean; series?: boolean;
   publicNames?: readonly string[];
   minPublicPeriodMs?: number;
@@ -38,8 +39,19 @@ export type SceneUpdate = { name: string } & (
 );
 interface SceneRequest { sdkApiVersion: 2; requestId: string; operation: "scene.set"; payload: SceneUpdate }
 interface SeriesRequest { sdkApiVersion: 2; requestId: string; operation: "series.set"; payload: { name: string; points: number[] } }
-export type SandboxRequest = RoomPluginRequest | UiRequest | SceneRequest | SeriesRequest;
-export type SandboxEvent = RoomPluginEvent | UiAction | ScenePick | PublicEvent;
+export interface SharedVersion { epoch: number; revision: number }
+export interface SharedRequest {
+  sdkApiVersion: 2; requestId: string; operation: "shared.send";
+  payload: { channel: string; name: string; value: RoomPluginJson; version: SharedVersion };
+}
+export type SharedEvent = { sdkApiVersion: 2; channel: string; version: SharedVersion } & (
+  | { type: "shared.snapshot"; view: RoomPluginJson; reset: boolean }
+  | { type: "shared.conflict" }
+  | { type: "shared.outcome"; name: string; status: "accepted" | "rejected" | "conflict" | "unknown" | "busy" | "failed";
+      reason: string | null; value: RoomPluginJson }
+);
+export type SandboxRequest = RoomPluginRequest | UiRequest | SceneRequest | SeriesRequest | SharedRequest;
+export type SandboxEvent = RoomPluginEvent | UiAction | ScenePick | PublicEvent | SharedEvent;
 
 export function allowsLocalEvent(event: SandboxEvent, ui: boolean, access?: LocalAccess) {
   if (event.sdkApiVersion === 1) return true;
@@ -47,13 +59,16 @@ export function allowsLocalEvent(event: SandboxEvent, ui: boolean, access?: Loca
     case "ui.action": return ui;
     case "scene.pick": return access?.pick;
     case "data.public": return access?.publicNames?.includes(event.input);
+    case "shared.conflict": case "shared.snapshot": return access?.shared?.some(ref => ref.name === event.channel);
+    case "shared.outcome": return access?.shared?.some(ref => ref.name === event.channel && ref.commands.includes(event.name));
   }
 }
-export function allowsLocalRequest(request: UiRequest | SceneRequest | SeriesRequest, ui: boolean, access?: LocalAccess) {
+export function allowsLocalRequest(request: Exclude<SandboxRequest, RoomPluginRequest>, ui: boolean, access?: LocalAccess) {
   switch (request.operation) {
     case "ui.set": case "ui.focus": return ui;
     case "scene.set": return access?.write;
     case "series.set": return access?.series;
+    case "shared.send": return access?.shared?.some(ref => ref.name === request.payload.channel && ref.commands.includes(request.payload.name));
   }
 }
 
@@ -117,12 +132,23 @@ function sceneUpdate(update: SceneUpdate) {
   }
 }
 
+function sharedVersion(version: SharedVersion) {
+  exact(version, ["epoch", "revision"]);
+  check([version.epoch, version.revision].every(n => Number.isSafeInteger(n) && n >= 0));
+}
 export function validateSandboxRequest(raw: unknown): SandboxRequest {
   if ((raw as UiRequest | null)?.sdkApiVersion !== 2) return validateRoomPluginRequest(raw);
-  const request = validateRoomPluginData(raw) as unknown as UiRequest | SceneRequest | SeriesRequest;
+  const request = validateRoomPluginData(raw) as unknown as UiRequest | SceneRequest | SeriesRequest | SharedRequest;
   exact(request, ["sdkApiVersion", "requestId", "operation", "payload"]);
   check(request.sdkApiVersion === 2 && typeof request.requestId === "string" && /^[1-9]\d*$/.test(request.requestId)
     && Number.isSafeInteger(Number(request.requestId)));
+  if (request.operation === "shared.send") {
+    exact(request.payload, ["channel", "name", "value", "version"]);
+    validateRoomPluginLogicalName(request.payload.channel);
+    validateRoomPluginLogicalName(request.payload.name);
+    sharedVersion(request.payload.version);
+    return request;
+  }
   if (request.operation === "series.set") {
     exact(request.payload, ["name", "points"]);
     validateRoomPluginLogicalName(request.payload.name);
@@ -155,7 +181,23 @@ export function validateSandboxRequest(raw: unknown): SandboxRequest {
 
 export function validateSandboxEvent(raw: unknown): SandboxEvent {
   if ((raw as UiAction | null)?.sdkApiVersion !== 2) return validateRoomPluginEvent(raw);
-  const event = validateRoomPluginData(raw) as unknown as UiAction | ScenePick | PublicEvent;
+  const event = validateRoomPluginData(raw) as unknown as UiAction | ScenePick | PublicEvent | SharedEvent;
+  if (event.type === "shared.snapshot" || event.type === "shared.outcome" || event.type === "shared.conflict") {
+    const keys = ["sdkApiVersion", "type", "channel", "version"];
+    validateRoomPluginLogicalName(event.channel);
+    sharedVersion(event.version);
+    if (event.type === "shared.conflict") exact(event, keys);
+    else if (event.type === "shared.snapshot") {
+      exact(event, [...keys, "view", "reset"]);
+      check(typeof event.reset === "boolean");
+    } else {
+      exact(event, [...keys, "name", "status", "reason", "value"]);
+      validateRoomPluginLogicalName(event.name);
+      check(["accepted", "rejected", "conflict", "unknown", "busy", "failed"].includes(event.status)
+        && (event.reason === null || typeof event.reason === "string"));
+    }
+    return event;
+  }
   if (event.type === "data.public") {
     exact(event, ["sdkApiVersion", "type", "input", "stale", "value"]);
     validateRoomPluginLogicalName(event.input);

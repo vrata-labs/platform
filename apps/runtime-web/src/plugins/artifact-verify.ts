@@ -29,9 +29,16 @@ export async function verifyRoomPluginArtifact(bytes: Uint8Array, binding: RoomP
         || await sha256(clientBytes) !== manifest.clientSha256) throw new RoomPluginRuntimeError("integrity-failed");
       if (manifest.id !== binding.pluginId || manifest.version !== binding.version || binding.approvedCapabilities.length)
         throw new RoomPluginRuntimeError("invalid-artifact");
-      // Only local resources are available. No shared owners yet.
-      if (manifest.channels?.length) throw new RoomPluginRuntimeError("unsupported-version");
+      const shared = binding.client.shared;
+      if (!!manifest.channels?.length !== !!shared || manifest.channels?.some(channel => channel.owner !== "room"))
+        throw new RoomPluginRuntimeError("unsupported-version");
       const selection = selectRoomPluginV2Capabilities(manifest.capabilities ?? [], localOfferings(binding));
+      if (shared && (!selection.enabledCapabilities.includes("shared.snapshot.read")
+        || !selection.enabledCapabilities.includes("room.execute") || shared.some(ref => {
+          const channel = manifest.channels?.find(item => item.name === ref.name);
+          return !channel || ref.commands.some(name => !selection.enabledCapabilities.includes("shared.command.send")
+            || !channel.commands.some(command => command.name === name));
+        }))) throw new RoomPluginRuntimeError("invalid-artifact");
       for (const { logicalName, targetFingerprint, ...target } of binding.client.publicInputs ?? []) {
         if (selection.byName[logicalName]?.capability !== "data.public.read"
           || await sha256(new TextEncoder().encode(canonicalPluginDescriptor(target))) !== targetFingerprint)

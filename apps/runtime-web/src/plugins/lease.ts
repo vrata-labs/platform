@@ -30,7 +30,7 @@ export class RoomPluginBindingLease {
   private contents = new Map<string, { identity: RoomPluginRuntimeBinding; key: string }>();
   private readonly withdrawn = new Map<string, number>();
   private readonly requests = new WeakSet<RoomPluginLeaseRequest>();
-  private readonly permits = new WeakSet<RoomPluginEffectPermit>();
+  private readonly permits = new WeakMap<RoomPluginEffectPermit, Identity>();
   constructor(private readonly clock: () => number = () => performance.now()) {}
 
   beginRequest(proof: RoomPluginTokenProof): RoomPluginLeaseRequest | null {
@@ -41,7 +41,7 @@ export class RoomPluginBindingLease {
   }
 
   accept(request: RoomPluginLeaseRequest, snapshot: RoomPluginRuntimeSnapshot): false | {
-    continuous: boolean; bindings: readonly RoomPluginRuntimeBinding[];
+    continuous: boolean; bindings: readonly RoomPluginRuntimeBinding[]; changedGrants: ReadonlySet<string>;
   } {
     if (!this.requests.delete(request)) return false;
     const now = this.clock(); this.expire(now);
@@ -59,11 +59,14 @@ export class RoomPluginBindingLease {
     if (request.epoch !== this.epoch || !Number.isFinite(deadline) || !Number.isFinite(now) || now < 0 || !Number.isFinite(request.startedAtMs)
       || request.startedAtMs < 0 || !Number.isFinite(request.tokenDeadlineMs) || now < request.startedAtMs || now >= deadline
       || snapshot.revision < this.revision || snapshot.revision === this.revision && request.startedAtMs < this.lastRequestStartedAtMs) return false;
+    const changedGrants = new Set<string>();
     const contents = new Map(bindings.map(binding => [binding.bindingId, { identity: binding, key: contentKey(binding) }]));
     for (const [id, value] of contents) {
       const previous = this.contents.get(id);
       if (!previous) continue;
       const changed = !same(previous.identity, value.identity);
+      if (!changed && JSON.stringify(previous.identity.client?.shared) !== JSON.stringify(value.identity.client?.shared))
+        changedGrants.add(id);
       if ((!changed && previous.key !== value.key) || (changed && (value.identity.client || previous.identity.client)
         && (value.identity.generation <= previous.identity.generation
           || value.identity.bindingRevision <= (previous.identity.client ? this.v2Revision : this.revision)))) {
@@ -86,9 +89,15 @@ export class RoomPluginBindingLease {
     this.deadlineMs = bindings.length && bindings.every(binding => binding.client) ? this.clientDeadlineMs : deadline;
     this.contents = contents;
     const active = this.clientDeadlineMs ? bindings : bindings.filter(binding => !binding.client);
-    this.bindings = new Map(active.map(binding => [binding.bindingId, Object.freeze({ bindingId: binding.bindingId,
-      generation: binding.generation, bindingRevision: binding.bindingRevision, artifactSha256: binding.artifactSha256 })]));
-    return { continuous, bindings };
+    // Keep permit identity only for uninterrupted grants, even across a revoke/grant cycle.
+    this.bindings = new Map(active.map(binding => {
+      const previous = this.bindings.get(binding.bindingId);
+      const identity = previous && same(previous, binding) && !changedGrants.has(binding.bindingId) ? previous
+        : Object.freeze({ bindingId: binding.bindingId, generation: binding.generation,
+          bindingRevision: binding.bindingRevision, artifactSha256: binding.artifactSha256 });
+      return [binding.bindingId, identity];
+    }));
+    return { continuous, bindings, changedGrants };
   }
 
   permit(identity: Identity): RoomPluginEffectPermit | null {
@@ -99,18 +108,21 @@ export class RoomPluginBindingLease {
     if (!current || !same(current, identity) || now >= deadlineMs) return null;
     const leaseGeneration = client ? this.clientLeaseGeneration : this.leaseGeneration;
     const permit = Object.freeze({ ...current, epoch: this.epoch, leaseGeneration, snapshotRevision: this.revision, deadlineMs });
-    this.permits.add(permit); return permit;
+    this.permits.set(permit, current); return permit;
   }
 
-  authorize(binding: RoomPluginRuntimeBinding, capability: RoomPluginCapability | "view.ui" | "view.series" | "data.public.read" | "input.ui" | "view.scene" | "input.scene"): RoomPluginEffectPermit | null {
+  authorize(binding: RoomPluginRuntimeBinding, capability: RoomPluginCapability | "view.ui" | "view.series" | "data.public.read" | "input.ui" | "view.scene" | "input.scene" | "shared.snapshot.read" | "shared.command.send"): RoomPluginEffectPermit | null {
     const known = this.contents.get(binding.bindingId);
-    const granted = capability === "data.public.read" ? !!binding.client?.publicInputs?.length
+    const granted = capability === "shared.snapshot.read" ? !!binding.client?.shared?.length
+      : capability === "shared.command.send" ? binding.client?.shared?.some(ref => ref.commands.length)
+      : capability === "data.public.read" ? !!binding.client?.publicInputs?.length
       : capability === "view.series" || capability === "view.ui" || capability === "input.ui"
       ? binding.client?.ui?.includes(capability)
       : capability === "view.scene" || capability === "input.scene"
         ? binding.client?.scene?.resources.some(ref => ref.capability === capability)
         : binding.approvedCapabilities.includes(capability);
     return known && same(known.identity, binding) && known.key === contentKey(binding) && granted
+      && JSON.stringify(known.identity.client?.shared) === JSON.stringify(binding.client?.shared)
       ? this.permit(binding) : null;
   }
 
@@ -119,7 +131,7 @@ export class RoomPluginBindingLease {
     const now = this.clock(); this.expire(now);
     const current = this.bindings.get(permit.bindingId);
     const client = this.contents.get(permit.bindingId)?.identity.client;
-    const valid = Boolean(current && same(current, permit) && permit.epoch === this.epoch
+    const valid = Boolean(current && this.permits.get(permit) === current && permit.epoch === this.epoch
       && permit.leaseGeneration === (client ? this.clientLeaseGeneration : this.leaseGeneration)
       && permit.snapshotRevision === this.revision && Number.isFinite(now) && now >= 0 && now < permit.deadlineMs
       && now < (client ? this.clientDeadlineMs : this.deadlineMs));

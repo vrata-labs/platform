@@ -113,13 +113,14 @@ function writer(node: Object3D, property: SceneUpdate["property"], clip: Animati
       // already on screen, never a command still waiting for its first frame.
       if (!paused) displayed = undefined;
       pending = undefined;
-      if (!applied) return;
+      if (!applied) return false;
       applied = false;
       if (property === "visibility") node.visible = visible;
       if (property === "position" || property === "pose") node.position.copy(position);
       if (property === "rotation" || property === "pose") node.quaternion.copy(rotation);
       animation?.restore();
       if (property !== "visibility") changed();
+      return true;
     }
   };
 }
@@ -177,20 +178,37 @@ export class PluginSceneAdapter {
     this.dirtySkins.clear();
   }
 
-  bind(grant: SceneGrant, signal: AbortSignal, live: () => boolean, send: (event: ScenePick, current: () => boolean) => void) {
+  bind(grant: SceneGrant, signal: AbortSignal, live: () => boolean, send: (event: ScenePick, current: () => boolean) => void,
+    onDiscard?: () => void) {
     if (this.closed || signal.aborted || grant.manifestSha256 !== this.integrity.manifestSha256
       || grant.assetSha256 !== this.integrity.assetSha256) deny();
     const keys = new Set<string>(), writers = new Map<string, ReturnType<typeof writer>>();
     const picks = new Map<Object3D, Set<PickListener>>();
     let active = false;
+    let pending = false;
+    // A paused launch can owe a redraw even with no new scene.set requests.
+    let replay = false;
+    const waiters = new Set<(drawn: boolean) => void>();
+    const settle = (drawn: boolean) => {
+      pending = false;
+      for (const resolve of waiters) resolve(drawn);
+      waiters.clear();
+    };
+    const discardPending = () => {
+      if (!pending) return;
+      for (const item of writers.values()) item.discardPending();
+      settle(false);
+      onDiscard?.();
+    };
     const current = () => this.sessions.has(session) && active && !signal.aborted && live();
+    const canPick = () => !replay && current();
     for (const ref of grant.resources) {
       const { resource, node, clip } = this.nodes.get(ref.hostResource) ?? deny();
       if (ref.capability === "input.scene") {
         if (!resource.actions.includes("pick")) deny();
         const callbacks = picks.get(node) ?? new Set();
-        callbacks.add({ current, confirm: () => {
-          if (current()) send({ sdkApiVersion: 2, type: "scene.pick", input: ref.logicalName }, current);
+        callbacks.add({ current: canPick, confirm: () => {
+          if (canPick()) send({ sdkApiVersion: 2, type: "scene.pick", input: ref.logicalName }, canPick);
         } });
         picks.set(node, callbacks);
       } else {
@@ -207,13 +225,19 @@ export class PluginSceneAdapter {
     const session = {
       draw: () => {
         if (!current()) {
-          if (active) for (const item of writers.values()) item.restore(true);
+          if (active) {
+            for (const item of writers.values()) if (item.restore(true)) replay = true;
+            discardPending();
+          }
           return;
         }
         for (const item of writers.values()) item.draw();
+        replay = false;
+        if (pending || waiters.size) settle(true);
       },
       release: () => {
         if (!this.sessions.delete(session)) return;
+        settle(false);
         signal.removeEventListener("abort", session.release);
         for (const key of keys) this.owners.delete(key);
         for (const item of writers.values()) item.restore();
@@ -238,11 +262,15 @@ export class PluginSceneAdapter {
           this.listeners.set(node, listeners);
         }
       },
-      discardPending: () => { for (const item of writers.values()) item.discardPending(); },
+      discardPending,
+      awaitingReplay: () => replay,
+      whenDrawn: () => pending || replay ? new Promise<boolean>(resolve => waiters.add(resolve)) : this.sessions.has(session),
       set: (update: SceneUpdate) => {
         if (!this.sessions.has(session)) return false;
         if (!live()) return "lease-expired" as const;
-        return !!writers.get(update.name)?.set(update);
+        if (!writers.get(update.name)?.set(update)) return false;
+        pending = true;
+        return true;
       }
     };
   }

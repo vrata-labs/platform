@@ -7,7 +7,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, extractRoomPluginV2ClientArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { canonicalPluginDescriptor, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, type RoomPluginEvent } from "@vrata/room-plugin-sdk";
 import { createHash } from "node:crypto";
-import type { SandboxRequest, UiAction } from "./ui-protocol.js";
+import type { LocalAccess, SandboxEvent, SandboxRequest, SharedEvent, UiAction } from "./ui-protocol.js";
+import type { PluginSocket } from "../room-state-client.js";
 import { RoomPluginBindingLease } from "./lease.js";
 import type { createRoomPluginBroker } from "./broker.js";
 import { RoomPluginController, type RoomPluginCoreContext, type RoomPluginInstance, type RoomPluginSeatingHost } from "./controller.js";
@@ -17,8 +18,9 @@ import { createRoomPluginHttp, RoomPluginHttpError } from "./http.js";
 import { SANDBOX_LIMITS, SandboxError } from "./limits.js";
 import { PluginKernelClient, type KernelWorker } from "./kernel-client.js";
 import type { KernelReply } from "./kernel-protocol.js";
-import { Group } from "three";
+import { BoxGeometry, Group, Mesh, Ray, Vector3 } from "three";
 import { PluginSceneAdapter } from "./scene-adapter.js";
+import { createPluginUiView } from "./ui-view.js";
 import { RoomPluginSeatAdapter, type RoomPluginSeatWorld } from "./seat-adapter.js";
 
 const artifact = createRoomPluginArtifact({ schemaVersion: 1, sdkApiVersion: 1, id: "external.greeting", version: "1.0.0", displayName: "<b>owned label</b>",
@@ -34,9 +36,17 @@ function snapshot(revision = 1, greeting: unknown = "first", enabled = true) {
 class Instance implements RoomPluginInstance {
   state = "ready"; busy = false; terminated = 0; disposed = 0; events: RoomPluginEvent[] = [];
   canDeliver?: () => boolean;
-  async event(event: RoomPluginEvent | UiAction, canDeliver?: () => boolean) {
+  shared: SharedEvent[] = [];
+  deliveredResets?: number;
+  async event(event: RoomPluginEvent | UiAction | SharedEvent, canDeliver?: () => boolean) {
     if (event.type === "ui.action") this.canDeliver = canDeliver;
+    else if (event.type === "shared.snapshot" || event.type === "shared.outcome" || event.type === "shared.conflict") {
+      assert.ok(canDeliver?.());
+      this.shared.push(event);
+      if (event.type === "shared.snapshot" && !event.reset) return { deliveredSnapshots: 1 };
+    }
     else this.events.push(event);
+    if (this.deliveredResets) return { deliveredResets: this.deliveredResets };
   }
   async dispose() { this.disposed++; this.state = "disposed"; }
   terminate() { this.terminated++; this.state = "failed"; }
@@ -45,7 +55,7 @@ async function until(check: () => boolean) {
   const deadline = Date.now() + 5000;
   while (!check()) { if (Date.now() >= deadline) assert.fail("controller_condition_not_reached"); await delay(1); }
 }
-function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: PluginSceneAdapter) {
+function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: PluginSceneAdapter, pluginSocket?: () => PluginSocket) {
   let now = 0, id = 0, current = snapshot(0, "", false), content = artifact.bytes, startsError: Error | null = null;
   const context: RoomPluginCoreContext = { active: true, ready: true, online: true, visible: true, connection: "connected" };
   const timers = new Map<number, { at: number; callback(): void }>();
@@ -59,13 +69,14 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
   let pendingContent: (() => Promise<Uint8Array>) | null = null;
   let pendingStart: (() => Promise<Instance>) | null = null;
   let sendUi!: (event: UiAction) => Promise<boolean>;
+  let beginEdit: (() => () => boolean) | undefined;
   let consent!: (enabled: boolean) => void;
   const charts: number[][] = [], sources: string[] = [];
   const controller = new RoomPluginController({ apiBaseUrl: "https://app.invalid", roomId: "room", context: () => context, seating,
-    scene: () => scene,
+    scene: () => scene, pluginSocket,
     createUi: (_title, _signal, send) => {
       sendUi = send;
-      return { activate() {}, set() {}, focus: () => false,
+      return { activate(capture) { beginEdit = capture; }, set() {}, focus: () => false,
         series(_name, points) { charts.push(points); },
         publicSource(_name, url) { sources.push(url); return { onConsent(change) { consent = change; }, update() {} }; } };
     },
@@ -89,6 +100,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
   });
   return { controller, counters, context, instances, dispatches, signals, renderings, identityReasons, proof, charts, sources,
     consent: (enabled: boolean) => consent(enabled),
+    beginEdit: () => beginEdit!(),
     action: () => sendUi({ sdkApiVersion: 2, type: "ui.action", name: "go", panel: "tools", input: "edit", value: null, token: "1" }),
     config(value: RoomPluginRuntimeSnapshot) { current = value; }, bytes(value: Uint8Array) { content = value; }, failStart(error: Error) { startsError = error; },
     snapshotTask(value: typeof pendingSnapshot) { pendingSnapshot = value; },
@@ -122,6 +134,642 @@ function clientFixture(revision = 1, clientId = bindingId, pluginId = "external.
   return { snapshot, bytes: client.bytes };
 }
 
+const pricesTarget = { url: "https://market.example.org/prices", periodMs: 1000, maxBytes: 512, catalogId: "market",
+  protocolVersion: 1, schema: { type: "boolean" } };
+const pricesInput = { ...pricesTarget, logicalName: "prices",
+  targetFingerprint: createHash("sha256").update(canonicalPluginDescriptor(pricesTarget)).digest("hex") };
+
+function sharedHarness(scene?: PluginSceneAdapter, withPrices = false) {
+  const number = { type: "number", minimum: 0, maximum: 64 } as const;
+  const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "external.board", version: "1.0.0",
+    displayName: "Board", configSchema: artifact.artifact.manifest.configSchema, capabilities: [
+      { name: "tools", capability: "view.ui", required: true, version: 1, access: "write" },
+      { name: "edit", capability: "input.ui", required: true, version: 1, access: "read" },
+      { name: "read", capability: "shared.snapshot.read", required: true, version: 1, access: "read" },
+      { name: "write", capability: "shared.command.send", required: true, version: 1, access: "write" },
+      { name: "execute", capability: "room.execute", required: true, version: 1, access: "write" },
+      ...(withPrices ? [{ name: "prices", capability: "data.public.read", version: 1, access: "read", required: true } as const] : []),
+      ...(scene ? [
+        { name: "show", capability: "view.scene", version: 1, access: "write", required: true },
+        { name: "choose", capability: "input.scene", version: 1, access: "read", required: true }
+      ] as const : [])
+    ], channels: ["board", "score"].map(name => ({ name, owner: "room" as const, stateVersion: 1, publicSnapshot: { schemaVersion: 1, schema: number },
+      commands: [{ name: "move", schemaVersion: 1, payloadSchema: number, outcomeSchema: number }] }))
+  }, "export function init() {} // board", "export function decide() {}");
+  const client = extractRoomPluginV2ClientArtifact(built);
+  const binding = { schemaVersion: 2, bindingId, packageId, pluginId: built.artifact.manifest.id, version: "1.0.0",
+    generation: 1, bindingRevision: 1, artifactSha256: built.artifactSha256, available: true, config: { greeting: "board" },
+    approvedCapabilities: [], clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256,
+    ...(withPrices ? { publicInputs: [pricesInput] } : {}),
+    ...(scene ? { scene: { ...scenePin, resources: [{ logicalName: "choose", capability: "input.scene", protocolVersion: 1,
+      access: "read", hostResource: "node:part" }, { logicalName: "show", capability: "view.scene", protocolVersion: 1,
+      access: "write", hostResource: "node:part", property: "visibility" }] } } : {}),
+    ui: ["view.ui", "input.ui"], shared: [{ name: "board", commands: ["move"] }], contentUrl: roomPluginClientPath("room", packageId, bindingId, 1) };
+  const frames: Array<Record<string, unknown>> = [];
+  const listeners = new Set<(frame: Record<string, unknown>) => void>();
+  const socket: PluginSocket = {
+    send(frame) { frames.push({ ...frame }); return true; },
+    listen(fn, signal) { listeners.add(fn); signal.addEventListener("abort", () => listeners.delete(fn)); }
+  };
+  let currentSocket = socket;
+  const h = harness(undefined, undefined, scene, () => currentSocket);
+  const permissions = (commands: string[], names = ["board"]) => parseRoomPluginRuntimeSnapshot(JSON.stringify({ schemaVersion: 2, sdkApiVersion: 2, revision: 1,
+    leaseExpiresAtMs: Date.now() + 60_000, bindings: [{ ...binding, shared: names.map(name => ({ name, commands })) }] }), "room");
+  const config = permissions(["move"]);
+  h.config(config);
+  h.bytes(client.bytes);
+  function reply(index: number, status: string, extra = {}) {
+    for (const fn of listeners) fn({ ...frames[index], version: 1, status, ...(status === "issued" ? { validForMs: 5000 } : {}), ...extra });
+  }
+  async function connect() {
+    const index = frames.length;
+    h.context.connection = "connected";
+    if (index) h.controller.connectionChanged(); else h.controller.start(2);
+    await until(() => frames[index]?.kind === "hello");
+    reply(index, "ready");
+    await until(() => frames[index + 1]?.kind === "subscribe");
+    return index + 1;
+  }
+  const move = (revision: number, epoch = 5, remainingMs?: number) => h.dispatches.at(-1)!({ sdkApiVersion: 2, operation: "shared.send",
+    requestId: "1", payload: { name: "move", channel: "board", value: 42, version: { epoch, revision } } },
+    new AbortController().signal, undefined, undefined, remainingMs);
+  return { ...h, frames, listeners, reply, connect, move, permissions, restore: () => h.config(config),
+    revise() { h.config({ ...config, revision: config.revision + 1 }); },
+    replaceSocket(next = { ...socket }) { currentSocket = next; }, socket };
+}
+const board = (revision: number, epoch = 5) => ({ snapshot: { sdkApiVersion: 2, kind: "snapshot", channel: "board",
+  direction: "host->client", schemaVersion: 1, epoch, revision, payload: 12 } });
+
+test("shared: a numeric edit keeps its initial revision through redraw and further typing", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(17));
+  await delay(0);
+  const handlers = new Map<string, (event: object) => Promise<void>>();
+  const field = { value: "", get valueAsNumber() { return Number(this.value); }, isConnected: true,
+    getClientRects: () => [1], addEventListener: handlers.set.bind(handlers) };
+  const element = { append() {}, insertBefore() {}, contains: () => true, children: { item: () => null } };
+  const root = { ...element, ownerDocument: { activeElement: null, createElement: (tag: string) => tag === "input" ? field : element } };
+  const sent: unknown[] = [];
+  const view = createPluginUiView(root as unknown as HTMLElement, "Board", new AbortController().signal,
+    async action => { sent.push(action.value); return true; });
+  view.activate(h.beginEdit);
+  const draw = (value: number) => view.set("tools", [{ name: "count", label: "Count", kind: "number", input: "edit", min: 0, max: 64, value }]);
+  const change = () => handlers.get("change")!({ isTrusted: true, target: field });
+  draw(10);
+  field.value = "1"; await handlers.get("input")!({});
+  h.reply(1, "snapshot", board(18)); await delay(0);
+  draw(30);
+  field.value = "11"; await handlers.get("input")!({});
+  await change();
+  assert.equal(field.value, "30");
+  assert.deepEqual(sent, []);
+  const conflict = h.instances[0].shared.at(-1);
+  assert.ok(conflict?.type === "shared.conflict" && conflict.version.revision === 17);
+  field.value = "31"; await handlers.get("input")!({}); await change();
+  assert.deepEqual(sent, [31]);
+});
+
+test("shared: scene changes fence input until draw and a discarded frame requires resubscription", async t => {
+  const { scene, part } = partScene();
+  part.add(new Mesh(new BoxGeometry()));
+  const pick = () => scene.pick(new Ray(new Vector3(0, 0, 2), new Vector3(0, 0, -1)), 4);
+  const h = sharedHarness(scene); t.after(() => h.controller.stop());
+  const sub = await h.connect();
+  const update = async (subscription: number, revision: number) => {
+    h.reply(subscription, "snapshot", board(revision));
+    const result = await h.dispatches.at(-1)!({ sdkApiVersion: 2, operation: "scene.set", requestId: "1",
+      payload: { name: "show", property: "visibility", value: revision === 17 } }, new AbortController().signal);
+    assert.ok(result.ok);
+    await delay(0);
+  };
+  await update(sub, 17);
+  scene.draw(); await delay(0);
+  assert.ok(pick());
+  assert.ok(await h.action());
+  await update(sub, 18);
+  assert.ok(part.visible);
+  assert.equal(await h.action(), false);
+  const conflict = h.instances[0].shared.at(-1);
+  assert.ok(conflict?.type === "shared.conflict" && conflict.version.revision === 17);
+  h.proof.token = "renewed";
+  h.controller.kick();
+  await until(() => h.frames.at(-1)?.kind === "hello");
+  assert.equal(h.instances[0].terminated, 1);
+  h.reply(h.frames.length - 1, "ready");
+  await until(() => h.frames.at(-1)?.kind === "subscribe");
+  assert.equal(await h.action(), false);
+  await update(h.frames.length - 1, 18);
+  assert.equal(await h.action(), false);
+  scene.draw(); await delay(0);
+  assert.equal(part.visible, false);
+  assert.ok(await h.action());
+  h.proof.token = "rotated-again";
+  scene.draw();
+  assert.ok(part.visible);
+  h.controller.kick();
+  await until(() => !h.controller.diagnostics().fetchPending);
+  assert.equal(pick(), undefined);
+  assert.equal(await h.action(), false);
+  const edit = h.beginEdit();
+  scene.draw();
+  assert.equal(part.visible, false);
+  assert.equal(edit(), false);
+  assert.ok(await h.action());
+  assert.equal(h.instances.length, 2);
+});
+
+test("shared: a panel without a scene blocks clicks and edits during a late snapshot replay", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  const sub = await h.connect();
+  const conflicts: number[] = [];
+  let visible = 17;
+  const clicks: number[] = [];
+  t.mock.method(h.instances[0], "event", async (event: SandboxEvent) => {
+    if (event.type === "shared.snapshot" && event.version.revision === 17) return { deliveredSnapshots: 1 };
+    if (event.type === "shared.conflict") conflicts.push(event.version.revision);
+    if (event.type !== "ui.action") return;
+    clicks.push(visible);
+    await delay(0);
+    visible = 18;
+    return { deliveredSnapshots: 1 };
+  });
+  h.reply(sub, "snapshot", board(17)); await delay(0);
+  h.reply(sub, "snapshot", board(18)); await delay(0);
+  const beforeReplay = h.beginEdit();
+  const replay = h.action();
+  const premature = h.move(18);
+  assert.equal(h.frames.length, sub + 1);
+  assert.ok((await premature).ok);
+  const edit = h.beginEdit();
+  assert.equal(await h.action(), false);
+  assert.ok(await replay);
+  assert.equal(edit(), false);
+  assert.equal(beforeReplay(), false);
+  assert.deepEqual(conflicts, [17]);
+  await delay(0);
+  assert.ok(h.beginEdit()());
+  assert.ok(await h.action());
+  assert.deepEqual(clicks, [17, 18]);
+});
+
+test("shared: a failed late replay cannot authorize a command until the snapshot is shown", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(17));
+  await delay(0);
+  h.context.connection = "reconnecting"; h.controller.connectionChanged();
+  const sub = await h.connect();
+  h.reply(sub, "snapshot", board(0, 7));
+  await delay(0);
+  const instance = h.instances.at(-1)!;
+  const first = instance.shared[0];
+  assert.ok(first.type === "shared.snapshot" && first.reset);
+  // The guest kept the version but caught a draw exception: neither receipt arrived.
+  assert.ok(await h.action());
+  const attempt = h.move(0, 7);
+  assert.equal(h.frames.length, sub + 1);
+  assert.ok((await attempt).ok);
+  const outcome = instance.shared.at(-1);
+  assert.ok(outcome?.type === "shared.outcome" && outcome.status === "conflict");
+  assert.equal(outcome.version.epoch, first.version.epoch);
+  assert.equal(outcome.version.revision, first.version.revision);
+  t.mock.method(instance, "event", async () => ({ deliveredSnapshots: 1, deliveredResets: 1 }));
+  assert.ok(await h.action());
+  const retry = h.move(0, 7);
+  assert.equal(h.frames[sub + 1].kind, "key");
+  h.reply(sub + 1, "issued", { epoch: 7, commandId: "shown" });
+  assert.ok((await retry).ok);
+  assert.equal(h.frames[sub + 2].kind, "command");
+});
+
+test("shared: a late snapshot replay fences picks and edits through the next scene draw", async t => {
+  for (const reset of [false, true]) {
+    const { scene, part } = partScene();
+    part.add(new Mesh(new BoxGeometry()));
+    const h = sharedHarness(scene); t.after(() => h.controller.stop());
+    const sub = await h.connect();
+    h.reply(sub, "snapshot", board(17)); await delay(0);
+    if (reset) {
+      h.context.connection = "reconnecting"; h.controller.connectionChanged();
+      h.reply(await h.connect(), "snapshot", board(0, 7));
+    } else h.reply(sub, "snapshot", board(18));
+    await delay(0);
+    const instance = h.instances.at(-1)!;
+    const seen: string[] = [];
+    t.mock.method(instance, "event", async (event: SandboxEvent) => {
+      seen.push(event.type);
+      if (event.type !== "ui.action" || !part.visible) return;
+      // The late onSnapshot callback submits its scene write after the gesture.
+      await delay(0);
+      const reply = await h.dispatches.at(-1)!({ sdkApiVersion: 2, operation: "scene.set", requestId: "1",
+        payload: { name: "show", property: "visibility", value: false } }, new AbortController().signal);
+      assert.ok(reply.ok);
+      return reset ? { deliveredResets: 1 } : undefined;
+    });
+    const pick = () => scene.pick(new Ray(new Vector3(0, 0, 2), new Vector3(0, 0, -1)), 4);
+    const target = pick();
+    assert.ok(target?.actions.length);
+    const replay = h.action();
+    target.actions.forEach(confirm => confirm());
+    await delay(0);
+    assert.ok(part.visible);
+    pick()?.actions.forEach(confirm => confirm());
+    const edit = h.beginEdit();
+    assert.deepEqual(seen, ["ui.action"]);
+    assert.equal(await h.action(), false);
+    scene.draw();
+    assert.ok(await replay);
+    assert.equal(part.visible, false);
+    assert.equal(edit(), false);
+    assert.equal(pick(), undefined);
+    assert.ok(await h.action());
+  }
+});
+
+test("shared: refused subscription stops startup before public consent is mounted", async t => {
+  const h = sharedHarness(undefined, true);
+  t.after(() => h.controller.stop());
+  const send = h.socket.send;
+  h.socket.send = frame => send(frame) && !("kind" in frame && frame.kind === "subscribe");
+  await h.connect();
+  assert.equal(h.instances[0].terminated, 1);
+  assert.equal(h.listeners.size, 0);
+  assert.deepEqual(h.sources, []);
+});
+
+test("shared: removing a channel renews just the affected grant", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.config(h.permissions(["move"], ["board", "score"]));
+  await h.connect();
+  assert.deepEqual(h.frames.slice(1).map(frame => frame.channel), ["board", "score"]);
+  h.restore(); h.controller.kick();
+  await until(() => !h.controller.diagnostics().fetchPending);
+  assert.equal(h.instances[0].terminated, 1);
+  assert.deepEqual(h.frames.filter(frame => frame.kind === "unsubscribe").map(frame => frame.channel), ["board", "score"]);
+  await until(() => h.frames.at(-1)?.kind === "hello");
+  h.reply(h.frames.length - 1, "ready");
+  await until(() => h.frames.at(-1)?.kind === "subscribe");
+  assert.equal(h.frames.at(-1)?.channel, "board");
+  h.reply(h.frames.length - 1, "snapshot", board(2)); await delay(0);
+  assert.ok(await h.action());
+});
+
+test("shared: an input during a delayed Worker draw conflicts at the displayed revision", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  const sub = await h.connect();
+  const seen: SandboxEvent[] = [];
+  const { kernel, acknowledge } = await delayedKernel({ pick: false, write: false, shared: h.permissions(["move"]).bindings[0].client!.shared },
+    event => seen.push(event), true);
+  t.after(() => kernel.terminate());
+  t.mock.method(h.instances[0], "event", kernel.event.bind(kernel));
+  h.reply(sub, "snapshot", board(17));
+  acknowledge(); await delay(0);
+  h.reply(sub, "snapshot", board(18));
+  const action = h.action();
+  acknowledge(); await delay(0);
+  const conflict = seen.at(-1);
+  assert.ok(conflict?.type === "shared.conflict");
+  assert.equal(conflict.channel, "board");
+  assert.deepEqual({ ...conflict.version }, { epoch: 5, revision: 17 });
+  assert.equal(await action, false);
+  assert.equal(h.frames.length, 2);
+  acknowledge(); await delay(0);
+  const fresh = h.action();
+  assert.equal(seen.at(-1)?.type, "ui.action");
+  acknowledge(); assert.ok(await fresh);
+});
+
+test("shared: changing commands revokes old permits and restarts the same binding as a reader, then writer", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  const writer = h.permissions(["move"]), reader = h.permissions([]);
+  const lease = new RoomPluginBindingLease(() => 0);
+  const accept = (snapshot: RoomPluginRuntimeSnapshot) =>
+    assert.ok(lease.accept(lease.beginRequest(h.proof)!, { ...snapshot, serverTimeUpperMs: Date.now() }));
+  accept(writer);
+  const permit = lease.authorize(writer.bindings[0], "shared.command.send")!;
+  assert.ok(lease.isCurrent(permit));
+  accept(reader);
+  assert.equal(lease.authorize(writer.bindings[0], "shared.command.send"), null);
+  accept(writer);
+  assert.equal(lease.isCurrent(permit), false);
+  h.reply(await h.connect(), "snapshot", board(1));
+  await delay(0);
+  for (const [index, grant] of [reader, writer].entries()) {
+    h.config(grant);
+    const start = h.frames.length;
+    h.controller.kick();
+    await until(() => !h.controller.diagnostics().fetchPending);
+    assert.equal(h.instances[index].terminated, 1);
+    assert.equal(h.frames[start].kind, "unsubscribe");
+    await until(() => h.frames[start + 1]?.kind === "hello");
+    h.reply(start + 1, "ready");
+    await until(() => h.frames[start + 2]?.kind === "subscribe");
+    h.reply(start + 2, "snapshot", board(2));
+    await delay(0);
+    assert.equal(h.instances[index + 1].shared[0].version.revision, 2);
+    if (!index) assert.equal((await h.move(2)).ok, false);
+  }
+  const move = h.move(2);
+  assert.equal(h.frames.at(-1)?.kind, "key");
+  h.reply(h.frames.length - 1, "busy");
+  assert.ok((await move).ok);
+});
+
+for (const status of ["failed", "busy"]) test(`shared: original ${status} releases the key before guest delivery`, async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(0));
+  await delay(0);
+  const sent = h.move(0);
+  h.reply(2, "issued", { epoch: 5, commandId: "attempt" });
+  assert.ok((await sent).ok);
+  await h.advance(2500);
+  h.reply(4, "failed"); // A failed lookup says nothing about the attempt.
+  await h.advance(2750);
+  assert.equal(h.frames[5].commandId, "attempt");
+  h.reply(3, status);
+  assert.ok(h.instances[0].shared.some(e => e.type === "shared.outcome" && e.status === status));
+  if (status === "failed") {
+    const next = h.move(0);
+    assert.equal(h.frames[6].kind, "key");
+    h.reply(6, "busy");
+    assert.ok((await next).ok);
+  }
+  h.context.connection = "reconnecting"; h.controller.connectionChanged();
+  h.replaceSocket();
+  const sub = await h.connect();
+  h.reply(sub, "snapshot", board(0));
+  await delay(0);
+  assert.equal(h.frames.length, sub + 1);
+  const retry = h.move(0);
+  assert.equal(h.frames.at(-1)?.kind, "key");
+  h.reply(sub + 1, "issued", { epoch: 5, commandId: "next" });
+  assert.ok((await retry).ok);
+  assert.equal(h.frames.at(-1)?.kind, "command");
+});
+
+test("shared: full revisions may skip, selection keeps its version across updates and key issuance", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  const sub = await h.connect();
+  assert.equal((await h.move(0)).ok, false);
+  h.reply(sub, "snapshot", board(1));
+  await delay(0);
+  h.reply(sub, "snapshot", board(4));
+  await delay(0);
+  h.reply(sub, "snapshot", board(3));
+  h.reply(sub, "snapshot", board(9, 4));
+  const events = h.instances[0].shared;
+  assert.deepEqual(events.map(event => event.version.revision), [1, 4]);
+  await h.move(1);
+  assert.equal(events.at(-1)?.type, "shared.outcome");
+  assert.equal((events.at(-1) as { status: string }).status, "conflict");
+  assert.equal(h.frames.length, 2);
+  const sent = h.move(4);
+  assert.equal(h.frames[2].kind, "key");
+  h.reply(sub, "snapshot", board(5));
+  h.reply(2, "issued", { epoch: 5, commandId: "first" });
+  assert.ok((await sent).ok);
+  assert.equal((h.frames[3].input as { expectedRevision: number }).expectedRevision, 4);
+  h.reply(3, "conflict", board(6));
+  await delay(0);
+  assert.ok(events.some(e => e.type === "shared.snapshot" && e.version.revision === 6));
+  assert.ok(events.some(e => e.type === "shared.outcome" && e.status === "conflict" && e.version.revision === 4));
+  h.reply(sub, "revoked");
+  assert.equal(h.listeners.size, 0);
+  assert.equal(h.frames.at(-1)?.kind, "unsubscribe");
+  assert.equal(h.instances[0].terminated, 1);
+});
+
+test("shared: reconnect reconciles only the original key, fences late replies and marks a reset", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  const sub = await h.connect();
+  h.reply(sub, "snapshot", board(1));
+  await delay(0);
+  const sent = h.move(1);
+  h.reply(2, "issued", { epoch: 5, commandId: "original" });
+  assert.ok((await sent).ok);
+  const accepted = { ...board(2), personal: { sdkApiVersion: 2, kind: "commandOutcome", channel: "board",
+    name: "move", direction: "host->client", schemaVersion: 1, epoch: 5, revision: 2,
+    commandId: "original", status: "accepted", payload: 16 } };
+  h.context.connection = "reconnecting"; h.controller.connectionChanged();
+  assert.equal(h.listeners.size, 0);
+  assert.equal((await h.move(1)).ok, false);
+  const next = await h.connect();
+  h.reply(3, "accepted", accepted);
+  assert.equal((await h.move(2)).ok, false);
+  assert.equal(h.instances[1].shared.length, 0);
+  h.reply(next, "snapshot", board(4));
+  await delay(0);
+  assert.equal(h.frames[next + 1].kind, "outcome");
+  assert.equal(h.frames[next + 1].commandId, "original");
+  await h.move(4);
+  assert.equal(h.frames.filter(f => f.kind === "key").length, 1);
+  h.reply(next + 1, "accepted", accepted);
+  h.reply(next + 1, "accepted", accepted);
+  await delay(0);
+  const events = h.instances[1].shared;
+  assert.deepEqual(events.filter(e => e.type === "shared.snapshot").map(e => e.version.revision), [4]);
+  assert.equal(events.filter(e => e.type === "shared.outcome" && e.status === "accepted" && e.value === 16).length, 1);
+  const another = h.move(4);
+  h.reply(next + 2, "issued", { epoch: 5, commandId: "second" });
+  assert.ok((await another).ok);
+  h.context.connection = "reconnecting"; h.controller.connectionChanged();
+  const reset = await h.connect();
+  h.reply(reset, "snapshot", board(0, 3));
+  await delay(0);
+  const first = h.instances[2].shared[0];
+  assert.ok(first.type === "shared.snapshot" && first.reset);
+  await h.move(0, 5);
+  assert.equal(h.frames.length, reset + 1);
+  h.controller.stop();
+  assert.equal(h.listeners.size, 0);
+});
+
+test("shared: reconnect repeats a reset only until a callback has consumed it", async t => {
+  for (const delivered of [false, true]) {
+    const h = sharedHarness(); t.after(() => h.controller.stop());
+    h.reply(await h.connect(), "snapshot", board(4, 6));
+    await delay(0);
+    h.context.connection = "reconnecting"; h.controller.connectionChanged();
+    h.reply(await h.connect(), "snapshot", board(0, 7));
+    await delay(0);
+    if (delivered) {
+      h.instances.at(-1)!.deliveredResets = 1;
+      assert.ok(await h.action());
+    }
+    h.context.connection = "reconnecting"; h.controller.connectionChanged();
+    h.reply(await h.connect(), "snapshot", board(1, 7));
+    await delay(0);
+    const current = h.instances.at(-1)!.shared[0];
+    assert.ok(current.type === "shared.snapshot" && current.reset === !delivered);
+  }
+});
+
+test("shared: a legacy list hides the client without forgetting an outstanding command", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(1));
+  await delay(0);
+  const sent = h.move(1);
+  h.reply(2, "issued", { epoch: 5, commandId: "hidden" });
+  assert.ok((await sent).ok);
+  h.config(snapshot(1, "", false));
+  h.controller.kick();
+  await until(() => !h.listeners.size);
+  h.restore();
+  const index = h.frames.length;
+  h.controller.kick();
+  await until(() => h.frames[index]?.kind === "hello");
+  h.reply(index, "ready");
+  await until(() => h.frames[index + 1]?.kind === "subscribe");
+  h.reply(index + 1, "snapshot", board(2));
+  await delay(0);
+  assert.equal(h.frames.at(-1)?.kind, "outcome");
+  assert.equal(h.frames.at(-1)?.commandId, "hidden");
+});
+
+test("shared: a delayed command reply settles a concurrent lookup exactly once", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(0));
+  await delay(0);
+  const sent = h.move(0);
+  h.reply(2, "issued", { epoch: 5, commandId: "slow", validForMs: 1000 });
+  assert.ok((await sent).ok);
+  await h.advance(500);
+  assert.equal(h.frames[4].kind, "outcome");
+  const result = { personal: { sdkApiVersion: 2, kind: "commandOutcome", channel: "board",
+    name: "move", direction: "host->client", schemaVersion: 1, epoch: 5, revision: 0,
+    commandId: "slow", status: "rejected", reason: "illegal" } };
+  h.reply(3, "rejected", result);
+  assert.ok(h.instances[0].shared.some(e => e.type === "shared.outcome" && e.reason === "illegal"));
+  h.reply(4, "rejected", result);
+  await h.advance(1100);
+  assert.equal(h.instances[0].shared.filter(e => e.type === "shared.outcome").length, 1);
+  assert.equal(h.listeners.size, 1);
+});
+
+test("shared: a lost answer on an open socket is checked before expiry without repeating the command", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(0));
+  await delay(0);
+  const sent = h.move(0);
+  h.reply(2, "issued", { epoch: 5, commandId: "lost", validForMs: 1000 });
+  assert.ok((await sent).ok);
+  await h.advance(500);
+  assert.equal(h.frames[4].kind, "outcome");
+  h.reply(4, "busy");
+  await h.advance(750);
+  assert.equal(h.frames[5].commandId, "lost");
+  h.reply(5, "unknown");
+  await h.move(0);
+  assert.equal(h.frames.length, 6);
+  assert.ok(!h.instances[0].shared.some(e => e.type === "shared.outcome" && e.status === "unknown"));
+  await h.advance(1000);
+  assert.ok(h.instances[0].shared.some(e => e.type === "shared.outcome" && e.status === "unknown"));
+  h.controller.stop();
+  await h.advance(10_000);
+  assert.equal(h.frames.length, 7);
+});
+
+test("shared: a refused command send leaves no outcome to reconcile on the next socket", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.replaceSocket({ ...h.socket, send: frame => !("kind" in frame && frame.kind === "command") && h.socket.send(frame) });
+  h.reply(await h.connect(), "snapshot", board(1));
+  await delay(0);
+  const sent = h.move(1);
+  h.reply(2, "issued", { epoch: 5, commandId: "unsent" });
+  assert.equal((await sent).ok, false);
+  assert.equal(h.listeners.size, 0);
+  h.replaceSocket();
+  h.reply(await h.connect(), "snapshot", board(2));
+  await h.advance(2600);
+  assert.ok(!h.frames.some(frame => frame.kind === "outcome"));
+  const retry = h.move(2);
+  assert.equal(h.frames.at(-1)?.kind, "key");
+  h.reply(h.frames.length - 1, "issued", { epoch: 5, commandId: "new" });
+  assert.ok((await retry).ok);
+  assert.equal(h.frames.at(-1)?.kind, "command");
+});
+
+for (const change of ["token", "revision"]) test(`shared: renewing ${change} during key issuance retires the guest before denial`, async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(1));
+  await delay(0);
+  const sent = h.move(1);
+  assert.equal(h.frames[2].kind, "key");
+  if (change === "token") h.proof.token = "renewed";
+  else h.revise();
+  h.controller.kick();
+  await until(() => h.counters.snapshots === 2 && !h.controller.diagnostics().fetchPending);
+  h.reply(2, "issued", { epoch: 5, commandId: "obsolete" });
+  assert.equal((await sent).ok, false);
+  assert.equal(h.instances[0].terminated, 1);
+  assert.equal(h.listeners.size, 0);
+  const hello = h.frames.length;
+  h.controller.kick();
+  await until(() => h.frames[hello]?.kind === "hello");
+  h.reply(hello, "ready");
+  await until(() => h.frames[hello + 1]?.kind === "subscribe");
+  h.reply(hello + 1, "snapshot", board(2));
+  await delay(0);
+  assert.ok(!h.frames.some(frame => frame.kind === "command" || frame.kind === "outcome"));
+  const retry = h.move(2);
+  assert.equal(h.frames.at(-1)?.kind, "key");
+  h.reply(h.frames.length - 1, "issued", { epoch: 5, commandId: "fresh" });
+  assert.ok((await retry).ok);
+  assert.equal(h.frames.at(-1)?.kind, "command");
+});
+
+test("shared: a lost key suspends before the remaining handler budget runs out", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(1));
+  await delay(0);
+  const sent = h.move(1, 5, ROOM_PLUGIN_LIMITS.workerResponseDeadlineMs + 100);
+  await h.advance(99);
+  assert.equal(h.listeners.size, 1);
+  await h.advance(100);
+  assert.equal(h.listeners.size, 0);
+  assert.equal((await sent).ok, false);
+  h.replaceSocket();
+  h.reply(await h.connect(), "snapshot", board(2));
+  h.reply(2, "issued", { epoch: 5, commandId: "late" });
+  await delay(0);
+  assert.equal(h.instances.length, 2);
+  assert.ok(!h.frames.some(frame => frame.kind === "command" || frame.kind === "outcome"));
+});
+
+for (const failure of ["denied", "timeout"]) test(`shared: hello ${failure} allows renewed admission and reconciliation`, async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(1));
+  await delay(0);
+  const sent = h.move(1);
+  h.reply(2, "issued", { epoch: 5, commandId: "original", validForMs: 20000 });
+  assert.ok((await sent).ok);
+  h.context.connection = "reconnecting"; h.controller.connectionChanged();
+  h.replaceSocket();
+  const hello = h.frames.length;
+  h.context.connection = "connected"; h.controller.connectionChanged();
+  await until(() => h.frames[hello]?.kind === "hello");
+  if (failure === "denied") h.reply(hello, failure);
+  else await h.advance(ROOM_PLUGIN_LIMITS.bindingLeaseMs);
+  await until(() => !h.listeners.size);
+  assert.equal(h.instances.length, 1);
+  assert.notEqual(h.controller.diagnostics().lastInstanceFailure, "unsupported-version");
+  h.replaceSocket();
+  h.reply(await h.connect(), "snapshot", board(2));
+  await delay(0);
+  assert.equal(h.instances.length, 2);
+  assert.equal(h.frames.at(-1)?.kind, "outcome");
+  assert.equal(h.frames.at(-1)?.commandId, "original");
+});
+
+test("shared: old room-state protocol refuses startup before any guest executes", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.controller.start(2);
+  await until(() => h.frames.length === 1);
+  h.reply(0, "unsupported");
+  assert.equal(h.instances.length, 0);
+  assert.equal(h.controller.diagnostics().lastInstanceFailure, "unsupported-version");
+  assert.equal(h.listeners.size, 0);
+});
+
 async function publicHarness() {
   const h = harness();
   const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "external.client", version: "1.0.0",
@@ -130,15 +778,12 @@ async function publicHarness() {
       { name: "chart", capability: "view.series", version: 1, access: "write", required: true }
     ] }, "export function init() {} // v1");
   const client = extractRoomPluginV2ClientArtifact(built);
-  const target = { url: "https://market.example.org/prices", periodMs: 1000, maxBytes: 512, catalogId: "market",
-    protocolVersion: 1, schema: { type: "boolean" } };
-  const input = { ...target, logicalName: "prices",
-    targetFingerprint: createHash("sha256").update(canonicalPluginDescriptor(target)).digest("hex") };
+  const target = pricesTarget;
   const { snapshot } = clientFixture();
   const { client: _client, enabled: _enabled, ...identity } = snapshot.bindings[0];
   const grant = (url: string) => parseRoomPluginRuntimeSnapshot(JSON.stringify({ ...snapshot, bindings: [{
     ...identity, available: true, schemaVersion: 2, artifactSha256: built.artifactSha256, ui: ["view.series"],
-    clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256, publicInputs: [{ ...input, url }]
+    clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256, publicInputs: [{ ...pricesInput, url }]
   }] }), "room");
   assert.throws(() => grant(target.url + "?symbol=B"));
   h.config(grant(target.url)); h.bytes(client.bytes);
@@ -170,12 +815,11 @@ for (const reason of ["withdrawal", "read failure"]) test(`${reason} during toke
   assert.deepEqual(h.charts, [[10, 11]]);
 });
 
-for (const rotation of ["none", "before clear", "after clear"]) test(`queued read failure and replacement snapshot, rotation: ${rotation}`, async t => {
-  const h = await publicHarness();
-  t.after(() => h.controller.stop());
+async function delayedKernel(access: LocalAccess, receive: (event: SandboxEvent) => void, ui = false) {
   const wasmMemoryBytes = SANDBOX_LIMITS.wasmInitialMemoryBytes;
   const reply = (data: KernelReply) => worker.onmessage!({ data } as MessageEvent<KernelReply>);
-  const success = (id: number) => reply({ version: 1, type: "result", id, result: {
+  const success = (id: number, drawn = false) => reply({ version: 1, type: "result", id, result: {
+    ...(drawn ? { deliveredSnapshots: 1 } : {}),
     requests: [], executionMs: 1, jobs: 0, wasmMemoryBytes, lifecycle: "fulfilled", maxTurnExecutionMs: 1, turnCount: 1, requestCount: 0
   } });
   let acknowledge!: () => void;
@@ -190,14 +834,23 @@ for (const rotation of ["none", "before clear", "after clear"]) test(`queued rea
         port.postMessage("start");
       }
       if (command.type === "event") {
-        if (command.event.type === "data.public") h.draw(command.event.stale ? [] : [23]);
-        acknowledge = () => success(command.id);
+        receive(command.event);
+        acknowledge = () => success(command.id, command.event.type === "shared.snapshot");
       }
     }
   };
   const kernel = new PluginKernelClient(worker, []);
   await kernel.init(new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)), "source", {}, 2,
-    () => performance.now() + 5000, false, { pick: true, write: false, publicNames: ["prices"] });
+    () => performance.now() + 5000, ui, access);
+  return { kernel, acknowledge: () => acknowledge() };
+}
+
+for (const rotation of ["none", "before clear", "after clear"]) test(`queued read failure and replacement snapshot, rotation: ${rotation}`, async t => {
+  const h = await publicHarness();
+  t.after(() => h.controller.stop());
+  const { kernel, acknowledge } = await delayedKernel({ pick: true, write: false, publicNames: ["prices"] }, event => {
+    if (event.type === "data.public") h.draw(event.stale ? [] : [23]);
+  });
   const events = t.mock.method(h.instances[0], "event", kernel.event.bind(kernel));
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
   t.mock.method(performance, "now", Date.now);
@@ -263,12 +916,16 @@ test("public grant binds the consent URL and limits series output to the named c
   assert.ok(h.signals[0].aborted);
 });
 
-function sceneHarness() {
-  const pin = { manifestSha256: "c".repeat(64), assetSha256: "d".repeat(64) };
+const scenePin = { manifestSha256: "c".repeat(64), assetSha256: "d".repeat(64) };
+function partScene() {
   const part = new Group();
   part.name = "Part";
-  const scene = new PluginSceneAdapter(new Group().add(part), [{ id: "part", node: "Part", actions: [],
-    properties: { visibility: "boolean" } }], [], pin);
+  const scene = new PluginSceneAdapter(new Group().add(part), [{ id: "part", node: "Part", actions: ["pick"],
+    properties: { visibility: "boolean" } }], [], scenePin);
+  return { scene, part };
+}
+function sceneHarness() {
+  const { scene, part } = partScene();
   let now = 0;
   const h = harness(undefined, () => now, scene);
   const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "external.client", version: "1.0.0",
@@ -279,7 +936,7 @@ function sceneHarness() {
   const { snapshot } = clientFixture();
   h.config({ ...snapshot, bindings: [{ ...snapshot.bindings[0], artifactSha256: built.artifactSha256,
     client: { clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256,
-      scene: { ...pin, resources: [{ logicalName: "show", capability: "view.scene", protocolVersion: 1,
+      scene: { ...scenePin, resources: [{ logicalName: "show", capability: "view.scene", protocolVersion: 1,
         access: "write", hostResource: "node:part", property: "visibility" }] } } }] });
   h.bytes(client.bytes);
   const set = (value: boolean) => h.dispatches[0]({ sdkApiVersion: 2, operation: "scene.set", requestId: "1",
