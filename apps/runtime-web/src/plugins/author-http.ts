@@ -1,4 +1,4 @@
-import { ROOM_PLUGIN_LIMITS, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SHARED_ACCEPT, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
   validateAnyRoomPluginManifest, canonicalPluginDescriptor, ROOM_PLUGIN_V2_LIMITS, validateRoomPluginLogicalName,
   validateRoomPluginSha256, type RoomPluginCapability, type RoomPluginConfig, type AnyRoomPluginManifest,
   type LocalPluginChoice, type LocalPluginPolicy, type LocalPluginTarget, type localPluginDescriptor } from "@vrata/room-plugin-sdk";
@@ -20,6 +20,7 @@ export interface RoomPluginAuthorBinding {
   /** Changes with every write of this binding; a form draft based on an older value is stale. */
   bindingRevision: number;
   descriptor?: {
+    channels?: LocalPluginChoice["channels"];
     readRoles: string[];
     resources: Array<LocalPluginTarget & { logicalName: string }>;
     catalogRefs?: Array<ReturnType<typeof publicTarget> & { logicalName: string }>;
@@ -37,8 +38,8 @@ export interface RoomPluginBindingWrite {
   config: RoomPluginConfig; approvedCapabilities: readonly RoomPluginCapability[];
 }
 
-export type RoomPluginAuthorFailure = "local-unavailable" | "unsupported" | "forbidden" | "session" | "conflict" | "approval-required" | "quota"
-  | "bound" | "invalid-package" | "version-conflict" | "version-deleted" | "config-invalid" | "too-large" | "pending" | "unavailable";
+export type RoomPluginAuthorFailure = "capability-unavailable" | "local-unavailable" | "unsupported" | "forbidden" | "session" | "conflict" | "approval-required" | "quota"
+  | "bound" | "invalid-package" | "version-conflict" | "version-deleted" | "config-invalid" | "too-large" | "runtime-config-too-large" | "pending" | "unavailable";
 /** Fixed failure classes only; server text, paths and bodies are never displayed. */
 export class RoomPluginAuthorError extends Error {
   constructor(readonly failure: RoomPluginAuthorFailure) { super(failure); this.name = "RoomPluginAuthorError"; }
@@ -83,6 +84,7 @@ function policy(raw: unknown): LocalPluginPolicy {
   if (value.publicTargets !== undefined && (!Array.isArray(value.publicTargets)
     || value.publicTargets.length > ROOM_PLUGIN_V2_LIMITS.capabilities)) invalid();
   return { ...(value.publicTargets ? { publicTargets: value.publicTargets.map(publicTarget) } : {}),
+    ...(value.roomPolicyFingerprint !== undefined ? { roomPolicyFingerprint: validateRoomPluginSha256(value.roomPolicyFingerprint) } : {}),
     roles: roles(value.roles), targets: value.targets.map(target), policyFingerprint: validateRoomPluginSha256(value.policyFingerprint),
     scene: scene && { version: validateRoomPluginSha256(scene.version), contentHash: validateRoomPluginSha256(scene.contentHash) } };
 }
@@ -91,7 +93,13 @@ function assignment(raw: unknown) {
   if (!Array.isArray(value.resources)) invalid();
   const catalogRefs = Array.isArray(value.catalogRefs) ? value.catalogRefs.filter(ref => ref.kind === "public-data")
     .map(ref => ({ ...publicTarget(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName) })) : [];
-  return { ...(catalogRefs.length ? { catalogRefs } : {}), readRoles: roles(value.readRoles), resources: value.resources.flatMap(item => {
+  const channels = Array.isArray(value.channels) ? value.channels.map(item => {
+    const channel = record(item), permissions = record(channel.permissions);
+    return { name: validateRoomPluginLogicalName(channel.name), readRoles: roles(permissions.readRoles),
+      operationRoles: Object.fromEntries(Object.entries(record(permissions.operationRoles)).map(([key, list]) =>
+        [validateRoomPluginLogicalName(key), roles(list)])) };
+  }) : [];
+  return { ...(channels.length ? { channels } : {}), ...(catalogRefs.length ? { catalogRefs } : {}), readRoles: roles(value.readRoles), resources: value.resources.flatMap(item => {
     const ref = record(item);
     if (ref.capability !== "input.scene" && ref.capability !== "view.scene") return [];
     return [{ ...target(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName) }];
@@ -133,12 +141,14 @@ export function roomPluginAuthorFailure(status: number, code: unknown, route: "l
   switch (code) {
     // A deleted release stays an immutable tombstone; re-uploading the same version never succeeds.
     case "plugin_invalid_transition": if (route === "upload") return "version-deleted"; break;
+    case "unsupported_capability": return "capability-unavailable";
     case "plugin_invalid_binding": return "local-unavailable";
     case "plugin_identity_not_active": return "unsupported";
     case "plugin_author_forbidden": case "plugin_request_forbidden": return "forbidden";
     case "identity_required": case "identity_session_expired": return "session";
     case "plugin_revision_conflict": case "plugin_package_not_found": case "plugin_binding_changed": return "conflict";
     case "plugin_capability_approval_required": return "approval-required";
+    case "plugin_runtime_config_too_large": return "runtime-config-too-large";
     case "plugin_quota_exceeded": case "plugin_history_quota_exceeded": return "quota";
     case "plugin_package_bound": return "bound";
     case "plugin_version_conflict": return "version-conflict";
@@ -164,7 +174,7 @@ export function createRoomPluginAuthorHttp(input: {
     const abort = new AbortController(), timer = setTimeout(() => abort.abort(), timeoutMs);
     try {
       const binary = body instanceof Uint8Array;
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = { accept: ROOM_PLUGIN_SHARED_ACCEPT };
       if (body !== undefined) headers["content-type"] = binary ? "application/octet-stream" : "application/json";
       const init = { method, headers, signal: abort.signal, body: binary ? body : JSON.stringify(body) };
       let response: Response;

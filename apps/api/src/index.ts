@@ -47,6 +47,7 @@ import { changesDocumentBinding, DocumentSurfaceCleanupPending } from "./documen
 
 import {
   isDevRoleQueryAllowed,
+  isRoomStateRealtimeEnabled,
   isSpatialAudioFeatureEnabled,
   isXrFeatureEnabled,
   isRoomAccessPolicyEnabled,
@@ -119,6 +120,7 @@ import { createApiMetrics, incrementCounter } from "./api-metrics.js";
 import { createUploadStorageConfig } from "./upload-storage-config.js";
 import { configuredRoomPluginBlobStorage, deleteRoomWithPluginCleanup, roomPluginDeletionFailure, isRoomDeletionRequest } from "./plugins/index.js";
 import { handleRoomPluginHttp } from "./plugins/http.js";
+import { ROOM_PLUGIN_EXECUTION_PATH, ROOM_PLUGIN_SOCKET_VERSION, ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
 import { releaseServerPlugins } from "./plugins/server-http.js";
 import { RoomPluginHttpError } from "./plugins/http-errors.js";
 import type { RoomPluginAuthorActor } from "./plugins/access-contracts.js";
@@ -2401,7 +2403,18 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
   // floor 1 it denies before legacy actors, artifact buffering or blob IO.
   if (method !== "OPTIONS" && await handleRoomPluginHttp(request, response, url, {
     storage, getBlobs: () => configuredRoomPluginBlobStorage(runtimePublicRoot, request, publicBaseUrlFromRequest),
-    resolveActor: resolveRoomPluginActor, logEvent
+    resolveActor: resolveRoomPluginActor, logEvent,
+    async roomExecutionGeneration() {
+      const base = process.env.ROOM_STATE_INTERNAL_URL?.trim();
+      if (!base || !getInternalServiceToken()) return;
+      const response = await fetch(new URL(ROOM_PLUGIN_EXECUTION_PATH, base), {
+        headers: getInternalServiceHeaders(), redirect: "error", signal: AbortSignal.timeout(ROOM_PLUGIN_LIMITS.bindingLeaseMs)
+      });
+      if (!response.ok) return;
+      const { socketVersion, generation } = await response.json();
+      if (socketVersion !== ROOM_PLUGIN_SOCKET_VERSION) return;
+      if (generation === null || typeof generation === "string") return generation;
+    }
   })) return;
 
   // Only v2 Bearers defer classification to handlers with body-bound identity.
@@ -2516,7 +2529,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
         voiceEnabled: process.env.FEATURE_VOICE !== "false",
         screenShareEnabled: process.env.FEATURE_SCREEN_SHARE !== "false",
         spatialAudioEnabled: isSpatialAudioFeatureEnabled(),
-        roomStateRealtimeEnabled: process.env.FEATURE_ROOM_STATE_REALTIME !== "false",
+        roomStateRealtimeEnabled: isRoomStateRealtimeEnabled(),
         remoteDiagnosticsEnabled: process.env.FEATURE_REMOTE_DIAGNOSTICS !== "false",
         sceneBundlesEnabled: process.env.FEATURE_SCENE_BUNDLES !== "false",
         sceneBundleUploadEnabled: isSceneBundleUploadEnabled(),

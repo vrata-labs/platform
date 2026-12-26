@@ -15,7 +15,7 @@ import { sceneResourceCases } from "@vrata/shared-types/testing/scene-resources"
 import { roomSceneManifestPath } from "@vrata/shared-types";
 import { serverPolicyFingerprint } from "./local-binding.js";
 import { createStoredZip } from "../stored-zip.js";
-import { ROOM_PLUGIN_LIMITS, RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
+import { canonicalPluginDescriptor, localPluginDescriptor, ROOM_PLUGIN_LIMITS, RoomPluginValidationError, type RoomPluginV2CapabilityRequirement } from "@vrata/room-plugin-sdk";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, validateAnyRoomPluginArtifact } from "@vrata/room-plugin-sdk/artifact";
 import { clientModuleReader, createRoomPluginAccess, roomModuleReader } from "./access.js";
 import { PluginHandlerReplaced, type RoomPluginSessionActor, type ServerPluginAction, type ServerPluginSnapshot } from "./access-contracts.js";
@@ -348,6 +348,7 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
     bindingApproval: { artifactSha256, descriptorSha256: bindingDescriptorSha256(descriptor) }
   }, revision);
   const initial = await put(0);
+  let revision = initial.revision;
   const binding = (await createRoomPluginStorage(repository).readBindings(scope)).bindings[0];
   assert.deepEqual(binding.descriptor, base);
   const invalid: RoomPluginBindingDescriptorV2[] = [
@@ -463,6 +464,35 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
     }, randomUUID());
     const next = await postgres.activateSurfaceHandler(handler.generation, randomUUID());
     assert.ok(next && next !== handler.generation);
+    const installer = runtime.author({ actorType: "administrator", scope });
+    await installer.releaseLibrary(library => { assert.equal(library.local?.roomPolicyFingerprint, undefined); }, undefined, handler.generation);
+    const example = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "generation.check", version,
+      displayName: "Generation", configSchema: {}, channels: [manifest.channels![0]],
+      capabilities: manifest.capabilities!.filter(req => req.capability.startsWith("shared.") || req.capability === "room.execute")
+    }, "export function init() {}", "export function init() { return 1 }");
+    const upload = await installer.reservePackage(example.bytes, RW_FIXTURE_BACKEND_FINGERPRINT);
+    await runtime.continuation.settleUpload(upload, "acked");
+    const item = await installer.publishPackage(upload);
+    const channel = manifest.channels![0], readRoles = ["host"];
+    const choice = { assignments: {}, readRoles, channels: [{ name: channel.name, readRoles,
+      operationRoles: Object.fromEntries(channel.commands.map(cmd => [cmd.name, readRoles])) }] };
+    let descriptorSha256 = "";
+    await installer.releaseLibrary(library => {
+      assert.equal(library.local?.roomPolicyFingerprint, serverPolicyFingerprint);
+      const selected = localPluginDescriptor(example.artifact.manifest, library.local, choice);
+      descriptorSha256 = createHash("sha256").update(canonicalPluginDescriptor(selected)).digest("hex");
+    }, undefined, next);
+    const install = (generation: string) => installer.putBinding(item.pluginId, { schemaVersion: 2, packageId: item.packageId,
+      version, artifactSha256: item.artifactSha256, enabled: true, config: {}, approvedCapabilities: [], choice,
+      bindingApproval: { artifactSha256: item.artifactSha256, descriptorSha256 } }, initial.revision, undefined, generation);
+    const current = await postgres.activateSurfaceHandler(next, randomUUID());
+    assert.ok(current);
+    await assert.rejects(install(next), { code: "unsupported_capability" });
+    const installed = await install(current);
+    assert.ok(installed.bindings.some(b => b.pluginId === item.pluginId && b.enabled));
+    const disabled = await installer.putBinding(item.pluginId, { schemaVersion: 2, packageId: item.packageId,
+      version, artifactSha256: item.artifactSha256, enabled: false, config: {}, approvedCapabilities: [] }, installed.revision);
+    revision = (await installer.removeBinding(item.pluginId, disabled.revision, 2)).revision;
     await assert.rejects(readerForServer.releaseBoundContent(prepared, bytes, denied), PluginHandlerReplaced);
     await assert.rejects(server.snapshot(denied), PluginHandlerReplaced);
     await assert.rejects(server.authorize({ ...read, leaseExpiresAtMs: Date.now() + ROOM_PLUGIN_LIMITS.bindingLeaseMs }),
@@ -472,7 +502,6 @@ async function exerciseRoomMetadata(repository: RoomPluginRepository, scope: Roo
   const missingResource = isolatedBindingWriter(repository, () => ({ ...policy(), availableResources: [] }))
     .author({ actorType: "administrator", scope });
   const reader = createRoomPluginStorage(repository);
-  let revision = initial.revision;
   for (const [before, after] of [[-0, 0], [0, -0]] as const) {
     const config = { offset: before };
     const input = { schemaVersion: 2 as const, packageId, artifactSha256, version, approvedCapabilities: [] };

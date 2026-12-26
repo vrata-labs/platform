@@ -5,6 +5,7 @@ import type { AvatarReliableState, CompactPoseFrame } from "./avatar/avatar-type
 import { parseCompactPoseFrame } from "./avatar/avatar-pose-frame.js";
 import { parseAvatarReliableState } from "./avatar/avatar-reliable-state.js";
 import { identityRequirementFromClose, type IdentityRequirementReason } from "@vrata/shared-types";
+import { ROOM_PLUGIN_SOCKET_VERSION as PLUGIN_SOCKET_VERSION } from "@vrata/room-plugin-sdk";
 
 export interface RoomStateSnapshot {
   serverTimeMs: number;
@@ -34,7 +35,7 @@ export interface PluginSocket {
 }
 
 // Independent of the package schema and the version of the guest SDK.
-export const PLUGIN_SOCKET_VERSION = 1;
+export { PLUGIN_SOCKET_VERSION };
 
 type SendableSocket = Pick<WebSocket, "OPEN" | "readyState" | "send">;
 

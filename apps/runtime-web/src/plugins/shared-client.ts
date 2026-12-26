@@ -200,10 +200,23 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
       },
       subscribe() {
         subscriptions.add(channel);
-        request("subscribe", channel, {}, frame => {
-          if (frame.status !== "snapshot") return fail();
-          publish(snapshot(frame.snapshot));
-        });
+        // After a process restart the socket can open before the room has
+        // fetched its module. Retry only the initial read, never a command.
+        const deadline = clock() + ROOM_PLUGIN_LIMITS.bindingLeaseMs;
+        const attempt = () => {
+          const remaining = deadline - clock();
+          if (remaining <= 0) return fail();
+          request("subscribe", channel, {}, frame => {
+            if (!latest && frame.status === "unavailable") {
+              receivers.delete(frame.requestId as string);
+              schedule(ROOM_PLUGIN_LIMITS.timerMinIntervalMs, attempt);
+              return;
+            }
+            if (frame.status !== "snapshot") return fail();
+            publish(snapshot(frame.snapshot));
+          }, () => fail(), remaining);
+        };
+        attempt();
       },
       async send({ name, version, value }: SharedRequest["payload"], valid: () => boolean, remainingMs: number) {
         const operation = definition.commands.find(item => item.name === name);

@@ -20,6 +20,10 @@ export function isDevRoleQueryAllowed(env: NodeJS.ProcessEnv = process.env): boo
   return env.NODE_ENV !== "production";
 }
 
+export function isRoomStateRealtimeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.FEATURE_ROOM_STATE_REALTIME !== "false";
+}
+
 export function isSpatialAudioFeatureEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const explicit = isEnabledEnvValue(env.SPATIAL_AUDIO_ENABLED);
   if (explicit !== null) {

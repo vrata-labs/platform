@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canonicalPluginDescriptor, localPluginDescriptor } from "@vrata/room-plugin-sdk";
+import { canonicalPluginDescriptor, localPluginDescriptor, ROOM_PLUGIN_SHARED_ACCEPT, ROOM_PLUGIN_RUNTIME_CONFIG_BYTES,
+  ROOM_PLUGIN_V2_LIMITS } from "@vrata/room-plugin-sdk";
 import { createRoomPluginV2Artifact, roomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
 import { roomSceneManifestPath } from "@vrata/shared-types";
 import { resourceGlb } from "@vrata/shared-types/testing/scene-resources";
@@ -11,7 +12,7 @@ import { releasePackagePart } from "./package-http-service.js";
 import { createMemoryRoomPlugins } from "./memory.js";
 import { fixturePolicy, seedMixedLibraryFixture } from "./rw-storage-fixture.test-helper.js";
 import { RoomPluginAccessError } from "./access-contracts.js";
-import { pluginHttpFixture, pluginHttpRequest, pluginHttpResponse } from "./http-test-helper.js";
+import { httpTestBearer, pluginHttpFixture, pluginHttpRequest, pluginHttpResponse } from "./http-test-helper.js";
 import { handleRoomPluginHttp } from "./http.js";
 import { parsePublicInputs } from "./public-inputs.js";
 import { serveStatic } from "../http-responses.js";
@@ -67,7 +68,8 @@ for (const threshold of [1, 2] as const) {
     assert.equal(runtime.revision, fixture.revision);
     assert.equal(runtime.bindings.length, 1);
     assert.equal(runtime.bindings[0].contentUrl, `/api/rooms/room/plugins/packages/${legacy.packageId}/content`);
-    const mixed = (await call(f, "GET", "packages?schemaVersion=2")).json();
+    const mixed = (await call(f, "GET", "packages?schemaVersion=2", undefined,
+      { authorization: httpTestBearer, accept: ROOM_PLUGIN_SHARED_ACCEPT })).json();
     assert.equal(mixed.schemaVersion, 2);
     assert.equal(mixed.revision, fixture.revision);
     assert.equal(mixed.packages.length, fixture.packages.filter(p => p.record.state !== "deleted").length);
@@ -388,6 +390,201 @@ test("only the admitted host receives its assigned input; catalog changes revoke
   assert.equal(await put({ expectedRevision: 1, bindingApproval: approval((await library()).local) }), 200);
   assert.equal((await grant()).publicInputs[0].url, `${feed.url}/new`);
   assert.equal((await call(f, "GET", content)).captured.statusCode, 403);
+});
+
+for (const scenario of ["changed", "removed", "removed near legacy v2 limit"]) test(`mixed runtime: public input ${scenario} and restored`, async t => {
+  const removed = scenario !== "changed", legacyOverflow = scenario === "removed near legacy v2 limit";
+  configureFeeds(t);
+  const largeFeed = { ...feed, url: `${feed.url}/${"a".repeat(legacyOverflow ? 64300 : 61000)}` };
+  process.env.ROOM_PLUGIN_PUBLIC_INPUTS = JSON.stringify([largeFeed]);
+  const f = pluginHttpFixture();
+  const adapter = createMemoryRoomPlugins(() => ({ tenantId: "tenant", roomId: "room" }), {
+    minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check: () => ({ identity: { tenantId: "tenant", roomId: "room", identityId: "identity", participantId: "participant", authEpoch: 1 },
+      role: "host", permissions: [], isOwner: false })
+  });
+  Object.defineProperty(f.deps.storage, "roomPluginAccess", { value: adapter.access });
+  Object.assign(f.deps, { roomExecutionGeneration: async () => null });
+  const headers = { authorization: httpTestBearer, accept: ROOM_PLUGIN_SHARED_ACCEPT };
+  const commands = Array.from({ length: ROOM_PLUGIN_V2_LIMITS.messageDefinitions }, (_, i) => ({
+    name: `${"x".repeat(31)}.move${i}`.padEnd(ROOM_PLUGIN_V2_LIMITS.logicalNameBytes, "x"),
+    schemaVersion: 1, payloadSchema: { type: "null" as const }
+  }));
+  const baseManifest = { schemaVersion: 2 as const, sdkApiVersion: 2 as const, version: "1.0.0", displayName: "Large", configSchema: {} };
+  const prices = createRoomPluginV2Artifact({ ...baseManifest, id: "local.large", capabilities: [
+    { name: "prices", capability: "data.public.read", version: 1, access: "read", required: true }
+  ] }, "export function init() {}");
+  const game = createRoomPluginV2Artifact({ ...baseManifest, id: "shared.large", capabilities: [
+    { name: "read", capability: "shared.snapshot.read", version: 1, access: "read", required: true },
+    { name: "write", capability: "shared.command.send", version: 1, access: "write", required: true },
+    { name: "run", capability: "room.execute", version: 1, access: "write", required: true }
+  ], channels: [{ name: "game", owner: "room", stateVersion: 1, commands,
+    publicSnapshot: { schemaVersion: 1, schema: { type: "null" } } }] }, "export function init() {}", "export function init() { return 1 }");
+  const policy = (await call(f, "GET", "packages?schemaVersion=2", undefined, headers)).json().local;
+  const upload = async (pkg: typeof game) => {
+    const { packageId } = (await call(f, "POST", "packages?schemaVersion=2", pkg.bytes)).json().package;
+    const { manifest } = pkg.artifact;
+    return (expectedRevision: number, choice: Parameters<typeof localPluginDescriptor>[2]) => {
+      const descriptorSha256 = roomPluginSha256(Buffer.from(canonicalPluginDescriptor(localPluginDescriptor(manifest, policy, choice))));
+      return call(f, "PUT", `bindings/${manifest.id}`, encode({ schemaVersion: 2, expectedRevision, packageId,
+        version: manifest.version, artifactSha256: pkg.artifactSha256, config: {}, approvedCapabilities: [], enabled: true,
+        choice, bindingApproval: { artifactSha256: pkg.artifactSha256, descriptorSha256 } }), headers);
+    };
+  };
+  const installFeed = await upload(prices), installGame = await upload(game);
+  const readRoles = ["host", "member"];
+  const choice = (count: number) => ({ assignments: {}, readRoles, channels: [{ name: "game", readRoles,
+    operationRoles: Object.fromEntries(commands.map(({ name }, i) => [name, i < count ? ["member"] : []])) }] });
+  const feedChoice = { readRoles, assignments: { prices: 0 } };
+  assert.equal((await installFeed(0, feedChoice)).captured.statusCode, 200);
+  const denied = await installGame(1, choice(commands.length));
+  assert.equal(denied.captured.statusCode, 409);
+  assert.equal(denied.json().error, "plugin_runtime_config_too_large");
+  const runtime = (shared = true) => call(f, "GET", "runtime?schemaVersion=2&publicInputs=1", undefined,
+    shared ? headers : { authorization: httpTestBearer });
+  const before = await runtime(false);
+  assert.equal(before.json().bindings[0].available, true);
+  assert.ok(before.captured.bytes.length <= ROOM_PLUGIN_RUNTIME_CONFIG_BYTES, String(before.captured.bytes.length));
+  process.env.ROOM_PLUGIN_PUBLIC_INPUTS = JSON.stringify(removed ? [] : [{ ...largeFeed, periodMs: feed.periodMs + 1 }]);
+  assert.equal((await runtime()).json().bindings[0].available, false);
+  assert.equal((await installGame(1, choice(removed ? commands.length : 1))).captured.statusCode, 200);
+  const revoked = (await runtime()).json().bindings;
+  assert.equal(revoked.find((b: { pluginId: string }) => b.pluginId === "local.large").available, false);
+  assert.equal(revoked.find((b: { pluginId: string }) => b.pluginId === "shared.large").available, true);
+  process.env.ROOM_PLUGIN_PUBLIC_INPUTS = JSON.stringify([largeFeed]);
+  const legacy = await runtime(false);
+  assert.equal(legacy.captured.statusCode, 200);
+  assert.ok(legacy.captured.bytes.length <= ROOM_PLUGIN_RUNTIME_CONFIG_BYTES, String(legacy.captured.bytes.length));
+  const legacyGame = legacy.json().bindings.find((b: { pluginId: string }) => b.pluginId === "shared.large");
+  assert.equal(legacyGame.available, false);
+  assert.equal(legacy.json().bindings.find((b: { pluginId: string }) => b.pluginId === "local.large").available, !legacyOverflow);
+  const expanded = { ...before.json(), bindings: [...before.json().bindings, legacyGame] };
+  assert.equal(encode(expanded).length > ROOM_PLUGIN_RUNTIME_CONFIG_BYTES, legacyOverflow);
+  const result = await runtime();
+  assert.equal(result.json().bindings.length, 2);
+  assert.ok(result.captured.bytes.length < ROOM_PLUGIN_RUNTIME_CONFIG_BYTES);
+  const player = result.json();
+  const grant = player.bindings.find((b: { pluginId: string }) => b.pluginId === "shared.large").shared[0];
+  assert.deepEqual(grant.commands, []);
+  assert.equal(player.bindings.find((b: { pluginId: string }) => b.pluginId === "local.large").available, !removed);
+  if (removed) {
+    const retry = await installFeed(2, feedChoice);
+    assert.equal(retry.json().error, "plugin_runtime_config_too_large");
+    return;
+  }
+  grant.commands = commands.map(c => c.name);
+  assert.ok(encode(player).length > ROOM_PLUGIN_RUNTIME_CONFIG_BYTES);
+});
+
+test("room installation rechecks execution support and command consent; a viewer receives only read access", async () => {
+  const f = pluginHttpFixture();
+  const manifest = { glbPath: "scene.glb", sceneResources: [
+    { id: "counter", node: "Counter", actions: ["pick"], properties: { visibility: "boolean" } }
+  ] };
+  const archive = createStoredZip([{ name: "scene.json", content: JSON.stringify(manifest) },
+    { name: "scene.glb", content: resourceGlb([{ name: "Counter" }]) }]);
+  const room = { tenantId: "tenant", roomId: "room", templateSnapshot: {}, sceneBundleUrl: roomSceneManifestPath("room", roomPluginSha256(archive)) };
+  let roomUnavailable = false;
+  Object.defineProperties(f.deps.storage, { getRoom: { value: async () => {
+    if (roomUnavailable) throw new Error("temporary scene lookup failure");
+    return room;
+  } }, readRoomSceneArchive: { value: async () => archive } });
+  let role: "host" | "member" = "host";
+  const adapter = createMemoryRoomPlugins(() => room, {
+    minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check: () => ({ identity: { tenantId: "tenant", roomId: "room", identityId: "identity", participantId: "participant", authEpoch: 1 },
+      role, permissions: [], isOwner: false })
+  });
+  Object.defineProperty(f.deps.storage, "roomPluginAccess", { value: adapter.access });
+  const pkg = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "shared.counter", version: "1.0.0",
+    displayName: "Counter", configSchema: {}, capabilities: [
+      { name: "select", capability: "input.scene", version: 1, access: "read", required: true },
+      { name: "read", capability: "shared.snapshot.read", version: 1, access: "read", required: true },
+      { name: "write", capability: "shared.command.send", version: 1, access: "write", required: true },
+      { name: "run", capability: "room.execute", version: 1, access: "write", required: true }
+    ], channels: [{ name: "counter", owner: "room", stateVersion: 1,
+      commands: [{ name: "increment", schemaVersion: 1, payloadSchema: { type: "null" } }],
+      publicSnapshot: { schemaVersion: 1, schema: { type: "number", minimum: 0, maximum: 10 } } }] },
+    "export function init() {}", "export function init() { return 1 }");
+  const uploaded = (await call(f, "POST", "packages?schemaVersion=2", pkg.bytes)).json().package;
+  const headers = { authorization: httpTestBearer, accept: ROOM_PLUGIN_SHARED_ACCEPT };
+  const policy = async () => (await call(f, "GET", "packages?schemaVersion=2", undefined, headers)).json().local;
+  assert.equal((await policy()).roomPolicyFingerprint, undefined);
+  let available = true;
+  Object.assign(f.deps, { roomExecutionGeneration: async () => available ? null : undefined });
+  const readRoles = ["host", "member"];
+  const choice = { assignments: { select: 0 }, readRoles, channels: [{ name: "counter", readRoles, operationRoles: { increment: ["host"] } }] };
+  const descriptor = localPluginDescriptor(pkg.artifact.manifest, await policy(), choice);
+  const descriptorSha256 = roomPluginSha256(Buffer.from(canonicalPluginDescriptor(descriptor)));
+  const put = (changes = {}, requestHeaders: Record<string, string> = headers) => call(f, "PUT", "bindings/shared.counter", encode({ schemaVersion: 2, expectedRevision: 0,
+    packageId: uploaded.packageId, version: uploaded.version, artifactSha256: pkg.artifactSha256, config: {},
+    approvedCapabilities: [], enabled: true, choice, bindingApproval: { artifactSha256: pkg.artifactSha256, descriptorSha256 }, ...changes }), requestHeaders);
+  const oldHeaders = { authorization: httpTestBearer };
+  assert.equal((await put({}, oldHeaders)).captured.statusCode, 400);
+  available = false;
+  assert.equal((await put()).captured.statusCode, 400);
+  available = true;
+  const realtime = process.env.FEATURE_ROOM_STATE_REALTIME;
+  try {
+    process.env.FEATURE_ROOM_STATE_REALTIME = "false";
+    assert.equal((await policy()).roomPolicyFingerprint, undefined);
+    const denied = await put();
+    assert.equal(denied.captured.statusCode, 400);
+    assert.equal(denied.json().error, "unsupported_capability");
+  } finally {
+    if (realtime === undefined) delete process.env.FEATURE_ROOM_STATE_REALTIME;
+    else process.env.FEATURE_ROOM_STATE_REALTIME = realtime;
+  }
+  assert.equal((await put({ choice: { ...choice, channels: [{ ...choice.channels[0], operationRoles: { increment: readRoles } }] } })).captured.statusCode, 403);
+  const installed = await put();
+  assert.equal(installed.captured.statusCode, 200);
+  assert.equal((await put({ expectedRevision: installed.json().revision })).captured.statusCode, 400);
+  // Switching away from a room owner would silently discard the running game.
+  const client = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "shared.counter", version: "2.0.0",
+    displayName: "Local counter", configSchema: {}, capabilities: [] }, "export function init() {}");
+  const next = (await call(f, "POST", "packages?schemaVersion=2", client.bytes)).json();
+  const localChoice = { readRoles, assignments: {} };
+  const local = localPluginDescriptor(client.artifact.manifest, await policy(), localChoice);
+  const replace = (expectedRevision: number) => put({ expectedRevision, packageId: next.package.packageId, version: next.package.version,
+    artifactSha256: client.artifactSha256, choice: localChoice, bindingApproval: { artifactSha256: client.artifactSha256,
+      descriptorSha256: roomPluginSha256(Buffer.from(canonicalPluginDescriptor(local))) } });
+  assert.equal((await replace(installed.json().revision)).captured.statusCode, 400);
+  const path = "runtime?schemaVersion=2&publicInputs=1";
+  const grants = async () => (await call(f, "GET", path, undefined, headers)).json().bindings
+    .find((binding: { packageId: string }) => binding.packageId === uploaded.packageId).shared;
+  assert.deepEqual(await grants(), [{ name: "counter", commands: ["increment"] }]);
+  role = "member";
+  assert.deepEqual(await grants(), [{ name: "counter", commands: [] }]);
+  role = "host";
+  const v1 = (await call(f, "POST", "packages", f.bytes)).json().package;
+  const mixed = await call(f, "PUT", "bindings/fixture", encode({ ...bindingInput(f, installed.json().revision), packageId: v1.packageId }));
+  assert.equal(mixed.captured.statusCode, 200);
+  roomUnavailable = true;
+  assert.equal((await call(f, "GET", path, undefined, headers)).captured.statusCode, 503);
+  const oldRuntime = await call(f, "GET", path);
+  assert.equal(oldRuntime.captured.statusCode, 200);
+  roomUnavailable = false;
+  const legacy = oldRuntime.json().bindings;
+  assert.equal(legacy.length, 2);
+  assert.ok(legacy.some((b: { schemaVersion: number; contentUrl?: string }) => b.schemaVersion === 1 && b.contentUrl));
+  const unavailable = legacy.find((b: { schemaVersion: number }) => b.schemaVersion === 2);
+  assert.equal(unavailable.available, false);
+  assert.equal(unavailable.shared, undefined);
+  const oldLibrary = (await call(f, "GET", "packages?schemaVersion=2")).json();
+  assert.equal(oldLibrary.local.roomPolicyFingerprint, undefined);
+  assert.deepEqual(oldLibrary.bindings.map((b: { pluginId: string }) => b.pluginId), ["fixture"]);
+  const disable = { expectedRevision: mixed.json().revision, enabled: false, choice: undefined, bindingApproval: undefined };
+  assert.equal((await put(disable, oldHeaders)).json().error, "plugin_invalid_binding");
+  assert.deepEqual(await grants(), [{ name: "counter", commands: ["increment"] }]);
+  const disabled = await put(disable);
+  assert.equal(disabled.captured.statusCode, 200);
+  assert.equal((await replace(disabled.json().revision)).captured.statusCode, 400);
+  const remove = (requestHeaders: Record<string, string>) => call(f, "DELETE", "bindings/shared.counter?schemaVersion=2",
+    encode({ expectedRevision: disabled.json().revision }), requestHeaders);
+  assert.equal((await remove(oldHeaders)).json().error, "plugin_invalid_binding");
+  const removed = await remove(headers);
+  assert.equal(removed.captured.statusCode, 200);
+  assert.equal((await replace(removed.json().revision)).captured.statusCode, 200);
 });
 
 test("local author consent covers role and checked scene target; runtime rechecks both and the exact generation", async () => {

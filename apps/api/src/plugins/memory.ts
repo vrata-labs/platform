@@ -77,6 +77,7 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         };
         let pageChange: RoomMonitorChange | undefined;
         const tx: RoomPluginTransaction = {
+          supportsRoomExecution: async generation => generation === null,
           roomInstance,
           get managedCutoffMs() { return access?.managedWindow?.(scope.roomId)?.cutoffMs; },
           get sceneBundleUrl() { return getRoom(scope.roomId)?.sceneBundleUrl; },

@@ -16,6 +16,41 @@ function statusText(turn: VmTurn): string {
   const request = turn.requests[0]; assert.ok(request?.operation === "status.set"); return request.payload.text;
 }
 
+test("chess: rapid illegal moves leave room for both positions and a subsequent command", async () => {
+  const source = await readFile(new URL("../../../../packages/room-plugin-sdk/examples/chess/client.js", import.meta.url), "utf8");
+  let now = 0;
+  const vm = new PluginVm(module, { approvedCapabilities: [], clock: () => now });
+  const frame = { channel: "board", version: { epoch: 5, revision: 0 } };
+  const emit = (event: object) => {
+    const turn = vm.event(JSON.stringify({ sdkApiVersion: 2, ...event }));
+    if (!turn.requests.length) { assert.equal(turn.lifecycle, "fulfilled"); return; }
+    assert.equal(turn.requests.length, 1);
+    const request = turn.requests[0];
+    assert.equal(vm.respond(answer(request.requestId)).lifecycle, "fulfilled");
+    return request.operation;
+  };
+  const click = (name: string) => emit({ type: "ui.action", panel: "boardView", name, input: "moves", token: "1", value: null });
+  const snapshot = (revision: number) => emit({ ...frame, type: "shared.snapshot", reset: false,
+    version: { epoch: 5, revision }, view: `Position ${revision}` });
+  try {
+    vm.init(source, {}, 2, performance.timeOrigin + 5000, true, { pick: false, write: false, shared: [{ name: "board", commands: ["move"] }] });
+    assert.equal(snapshot(0), "ui.set");
+    let sent = 0;
+    for (let i = 0; i < 5; i++) {
+      now = 50 + 170 * i;
+      if (!click("g2g5")) continue;
+      sent++;
+      now += 100;
+      assert.equal(emit({ ...frame, type: "shared.outcome", name: "move", status: "rejected", reason: "illegal", value: null }), "ui.set");
+    }
+    assert.ok(sent > 0 && sent < 5);
+    assert.equal(snapshot(1), "ui.set");
+    now = 1100;
+    assert.equal(click("d8h4"), "shared.send");
+    assert.equal(snapshot(2), "ui.set");
+  } finally { vm.close(); module.assertNoMemoryAllocated(); }
+});
+
 test("shared: a read-only guest keeps the board handler after a denied subscription and a failed replay", () => {
   const vm = new PluginVm(module, { approvedCapabilities: [], clock: () => 0 });
   try {

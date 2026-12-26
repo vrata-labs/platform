@@ -59,7 +59,7 @@ export async function deleteOwnedPluginRoom(value: RoomPluginOrigin, roomId: str
 }
 
 /** One browser participant through the normal private invitation and onboarding. */
-export async function enterPluginRoom(browser: Browser, value: RoomPluginOrigin, roomId: string, role: "host" | "member" = "host",
+export async function enterPluginRoom(browser: Browser, value: RoomPluginOrigin, roomId: string, role: "host" | "member" | "guest" = "host",
   name = "Owned plugin runtime Host", prepare?: (context: BrowserContext, page: Page) => Promise<void>,
   beforeSubmit?: (page: Page) => Promise<void>) {
   const invite = await privateHttp(value.origin, `/api/rooms/${roomId}/invites`, "POST", { "x-vrata-admin-token": value.adminToken }, { role, expiresInSeconds: 1200 });

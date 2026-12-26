@@ -3,6 +3,13 @@ import type { RoomPluginV2Manifest } from "./contracts.js";
 import { fail } from "./errors.js";
 
 export const LOCAL_PLUGIN_CAPABILITIES = ["input.ui", "view.ui", "input.scene", "view.scene"] as const;
+export const ROOM_PLUGIN_SOCKET_VERSION = 1;
+export const ROOM_PLUGIN_SHARED_ACCEPT = "application/json; profile=vrata-shared-v1";
+/** Complete runtime list including grants, scene assignments and resolved public inputs. */
+export const ROOM_PLUGIN_RUNTIME_CONFIG_BYTES = 64 * 1024;
+export const ROOM_PLUGIN_EXECUTION_PATH = "/api/internal/plugins/room-execution";
+export const ROOM_PLUGIN_EXECUTION_CAPABILITIES = [...LOCAL_PLUGIN_CAPABILITIES,
+  "shared.snapshot.read", "shared.command.send", "room.execute"] as const;
 /** Additional offers are covered by the selected capabilities in the approved descriptor. */
 export function localPluginCapabilities(publicInputs: boolean) {
   const outputs = [...LOCAL_PLUGIN_CAPABILITIES, "view.series"] as const;
@@ -23,6 +30,7 @@ export interface LocalPluginTarget {
   property?: string;
 }
 export interface LocalPluginPolicy {
+  roomPolicyFingerprint?: string;
   roles: readonly string[];
   targets: readonly LocalPluginTarget[];
   /** Assignment indices continue after scene targets. No network coordinates in author metadata. */
@@ -31,6 +39,7 @@ export interface LocalPluginPolicy {
   policyFingerprint: string;
 }
 export interface LocalPluginChoice {
+  channels?: readonly { name: string; readRoles: readonly string[]; operationRoles: Readonly<Record<string, readonly string[]>> }[];
   readRoles: readonly string[];
   assignments: Readonly<Record<string, number>>;
 }
@@ -38,9 +47,27 @@ export interface LocalPluginChoice {
 /** The panel and the authority independently resolve the same choices. Indices only
  * name entries in the current inventory; consent covers the resolved identities. */
 export function localPluginDescriptor(manifest: RoomPluginV2Manifest, policy: LocalPluginPolicy, choice: LocalPluginChoice) {
-  if (manifest.channels?.length || manifest.roomSha256) fail("unsupported_capability");
+  const room = !!manifest.channels?.length;
+  if (room !== !!manifest.roomSha256 || room !== !!choice.channels ||
+      (room && (!policy.roomPolicyFingerprint || choice.channels?.length !== manifest.channels?.length))) fail("unsupported_capability");
   const readRoles = policy.roles.filter(role => choice.readRoles.includes(role));
   if (!readRoles.length || readRoles.length !== choice.readRoles.length) fail("invalid_data");
+  const channels = (manifest.channels ?? []).map(channel => {
+    const grant = choice.channels?.find(ref => ref.name === channel.name);
+    if (!grant || channel.owner !== "room") fail("unsupported_capability");
+    const readers = readRoles.filter(role => grant.readRoles.includes(role));
+    if (!readers.length || readers.length !== grant.readRoles.length ||
+        Object.keys(grant.operationRoles).length !== channel.commands.length) fail("invalid_data");
+    const operationRoles = Object.fromEntries(channel.commands.map(({ name }) => {
+      if (!Object.hasOwn(grant.operationRoles, name)) fail("invalid_data");
+      const writers = readers.filter(role => grant.operationRoles[name].includes(role));
+      if (writers.length !== grant.operationRoles[name].length) fail("invalid_data");
+      return [name, writers];
+    }));
+    return { name: channel.name, owner: channel.owner, stateVersion: channel.stateVersion,
+      snapshotSchemaVersion: channel.publicSnapshot.schemaVersion, permissions: { readRoles: readers, operationRoles } };
+  });
+  if (room && readRoles.some(role => !channels.some(c => c.permissions.readRoles.includes(role)))) fail("invalid_data");
   const catalogRefs = (manifest.capabilities ?? []).flatMap(req => {
     if (!Object.hasOwn(choice.assignments, req.name)) return [];
     const index = choice.assignments[req.name];
@@ -64,7 +91,7 @@ export function localPluginDescriptor(manifest: RoomPluginV2Manifest, policy: Lo
   });
   if (resources.length + catalogRefs.length !== Object.keys(choice.assignments).length) fail("invalid_data");
   const assignments = [...resources, ...catalogRefs.map(ref => ({ ...ref, capability: "data.public.read" as const }))];
-  const capabilities = localPluginCapabilities(catalogRefs.length > 0);
+  const capabilities = room ? ROOM_PLUGIN_EXECUTION_CAPABILITIES : localPluginCapabilities(catalogRefs.length > 0);
   const offers = capabilities.map(capability => {
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
     return { capability, versions: spec.supportedVersions, access: spec.access,
@@ -73,6 +100,10 @@ export function localPluginDescriptor(manifest: RoomPluginV2Manifest, policy: Lo
       })) };
   });
   const selection = selectRoomPluginV2Capabilities(manifest.capabilities ?? [], offers);
+  if (room && (!selection.enabledCapabilities.includes("room.execute") ||
+    !selection.enabledCapabilities.includes("shared.snapshot.read") ||
+    (channels.some(c => Object.values(c.permissions.operationRoles).some(roles => roles.length)) &&
+      !selection.enabledCapabilities.includes("shared.command.send")))) fail("unsupported_capability");
   if (catalogRefs.some(ref => selection.byName[ref.logicalName]?.capability !== "data.public.read")) fail("invalid_data");
   // The host dispatches UI input only from controls in a granted panel.
   if (selection.enabledCapabilities.includes("input.ui") && !selection.enabledCapabilities.includes("view.ui")) {
@@ -84,9 +115,11 @@ export function localPluginDescriptor(manifest: RoomPluginV2Manifest, policy: Lo
     if (selection.byName[ref.logicalName]?.capability !== ref.capability || (ref.access === "write" && writes.has(key))) fail("invalid_data");
     if (ref.access === "write") writes.add(key);
   }
-  return { descriptorVersion: 2 as const, readRoles, operationRoles: {}, owner: "client" as const, stateVersion: 0,
-    channels: [], catalogRefs, resources, scene: resources.length ? policy.scene : null,
-    policyFingerprint: policy.policyFingerprint, capabilities: selection.enabledCapabilities, fallbackModes: selection.activeFallbackModes };
+  const operationRoles = Object.fromEntries(channels.map(c => [c.name, c.permissions.operationRoles]));
+  return { descriptorVersion: 2 as const, readRoles, operationRoles, owner: room ? "room" as const : "client" as const,
+    stateVersion: Math.max(0, ...channels.map(c => c.stateVersion)), channels, catalogRefs, resources, scene: resources.length ? policy.scene : null,
+    policyFingerprint: room ? policy.roomPolicyFingerprint! : policy.policyFingerprint,
+    capabilities: selection.enabledCapabilities, fallbackModes: selection.activeFallbackModes };
 }
 
 export function canonicalPluginDescriptor(descriptor: object): string {

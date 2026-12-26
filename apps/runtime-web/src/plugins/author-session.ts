@@ -17,18 +17,22 @@ export interface RoomPluginAuthorState {
 }
 type Http = ReturnType<typeof createRoomPluginAuthorHttp>;
 const OFFLINE = Object.freeze({ kind: "info" as const, text: "Offline: room behavior changes are paused until the connection returns." });
+const LIBRARY_RETRY_MS = 5000;
 
 /** Author library owner. One write at a time. Hiding/stopping starts a new epoch;
  * every read is also bound to its own sequence, so late responses never repaint. */
 export class RoomPluginAuthorSession {
   private epoch = 0;
   private readSequence = 0;
+  private refreshAfterWrite = false;
+  private offline = false;
   private library: RoomPluginAuthorLibrary | null = null;
   private phase: RoomPluginAuthorState["phase"] = "hidden";
   private busy: RoomPluginAuthorState["busy"] = null;
   private message: RoomPluginAuthorState["message"] = null;
   private loading = false;
   private reloadQueued = false;
+  private queuedRevision?: number;
   private closed = false;
   private lastReadStartedAtMs = -Infinity;
   private lastReadFailed = false;
@@ -47,7 +51,7 @@ export class RoomPluginAuthorSession {
   state(): RoomPluginAuthorState {
     const context = this.safeContext();
     return { phase: this.phase, library: this.library, busy: this.busy, message: this.message,
-      frozen: !context.online || this.phase !== "ready" || this.library === null };
+      frozen: !context.online || this.phase !== "ready" || this.library === null || this.refreshAfterWrite };
   }
 
   /** Idempotent: called on every authority render. Reads only when the panel
@@ -57,9 +61,10 @@ export class RoomPluginAuthorSession {
     const context = this.safeContext();
     if (!context.eligible) { this.refused = false; if (this.phase !== "hidden" || this.message) this.hide(); return; }
     if (this.refused) return;
-    if (!context.online) { if (this.message !== OFFLINE) { this.message = OFFLINE; this.render(); } return; }
-    const returned = this.message === OFFLINE;
-    if (returned) this.message = null;
+    const returned = this.offline && context.online;
+    this.offline = !context.online;
+    if (this.offline) { if (this.message !== OFFLINE) { this.message = OFFLINE; this.render(); } return; }
+    if (this.message === OFFLINE) this.message = null;
     if (returned || this.phase === "hidden") void this.reload();
   }
   /** Re-read an already visible panel, for example when its page is polled. */
@@ -67,12 +72,20 @@ export class RoomPluginAuthorSession {
     if (this.closed || this.phase === "hidden" || this.busy) return;
     void this.reload(true);
   }
-  /** Session-control hint. After a failed read, retries are spaced by at least 5 s. */
+  /** Room execution can recover without a library write. Reuse the failed-read cadence. */
   observeRevision(revision: unknown): void {
     if (this.closed || this.phase === "hidden" || this.busy || typeof revision !== "number") return;
-    if (this.loading) { this.reloadQueued = true; return; }
-    if (this.library && !this.lastReadFailed && revision === this.library.revision) return;
-    if ((this.lastReadFailed || !this.library) && this.now() - this.lastReadStartedAtMs < 5000) return;
+    const library = this.library;
+    const sameRevision = library && revision === library.revision;
+    if (this.loading) {
+      if (!sameRevision) this.queuedRevision = revision;
+      return;
+    }
+    if (sameRevision && !this.lastReadFailed && !this.refreshAfterWrite) {
+      if (library.local?.roomPolicyFingerprint ||
+        !library.packages.some(({ manifest }) => manifest.schemaVersion === 2 && manifest.roomSha256)) return;
+    }
+    if ((sameRevision || this.lastReadFailed || !this.library) && this.now() - this.lastReadStartedAtMs < LIBRARY_RETRY_MS) return;
     void this.reload();
   }
   stop(): void {
@@ -120,7 +133,13 @@ export class RoomPluginAuthorSession {
       refresh = failure !== "too-large" && failure !== "invalid-package";
       if (failure === "forbidden" || failure === "unsupported") { this.refused = true; this.hide(this.message); return; }
     } finally {
-      if (epoch === this.epoch) { this.busy = null; this.render(); }
+      if (epoch === this.epoch) {
+        // An in-flight library read predates the write. Keep consent disabled
+        // until a newer read has checked the binding and room support.
+        this.readSequence++;
+        this.refreshAfterWrite = refresh;
+        this.busy = null; this.render();
+      }
     }
     if (refresh) await this.reload(true);
   }
@@ -138,6 +157,7 @@ export class RoomPluginAuthorSession {
       const library = await this.input.http.library();
       if (!current()) return;
       this.library = library; this.phase = "ready"; this.lastReadFailed = false;
+      this.refreshAfterWrite = false;
       if (!keepMessage && this.message?.kind === "error") this.message = null;
     } catch (error) {
       if (!current()) return;
@@ -149,8 +169,11 @@ export class RoomPluginAuthorSession {
       if (this.phase === "loading") this.phase = this.library ? "ready" : "loading";
     } finally {
       this.loading = false;
+      const revision = this.queuedRevision;
+      this.queuedRevision = undefined;
       if (current()) this.render();
       if (this.reloadQueued && !this.closed) { this.reloadQueued = false; void this.reload(true); }
+      else if (current() && revision !== undefined) this.observeRevision(revision);
     }
   }
   private hide(message: RoomPluginAuthorState["message"] = null): void {

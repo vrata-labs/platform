@@ -35,15 +35,18 @@ export function parsePublicInputs(text: string) {
     const byId = new Map(entries.map(input => [input.catalogId, input]));
     if (byId.size !== entries.length) throw Error();
     const origins = new Set(entries.map(input => new URL(input.url).origin));
+    function lookup(ref: RoomPluginBindingCatalogRef) {
+      const input = byId.get(ref.catalogId);
+      if (input && ref.kind === "public-data" && ref.access === "read"
+        && ref.protocolVersion === input.protocolVersion && ref.targetFingerprint === input.targetFingerprint) return input;
+    }
     return {
+      available: (ref: RoomPluginBindingCatalogRef) => !!lookup(ref),
       connectSrc: [...origins].join(" ") || "'none'",
       targets: entries.map(({ catalogId, protocolVersion, targetFingerprint }) => ({ catalogId, protocolVersion, targetFingerprint })),
       resolve(ref: RoomPluginBindingCatalogRef) {
-        const input = byId.get(ref.catalogId);
-        if (!input || ref.kind !== "public-data" || ref.access !== "read"
-          || ref.protocolVersion !== input.protocolVersion || ref.targetFingerprint !== input.targetFingerprint) {
-          throw new RoomPluginStorageError("plugin_invalid_binding");
-        }
+        const input = lookup(ref);
+        if (!input) throw new RoomPluginStorageError("plugin_invalid_binding");
         return { logicalName: ref.logicalName, ...structuredClone(input) };
       }
     };

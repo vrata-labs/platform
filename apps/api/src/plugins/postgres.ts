@@ -157,6 +157,7 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
         return query(sql, values);
       };
       const tx: RoomPluginTransaction = {
+        supportsRoomExecution: async generation => generation !== null && isCurrentHandler(client, generation),
         roomInstance: parent.rows[0].media_incarnation,
         managedCutoffMs: managedAccess?.cutoffMs,
         sceneBundleUrl: parent.rows[0].scene_bundle_url ?? undefined,

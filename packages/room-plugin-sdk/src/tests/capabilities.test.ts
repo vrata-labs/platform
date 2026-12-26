@@ -12,6 +12,29 @@ import {
   type RoomPluginV2ResourceBinding
 } from "../capabilities.js";
 import { RoomPluginValidationError, type RoomPluginValidationErrorCode } from "../errors.js";
+import { localPluginDescriptor } from "../local-binding.js";
+import { validateRoomPluginV2Manifest } from "../manifest.js";
+import { readFileSync } from "node:fs";
+
+test("room approval requires a supported owner and explicit channel grants for known roles", () => {
+  const example = JSON.parse(readFileSync(new URL("../../examples/chess/manifest.json", import.meta.url), "utf8"));
+  const manifest = validateRoomPluginV2Manifest({ ...example, clientSha256: "1".repeat(64), roomSha256: "2".repeat(64) });
+  const local = { roles: ["guest", "member", "host"], policyFingerprint: "a".repeat(64), scene: null, targets: [] };
+  const policy = { ...local, roomPolicyFingerprint: "b".repeat(64) };
+  const readRoles = ["member", "guest"];
+  const board = { name: "board", readRoles, operationRoles: { move: ["member"] } };
+  const choice = { readRoles, assignments: {}, channels: [board] };
+  error(() => localPluginDescriptor(manifest, local, choice), "unsupported_capability");
+  error(() => localPluginDescriptor(manifest, policy, { ...choice, channels: [] }), "unsupported_capability");
+  const invalid: Record<string, string[]>[] = [{ move: ["host"] }, { move: ["unknown"] }, { move: ["member", "member"] }, { reset: ["member"] }];
+  for (const operationRoles of invalid) {
+    error(() => localPluginDescriptor(manifest, policy, { ...choice, channels: [{ ...board, operationRoles }] }), "invalid_data");
+  }
+  const approved = localPluginDescriptor(manifest, policy, choice);
+  assert.equal(approved.policyFingerprint, policy.roomPolicyFingerprint);
+  assert.deepEqual(approved.channels[0].permissions, { readRoles: ["guest", "member"], operationRoles: { move: ["member"] } });
+  assert.deepEqual(approved.operationRoles, { board: { move: ["member"] } });
+});
 
 function error(action: () => unknown, code: RoomPluginValidationErrorCode, path?: string): void {
   assert.throws(action, (cause: unknown) =>

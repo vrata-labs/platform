@@ -1,5 +1,5 @@
 import { identityRequirementFromResponse, type IdentityRequirementReason } from "@vrata/shared-types";
-import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, parseRoomPluginJson } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SHARED_ACCEPT, ROOM_PLUGIN_V2_LIMITS, parseRoomPluginJson } from "@vrata/room-plugin-sdk";
 import { parseRoomPluginRuntimeSnapshot, roomPluginContentPath, roomPluginClientPath, ROOM_PLUGIN_RUNTIME_CONFIG_BYTES,
   type RoomPluginRuntimeBinding, type RoomPluginRuntimeSnapshot } from "./runtime-dto.js";
 import type { RoomPluginTokenProof } from "./token-bound.js";
@@ -62,7 +62,8 @@ export function createRoomPluginHttp(input: { apiBaseUrl: string; roomId: string
     let readingReason = false;
     const loading = (async () => {
       const response = await Reflect.apply(fetcher, globalThis, [new URL(path, input.apiBaseUrl).href, {
-        headers: { authorization: `Bearer ${proof.token}` }, credentials: "omit", redirect: "error", cache: "no-store", signal: abort.signal
+        headers: { authorization: `Bearer ${proof.token}`, ...(!content && path.includes("?") ? { accept: ROOM_PLUGIN_SHARED_ACCEPT } : {}) },
+        credentials: "omit", redirect: "error", cache: "no-store", signal: abort.signal
       }]) as Response;
       if (response.status === 200 && !response.headers.has("content-range"))
         return { bytes: await boundedRoomPluginBody(response, maximum), date: response.headers.get("date") };

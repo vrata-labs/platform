@@ -216,6 +216,9 @@ export const VM_BOOTSTRAP = `(() => {
               return request("shared.send", { channel, name, value, version });
             };
           }
+          // Use the bridge clock even when the shared client has no series view.
+          append(shared, "turnTimeMs"); append(shared, () => now);
+          append(shared, "requestsPerSecond"); append(shared, ${SANDBOX_LIMITS.requestsPerSecond});
           fields[fields.length] = "shared";
           fields[fields.length] = record(shared);
         }

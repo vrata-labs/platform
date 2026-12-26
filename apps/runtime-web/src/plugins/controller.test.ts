@@ -200,6 +200,22 @@ function sharedHarness(scene?: PluginSceneAdapter, withPrices = false) {
 const board = (revision: number, epoch = 5) => ({ snapshot: { sdkApiVersion: 2, kind: "snapshot", channel: "board",
   direction: "host->client", schemaVersion: 1, epoch, revision, payload: 12 } });
 
+test("shared: a starting room can finish loading without spending another client start", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  const index = await h.connect();
+  h.reply(index, "unavailable");
+  h.reply(index, "snapshot", board(18));
+  await h.advance(ROOM_PLUGIN_LIMITS.timerMinIntervalMs);
+  assert.equal(h.frames[index + 1].kind, "subscribe");
+  h.reply(index + 1, "snapshot", board(0, 6));
+  await delay(1);
+  assert.equal(h.counters.starts, 1);
+  assert.deepEqual(h.instances[0].shared.map(e => e.version), [{ epoch: 6, revision: 0 }]);
+  h.reply(index + 1, "unavailable");
+  await h.advance(ROOM_PLUGIN_LIMITS.timerMinIntervalMs);
+  assert.equal(h.frames.at(-1)?.kind, "unsubscribe");
+});
+
 test("shared: a numeric edit keeps its initial revision through redraw and further typing", async t => {
   const h = sharedHarness(); t.after(() => h.controller.stop());
   h.reply(await h.connect(), "snapshot", board(17));

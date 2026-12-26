@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readRoomSceneFile } from "@vrata/asset-pipeline";
-import { LOCAL_PLUGIN_CAPABILITIES, localPluginCapabilities, ROOM_PLUGIN_V2_CAPABILITY_SPECS, localPluginDescriptor,
+import { LOCAL_PLUGIN_CAPABILITIES, localPluginCapabilities, ROOM_PLUGIN_V2_CAPABILITY_SPECS, localPluginDescriptor, ROOM_PLUGIN_EXECUTION_CAPABILITIES,
   type LocalPluginChoice, type LocalPluginPolicy } from "@vrata/room-plugin-sdk";
 import { roomSceneHashFromManifestPath, type SceneBundleIntegrity } from "@vrata/shared-types";
 import { activeRoomSceneHash, readVerifiedSceneArchive } from "../room-scene-files.js";
@@ -16,9 +16,7 @@ const digest = (data: Buffer | string) => createHash("sha256").update(data).dige
 const availableCapabilities = LOCAL_PLUGIN_CAPABILITIES.map(capability => ({ capability,
   versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
 const policyFingerprint = digest(JSON.stringify({ roles: ROOM_PLUGIN_ACCESS_ROLES, availableCapabilities }));
-// Internal delivery only. The installer still advertises local capabilities exclusively.
-const roomCapabilities = [...LOCAL_PLUGIN_CAPABILITIES, "shared.snapshot.read", "shared.command.send", "room.execute"] as const;
-const serverCapabilities = roomCapabilities.map(capability => ({ capability,
+const serverCapabilities = ROOM_PLUGIN_EXECUTION_CAPABILITIES.map(capability => ({ capability,
   versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
 export const serverPolicyFingerprint = digest(JSON.stringify({ roles: ROOM_PLUGIN_ACCESS_ROLES, availableCapabilities: serverCapabilities }));
 
@@ -67,10 +65,11 @@ export async function loadPluginScene(storage: Storage, roomId: string): Promise
   } catch { return undefined; } // Loss of the scene must not block revocation or v1.
 }
 
-export function localPolicy(tx: RoomPluginTransaction, roomId: string, scene?: PluginScene): LocalPluginPolicy {
+export function localPolicy(tx: RoomPluginTransaction, roomId: string, scene?: PluginScene, room = false): LocalPluginPolicy {
   const active = scene && roomSceneHashFromManifestPath(roomId, tx.sceneBundleUrl) === scene.hash ? scene : undefined;
   const { targets } = publicInputs();
   return { roles: ROOM_PLUGIN_ACCESS_ROLES, policyFingerprint, targets: active?.inventory.targets() ?? [],
+    ...(room ? { roomPolicyFingerprint: serverPolicyFingerprint } : {}),
     ...(targets.length ? { publicTargets: structuredClone(targets) } : {}),
     scene: active ? { version: active.hash, contentHash: active.hash } : null };
 }
@@ -82,7 +81,7 @@ export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPo
     publicInputs().resolve(ref);
     return ref;
   });
-  const capabilities = localPluginCapabilities(availableCatalogRefs.length > 0).map(capability => ({ capability,
+  const capabilities = descriptor.owner === "room" ? serverCapabilities : localPluginCapabilities(availableCatalogRefs.length > 0).map(capability => ({ capability,
     versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
   return resolvePluginBinding(() => ({ descriptor, availableCapabilities: capabilities, currentScene: policy.scene,
     sceneInventory: scene?.inventory, availableResources: descriptor.resources, availableCatalogRefs }), pkg);
@@ -90,7 +89,7 @@ export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPo
 
 export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage, scene?: PluginScene | null) {
   const descriptor = binding.descriptor;
-  if (tx.pluginSchemaVersion !== 2 || !descriptor || descriptor.owner !== "client"
+  if (tx.pluginSchemaVersion !== 2 || !descriptor || !["client", "room"].includes(descriptor.owner)
     || !tx.sessionRoles?.some(role => descriptor.readRoles.includes(role))) return false;
   // The locked room still points at the approved archive, but the lookup failed or raced a scene change.
   if (scene !== undefined && descriptor.scene?.contentHash && descriptor.scene.contentHash !== scene?.hash
@@ -98,7 +97,7 @@ export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoom
     throw new RoomPluginStorageError("plugin_package_not_ready");
   }
   try {
-    const policy = localPolicy(tx, pkg.roomId, scene ?? undefined);
+    const policy = localPolicy(tx, pkg.roomId, scene ?? undefined, descriptor.owner === "room");
     const assignments = Object.fromEntries(descriptor.resources.map(ref => [ref.logicalName, policy.targets.findIndex(target =>
       target.capability === ref.capability && target.hostResource === ref.hostResource && target.property === ref.property)]));
     for (const ref of descriptor.catalogRefs) {
@@ -106,7 +105,8 @@ export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoom
       if (index === undefined || index < 0) return false;
       assignments[ref.logicalName] = policy.targets.length + index;
     }
-    const current = resolveLocalPlugin(pkg, policy, scene ?? undefined, { readRoles: descriptor.readRoles, assignments });
+    const current = resolveLocalPlugin(pkg, policy, scene ?? undefined, { readRoles: descriptor.readRoles, assignments,
+      ...(descriptor.owner === "room" ? { channels: descriptor.channels.map(({ name, permissions }) => ({ name, ...permissions })) } : {}) });
     return bindingDescriptorSha256(current) === bindingDescriptorSha256(descriptor);
   } catch { return false; }
 }

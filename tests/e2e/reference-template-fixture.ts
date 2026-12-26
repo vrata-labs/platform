@@ -175,6 +175,13 @@ export async function startReferenceTemplateFixture(postgresUrl: string, options
   }
   return {
     origin, stateOrigin, assetsOrigin, schema, adminToken, documentStorageRoot, pluginStorageRoot, restartApi,
+    async restartRoomState() {
+      if (closing || !roomStateChild) throw new Error("reference_fixture_closing");
+      await stop(roomStateChild);
+      if (closing) throw new Error("reference_fixture_closing");
+      roomStateChild = start("apps/room-state/dist/index.js");
+      await ready(`${stateOrigin}/health`, roomStateChild);
+    },
     identityBoundaryDenials: () => structuredClone(identityBoundaryDenials),
     async close() {
       if (closePromise) return closePromise;

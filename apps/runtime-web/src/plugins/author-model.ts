@@ -127,6 +127,7 @@ export function roomPluginAuthorMessage(reason: RoomPluginAuthorFailure | RoomPl
   switch (reason) {
     case "stale": case "conflict": return "Room behaviors changed meanwhile. The list was refreshed; check it and try again.";
     case "not-ready": case "pending": return "This package is still being stored. Try again in a moment.";
+    case "capability-unavailable": return "A required capability is unavailable in this room.";
     case "local-unavailable": return "Check the selected roles and scene resources. This room may not support the requested capabilities.";
     case "config-invalid": return "Check the settings: a required value is missing or out of range.";
     case "capability-unknown": return "This version does not request one of the selected permissions.";
@@ -134,6 +135,7 @@ export function roomPluginAuthorMessage(reason: RoomPluginAuthorFailure | RoomPl
     case "bound": return "This version is used by the room. Disable and remove the behavior before deleting it.";
     case "enabled": return "Disable this behavior before removing it from the room.";
     case "quota": return "This room already uses the maximum number of packages or enabled behaviors.";
+    case "runtime-config-too-large": return "The combined configuration of enabled behaviors is too large. Allow fewer commands or disable another behavior.";
     case "invalid-package": return "This file is not a valid Vrata room plugin package.";
     case "version-conflict": return "This plugin version was already uploaded with different contents. Publish a new version number.";
     case "version-deleted": return "This version was deleted from the room. Publish a new version number instead.";

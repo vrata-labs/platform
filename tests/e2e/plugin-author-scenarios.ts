@@ -317,7 +317,8 @@ type CliSummary = { ok: boolean; command: string; artifactSha256?: string; entry
 export type ExternalArtifact = { bytes: Buffer; artifactSha256: string; entrySha256: string; pluginId: string; version: string; capabilities: string[] };
 
 /** Until the v2 SDK release, exercise exactly the examples shipped by pnpm pack. */
-export async function buildClientExample(name: "local-trainer" | "public-chart") {
+type ExampleName = "local-trainer" | "public-chart" | "chess";
+export async function buildClientExample(name: ExampleName) {
   const directory = await mkdtemp(join(tmpdir(), "vrata-client-sdk-"));
   try {
     const cwd = resolve("packages/room-plugin-sdk");
@@ -425,7 +426,7 @@ export function dispose() {}`}
         + "\n" + stripImports(await readFile(`${directory}/entry.ts`, "utf8"));
       return build("auto-seat-scaffold", "1.0.0", ["seating.claimSelfOnEntry", "seating.cancelPendingOwnClaim", "status.set"], body, {});
     }
-    async function buildExample(name: "local-trainer" | "public-chart") {
+    async function buildExample(name: ExampleName) {
       const example = join(root, name);
       await cp(join(root, "node_modules/@vrata/room-plugin-sdk/examples", name), example, { recursive: true });
       // Install the example's own dependency; npm run alone also finds the parent's CLI.
@@ -434,12 +435,17 @@ export function dispose() {}`}
       const exampleCli = join(example, "node_modules/.bin/vrata-room-plugin");
       await access(exampleCli);
       await run("npm", ["run", "build"], false, example);
-      const file = join(example, name === "local-trainer" ? "trainer.vrata-plugin.json" : "chart.vrata-plugin.json");
+      const file = join(example, `${name === "local-trainer" ? "trainer" : name === "public-chart" ? "chart" : name}.vrata-plugin.json`);
       const summary = await run(exampleCli, ["validate", file], true, example) as CliSummary & { roomSha256: string | null; roomBytes: number | null };
       const bytes = await readFile(file);
       expect(summary.artifactSha256).toBe(sha256(bytes));
-      expect(summary.roomSha256).toBeNull();
-      expect(summary.roomBytes).toBeNull();
+      if (name === "chess") {
+        expect(summary.roomSha256).toMatch(/^[a-f0-9]{64}$/);
+        expect(summary.roomBytes).toBeGreaterThan(0);
+      } else {
+        expect(summary.roomSha256).toBeNull();
+        expect(summary.roomBytes).toBeNull();
+      }
       const { id, version } = JSON.parse(await readFile(join(example, "manifest.json"), "utf8"));
       return { bytes, pluginId: id, version };
     }

@@ -147,7 +147,7 @@ export interface RoomPluginBindingInput {
 }
 export type RoomPluginStorageErrorCode = "room_not_found" | "room_plugin_cleanup_pending" | "plugin_package_not_found"
   | "plugin_version_conflict" | "plugin_upload_pending" | "plugin_package_not_ready" | "plugin_package_bound"
-  | "plugin_quota_exceeded" | "plugin_revision_conflict" | "plugin_invalid_binding" | "plugin_capability_approval_required"
+  | "plugin_quota_exceeded" | "plugin_runtime_config_too_large" | "plugin_revision_conflict" | "plugin_invalid_binding" | "plugin_capability_approval_required"
   | "plugin_invalid_transition" | "plugin_revision_exhausted" | "plugin_history_quota_exceeded" | "plugin_invalid_persisted_text";
 export class RoomPluginStorageError extends Error {
   constructor(readonly code: RoomPluginStorageErrorCode) { super(code); this.name = "RoomPluginStorageError"; }
@@ -181,6 +181,8 @@ export interface RoomPluginRoomState {
   cleanupPackageIds: string[];
 }
 export interface RoomPluginTransaction {
+  /** null denotes the unregistered, in-memory room service only. */
+  supportsRoomExecution?(generation: string | null): Promise<boolean>;
   roomInstance?: string;
   managedCutoffMs?: number;
   sceneBundleUrl?: string;

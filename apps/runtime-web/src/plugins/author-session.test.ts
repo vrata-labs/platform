@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import type { RoomPluginManifest } from "@vrata/room-plugin-sdk";
-import { type RoomPluginAuthorLibrary, type RoomPluginAuthorPackage } from "./author-http.js";
+import { RoomPluginAuthorError, type RoomPluginAuthorLibrary, type RoomPluginAuthorPackage } from "./author-http.js";
 import { RoomPluginAuthorSession, type RoomPluginAuthorContext, type RoomPluginAuthorState } from "./author-session.js";
 
 const manifest: RoomPluginManifest = { schemaVersion: 1, sdkApiVersion: 1, id: "external.session", version: "1.0.0", displayName: "Session",
@@ -37,6 +37,38 @@ function harness() {
 }
 const enable = { type: "enable" as const, pluginId: value.pluginId, packageId: value.packageId, approved: ["status.set" as const], config: {} };
 
+test("room support recovers at the same revision without queuing a read per hint", async () => {
+  const h = harness();
+  const local = { roles: ["host"], targets: [], scene: null, policyFingerprint: "a".repeat(64) };
+  const room: RoomPluginAuthorPackage = { ...value, manifest: { schemaVersion: 2, sdkApiVersion: 2,
+    id: value.pluginId, version: value.version, displayName: "Room", configSchema: {},
+    clientSha256: "b".repeat(64), roomSha256: "c".repeat(64) } };
+  const library = { revision: 1, packages: [room], bindings: [], local };
+  h.library = library;
+  h.session.sync(); await delay(0);
+  for (const [index, hint] of [1, 1, 2].entries()) {
+    const failed = h.holdLibrary();
+    h.advance(index === 0 ? 5000 : 3800);
+    h.session.observeRevision(1);
+    assert.equal(h.calls.length, index + 2);
+    h.advance(1000); h.session.observeRevision(hint);
+    h.advance(200); failed.reject(new Error("unavailable"));
+    await delay(0);
+    assert.equal(h.calls.length, index + 2, "a hint during a failed retry must respect the retry interval");
+  }
+  h.advance(3799); h.session.observeRevision(1);
+  assert.equal(h.calls.length, 4);
+  const read = h.holdLibrary();
+  h.advance(1);
+  for (let i = 0; i < 120; i++) h.session.observeRevision(1);
+  const roomPolicyFingerprint = "d".repeat(64);
+  read.resolve({ ...library, local: { ...local, roomPolicyFingerprint } });
+  await delay(0);
+  assert.equal(h.session.state().library?.local?.roomPolicyFingerprint, roomPolicyFingerprint);
+  h.advance(10000); h.session.observeRevision(1);
+  assert.equal(h.calls.length, 5);
+});
+
 test("offline freezes writes; returning online re-reads before any new write", async () => {
   const h = harness(); h.session.sync(); await delay(1);
   h.context.online = false; h.session.sync();
@@ -44,6 +76,58 @@ test("offline freezes writes; returning online re-reads before any new write", a
   await h.session.apply(enable); await h.session.upload(new Uint8Array([1])); assert.deepEqual(h.calls, ["library"]);
   h.context.online = true; h.session.sync(); await delay(1);
   assert.deepEqual(h.calls, ["library", "library"]); assert.equal(h.session.state().frozen, false); assert.equal(h.session.state().message, null);
+});
+
+test("reconnect rechecks consent even if a failed offline write replaced the offline message", async () => {
+  const h = harness(); h.session.sync(); await delay(1);
+  const write = h.holdWrite(), pending = h.session.apply(enable);
+  h.context.online = false; h.session.sync();
+  write.reject(new Error("offline")); await pending;
+  const read = h.holdLibrary();
+  h.context.online = true; h.session.sync();
+  assert.deepEqual(h.calls, ["library", "bind:external.session:1", "library"]);
+  assert.equal(h.session.state().frozen, true);
+  read.resolve({ revision: 1, packages: [value], bindings: [] });
+  await delay(1);
+  assert.equal(h.session.state().frozen, false);
+});
+
+test("a delayed revision hint cannot erase a write conflict before the mandatory refresh", async () => {
+  const h = harness(); h.session.sync(); await delay(0);
+  const stale = h.holdLibrary();
+  h.session.observeRevision(2);
+  const write = h.holdWrite(), pending = h.session.apply(enable);
+  write.reject(new RoomPluginAuthorError("conflict"));
+  await pending;
+  const current = h.holdLibrary();
+  stale.resolve({ revision: 2, packages: [], bindings: [] });
+  await delay(0);
+  assert.deepEqual(h.calls, ["library", "library", "bind:external.session:1", "library"]);
+  assert.equal(h.session.state().library?.revision, 1);
+  assert.equal(h.session.state().frozen, true);
+  current.resolve({ revision: 2, packages: [value], bindings: [] });
+  await delay(0);
+  assert.equal(h.session.state().library?.revision, 2);
+  assert.equal(h.session.state().frozen, false);
+  assert.match(h.session.state().message!.text, /changed meanwhile/);
+});
+
+test("consent remains frozen until a library read started after the write returns", async () => {
+  const h = harness(); h.session.sync(); await delay(1);
+  const stale = h.holdLibrary();
+  h.session.refresh();
+  await h.session.apply(enable);
+  assert.equal(h.session.state().frozen, true);
+  const current = h.holdLibrary();
+  stale.resolve({ revision: 1, packages: [value], bindings: [] });
+  await delay(1);
+  assert.equal(h.session.state().frozen, true);
+  await h.session.apply(enable);
+  assert.equal(h.changed, 1);
+  current.resolve({ revision: 2, packages: [value], bindings: [] });
+  await delay(1);
+  assert.equal(h.session.state().frozen, false);
+  assert.equal(h.session.state().library?.revision, 2);
 });
 
 test("stale library reads never overwrite a newer read and hiding discards a late write result", async () => {

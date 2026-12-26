@@ -1,4 +1,4 @@
-import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_SDK_API_VERSION, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_RUNTIME_CONFIG_BYTES, ROOM_PLUGIN_V2_SDK_API_VERSION, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
   ROOM_PLUGIN_V2_CAPABILITY_SPECS, ROOM_PLUGIN_V2_LIMITS, validateRoomPluginLogicalName, type RoomPluginV2HostCapability,
   isPluginPublicUrl, validateRoomPluginDataSchema, validateRoomPluginSha256, type RoomPluginBinding, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
@@ -10,7 +10,7 @@ type SceneAssignment = { logicalName: string; hostResource: string; protocolVers
 );
 export interface SceneGrant extends SceneBundleIntegrity { resources: readonly SceneAssignment[] }
 
-export const ROOM_PLUGIN_RUNTIME_CONFIG_BYTES = 64 * 1024;
+export { ROOM_PLUGIN_RUNTIME_CONFIG_BYTES };
 export interface RoomPluginRuntimeBinding extends RoomPluginBinding {
   packageId: string; contentUrl: string;
   client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant; publicInputs?: readonly PublicInput[]; shared?: readonly SharedGrant[] }>;

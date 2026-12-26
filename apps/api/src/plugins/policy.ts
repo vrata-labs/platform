@@ -11,7 +11,8 @@ export const ROOM_PLUGIN_STORAGE_LIMITS = Object.freeze({
   lifetimePackagesPerRoom: 200,
   blobRequestTimeoutMs: 15_000,
   // Each assignment adds a quoted logical name, punctuation and an inventory index.
-  choiceBytes: ROOM_PLUGIN_V2_LIMITS.capabilities * (ROOM_PLUGIN_V2_LIMITS.logicalNameBytes + 16),
+  choiceBytes: ROOM_PLUGIN_V2_LIMITS.capabilities * (ROOM_PLUGIN_V2_LIMITS.logicalNameBytes + 16)
+    + ROOM_PLUGIN_V2_LIMITS.manifestBytes, // channel and operation role selections, bounded by the descriptor limit
   // The persistence envelope also carries package/version/hash, enabled and explicit approvals.
   // Keep a bounded 2 KiB allowance for those fields while config is independently SDK-validated
   // against configBytes. This does not change the SDK's message or VM transport budget.

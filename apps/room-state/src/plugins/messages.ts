@@ -1,4 +1,4 @@
-import { parseRoomPluginJson, ROOM_PLUGIN_LIMITS, type RoomPluginV2CommandMessage } from "@vrata/room-plugin-sdk";
+import { parseRoomPluginJson, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SOCKET_VERSION as version, type RoomPluginV2CommandMessage } from "@vrata/room-plugin-sdk";
 import type { WebSocket } from "ws";
 import type { ActiveBinding, createRoomBindings, Member } from "./room-bindings.js";
 
@@ -6,8 +6,6 @@ type Session = ReturnType<ReturnType<typeof createRoomBindings>["join"]>;
 type Queue = ReturnType<ActiveBinding["openQueue"]>;
 type Reply = (result: object, until?: number) => boolean;
 
-// The WebSocket envelope evolves independently of the SDK and application schemas.
-const version = 1;
 const { requestQueueSize, messageBytes, identifierBytes } = ROOM_PLUGIN_LIMITS;
 const byteBudget = requestQueueSize * messageBytes;
 const identifier = (value: unknown): value is string =>

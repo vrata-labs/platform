@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SHARED_ACCEPT } from "@vrata/room-plugin-sdk";
 import type { Storage } from "../storage-contracts.js";
+import { isRoomStateRealtimeEnabled } from "../feature-flags.js";
 import { json } from "../http-responses.js";
 import { releaseFencedResponse } from "../identity/response-release.js";
 import { browserOriginAllowed, pageCredential } from "../room-pages.js";
@@ -18,6 +19,7 @@ import { readRoomPluginRequestBytes, RoomPluginRequestBodyError } from "./reques
 const clientHashes = new Map<string, string>();
 
 export interface RoomPluginHttpDependencies {
+  roomExecutionGeneration?: () => Promise<string | null | undefined>;
   storage: Storage;
   getBlobs: () => RoomPluginBlobStorage;
   /** Parent verifies the current RS2 MAC/session deadline or explicit platform administrator header. */
@@ -109,6 +111,7 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
       ? /^\?schemaVersion=2&bindingId=([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})&generation=([1-9][0-9]*)$/.exec(url.search) : null;
     // Older v2 hosts reject unknown snapshot fields, including inputs for a different plugin.
     const withPublicInputs = request.method === "GET" && route === "runtime" && url.search === "?schemaVersion=2&publicInputs=1";
+    const withShared = (!runtimeRoute || withPublicInputs) && request.headers.accept === ROOM_PLUGIN_SHARED_ACCEPT;
     const requestedFormat = (): 1 | 2 => {
       if (!url.search) return 1;
       if (withPublicInputs || clientQuery && Number.isSafeInteger(Number(clientQuery[2]))) return 2;
@@ -147,9 +150,9 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
             }
             if (missing.length) return;
           }
-          body = roomPluginRuntimeHttpDto(roomId, snapshot, format, clientHashes, withPublicInputs);
+          body = roomPluginRuntimeHttpDto(roomId, snapshot, format, clientHashes, withPublicInputs, withShared);
           release();
-        }), () => send(200, body));
+        }, withShared), () => send(200, body));
         await snapshotResponse(true);
         if (missing.length) {
           await Promise.allSettled(missing.map(read => read()));
@@ -174,12 +177,14 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
       }
       return true;
     }
-    const author = access.author(actor);
+    const author = access.author(actor, { shared: withShared });
     const actorId = await author.authorize(); // Guests fail before body validation, Acorn parsing or config/secret reads.
     const auditAction = (action: string) => {
       if (pageRoute && actorId) audit = { roomId, actorId, action };
     };
     const format = requestedFormat();
+    const roomGeneration = () => withShared && isRoomStateRealtimeEnabled()
+      ? deps.roomExecutionGeneration?.().catch(() => undefined) : undefined;
     const ack = async (status: number, body: unknown) => {
       // Ignore fresh library metadata: only the known own result may be acknowledged after live authorization.
       await fenced(release => author.releaseLibrary(() => { release(); }), () => send(status, body));
@@ -187,7 +192,8 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
     if (route === "packages" && request.method === "GET") {
       let body: unknown;
       const scene = format === 2 ? await loadPluginScene(deps.storage, roomId) : undefined;
-      await fenced(release => author.releaseLibrary(library => { body = roomPluginLibraryHttpDto(library, format); release(); }, scene), () => send(200, body));
+      const generation = format === 2 ? await roomGeneration() : undefined;
+      await fenced(release => author.releaseLibrary(library => { body = roomPluginLibraryHttpDto(library, format); release(); }, scene, generation), () => send(200, body));
     } else if (route === "packages" && request.method === "POST") {
       auditAction("upload");
       const bytes = await readRoomPluginRequestBytes(request, ROOM_PLUGIN_LIMITS.artifactBytes);
@@ -205,7 +211,8 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
       const pluginId = segment(bindingRoute[1], "plugin");
       const body = parseRoomPluginBindingHttpBody(await readRoomPluginRequestBytes(request, ROOM_PLUGIN_BINDING_HTTP_BYTES));
       const result = await author.putBinding(pluginId, body.input, body.expectedRevision,
-        body.input.choice ? await loadPluginScene(deps.storage, roomId) : undefined);
+        body.input.choice ? await loadPluginScene(deps.storage, roomId) : undefined,
+        body.input.choice?.channels ? await roomGeneration() : undefined);
       logMutation("saved", body.input.version, body.input.artifactSha256);
       await ack(200, { ok: true, revision: result.revision });
     } else if (bindingRoute && request.method === "DELETE") {

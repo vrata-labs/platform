@@ -7,7 +7,8 @@ import type { RoomPluginAuthorState } from "./author-session.js";
 
 /** basis is the binding state the draft was made from; any other write to this binding discards it. */
 interface Draft {
-  local?: { readRoles: string[]; assignments: Record<string, number> };
+  local?: { readRoles: string[]; assignments: Record<string, number>;
+    channels?: { name: string; readRoles: string[]; operationRoles: Record<string, string[]> }[] };
   basis: string;
   packageId: string;
   approved: Set<RoomPluginCapability>;
@@ -40,18 +41,24 @@ export function createRoomPluginAuthorPanel(input: Elements & {
   };
   const writable = () => Boolean(state && state.phase === "ready" && !state.frozen && !state.busy && !reading);
 
-  const basisOf = (entry: RoomPluginAuthorEntry) => JSON.stringify([entry.binding?.bindingRevision, state?.library?.local]);
+  function basisOf(entry: RoomPluginAuthorEntry, { manifest }: RoomPluginAuthorPackage) {
+    const policy = state?.library?.local;
+    const room = manifest.schemaVersion === 2 && manifest.roomSha256;
+    return JSON.stringify([entry.binding?.bindingRevision,
+      policy && !room ? { ...policy, roomPolicyFingerprint: undefined } : policy]);
+  }
 
   function draft(entry: RoomPluginAuthorEntry): Draft | null {
     const selectable = entry.versions.filter(roomPluginPackageSelectable);
     let current = drafts.get(entry.pluginId);
     // A concurrent write elsewhere must not be overwritten by values typed against the previous binding.
-    if (current && (current.basis !== basisOf(entry) || !selectable.some(value => value.packageId === current!.packageId))) current = undefined;
+    const previous = selectable.find(value => value.packageId === current?.packageId);
+    if (!previous || current?.basis !== basisOf(entry, previous)) current = undefined;
     if (!current) {
       const selected = selectable.find(value => value.packageId === entry.binding?.packageId)
         ?? selectable.find(roomPluginPackageUsable) ?? selectable[0];
       if (!selected) { drafts.delete(entry.pluginId); return null; }
-      current = { basis: basisOf(entry), packageId: selected.packageId, approved: new Set(initialRoomPluginApproval(entry, selected)),
+      current = { basis: basisOf(entry, selected), packageId: selected.packageId, approved: new Set(initialRoomPluginApproval(entry, selected)),
         form: initialRoomPluginConfigForm(entry, selected.manifest.configSchema) };
       drafts.set(entry.pluginId, current);
     }
@@ -61,7 +68,7 @@ export function createRoomPluginAuthorPanel(input: Elements & {
     const previousForm = drafts.get(entry.pluginId)?.form ?? {};
     const form = initialRoomPluginConfigForm(entry, value.manifest.configSchema);
     for (const key of Object.keys(form)) if (Object.hasOwn(previousForm, key) && typeof previousForm[key] === typeof form[key]) form[key] = previousForm[key];
-    drafts.set(entry.pluginId, { basis: basisOf(entry), packageId: value.packageId, approved: new Set(initialRoomPluginApproval(entry, value)), form });
+    drafts.set(entry.pluginId, { basis: basisOf(entry, value), packageId: value.packageId, approved: new Set(initialRoomPluginApproval(entry, value)), form });
     paint(true);
   }
 
@@ -99,18 +106,22 @@ export function createRoomPluginAuthorPanel(input: Elements & {
   function localPermissions(container: HTMLElement, entry: RoomPluginAuthorEntry, current: Draft, manifest: RoomPluginV2Manifest) {
     const policy = state?.library?.local;
     const channels = manifest.channels ?? [];
-    if (channels.length) {
-      container.append(element("p", "Cannot enable: shared channels are unavailable. No role can read or send commands."));
+    const previous = entry.binding?.packageId === current.packageId ? entry.binding.descriptor : undefined;
+    if (channels.length && (!policy?.roomPolicyFingerprint || channels.some(c => c.owner !== "room"))) {
+      container.append(element("p", "Cannot enable: shared channel support could not be verified."));
+      if (previous?.channels?.length) container.append(element("p", "Saved permissions (read-only)"));
       for (const channel of channels) {
+        const saved = previous?.channels?.find(c => c.name === channel.name);
         const matrix = element("fieldset");
         matrix.append(element("legend", `${channel.name} · owner: ${channel.owner}`));
-        const operations = ["Read snapshot", ...channel.commands.map(command => `Send ${command.name}`)];
-        for (const operation of operations) {
+        for (const operation of [undefined, ...channel.commands.map(command => command.name)]) {
+          const granted = operation ? saved?.operationRoles[operation] : saved?.readRoles;
           const row = element("div", undefined, "room-plugin-author-capability");
-          row.append(element("strong", operation));
-          for (const role of policy?.roles ?? []) {
+          row.append(element("strong", operation ? `Send ${operation}` : "Read snapshot"));
+          for (const role of new Set([...policy?.roles ?? [], ...granted ?? []])) {
             const label = element("label");
             const box = element("input"); box.type = "checkbox"; box.disabled = true;
+            box.checked = granted?.includes(role) ?? false;
             label.append(box, document.createTextNode(role)); row.append(label);
           }
           matrix.append(row);
@@ -119,13 +130,13 @@ export function createRoomPluginAuthorPanel(input: Elements & {
       }
       return null;
     }
-    container.append(element("p", "Owner: client. Each participant runs a separate copy."));
+    container.append(element("p", channels.length ? "Owner: room. All participants share one instance."
+      : "Owner: client. Each participant runs a separate copy."));
     if (!policy) {
       container.append(element("p", "This server has not enabled local plugins."));
       return null;
     }
     if (!current.local) {
-      const previous = entry.binding?.packageId === current.packageId ? entry.binding.descriptor : undefined;
       const assignments: Record<string, number> = {};
       for (const ref of previous?.resources ?? []) {
         const index = policy.targets.findIndex(target => target.capability === ref.capability
@@ -137,6 +148,11 @@ export function createRoomPluginAuthorPanel(input: Elements & {
         if (index !== undefined && index >= 0) assignments[ref.logicalName] = policy.targets.length + index;
       }
       current.local = { assignments, readRoles: policy.roles.filter(role => previous?.readRoles.includes(role)) };
+      if (channels.length) current.local.channels = channels.map(({ name, commands }) => {
+        const saved = previous?.channels?.find(c => c.name === name);
+        return { name, readRoles: [...saved?.readRoles ?? []],
+          operationRoles: Object.fromEntries(commands.map(command => [command.name, [...saved?.operationRoles[command.name] ?? []]])) };
+      });
     }
     const choice = current.local;
     const consent = element("input"); consent.type = "checkbox"; consent.dataset.role = "approval";
@@ -144,12 +160,13 @@ export function createRoomPluginAuthorPanel(input: Elements & {
     const update = () => {
       consent.checked = false;
       consent.disabled = true;
+      if (choice.channels) choice.readRoles = policy.roles.filter(role => choice.channels!.some(c => c.readRoles.includes(role)));
       if (!choice.readRoles.length) { summary.textContent = "Select at least one role to run the plugin."; return; }
       try {
         const descriptor = localPluginDescriptor(manifest, policy, choice);
         summary.textContent = `Granted: ${descriptor.capabilities.join(", ") || "none"}. Replacement modes: ${descriptor.fallbackModes.join(", ") || "none"}.`;
         consent.disabled = !writable();
-      } catch { summary.textContent = "Cannot enable: missing or conflicting resources, or an unsupported requirement."; }
+      } catch { summary.textContent = "Cannot enable: check resources, requirements and snapshot access for each command role."; }
     };
     for (const req of manifest.capabilities ?? []) {
       const row = element("label", `${req.name}: ${req.capability} v${req.version} (${req.access}, ${req.required ? "required" : "optional"})`,
@@ -179,8 +196,33 @@ export function createRoomPluginAuthorPanel(input: Elements & {
       }
       container.append(row);
     }
-    container.append(element("p", "Roles allowed to read and run this client"));
-    for (const role of policy.roles) {
+    for (const channel of choice.channels ?? []) {
+      const matrix = element("fieldset");
+      matrix.append(element("legend", `${channel.name} · owner: room`));
+      const row = (list: string[], operation?: string) => {
+        const line = element("div", undefined, "room-plugin-author-capability");
+        line.append(element("strong", operation ? `Send ${operation}` : "Read snapshot"));
+        for (const role of policy.roles) {
+          const label = element("label"), box = element("input");
+          box.type = "checkbox"; box.checked = list.includes(role); box.disabled = !writable();
+          box.dataset.channel = channel.name;
+          if (operation) { box.dataset.command = operation; box.dataset.commandRole = role; }
+          else box.dataset.readRole = role;
+          box.addEventListener("change", () => {
+            if (box.checked) list.push(role);
+            else list.splice(list.indexOf(role), 1);
+            update();
+          });
+          label.append(box, document.createTextNode(role)); line.append(label);
+        }
+        matrix.append(line);
+      };
+      row(channel.readRoles);
+      for (const [operation, list] of Object.entries(channel.operationRoles)) row(list, operation);
+      container.append(matrix);
+    }
+    if (!choice.channels) container.append(element("p", "Roles allowed to read and run this client"));
+    if (!choice.channels) for (const role of policy.roles) {
       const row = element("label", undefined, "room-plugin-author-capability");
       const box = element("input"); box.type = "checkbox"; box.dataset.readRole = role;
       box.checked = choice.readRoles.includes(role); box.disabled = !writable();
@@ -249,11 +291,14 @@ export function createRoomPluginAuthorPanel(input: Elements & {
 
     const actions = element("div", undefined, "controls compact-controls");
     const sameVersion = binding?.packageId === selected.packageId;
+    const needsRemoval = !!binding && (!!binding.descriptor?.channels?.length ||
+      (selected.manifest.schemaVersion === 2 && !!selected.manifest.roomSha256));
+    if (needsRemoval) article.append(element("p", "To change this room application, disable and remove it first. Reinstalling starts with fresh state."));
     const enable = () => ({ type: "enable" as const, pluginId: entry.pluginId, packageId: selected.packageId, approved: [...current.approved],
       choice: current.local, confirmed: consent?.checked,
       config: readRoomPluginConfigForm(selected.manifest.configSchema, current.form) });
     actions.append(button(binding?.enabled ? sameVersion ? "Apply settings" : `Switch to version ${selected.version}` : `Enable version ${selected.version}`, "enable", enable,
-      !roomPluginPackageUsable(selected) || (selected.manifest.schemaVersion === 2 && !consent)));
+      needsRemoval || !roomPluginPackageUsable(selected) || (selected.manifest.schemaVersion === 2 && !consent)));
     if (binding?.enabled) actions.append(button("Disable", "disable", () => ({ type: "disable", pluginId: entry.pluginId })));
     if (binding && !binding.enabled) actions.append(button("Remove from room", "unbind", () => ({ type: "unbind", pluginId: entry.pluginId })));
     if (!sameVersion) actions.append(button(`${selected.state === "cleanup-pending" ? "Retry deleting" : "Delete"} version ${selected.version}`, "delete",

@@ -38,6 +38,7 @@ import { createRoomSessionV2Verifier, latestVerifiedRoomSession, latestVerifiedP
 import { createConfigurationReader } from "./plugins/configuration.js";
 import { createRoomBindings } from "./plugins/room-bindings.js";
 import { createPluginMessages } from "./plugins/messages.js";
+import { ROOM_PLUGIN_EXECUTION_PATH, ROOM_PLUGIN_SOCKET_VERSION } from "@vrata/room-plugin-sdk";
 import { createDocumentSurfaceGuard, guardedSelectAssignment, guardedStopBinding, SurfaceGuardUnavailable, SurfaceHandlerReplaced,
   SurfaceAdministratorDenied, SurfaceSelectionChanged, surfaceGuardInternalPath, type DelegatedSurfaceEffect } from "./document-surface-guard.js";
 
@@ -1291,6 +1292,12 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
       if (request.method === "GET" && url.pathname === "/metrics") {
         text(response, 200, roomStateMetricsText(authority));
         return;
+      }
+      if (request.method === "GET" && url.pathname === ROOM_PLUGIN_EXECUTION_PATH) {
+        if (!internalToken || !isAuthorizedInternalRequest(request)) return json(response, 403, { error: "forbidden" });
+        const handler = await surfaceGuard.registration().catch(() => undefined);
+        if (handler === undefined) return json(response, 503, { error: "unavailable" });
+        return json(response, 200, { socketVersion: ROOM_PLUGIN_SOCKET_VERSION, generation: handler?.generation ?? null });
       }
       if (request.method === "GET" && url.pathname === surfaceGuardInternalPath) {
         if (!isAuthorizedInternalRequest(request)) return json(response, 403, { error: "forbidden" });

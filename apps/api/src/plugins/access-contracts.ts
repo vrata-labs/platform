@@ -53,7 +53,8 @@ export interface RoomPluginContentTicket {
 }
 export interface RoomPluginAuthorLibrary extends RoomPluginBindings { local?: LocalPluginPolicy; packages: RoomPluginPackage[] }
 export interface RoomPluginRuntimeSnapshot extends RoomPluginBindings {
-  local?: Map<string, { clientSha256: string; scene?: { manifestSha256: string; assetSha256: string } }>;
+  local?: Map<string, { clientSha256: string; shared?: { name: string; commands: string[] }[];
+    scene?: { manifestSha256: string; assetSha256: string } }>;
   /** Computed at fenced release, bounded by the original session deadline. */
   leaseExpiresAtMs: number;
 }
@@ -63,12 +64,12 @@ export interface RoomPluginAuthorAccess {
   authorize(): Promise<string | void>;
   reservePackage(bytes: Uint8Array, backendFingerprint: string): Promise<RoomPluginUploadTicket>;
   publishPackage(ticket: RoomPluginUploadTicket): Promise<RoomPluginPackage>;
-  putBinding(pluginId: string, input: RoomPluginBindingInput, expectedRevision: number, scene?: PluginScene): Promise<RoomPluginBindings>;
+  putBinding(pluginId: string, input: RoomPluginBindingInput, expectedRevision: number, scene?: PluginScene, generation?: string | null): Promise<RoomPluginBindings>;
   removeBinding(pluginId: string, expectedRevision: number, format?: 1 | 2): Promise<RoomPluginBindings & {
     previous?: Pick<StoredRoomPluginBinding, "version" | "artifactSha256">;
   }>;
   beginPackageDeletion(packageId: string, format?: 1 | 2): Promise<RoomPluginCleanupTicket>;
-  releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined, scene?: PluginScene): Promise<void>;
+  releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined, scene?: PluginScene, generation?: string | null): Promise<void>;
 }
 export interface RoomPluginContentAccess<T> {
   prepareBoundContent(packageId: string): Promise<RoomPluginContentTicket>;
@@ -80,7 +81,7 @@ export interface RoomPluginRuntimeAccess extends RoomPluginContentAccess<Uint8Ar
   /** Point-in-time decision only; never a transferable grant. */
   allowsChannel(pluginId: string, bindingId: string, generation: number,
     action: import("./access-policy.js").PluginChannelAction): Promise<boolean>;
-  releaseSnapshot(send: (snapshot: RoomPluginRuntimeSnapshot) => undefined): Promise<void>;
+  releaseSnapshot(send: (snapshot: RoomPluginRuntimeSnapshot) => undefined, withShared?: boolean): Promise<void>;
 }
 /** Continuations can settle/clean an admitted operation; they cannot publish or bind. */
 export interface RoomPluginContinuation {
@@ -122,7 +123,7 @@ export interface RoomPluginAccessFactory {
       RoomPluginContentAccess<{ bytes: Uint8Array; roomSha256: string }>;
   };
   readonly uploadPolicy?: import("./storage.js").RoomPluginUploadPolicy;
-  author(actor: RoomPluginAuthorActor): RoomPluginAuthorAccess;
+  author(actor: RoomPluginAuthorActor, client?: { shared: boolean }): RoomPluginAuthorAccess;
   /** undefined skips scene lookup (v1); null means v2 could not obtain an inventory. */
   runtime(actor: RoomPluginSessionActor, scene?: PluginScene | null): RoomPluginRuntimeAccess;
   readonly continuation: RoomPluginContinuation;
