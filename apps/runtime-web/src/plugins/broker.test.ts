@@ -63,7 +63,7 @@ test("v2 validates the whole panel before rendering, checks named grants and bou
     { name: "tools", capability: "view.ui", version: 1, access: "write", required: true },
     { name: "edit", capability: "input.ui", version: 1, access: "read", required: true }
   ], localOfferings(binding));
-  let now = 0, renders = 0;
+  let now = 100.1, renders = 0;
   const lease = new RoomPluginBindingLease(() => now), proof = () => ({ token: "test", deadlineMs: 10000 });
   assert.ok(lease.accept(lease.beginRequest(proof())!, { schemaVersion: 2, sdkApiVersion: 2, revision: 1,
     serverTimeUpperMs: 1, leaseExpiresAtMs: 5001, bindings: [binding] }));
@@ -82,10 +82,10 @@ test("v2 validates the whole panel before rendering, checks named grants and bou
     assert.deepEqual(broker(invalid, signal), { sdkApiVersion: 1, requestId: invalid.requestId, ok: false, error: "capability-denied" });
   }
   assert.equal(renders, 0);
-  now = 1000;
+  now = 1100.1;
   for (let i = 0; i < ROOM_PLUGIN_LIMITS.requestsPerSecond; i++) broker(set(), signal);
   assert.deepEqual(broker(set(), signal), { sdkApiVersion: 1, requestId: "1", ok: false, error: "quota-exceeded" });
-  now = 5000;
+  now = 5100.1;
   assert.deepEqual(broker(set(), signal), { sdkApiVersion: 1, requestId: "1", ok: false, error: "lease-expired" });
   assert.equal(renders, ROOM_PLUGIN_LIMITS.requestsPerSecond);
 });

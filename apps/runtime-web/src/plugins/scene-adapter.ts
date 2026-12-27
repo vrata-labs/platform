@@ -2,7 +2,7 @@ import { AnimationClip, Line, LineLoop, LineSegments, Mesh, Object3D, Points, Ra
   type Interpolant, type Intersection, type PerspectiveCamera, type Ray } from "three";
 import type { SceneBundleIntegrity, SceneResource } from "@vrata/shared-types";
 import type { SceneGrant } from "./runtime-dto.js";
-import type { ScenePick, SceneUpdate } from "./ui-protocol.js";
+import type { ClipPair, ScenePick, SceneUpdate } from "./ui-protocol.js";
 import { RoomPluginRuntimeError } from "./runtime-errors.js";
 import type { SceneTarget } from "../interaction/interaction-targets.js";
 import { isVisibleHit } from "../interaction/visible-hit.js";
@@ -82,21 +82,22 @@ function writer(node: Object3D, property: SceneUpdate["property"], clip: Animati
   let pending: Frame | undefined, displayed: Frame | undefined, applied = false;
   let prepared: (() => void) | undefined;
   let staticSample = false;
+  function prepareClip(value: number | PlaybackAnchor) {
+    if (!animation || !clip || !(clip.duration >= 0)) return;
+    // A zero-duration track has just one pose, independent of room time.
+    const frame = typeof value === "number" ? animation.sample(value) : clip.duration > 0 ? value : animation.sample(0);
+    if (frame) return () => { pending = frame; };
+  }
   return {
+    prepareClip,
     set(update: SceneUpdate) {
       if (property !== update.property) return false;
       switch (update.property) {
         case "visibility": pending = () => { node.visible = update.value; }; break;
         case "clip": {
-          if (!clip || !(clip.duration >= 0)) return false;
-          if (typeof update.value !== "number" && clip.duration > 0) {
-            pending = update.value;
-            break;
-          }
-          // A zero-duration track has just one pose, independent of room time.
-          const apply = animation?.sample(typeof update.value === "number" ? update.value : 0);
+          const apply = prepareClip(update.value);
           if (!apply) return false;
-          pending = apply;
+          apply();
           break;
         }
         case "position": pending = () => node.position.fromArray(update.value); break;
@@ -343,10 +344,16 @@ export class PluginSceneAdapter {
       awaitingReplay: () => replay,
       whenDrawn: () => !rejected && this.sessions.has(session)
         && (pending || replay ? new Promise<boolean>(resolve => waiters.add(resolve)) : true),
-      set: (update: SceneUpdate) => {
+      set: (update: SceneUpdate | ClipPair) => {
         if (!this.sessions.has(session)) return false;
         if (!live()) return "lease-expired" as const;
-        if (!writers.get(update.name)?.set(update)) return false;
+        if (Array.isArray(update)) {
+          // Resolve both grants and static samples before replacing either pending frame.
+          const [first, second] = update.map(item => writers.get(item.name)?.prepareClip(item.value));
+          if (!first || !second) return false;
+          first();
+          second();
+        } else if (!writers.get(update.name)?.set(update)) return false;
         rejected = false;
         pending = true;
         return true;

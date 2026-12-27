@@ -3,17 +3,20 @@ import { parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPlugin
 import type { SandboxRequest } from "./ui-protocol.js";
 import { PluginSupervisor, type SandboxWorker } from "./supervisor.js";
 import { SANDBOX_LIMITS, SandboxError } from "./limits.js";
-import type { KernelCommand, KernelReply } from "./kernel-protocol.js";
+import { waitForSnapshotWindow, type KernelCommand, type KernelReply } from "./kernel-protocol.js";
 
 const scope = globalThis as unknown as { onmessage: ((event: MessageEvent<KernelCommand>) => void) | null; postMessage(reply: KernelReply): void; close(): void };
 let guest: Worker | undefined, kernel: PluginSupervisor | undefined, wasm: WebAssembly.Module | undefined;
 let current: Extract<KernelCommand, { id: number }> | undefined, closing = false, batchSequence = 0, scheduled = false;
+type SnapshotResult = ReturnType<PluginSupervisor["enqueueEvent"]>;
+let nextSnapshot: { message: Extract<KernelCommand, { type: "event" }>; submitted?: SnapshotResult } | undefined;
 interface Rpc { request: SandboxRequest; signal: AbortSignal; resolve(value: RoomPluginResponse): void; reject(error: SandboxError): void }
 const queued: Rpc[] = [];
 const batches = new Map<number, { actionId: number; requests: Rpc[]; cancel(): void }>();
 
 function shutdown(): void {
   if (closing) return; closing = true;
+  nextSnapshot = undefined;
   kernel?.terminate(); guest?.terminate();
   for (const value of queued.splice(0)) value.reject(new SandboxError("instance_closed"));
   for (const batch of batches.values()) batch.cancel();
@@ -61,7 +64,15 @@ function respond(message: Extract<KernelCommand, { type: "respond" }>): void {
   batches.delete(message.batchId);
   for (const [index, rpc] of batch.requests.entries()) { rpc.signal.removeEventListener("abort", batch.cancel); rpc.resolve(responses[index]); }
 }
-async function command(message: Extract<KernelCommand, { id: number }>): Promise<void> {
+function validateWindow(message: Extract<KernelCommand, { type: "event" }>) {
+  const { notBeforeMs, keep, panelReadyMs, panelReplay } = message.window!;
+  if (message.event.type !== "shared.snapshot" || !Number.isFinite(notBeforeMs) || !Number.isSafeInteger(keep)
+    || (panelReplay !== undefined && typeof panelReplay !== "boolean")
+    || (panelReadyMs !== undefined && !Number.isFinite(panelReadyMs))
+    || keep < 0 || keep >= SANDBOX_LIMITS.requestsPerSecond) throw new SandboxError("worker_protocol");
+  return notBeforeMs - SANDBOX_LIMITS.workerResponseDeadlineMs / 2;
+}
+async function command(message: Extract<KernelCommand, { id: number }>, submitted?: SnapshotResult): Promise<void> {
   if (closing) return;
   if (current || !Number.isSafeInteger(message.id) || message.id < 1) throw new SandboxError("worker_protocol");
   current = message;
@@ -78,9 +89,16 @@ async function command(message: Extract<KernelCommand, { id: number }>): Promise
     } else {
       if (!kernel || !wasm) throw new SandboxError("invalid_lifecycle");
       if (message.type === "init" && message.sdkApiVersion !== 1 && message.sdkApiVersion !== 2) throw new SandboxError("worker_protocol");
+      if (!submitted && message.type === "event" && message.window) {
+        // Long waits belong outside the VM watchdog. Only the transport
+        // overlap needs to be resolved on the inner clocks.
+        await waitForSnapshotWindow(validateWindow(message));
+        if (closing) return;
+      }
       const result = message.type === "init" ? await kernel.init(wasm, message.source, message.config, message.sdkApiVersion,
         () => message.startDeadlineMs, message.ui, message.scene, message.startPort)
-        : message.type === "event" ? await kernel.event(message.event) : await kernel.dispose();
+        : message.type === "event" ? await (submitted ?? kernel.enqueueEvent(message.event, message.window?.keep,
+          message.window?.panelReadyMs, message.window?.panelReplay ? "panelReplay" : undefined)) : await kernel.dispose();
       if (message.type === "dispose") { kernel.terminate(); guest?.terminate(); }
       scope.postMessage({ version: 1, type: "result", id: message.id, result });
       if (message.type === "dispose") shutdown();
@@ -95,6 +113,20 @@ scope.onmessage = event => {
     if (message.type === "terminate") { shutdown(); return; }
     if (message.type === "respond") { respond(message); return; }
     if (!["prepare", "init", "event", "dispose"].includes(message.type)) throw new SandboxError("worker_protocol");
-    void command(message).catch(fail);
+    if (current?.type === "event" && current.window?.panelReplay === true && !nextSnapshot
+      && message.type === "event" && message.event.type === "shared.snapshot" && message.window && !message.window.panelReplay) {
+      nextSnapshot = { message };
+      if (kernel?.busy && validateWindow(message) <= performance.timeOrigin + performance.now()) {
+        nextSnapshot.submitted = kernel.enqueueEvent(message.event, message.window.keep, message.window.panelReadyMs, "successor");
+        void nextSnapshot.submitted.catch(fail);
+      }
+      return;
+    }
+    void command(message).then(() => {
+      if (!nextSnapshot || closing) return;
+      const snapshot = nextSnapshot;
+      nextSnapshot = undefined;
+      return command(snapshot.message, snapshot.submitted);
+    }).catch(fail);
   } catch (error) { fail(error); }
 };

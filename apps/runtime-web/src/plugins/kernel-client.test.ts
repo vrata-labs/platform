@@ -44,10 +44,7 @@ test("v2 rechecks authority after Worker preparation and rejects forged replies 
   }
 });
 
-test("UI actions and scene picks keep FIFO order and stop at the host queue limit", async () => {
-  const worker = new WorkerDouble();
-  const client = new PluginKernelClient(worker, []);
-  const boot = client.init(module, "source", {}, 2, () => performance.now() + 5000, true, { pick: true, write: false });
+async function confirmStart(worker: WorkerDouble) {
   worker.prepared(); await flush();
   const init = worker.commands.find(command => command.type === "init")!;
   await new Promise<void>(resolve => {
@@ -55,6 +52,70 @@ test("UI actions and scene picks keep FIFO order and stop at the host queue limi
     init.startPort!.postMessage("start");
   });
   init.startPort!.close();
+}
+
+test("a terminal redraw lets clips through before its broker reply but preserves completion order", async () => {
+  const worker = new WorkerDouble();
+  const calls: string[] = [], completed: number[] = [];
+  let release!: () => void;
+  const panel = new Promise<void>(resolve => { release = resolve; });
+  const client = new PluginKernelClient(worker, [], undefined, { async dispatch(request) {
+    calls.push(request.operation);
+    if (request.operation === "ui.set") await panel;
+    return { sdkApiVersion: 1, requestId: request.requestId, ok: true, result: null };
+  } });
+  const boot = client.init(module, "source", {}, 2, () => performance.now() + 5000, true,
+    { pick: false, write: true, shared: [{ name: "drive", commands: [] }] });
+  await confirmStart(worker);
+  worker.success(); await boot;
+  const snapshot = (revision: number) => client.event({ sdkApiVersion: 2, type: "shared.snapshot", channel: "drive",
+    version: { epoch: 1, revision }, view: {}, reset: false }, () => true,
+    { keep: 0, notBeforeMs: 0, panelReplay: revision === 1 }).then(() => completed.push(revision));
+  const replay = snapshot(1), id = worker.id();
+  const pause = snapshot(2), actionId = worker.id();
+  worker.reply({ version: 1, type: "result", id, result: { ...stats(), redrawPanel: true, deliveredSnapshots: 1,
+    requestCount: 1, requests: [{ sdkApiVersion: 2, requestId: "1", operation: "ui.set",
+      payload: { panel: "panel", controls: [{ kind: "text", name: "speed", label: "Fast" }] } }] } });
+  worker.reply({ version: 1, type: "requests", actionId, batchId: 1, requestsJson: JSON.stringify([
+    { sdkApiVersion: 2, requestId: "2", operation: "scene.set", payload: { name: "shaft", property: "clip",
+      value: { anchorServerTimeMs: 1055, positionMs: 4510, speed: 0 } } }
+  ]) });
+  await flush();
+  assert.deepEqual(calls, ["ui.set", "scene.set"]);
+  assert.deepEqual(worker.commands.filter(c => c.type === "respond").map(c => c.actionId), [actionId]);
+  worker.reply({ version: 1, type: "result", id: actionId, result: { ...stats(), requestCount: 1, turnCount: 2 } });
+  await flush();
+  assert.deepEqual(completed, []);
+  release();
+  await Promise.all([replay, pause]);
+  assert.deepEqual(completed, [1, 2]);
+  client.terminate(); worker.close();
+});
+
+test("a failed panel replay rejects the snapshot in transit and the remaining queue", async () => {
+  const worker = new WorkerDouble();
+  const client = new PluginKernelClient(worker, []);
+  const boot = client.init(module, "source", {}, 2, () => performance.now() + 5000, true,
+    { pick: false, write: true, shared: [{ name: "drive", commands: [] }] });
+  await confirmStart(worker);
+  worker.success(); await boot;
+  const snapshot = (revision: number) => client.event({ sdkApiVersion: 2, type: "shared.snapshot", channel: "drive",
+    version: { epoch: 1, revision }, view: {}, reset: false }, () => true,
+    { keep: 0, notBeforeMs: 0, panelReplay: revision === 1 });
+  const replay = snapshot(1);
+  const id = worker.id();
+  const pending = [replay, snapshot(2), snapshot(3)];
+  assert.equal(worker.commands.filter(command => command.type === "event").length, 2);
+  worker.reply({ version: 1, type: "failed", id, channel: "bridge", failure: "kernel-protocol" });
+  worker.close();
+  await Promise.all(pending.map(result => assert.rejects(result, { code: "kernel-protocol" })));
+});
+
+test("UI actions and scene picks keep FIFO order and stop at the host queue limit", async () => {
+  const worker = new WorkerDouble();
+  const client = new PluginKernelClient(worker, []);
+  const boot = client.init(module, "source", {}, 2, () => performance.now() + 5000, true, { pick: true, write: false });
+  await confirmStart(worker);
   worker.success(); await boot;
   const send = (i: number, canDeliver = () => true) => client.event({ sdkApiVersion: 2, type: "ui.action", name: "go", panel: "tools",
     input: "edit", value: null, token: String(i) }, canDeliver);
@@ -116,6 +177,93 @@ test("withdrawal after init was queued prevents top-level evaluation in the nest
   const reply = await send({ version: 1, id: queued.id, type: "init", sdkApiVersion: 2, source: queued.source, configJson: "{}",
     startDeadlineMs: queued.startDeadlineMs, startPort: structuredClone(queued.startPort!, { transfer: [queued.startPort!] }) });
   assert.deepEqual(reply, { version: 1, id: queued.id, type: "result", ok: false, failure: "lease_expired" });
+});
+
+for (const input of [true, false])
+test(`broker window: ${input ? "recheck input admission after waiting" : "wait for a late shared notice"}`, async t => {
+  let now = 100;
+  const worker = new WorkerDouble();
+  const calls: number[] = [];
+  const client = new PluginKernelClient(worker, [], undefined, { clock: () => now, dispatch(request) {
+    calls.push(now);
+    return { sdkApiVersion: 1, requestId: request.requestId, ok: true, result: null };
+  } });
+  t.after(() => { client.terminate(); worker.close(); });
+  const boot = client.init(module, "source", {}, 2, () => now + 5000, true,
+    { pick: false, write: true, shared: [{ name: "drive", commands: ["mode"] }] });
+  await confirmStart(worker);
+  worker.success(); await boot;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const version = { epoch: 1, revision: 0 };
+  let id = 0;
+  const batch = (actionId: number, batchId: number, length: number) => worker.reply({
+    version: 1, type: "requests", actionId, batchId, requestsJson: JSON.stringify(Array.from({ length }, () => ({
+      sdkApiVersion: 2, requestId: String(++id), operation: "ui.set", payload: { panel: "panel", controls: [] }
+    })))
+  });
+  const snapshot = client.event({ sdkApiVersion: 2, type: "shared.snapshot", channel: "drive", version, view: {}, reset: false },
+    () => true, { keep: 0, notBeforeMs: now });
+  const first = worker.id();
+  batch(first, 1, SANDBOX_LIMITS.requestsPerSecond);
+  await flush();
+  worker.reply({ version: 1, type: "result", id: first, result: { ...stats(), requestCount: calls.length } });
+  await snapshot;
+  now += 990;
+  if (input) {
+    const sent = worker.commands.length;
+    let allowed = true;
+    const action = client.event({ sdkApiVersion: 2, type: "ui.action", name: "go", panel: "panel",
+      input: "edit", value: null, token: "1" }, () => allowed);
+    assert.equal(worker.commands.length, sent);
+    allowed = false;
+    now += 10;
+    t.mock.timers.tick(10);
+    await assert.rejects(action, { code: "lease-expired" });
+    assert.equal(worker.commands.length, sent);
+    assert.equal(client.state, "ready");
+    return;
+  }
+  const reply = client.event({ sdkApiVersion: 2, type: "shared.outcome", channel: "drive", version,
+    name: "mode", status: "busy", reason: null, value: null }, () => true);
+  const second = worker.id();
+  batch(second, 2, 1);
+  await flush();
+  assert.equal(calls.length, SANDBOX_LIMITS.requestsPerSecond);
+  now += 10;
+  t.mock.timers.tick(10); await flush();
+  assert.equal(calls.at(-1), now);
+  worker.reply({ version: 1, type: "result", id: second, result: { ...stats(), requestCount: 1 } });
+  await reply;
+});
+
+test("a shared key can arrive after the gesture completes only within its original deadline", async t => {
+  let now = 100;
+  const worker = new WorkerDouble();
+  const checks: Array<() => boolean> = [];
+  const client = new PluginKernelClient(worker, [], undefined, { clock: () => now, dispatch(request, signal, valid) {
+    checks.push(() => !signal.aborted && valid());
+    return { sdkApiVersion: 1, requestId: request.requestId, ok: true, result: null };
+  } });
+  t.after(() => { client.terminate(); worker.close(); });
+  const boot = client.init(module, "source", {}, 2, () => now + 5000, true,
+    { pick: false, write: true, shared: [{ name: "drive", commands: ["mode"] }] });
+  await confirmStart(worker);
+  worker.success(); await boot;
+  const action = client.event({ sdkApiVersion: 2, type: "ui.action", name: "pause", panel: "panel",
+    input: "controls", value: null, token: "1" }, () => true);
+  const id = worker.id();
+  worker.reply({ version: 1, type: "requests", actionId: id, batchId: 1, requestsJson: JSON.stringify([
+    { sdkApiVersion: 2, requestId: "1", operation: "shared.send", payload: { name: "mode", channel: "drive",
+      version: { epoch: 1, revision: 2 }, value: "pause" } },
+    { sdkApiVersion: 2, requestId: "2", operation: "ui.set", payload: { panel: "panel", controls: [] } }
+  ]) });
+  await flush();
+  worker.reply({ version: 1, type: "result", id, result: { ...stats(), requestCount: 2 } });
+  await action;
+  now += 355;
+  assert.deepEqual(checks.map(check => check()), [true, false]);
+  now += SANDBOX_LIMITS.bindingLeaseMs;
+  assert.equal(checks[0](), false);
 });
 
 test("broker failure aborts other native batch work and no token/binding metadata crosses the channel", async () => {

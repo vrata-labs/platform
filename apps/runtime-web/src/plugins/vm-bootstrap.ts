@@ -21,6 +21,8 @@ export const VM_BOOTSTRAP = `(() => {
   const syntaxErrorProto = SyntaxError.prototype;
   let failure = "", callbacks = create(null), context;
   let queue = [], requestTimes = [], statusTimes = [], now = 0, nextId = 0;
+  let snapshotCalls = null;
+  let panelReadyMs = 0, deferredPanel = false, panelReplay = false, panelQueued = false;
   const pending = create(null);
   let pendingCount = 0, requesting = false;
 
@@ -98,18 +100,25 @@ export const VM_BOOTSTRAP = `(() => {
   }
   function trim(times) {
     let result = [];
-    for (let i = 0; i < times.length; i++) if (now - times[i] < 1000) append(result, times[i]);
+    for (let i = 0; i < times.length; i++) if (now < times[i] + 1000) append(result, times[i]);
     return result;
   }
-  function request(operation, payload) {
+  function request(operation, payload, finalPanel = false) {
     if (failure) throw null;
+    if (panelQueued) fail("invalid_lifecycle");
     if (requesting) { failure = failure || "invalid_data"; throw null; }
     requesting = true;
     let registered = false, queued = false;
     try {
-      requestTimes = trim(requestTimes);
-      if (requestTimes.length >= ${SANDBOX_LIMITS.requestsPerSecond}) fail("bridge_rate_limit");
-      append(requestTimes, now);
+      if (snapshotCalls !== null) {
+        // A paced snapshot can span several Promise continuations. Waiting
+        // for older events must never refill this handler's own allowance.
+        if (++snapshotCalls > ${SANDBOX_LIMITS.requestsPerSecond}) fail("bridge_rate_limit");
+      } else {
+        requestTimes = trim(requestTimes);
+        if (requestTimes.length >= ${SANDBOX_LIMITS.requestsPerSecond}) fail("bridge_rate_limit");
+        append(requestTimes, now);
+      }
       if (queue.length >= ${SANDBOX_LIMITS.requestQueueSize} || pendingCount >= ${SANDBOX_LIMITS.requestQueueSize}) fail("bridge_queue_limit");
       const requestId = StringValue(++nextId);
       const json = serialize({ sdkApiVersion: context.version, requestId, operation, payload });
@@ -121,6 +130,11 @@ export const VM_BOOTSTRAP = `(() => {
         statusTimes = trim(statusTimes);
         if (statusTimes.length >= ${SANDBOX_LIMITS.statusUpdatesPerSecond}) fail("status_rate_limit");
         append(statusTimes, now);
+      }
+      if (finalPanel) {
+        append(queue, json);
+        panelQueued = true;
+        return true;
       }
       let resolve, reject;
       // The executor only captures native resolvers. Bookkeeping cannot throw
@@ -176,20 +190,24 @@ export const VM_BOOTSTRAP = `(() => {
       if (version === "2") {
         const ui = record(["set", (panel, controls) => request("ui.set", { panel, controls }),
           "focus", (panel, name, token) => request("ui.focus", { panel, name, token })]);
-        const scene = record(["set", (name, property, value) => request("scene.set", { name, property, value })]);
+        const scene = record(["set", (name, property, value) => request("scene.set", { name, property, value }),
+          "setClipPair", (a, first, b, second) => request("scene.setClipPair", [
+            { name: a, property: "clip", value: first }, { name: b, property: "clip", value: second }
+          ])]);
         const channels = parse(sharedJson);
         const commands = create(null);
         let writable = false;
         for (let i = 0; i < channels.length; i++) {
           const ref = channels[i], allowed = commands[ref.name] = create(null);
-          snapshots[ref.name] = { subscription: null, json: null, reset: false, bit: 1 << i };
+          snapshots[ref.name] = { subscription: null, json: null, reset: false, bit: 1 << i,
+            single: channels.length === 1, paced: false };
           for (let j = 0; j < ref.commands.length; j++) {
             allowed[ref.commands[j]] = true;
             writable = true;
           }
         }
         context = { version: 2, allowed: record(["ui.set", true, "ui.focus", true, "scene.set", sceneEnabled === "true", "shared.send", writable,
-          "series.set", seriesEnabled === "true"]) };
+          "scene.setClipPair", sceneEnabled === "true", "series.set", seriesEnabled === "true"]) };
         const fields = uiEnabled === "true" ? ["ui", ui] : [];
         if (channels.length) {
           const shared = ["onSnapshot", (channel, callback) => {
@@ -219,6 +237,17 @@ export const VM_BOOTSTRAP = `(() => {
           // Use the bridge clock even when the shared client has no series view.
           append(shared, "turnTimeMs"); append(shared, () => now);
           append(shared, "requestsPerSecond"); append(shared, ${SANDBOX_LIMITS.requestsPerSecond});
+          // A redraw can finish with one panel write. The broker still
+          // validates it before acknowledging this version to the host.
+          if (uiEnabled === "true" && channels.length === 1) {
+            append(shared, "redrawPanel"); append(shared, (panel, controls) =>
+              panelReplay && snapshotCalls === 0 && request("ui.set", { panel, controls }, true));
+          }
+          // Opt in to one redraw of the same version if no newer snapshot arrives.
+          append(shared, "deferPanel"); append(shared, () => {
+            if (now < panelReadyMs) deferredPanel = true;
+            return deferredPanel;
+          });
           fields[fields.length] = "shared";
           fields[fields.length] = record(shared);
         }
@@ -251,12 +280,22 @@ export const VM_BOOTSTRAP = `(() => {
         define(callbacks, key, { __proto__: null, value: d ? d.value : null });
       }
     },
-    begin(timestamp) { now = timestamp; queue = []; },
+    begin(timestamp, paced, readyMs, replay) {
+      now = timestamp; queue = [];
+      if (paced !== undefined) {
+        snapshotCalls = paced ? 0 : null;
+        panelReplay = paced && replay;
+        panelQueued = false;
+        panelReadyMs = paced ? readyMs : 0;
+        deferredPanel = false;
+      }
+    },
     invoke(name, json) {
       const fn = callbacks[name];
       const event = name === "onEvent" ? parse(json) : null;
       if (event && event.type === "shared.snapshot") {
         const slot = snapshots[event.channel];
+        slot.paced = snapshotCalls !== null;
         slot.json = json;
         slot.reset = slot.reset || event.reset;
         return slot.subscription ? drawSnapshot(slot, event) : undefined;
@@ -265,6 +304,10 @@ export const VM_BOOTSTRAP = `(() => {
       if (name !== "onEvent") return apply(fn, undefined, [facade]);
       if (facade.sdkApiVersion === 2) {
         if (event.type === "shared.outcome" || event.type === "shared.conflict") {
+          // A refusal can share the next panel redraw without spending a
+          // clip slot. Only a single cached channel has an unambiguous replay.
+          const slot = snapshots[event.channel];
+          if (event.type === "shared.outcome" && slot.single && slot.paced && slot.subscription) panelReadyMs = Infinity;
           freeze(event.version);
           return apply(fn, undefined, [freeze(event), facade]);
         }
@@ -278,10 +321,21 @@ export const VM_BOOTSTRAP = `(() => {
       if (value !== undefined) { serialize(value); fail("invalid_lifecycle_result"); }
     },
     deliveredSnapshots() { const bits = deliveredSnapshots; deliveredSnapshots = 0; return bits; },
+    deferredPanel() { return deferredPanel ? 1 : 0; },
     deliveredResets() { const bits = deliveredResets; deliveredResets = 0; return bits; },
     collect() {
       if (failure) throw null;
       if (replays && !pendingCount) fail("pending_promise");
+      if (snapshotCalls !== null && queue.length) {
+        // Reserve the entire batch together. The supervisor enforces this
+        // same window on receipt, before any effects or continuation.
+        const times = trim(requestTimes);
+        const drop = times.length + queue.length - ${SANDBOX_LIMITS.requestsPerSecond};
+        const release = drop > 0 ? times[drop - 1] + 1000 : now;
+        requestTimes = [];
+        for (let i = 0; i < times.length; i++) if (release < times[i] + 1000) append(requestTimes, times[i]);
+        for (let i = 0; i < queue.length; i++) append(requestTimes, release);
+      }
       // Entries are already bounded JSON strings. Count the batch once,
       // without charging the guest for escaping the same JSON a second time.
       let out = "[", bytes = 2;

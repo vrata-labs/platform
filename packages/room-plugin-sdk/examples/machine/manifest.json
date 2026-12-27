@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 2,
+  "sdkApiVersion": 2,
+  "id": "training.machine",
+  "version": "1.0.0",
+  "displayName": "Training machine",
+  "configSchema": {},
+  "capabilities": [
+    { "name": "panel", "capability": "view.ui", "access": "write", "version": 1, "required": true },
+    { "name": "controls", "capability": "input.ui", "access": "read", "version": 1, "required": true },
+    { "name": "shaft", "capability": "view.scene", "access": "write", "version": 1, "required": true },
+    { "name": "bearing", "capability": "view.scene", "access": "write", "version": 1, "required": true },
+    { "name": "motion", "capability": "shared.snapshot.read", "access": "read", "version": 1, "required": true },
+    { "name": "switchMode", "capability": "shared.command.send", "access": "write", "version": 1, "required": true },
+    { "name": "drive", "capability": "room.execute", "access": "write", "version": 1, "required": true }
+  ],
+  "channels": [{
+    "name": "machine", "owner": "room", "stateVersion": 1,
+    "commands": [{
+      "name": "mode", "schemaVersion": 1,
+      "payloadSchema": { "type": "enum", "values": ["run", "fast", "pause"] }
+    }],
+    "publicSnapshot": {
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "anchorServerTimeMs": { "type": "number", "minimum": 0, "maximum": 9007199254740991, "integer": true },
+          "positionMs": { "type": "number", "minimum": 0, "maximum": 9007199254740991, "integer": true },
+          "speed": { "type": "number", "minimum": 0, "maximum": 2, "integer": true }
+        },
+        "required": ["anchorServerTimeMs", "positionMs", "speed"]
+      }
+    }
+  }]
+}

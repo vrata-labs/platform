@@ -317,7 +317,7 @@ type CliSummary = { ok: boolean; command: string; artifactSha256?: string; entry
 export type ExternalArtifact = { bytes: Buffer; artifactSha256: string; entrySha256: string; pluginId: string; version: string; capabilities: string[] };
 
 /** Until the v2 SDK release, exercise exactly the examples shipped by pnpm pack. */
-type ExampleName = "local-trainer" | "public-chart" | "chess";
+type ExampleName = "local-trainer" | "public-chart" | "chess" | "machine";
 export async function buildClientExample(name: ExampleName) {
   const directory = await mkdtemp(join(tmpdir(), "vrata-client-sdk-"));
   try {
@@ -439,7 +439,7 @@ export function dispose() {}`}
       const summary = await run(exampleCli, ["validate", file], true, example) as CliSummary & { roomSha256: string | null; roomBytes: number | null };
       const bytes = await readFile(file);
       expect(summary.artifactSha256).toBe(sha256(bytes));
-      if (name === "chess") {
+      if (name === "chess" || name === "machine") {
         expect(summary.roomSha256).toMatch(/^[a-f0-9]{64}$/);
         expect(summary.roomBytes).toBeGreaterThan(0);
       } else {

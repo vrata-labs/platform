@@ -16,12 +16,24 @@ async function fixture(mode: "dispose-request" | "pending-init" | "no-hello") {
   const guests: GuestDouble[] = [], replies: Array<{ reply: KernelReply; guestStopped: boolean }> = [];
   let closes = 0;
   class GuestDouble {
+    events: number[] = [];
+    holdPanel = false;
     onmessage: ((event: MessageEvent<WorkerReply>) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null; onmessageerror = null; terminated = 0;
     constructor() { guests.push(this); if (mode !== "no-hello") queueMicrotask(() => this.reply({ version: 1, type: "hello", moduleAgeMs: 1 })); }
     reply(reply: WorkerReply) { this.onmessage?.({ data: reply } as MessageEvent<WorkerReply>); }
     postMessage(command: WorkerCommand) {
+      if (command.type === "event") {
+        this.events.push(command.id);
+        if (this.holdPanel) {
+          if (this.events.length === 1) this.reply({ version: 1, type: "result", id: command.id, ok: true,
+            turnJson: JSON.stringify({ ...JSON.parse(turn(true)), requests: [{ sdkApiVersion: 2, requestId: "1",
+              operation: "ui.set", payload: { panel: "panel", controls: [{ kind: "text", name: "speed", label: "Fast" }] } }] }) });
+          return;
+        }
+      }
       queueMicrotask(() => {
+        if (command.type === "init" && command.sdkApiVersion === 2) this.reply({ version: 1, type: "start-confirmed", id: command.id });
         if (command.type === "prepare") this.reply({ version: 1, type: "prepared", id: command.id, wasmMemoryBytes: SANDBOX_LIMITS.wasmInitialMemoryBytes, prepareMs: 2 });
         else this.reply({ version: 1, type: "result", id: command.id, ok: true,
           turnJson: turn(command.type === "init" && mode === "pending-init" || command.type === "dispose" && mode === "dispose-request") });
@@ -66,5 +78,65 @@ test("an idle guest error is reported unsolicited and closes only the owned kern
     const failure = f.replies.find(row => row.reply.type === "failed")!.reply;
     assert.ok(failure.type === "failed" && failure.channel === "sandbox"); assert.equal(failure.id, null); assert.equal(failure.failure, "worker_error");
     assert.equal(f.replies.at(-1)?.reply.type, "closed"); assert.equal(f.closes(), 1); assert.ok(f.guests[0].terminated);
+  } finally { f.send({ version: 1, type: "terminate" }); await flush(); f.restore(); }
+});
+
+test("the kernel waits for the remaining snapshot budget before entering the guest", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const f = await fixture("dispose-request");
+  try {
+    f.send({ version: 1, type: "prepare", id: 1, wasm, approvedCapabilities: [] }); await flush();
+    f.send({ version: 1, type: "init", sdkApiVersion: 2, id: 2, source: "owned-source", config: {},
+      startDeadlineMs: performance.timeOrigin + now + 5000,
+      scene: { pick: false, write: true, shared: [{ name: "drive", commands: [] }] } });
+    await flush();
+    f.send({ version: 1, type: "event", id: 3,
+      window: { notBeforeMs: performance.timeOrigin + now + SANDBOX_LIMITS.workerResponseDeadlineMs / 2 + 20, keep: 0, panelReplay: true },
+      event: { sdkApiVersion: 2, type: "shared.snapshot", channel: "drive", version: { epoch: 1, revision: 1 },
+        view: {}, reset: false } });
+    await flush();
+    // Transport can finish before the replay. The guest still receives
+    // one event at a time and the replay result must precede its successor.
+    f.send({ version: 1, type: "event", id: 4, window: { notBeforeMs: performance.timeOrigin + now, keep: 0 },
+      event: { sdkApiVersion: 2, type: "shared.snapshot", channel: "drive", version: { epoch: 1, revision: 2 },
+        view: {}, reset: false } });
+    now += 19;
+    t.mock.timers.tick(20); await flush();
+    assert.deepEqual(f.replies.map(row => row.reply.type), ["prepared", "result"]);
+    now++;
+    t.mock.timers.tick(1); await flush();
+    assert.deepEqual(f.replies.map(({ reply }) => reply.type === "result" ? reply.id : reply.type), ["prepared", 2, 3, 4]);
+  } finally { f.send({ version: 1, type: "terminate" }); await flush(); f.restore(); }
+});
+
+test("the inner Worker receives a snapshot while the replay still awaits ui.set", async () => {
+  const f = await fixture("dispose-request");
+  try {
+    f.send({ version: 1, type: "prepare", id: 1, wasm, approvedCapabilities: [] }); await flush();
+    f.send({ version: 1, type: "init", sdkApiVersion: 2, id: 2, source: "owned-source", config: {}, ui: true,
+      startDeadlineMs: performance.timeOrigin + performance.now() + 5000,
+      scene: { pick: false, write: true, shared: [{ name: "drive", commands: [] }] } });
+    await flush();
+    const guest = f.guests[0];
+    guest.holdPanel = true;
+    const send = (id: number) => f.send({ version: 1, type: "event", id,
+      window: { notBeforeMs: performance.timeOrigin, keep: 0, panelReplay: id === 3 },
+      event: { sdkApiVersion: 2, type: "shared.snapshot", channel: "drive", version: { epoch: 1, revision: id },
+        view: {}, reset: false } });
+    send(3); await flush();
+    const batch = f.replies.at(-1)!.reply;
+    assert.ok(batch.type === "requests");
+    send(4); await flush();
+    assert.equal(guest.events.length, 2);
+    assert.equal(f.replies.at(-1)!.reply, batch);
+    f.send({ version: 1, type: "respond", actionId: batch.actionId, batchId: batch.batchId,
+      responsesJson: JSON.stringify([{ sdkApiVersion: 1, requestId: "1", ok: true, result: null }]) });
+    await flush();
+    guest.reply({ version: 1, type: "result", id: guest.events[1], ok: true, turnJson: turn() });
+    await flush();
+    assert.equal(guest.events.length, 2);
+    assert.deepEqual(f.replies.map(({ reply }) => reply.type === "result" ? reply.id : reply.type), ["prepared", 2, "requests", 3, 4]);
   } finally { f.send({ version: 1, type: "terminate" }); await flush(); f.restore(); }
 });

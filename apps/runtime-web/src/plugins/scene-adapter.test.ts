@@ -470,6 +470,41 @@ test("a single key at zero is a static pose for both local seconds and room anch
   adapter.dispose();
 });
 
+test("a clip pair requires a common time and two distinct grants before either pending pose changes", () => {
+  const root = new Group();
+  const resources = ["first", "second"].map(id => {
+    const node = new Group();
+    node.name = id;
+    root.add(node);
+    return { id, node: id, clip: id, actions: [], properties: { clip: "s" as const } };
+  });
+  const adapter = new PluginSceneAdapter(root, resources, resources.map(({ id }) =>
+    new AnimationClip(id, 1, [new VectorKeyframeTrack(`${id}.position`, [0, 1], [0, 0, 0, 1, 0, 0])])), pin);
+  const owner = adapter.bind({ ...pin, resources: resources.map(({ id }) =>
+    ({ ...write, logicalName: id, hostResource: `node:${id}`, property: "clip" as const })) },
+    new AbortController().signal, () => true, assert.fail, assert.fail);
+  owner.activate();
+  const clip = (name: string, positionMs: number, anchorServerTimeMs = 0) =>
+    ({ name, property: "clip" as const, value: { positionMs, anchorServerTimeMs, speed: 0 } });
+  const validate = (...payload: unknown[]) => validateSandboxRequest({
+    sdkApiVersion: 2, requestId: "1", operation: "scene.setClipPair", payload
+  });
+  const first = clip("first", 500), second = clip("second", 250);
+  assert.throws(() => validate(first));
+  assert.throws(() => validate(first, second, first));
+  assert.throws(() => validate(first, first));
+  assert.throws(() => validate(first, clip("second", 250, 1)));
+  assert.throws(() => validate(first, { ...second, value: 1 }));
+  assert.throws(() => validate(first, clip("second", -1)));
+  const pair = validate(first, second);
+  assert.ok(pair.operation === "scene.setClipPair");
+  assert.equal(owner.set(pair.payload), true);
+  assert.equal(owner.set([clip("first", 0), clip("other", 0)]), false);
+  adapter.draw({ now: () => 0, acquire: () => () => {} });
+  assert.deepEqual(root.children.map(node => node.position.x), [.5, .25]);
+  adapter.dispose();
+});
+
 test("switching moving clips between bindings keeps the clock running in either draw order", () => {
   const root = new Group();
   const resources = ["first", "second"].map(id => {

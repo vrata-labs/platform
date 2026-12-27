@@ -38,7 +38,12 @@ export type SceneUpdate = { name: string } & (
   | { property: "rotation"; value: Rotation }
   | { property: "pose"; value: { position: Position; rotation: Rotation } }
 );
-interface SceneRequest { sdkApiVersion: 2; requestId: string; operation: "scene.set"; payload: SceneUpdate }
+type Clip = { name: string; property: "clip"; value: PlaybackAnchor };
+export type ClipPair = [Clip, Clip];
+type SceneRequest = { sdkApiVersion: 2; requestId: string } & (
+  | { operation: "scene.set"; payload: SceneUpdate }
+  | { operation: "scene.setClipPair"; payload: ClipPair }
+);
 interface SeriesRequest { sdkApiVersion: 2; requestId: string; operation: "series.set"; payload: { name: string; points: number[] } }
 export interface SharedVersion { epoch: number; revision: number }
 export interface SharedRequest {
@@ -67,7 +72,7 @@ export function allowsLocalEvent(event: SandboxEvent, ui: boolean, access?: Loca
 export function allowsLocalRequest(request: Exclude<SandboxRequest, RoomPluginRequest>, ui: boolean, access?: LocalAccess) {
   switch (request.operation) {
     case "ui.set": case "ui.focus": return ui;
-    case "scene.set": return access?.write;
+    case "scene.set": case "scene.setClipPair": return access?.write;
     case "series.set": return access?.series;
     case "shared.send": return access?.shared?.some(ref => ref.name === request.payload.channel && ref.commands.includes(request.payload.name));
   }
@@ -165,6 +170,16 @@ export function validateSandboxRequest(raw: unknown): SandboxRequest {
     const { points } = request.payload;
     check(Array.isArray(points) && points.length <= ROOM_PLUGIN_V2_LIMITS.arrayItems
       && points.every(value => Number.isFinite(value) && Number.isFinite(Math.fround(value))));
+    return request;
+  }
+  if (request.operation === "scene.setClipPair") {
+    const pair = request.payload;
+    check(Array.isArray(pair) && pair.length === 2);
+    for (const clip of pair) {
+      sceneUpdate(clip);
+      check(clip.property === "clip" && typeof clip.value === "object");
+    }
+    check(pair[0].name !== pair[1].name && pair[0].value.anchorServerTimeMs === pair[1].value.anchorServerTimeMs);
     return request;
   }
   if (request.operation === "scene.set") {

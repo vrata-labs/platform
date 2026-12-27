@@ -12,6 +12,7 @@ export interface VmTurn {
   /** Bits in shared grant order, acknowledged only after the lifecycle succeeds. */
   deliveredSnapshots?: number;
   deliveredResets?: number;
+  deferredPanel?: boolean;
   requests: SandboxRequest[]; executionMs: number; jobs: number;
   lifecycle: "fulfilled" | "pending";
   /** Actual WASM buffer size, NOT VM heap usage or total Worker/browser memory. */
@@ -40,6 +41,7 @@ export class PluginVm {
   private readonly budget = new ExecutionBudget();
   private readonly helpers = new Map<string, QuickJSHandle>();
   private started = 0;
+  get turnStartedMs() { return this.started; }
   private active = false;
   private firstComputation = true;
   private phase: "new" | "initializing" | "ready" | "event" | "disposing" | "disposed" = "new";
@@ -126,7 +128,7 @@ export class PluginVm {
     try {
       const root = this.result(this.vm.evalCode(VM_BOOTSTRAP, "platform-bootstrap.js", { type: "global" }));
       try {
-        for (const name of ["configure", "bind", "begin", "invoke", "validateReturn", "collect", "deliveredSnapshots", "deliveredResets", "pending", "deliver", "code", "exceptionCode"]) this.helpers.set(name, this.vm.getProp(root, name));
+        for (const name of ["configure", "bind", "begin", "invoke", "validateReturn", "collect", "deliveredSnapshots", "deliveredResets", "deferredPanel", "pending", "deliver", "code", "exceptionCode"]) this.helpers.set(name, this.vm.getProp(root, name));
       } finally { root.dispose(); }
       this.guard();
     } catch (error) {
@@ -170,12 +172,12 @@ export class PluginVm {
     });
   }
 
-  event(eventJson: string): VmTurn {
+  event(eventJson: string, pacedSnapshot = false, panelReadyMs = 0, panelReplay = false): VmTurn {
     return this.turn(() => {
       if (this.phase !== "ready") throw new SandboxError("invalid_lifecycle");
       const event = validateSandboxEvent(parseRoomPluginJson(eventJson));
       if (!allowsLocalEvent(event, this.ui, this.access)) throw new SandboxError("capability_denied");
-      this.begin();
+      this.begin(pacedSnapshot && event.type === "shared.snapshot", panelReadyMs, panelReplay);
       this.phase = "event";
       this.lifecycleHandle = this.invoke("onEvent", eventJson);
     });
@@ -241,12 +243,14 @@ export class PluginVm {
       const requests = parseRoomPluginJson(json, { maxDepth: SANDBOX_LIMITS.dataDepth + 1 });
       if (!Array.isArray(requests) || requests.length > SANDBOX_LIMITS.requestQueueSize) throw new SandboxError("worker_protocol");
       const parsed = requests.map(request => this.ui || this.access?.write || this.access?.series || this.access?.shared ? validateSandboxRequest(request) : validateRoomPluginRequest(request));
-      let deliveredSnapshots = 0, deliveredResets = 0;
+      let deliveredSnapshots = 0, deliveredResets = 0, deferredPanel = false;
       if (this.access?.shared && lifecycle === "fulfilled") {
         const snapshots = this.call("deliveredSnapshots");
         try { deliveredSnapshots = this.vm.getNumber(snapshots); } finally { snapshots.dispose(); }
         const bits = this.call("deliveredResets");
         try { deliveredResets = this.vm.getNumber(bits); } finally { bits.dispose(); }
+        const deferred = this.call("deferredPanel");
+        try { deferredPanel = this.vm.getNumber(deferred) === 1; } finally { deferred.dispose(); }
       }
       const wasmMemoryBytes = this.module.getWasmMemory().buffer.byteLength;
       const ended = this.clock();
@@ -261,6 +265,7 @@ export class PluginVm {
       this.firstComputation = false;
       const turn = { requests: parsed, executionMs, jobs: this.jobs, wasmMemoryBytes, lifecycle,
         ...(deliveredSnapshots ? { deliveredSnapshots } : {}),
+        ...(deferredPanel ? { deferredPanel } : {}),
         ...(deliveredResets ? { deliveredResets } : {}) };
       if (this.phase === "disposed") this.close();
       return turn;
@@ -272,9 +277,11 @@ export class PluginVm {
     } finally { this.active = false; }
   }
 
-  private begin(): void {
+  private begin(pacedSnapshot = false, panelReadyMs = 0, panelReplay = false): void {
     const now = this.vm.newNumber(this.started);
-    try { this.call("begin", [now]).dispose(); } finally { now.dispose(); }
+    const ready = this.vm.newNumber(panelReadyMs);
+    const mode = this.phase === "event" ? this.vm.undefined : pacedSnapshot ? this.vm.true : this.vm.false;
+    try { this.call("begin", [now, mode, ready, panelReplay ? this.vm.true : this.vm.false]).dispose(); } finally { now.dispose(); ready.dispose(); }
   }
 
   private lifecycleState(): "fulfilled" | "pending" {

@@ -50,7 +50,7 @@ export function createRoomPluginBroker(input: {
     const proof = input.proof();
     if (!proof || now >= proof.deadlineMs) return denied("lease-expired");
     const capability = request.sdkApiVersion === 2 ? (request.operation === "shared.send" ? "shared.command.send"
-      : request.operation === "scene.set" ? "view.scene"
+      : request.operation === "scene.set" || request.operation === "scene.setClipPair" ? "view.scene"
       : request.operation === "series.set" ? "view.series" : "view.ui") : request.operation;
     if (request.sdkApiVersion === 1 && (!binding.approvedCapabilities.includes(request.operation)
       || !expected.approvedCapabilities.includes(request.operation))) return denied("capability-denied");
@@ -59,7 +59,8 @@ export function createRoomPluginBroker(input: {
     if (!input.lease.authorize(binding, capability)) return denied("lease-expired");
     const permit = input.lease.authorize(expected, capability);
     if (!permit || !input.lease.isCurrent(permit)) return denied("lease-expired");
-    requestTimes = requestTimes.filter(time => now - time < 1000); statusTimes = statusTimes.filter(time => now - time < 1000);
+    requestTimes = requestTimes.filter(time => now < time + 1000);
+    statusTimes = statusTimes.filter(time => now < time + 1000);
     if (requestTimes.length >= ROOM_PLUGIN_LIMITS.requestsPerSecond
       || request.operation === "status.set" && statusTimes.length >= ROOM_PLUGIN_LIMITS.statusUpdatesPerSecond) return denied("quota-exceeded");
     requestTimes.push(now);
@@ -76,7 +77,7 @@ export function createRoomPluginBroker(input: {
           return sent ? { sdkApiVersion: 1, requestId, ok: true, result: null } : denied("cancelled");
         });
       }
-      if (request.operation === "scene.set") {
+      if (request.operation === "scene.set" || request.operation === "scene.setClipPair") {
         if (!canCommit() || signal.aborted || !input.available() || !input.proof() || !input.lease.isCurrent(permit)) return denied("lease-expired");
         const result = input.scene?.set(request.payload);
         if (result === "lease-expired") return denied(result);

@@ -17,11 +17,12 @@ import type { RoomPluginRuntimeBinding } from "./runtime-dto.js";
 import type { RoomPluginTokenProof } from "./token-bound.js";
 import type { RoomPluginStatusRow } from "./status-view.js";
 import type { SessionControlPollerTimers } from "../session-control-poller.js";
+import type { SnapshotWindow } from "./kernel-protocol.js";
 
 export interface RoomPluginInstance {
   readonly state: string; readonly busy: boolean; readonly failure?: SandboxFailure;
   readonly startupTiming?: SandboxStartupTiming;
-  event(event: SandboxEvent, canDeliver?: () => boolean): Promise<unknown>; dispose(): Promise<unknown>; terminate(): void;
+  event(event: SandboxEvent, canDeliver?: () => boolean, window?: SnapshotWindow): Promise<unknown>; dispose(): Promise<unknown>; terminate(): void;
 }
 /** Platform seating facts for plugins; absent in runtimes without the adapter. */
 export interface RoomPluginSeatingHost {
@@ -441,7 +442,16 @@ export class RoomPluginController {
       // Block input before the first ui.set or scene.set reaches the host.
       let possibleReplays = 0;
       const inputPaused = () => possibleReplays > 0 || scene?.awaitingReplay();
-      const send = async (event: UiAction | ScenePick | PublicEvent | SharedEvent, attached = () => true) => {
+      let uiActive = false;
+      const activateUi = () => {
+        // A button may install the first callback, so wait for the initial
+        // cache and its scene frame, even when no callback ran yet.
+        const client = shared;
+        if (uiActive || !ui || (client && !client.initialSnapshotsReady())) return;
+        ui.view.activate(client && (() => inputPaused() ? () => false : client.beginEdit()));
+        uiActive = true;
+      };
+      const send = async (event: UiAction | ScenePick | PublicEvent | SharedEvent, attached = () => true, window?: SnapshotWindow) => {
         const panel = event.type === "ui.action";
         const permit = this.lease.authorize(binding, panel ? "input.ui" : event.type === "data.public" ? "data.public.read"
           : event.type === "shared.snapshot" || event.type === "shared.conflict" ? "shared.snapshot.read"
@@ -451,18 +461,33 @@ export class RoomPluginController {
           || (panel && !this.lease.authorize(binding, "view.ui"))) return false;
         // The kernel queues events in order. A draw already queued ahead of this
         // gesture would let the guest select a position the user has not seen.
-        if ((panel || event.type === "scene.pick") && shared && (inputPaused() || !shared.admitInput())) return false;
+        // A pending snapshot reports the rejected gesture even when its outcome
+        // is also waiting for the same scene frame.
+        const gesture = panel || event.type === "scene.pick";
+        if (gesture && shared && (!shared.admitInput() || inputPaused())) return false;
+        const releaseInput = gesture || event.type === "data.public" ? shared?.reserveInput() : undefined;
         // Direct snapshots already have a per-channel draw fence in sharedClient.
         const mayReplay = shared && event.type !== "shared.snapshot";
         if (mayReplay) possibleReplays++;
         try {
           const result = await entry.instance.event(event, () => attached() && entry.state === "running" && localLive()
-            && token === entry.admittedToken && this.lease.isCurrent(permit));
+            && token === entry.admittedToken && this.lease.isCurrent(permit), window);
+          if (event.type === "shared.outcome" && result && typeof result === "object"
+            && "deferredPanel" in result && result.deferredPanel === true) shared?.deferOutcomePanel(event.channel);
+          if (event.type === "shared.snapshot" && result && typeof result === "object"
+            && "requestCount" in result && typeof result.requestCount === "number") {
+            // A terminal panel redraw carries its only batch in the result.
+            const batches = "turnCount" in result && typeof result.turnCount === "number" && !("redrawPanel" in result)
+              ? result.turnCount - 1 : 1;
+            shared?.snapshotProcessed(result.requestCount, batches,
+              "deferredPanel" in result && result.deferredPanel === true, window);
+          }
           if (shared && scene && !await scene.whenDrawn()) return false;
           if (current() && shared) {
             const drawn = result && typeof result === "object" && "deliveredSnapshots" in result
               && typeof result.deliveredSnapshots === "number" ? result.deliveredSnapshots : 0;
             shared.acknowledge(event.type === "shared.snapshot" ? event : undefined, drawn);
+            activateUi();
             acknowledgeResets(entry, result);
           }
           return true;
@@ -474,6 +499,7 @@ export class RoomPluginController {
           return false;
         } finally {
           if (mayReplay) possibleReplays--;
+          releaseInput?.();
         }
       };
       let shared: ReturnType<typeof sharedClient> | undefined;
@@ -484,7 +510,7 @@ export class RoomPluginController {
         if (!socket) throw new RoomPluginRuntimeError("lease-expired");
         const live = () => localLive() && this.input.pluginSocket?.() === socket && !!this.lease.authorize(binding, "shared.snapshot.read");
         shared = sharedClient(socket, binding, artifact.manifest.channels, entry.sharedMemory ??= new Map(), signal,
-          this.clock, this.timers, live, event => send(event, live), unsupported => {
+          this.clock, this.timers, live, (event, window) => send(event, live, window), unsupported => {
             if (!current()) return;
             if (unsupported) this.failEntry(entry, "unsupported-version", "shared-event-failed");
             else { this.suspendClient(entry, "availability-changed"); this.render(); }
@@ -542,6 +568,7 @@ export class RoomPluginController {
           });
         }
         const reply = broker(request, action, canCommit, actionToken, remainingMs);
+        shared?.requestDispatched();
         if (!binding.client) return reply;
         return "ok" in reply ? finish(reply) : reply.then(finish);
       };
@@ -554,7 +581,7 @@ export class RoomPluginController {
       }
       this.startupTiming = instance.startupTiming ? { ...instance.startupTiming } : null;
       entry.instance = instance; entry.state = "running";
-      ui?.view.activate(shared && (() => inputPaused() ? () => false : shared.beginEdit()));
+      activateUi();
       scene?.activate();
       shared?.subscribe();
       if (!current()) return;
@@ -589,7 +616,7 @@ export class RoomPluginController {
           }));
         }
       }
-      this.notifyConnection(entry); this.notifySeating(entry, false); this.render();
+      this.notifyConnection(entry, shared); this.notifySeating(entry, false); this.render();
     } catch (error) {
       if (!current()) return;
       if (proof && error instanceof RoomPluginHttpError && this.handleAccessFailure(error, proof)) return;
@@ -616,18 +643,19 @@ export class RoomPluginController {
     } finally { if (entry.generation === generation) entry.starting = false; }
   }
 
-  private notifyConnection(entry: Entry): void {
+  private notifyConnection(entry: Entry, shared?: ReturnType<typeof sharedClient>): void {
     if (!this.available() || entry.state !== "running" || !entry.instance) return;
     const state = this.input.context().connection;
     if (entry.connection === state) return;
     entry.connection = state;
     const generation = entry.generation;
+    const release = shared?.reserveInput();
     void entry.instance.event({ sdkApiVersion: 1, type: "room.connection", state }).then(result => {
       if (generation === entry.generation && entry.state === "running") acknowledgeResets(entry, result);
     }).catch(error => {
       if (this.entries.get(entry.binding.bindingId) !== entry || generation !== entry.generation || entry.state === "suspended") return;
       this.failEntry(entry, error instanceof SandboxError ? error.code : "host-unavailable", "connection-event-failed");
-    });
+    }).finally(release);
   }
   private notifySeating(entry: Entry, changed: boolean, forced = false): void {
     const seating = this.input.seating;

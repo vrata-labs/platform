@@ -5,6 +5,7 @@ import {
 } from "@vrata/room-plugin-sdk";
 import { SANDBOX_FAILURES, SANDBOX_LIMITS, SandboxError, type SandboxFailure, type GuestExceptionHint } from "./limits.js";
 import type { WorkerCommand, WorkerReply } from "./protocol.js";
+import { firstSlotDeadline, isSharedInput, isSharedNotice, snapshotBatchDeadline, snapshotDeadline, waitForSnapshotWindow } from "./kernel-protocol.js";
 import type { VmTurn } from "./vm.js";
 import { allowsLocalEvent, allowsLocalRequest, validateSandboxEvent, validateSandboxRequest, type SandboxEvent, type SandboxRequest } from "./ui-protocol.js";
 
@@ -16,6 +17,8 @@ export interface SandboxWorker {
   terminate(): void;
 }
 export interface PluginActionResult extends VmTurn {
+  /** One final ui.set returned to the broker without a guest continuation. */
+  redrawPanel?: true;
   /** Total measured VM work across resumed turns; each reply is separately <=50ms. */
   maxTurnExecutionMs: number;
   turnCount: number;
@@ -24,6 +27,8 @@ export interface PluginActionResult extends VmTurn {
 interface Pending { command: WorkerCommand; awaitingStart: boolean; resolve(turn: VmTurn): void; reject(error: SandboxError): void }
 interface Action {
   command: WorkerCommand;
+  inTransit?: boolean;
+  waitForSlot: boolean;
   promise: Promise<PluginActionResult>;
   resolve(turn: PluginActionResult): void;
   reject(error: SandboxError): void;
@@ -132,6 +137,10 @@ export class PluginSupervisor {
   }
 
   event(event: SandboxEvent): Promise<PluginActionResult> {
+    return this.enqueueEvent(event);
+  }
+
+  enqueueEvent(event: SandboxEvent, keep?: number, panelReadyMs?: number, mode?: "panelReplay" | "successor"): Promise<PluginActionResult> {
     if (this.currentState !== "ready") return Promise.reject(new SandboxError("instance_closed"));
     try {
       const validated = validateSandboxEvent(event), eventJson = JSON.stringify(validated);
@@ -145,7 +154,9 @@ export class PluginSupervisor {
         queued.command = { version: 1, id: queued.command.id, type: "event", eventJson };
         this.queue.push(queued); return queued.promise;
       }
-      return this.enqueue({ version: 1, id: ++this.nextId, type: "event", eventJson });
+      return this.enqueue({ version: 1, id: ++this.nextId, type: "event", eventJson, keep, panelReadyMs, panelReplay: mode === "panelReplay" },
+        isSharedNotice(validated) || isSharedInput(validated, this.access?.shared),
+        mode === "successor" && validated.type === "shared.snapshot" && keep !== undefined);
     } catch { return Promise.reject(new SandboxError("invalid_input")); }
   }
 
@@ -159,14 +170,22 @@ export class PluginSupervisor {
 
   terminate(): void { if (!this.isClosed()) this.fail("instance_closed"); }
 
-  private enqueue(command: WorkerCommand): Promise<PluginActionResult> {
+  private enqueue(command: WorkerCommand, waitForSlot = false, overlapReplay = false): Promise<PluginActionResult> {
     if (this.isClosed()) return Promise.reject(new SandboxError(this.failureCode ?? "instance_closed"));
     if (this.queue.length >= SANDBOX_LIMITS.requestQueueSize) {
       this.fail("host_queue_limit"); return Promise.reject(new SandboxError("host_queue_limit"));
     }
     let resolve!: Action["resolve"], reject!: Action["reject"];
     const promise = new Promise<PluginActionResult>((yes, no) => { resolve = yes; reject = no; });
-    this.queue.push({ command, promise, resolve, reject }); this.flush(); return promise;
+    const inTransit = overlapReplay && this.activeAction?.command.type === "event" && !this.queue.length;
+    this.queue.push({ command, waitForSlot, promise, resolve, reject, inTransit });
+    if (inTransit) {
+      // The guest holds this one event until the previous lifecycle settles.
+      // Its response still belongs to the next action, with its own watchdog.
+      try { this.worker.postMessage(command, []); }
+      catch { this.fail("worker_error"); }
+    } else this.flush();
+    return promise;
   }
 
   private flush(): void {
@@ -189,15 +208,35 @@ export class PluginSupervisor {
     const deadline = started + lifetime, abort = new AbortController(); this.actionAbort = abort;
     this.actionTimer = setTimeout(() => this.fail(this.pending?.awaitingStart ? "lease_expired" : "lifecycle_timeout"), lifetime);
     try {
-      let turn = await this.exchange(action.command);
+      // The supervisor charges after QuickJS, so its slot cannot expire
+      // earlier. Wait before starting the Worker's response watchdog.
+      if (action.waitForSlot) {
+        const release = firstSlotDeadline(this.requestTimes);
+        if (release > this.clock()) await waitForSnapshotWindow(release, this.clock);
+        this.checkAction(deadline);
+      }
+      let turn = await this.exchange(action.command, action.inTransit);
       let executionMs = 0, jobs = 0, maxTurnExecutionMs = 0, turnCount = 0, requestCount = 0;
       const requests: SandboxRequest[] = [];
       for (;;) {
         this.checkAction(deadline);
         executionMs += turn.executionMs; jobs += turn.jobs; maxTurnExecutionMs = Math.max(maxTurnExecutionMs, turn.executionMs); turnCount++;
+        if (turn.requests.length) {
+          // The Worker has already replied. Wait outside its watchdog, but
+          // inside the original action deadline, including resumed turns.
+          if (action.command.type === "event" && action.command.keep !== undefined) {
+            const release = snapshotBatchDeadline(this.requestTimes, requestCount, turn.requests.length,
+              this.access?.shared, this.clock());
+            const reserve = requestCount ? 0 : snapshotDeadline(this.requestTimes, action.command.keep);
+            await waitForSnapshotWindow(Math.max(release, reserve), this.clock);
+            this.checkAction(deadline);
+          }
+          this.chargeRequests(turn.requests);
+        }
         requestCount += turn.requests.length; requests.push(...turn.requests);
         if (requests.length > SANDBOX_LIMITS.requestQueueSize) requests.splice(0, requests.length - SANDBOX_LIMITS.requestQueueSize);
-        if (turn.lifecycle === "fulfilled") return { ...turn, requests, executionMs, jobs, maxTurnExecutionMs, turnCount, requestCount };
+        if (turn.lifecycle === "fulfilled") return { ...turn, requests, executionMs, jobs, maxTurnExecutionMs, turnCount, requestCount,
+          ...(turn.requests.length ? { redrawPanel: true } : {}) };
         const responses: RoomPluginResponse[] = [];
         const pending: Array<Promise<RoomPluginResponse>> = [];
         // Invoking a broker is synchronous, so its lease/identity check and
@@ -249,7 +288,7 @@ export class PluginSupervisor {
     if (now >= deadline) throw new SandboxError("lifecycle_timeout");
   }
 
-  private exchange(command: WorkerCommand): Promise<VmTurn> {
+  private exchange(command: WorkerCommand, inTransit = false): Promise<VmTurn> {
     if (this.isClosed() || this.pending) return Promise.reject(new SandboxError("instance_closed"));
     return new Promise((resolve, reject) => {
       const awaitingStart = command.type === "init" && command.sdkApiVersion === 2;
@@ -259,6 +298,7 @@ export class PluginSupervisor {
         if (!Number.isFinite(remaining) || remaining <= 0) { this.fail("lease_expired"); return; }
         this.timer = setTimeout(() => this.fail("lease_expired"), Math.ceil(Math.min(remaining, SANDBOX_LIMITS.bindingLeaseMs)));
       } else this.timer = setTimeout(() => this.fail("worker_timeout"), SANDBOX_LIMITS.workerResponseDeadlineMs);
+      if (inTransit) return;
       try { this.worker.postMessage(command, command.type === "init" && command.startPort ? [command.startPort] : []); }
       catch { this.fail("worker_error"); }
     });
@@ -272,6 +312,16 @@ export class PluginSupervisor {
 
   private validMemory(bytes: number): boolean {
     return Number.isSafeInteger(bytes) && bytes >= SANDBOX_LIMITS.wasmInitialMemoryBytes && bytes <= SANDBOX_LIMITS.wasmMaxMemoryBytes;
+  }
+
+  private chargeRequests(requests: SandboxRequest[]) {
+    const now = this.clock(); if (!Number.isFinite(now) || now < 0) throw new SandboxError("host_error");
+    const requestTimes = this.requestTimes.filter(time => now < time + 1000);
+    const statusTimes = this.statusTimes.filter(time => now < time + 1000);
+    const statuses = requests.filter(request => request.operation === "status.set").length;
+    if (requestTimes.length + requests.length > SANDBOX_LIMITS.requestsPerSecond) throw new SandboxError("bridge_rate_limit");
+    if (statusTimes.length + statuses > SANDBOX_LIMITS.statusUpdatesPerSecond) throw new SandboxError("status_rate_limit");
+    this.requestTimes = [...requestTimes, ...requests.map(() => now)]; this.statusTimes = [...statusTimes, ...Array.from({ length: statuses }, () => now)];
   }
 
   private reply(reply: WorkerReply): void {
@@ -309,16 +359,21 @@ export class PluginSupervisor {
       if (reply.ok !== true || typeof reply.turnJson !== "string") throw new SandboxError("worker_protocol");
       // The turn object and requests array wrap each independently validated request.
       const turn = parseRoomPluginJson(reply.turnJson, { maxBytes: SANDBOX_LIMITS.workerTurnBytes, maxDepth: SANDBOX_LIMITS.dataDepth + 2 }) as unknown as VmTurn;
-      if (!turn || Object.keys(turn).length !== 5 + Number(turn.deliveredResets !== undefined) + Number(turn.deliveredSnapshots !== undefined)
+      if (!turn || Object.keys(turn).length !== 5 + Number(turn.deliveredResets !== undefined) + Number(turn.deliveredSnapshots !== undefined) + Number(turn.deferredPanel !== undefined)
+        || (turn.deferredPanel !== undefined && (turn.deferredPanel !== true || (!turn.deliveredSnapshots &&
+          (turn.lifecycle !== "fulfilled" || pending.command.type !== "event" || JSON.parse(pending.command.eventJson).type !== "shared.outcome"))))
         || !["requests", "executionMs", "jobs", "wasmMemoryBytes", "lifecycle"].every(key => Object.hasOwn(turn, key))
         || [turn.deliveredSnapshots, turn.deliveredResets].some(bits => bits !== undefined && (turn.lifecycle !== "fulfilled"
           || !Number.isSafeInteger(bits) || bits <= 0 || bits >= 2 ** (this.access?.shared?.length ?? 0)))
         || typeof turn.executionMs !== "number" || turn.executionMs < 0 || turn.executionMs > SANDBOX_LIMITS.handlerBudgetMs
         || !Number.isInteger(turn.jobs) || turn.jobs < 0 || turn.jobs > SANDBOX_LIMITS.jobsPerTurn || !this.validMemory(turn.wasmMemoryBytes)
         || !["pending", "fulfilled"].includes(turn.lifecycle) || !Array.isArray(turn.requests) || turn.requests.length > SANDBOX_LIMITS.requestQueueSize
-        || (turn.requests.length > 0) !== (turn.lifecycle === "pending")) throw new SandboxError("worker_protocol");
+        || (!turn.requests.length && turn.lifecycle === "pending")) throw new SandboxError("worker_protocol");
       roomPluginUtf8ByteLength(JSON.stringify(turn.requests), SANDBOX_LIMITS.messageBytes);
       const requests = turn.requests.map(validateSandboxRequest);
+      if (turn.lifecycle === "fulfilled" && requests.length && !(pending.command.type === "event" && pending.command.panelReplay
+        && pending.command.keep !== undefined && turn.deliveredSnapshots === 1 && !turn.deferredPanel
+        && requests.length === 1 && requests[0].operation === "ui.set")) throw new SandboxError("worker_protocol");
       let lastId = this.lastRequestId;
       for (const request of requests) {
         const id = Number(request.requestId);
@@ -327,12 +382,6 @@ export class PluginSupervisor {
         if (request.sdkApiVersion === 2 ? !allowsLocalRequest(request, this.ui, this.access)
           : !this.approved.includes(request.operation)) throw new SandboxError("capability_denied");
       }
-      const now = this.clock(); if (!Number.isFinite(now) || now < 0) throw new SandboxError("host_error");
-      const requestTimes = this.requestTimes.filter(time => now - time < 1000), statusTimes = this.statusTimes.filter(time => now - time < 1000);
-      const statuses = requests.filter(request => request.operation === "status.set").length;
-      if (requestTimes.length + requests.length > SANDBOX_LIMITS.requestsPerSecond) throw new SandboxError("bridge_rate_limit");
-      if (statusTimes.length + statuses > SANDBOX_LIMITS.statusUpdatesPerSecond) throw new SandboxError("status_rate_limit");
-      this.requestTimes = [...requestTimes, ...requests.map(() => now)]; this.statusTimes = [...statusTimes, ...Array.from({ length: statuses }, () => now)];
       this.lastRequestId = lastId; this.memoryBytes = turn.wasmMemoryBytes;
       clearTimeout(this.timer); this.timer = undefined; this.pending = undefined;
       pending.resolve({ ...turn, requests });

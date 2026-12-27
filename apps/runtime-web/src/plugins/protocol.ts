@@ -4,7 +4,7 @@ import type { GuestExceptionHint, SandboxFailure } from "./limits.js";
 export type WorkerCommand =
   | { version: 1; id: number; type: "prepare"; wasm: WebAssembly.Module; approvedCapabilities: readonly RoomPluginCapability[] }
   | { version: 1; id: number; type: "init"; sdkApiVersion: 1 | 2; ui?: boolean; scene?: import("./ui-protocol.js").LocalAccess; startDeadlineMs?: number; startPort?: MessagePort; source: string; configJson: string }
-  | { version: 1; id: number; type: "event"; eventJson: string }
+  | { version: 1; id: number; type: "event"; eventJson: string; keep?: number; panelReadyMs?: number; panelReplay?: boolean }
   | { version: 1; id: number; type: "respond"; responsesJson: string }
   | { version: 1; id: number; type: "dispose" };
 
