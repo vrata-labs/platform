@@ -9,6 +9,7 @@ import type { RoomPluginBlobStorage } from "./blob-storage.js";
 import { loadPluginScene } from "./local-binding.js";
 import { releasePackagePart } from "./package-http-service.js";
 import { readExternal, type ExternalRead } from "./external-reader.js";
+import { writeExternal } from "./external-writer.js";
 
 const uuid = (id: unknown) => typeof id === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 interface ServerRequest {
@@ -16,6 +17,7 @@ interface ServerRequest {
   roomInstance: string;
   sessionId: string;
   readExternal?: true;
+  writeExternal?: { command: unknown; expiresAtMs: number };
   authorize?: Omit<ServerPluginAuthorization, "roomInstance"> & {
     identityId: string; authorityRevision: number; roomAdministratorAssignmentId: string | null;
   };
@@ -43,10 +45,11 @@ function validAuthorization(value: NonNullable<ServerRequest["authorize"]>) {
 export async function releaseServerPlugins(storage: Storage, session: VerifiedRoomRequestV2, input: unknown,
   response: ServerResponse, getBlobs: () => RoomPluginBlobStorage) {
   response.setHeader("cache-control", "no-store");
-  const { handler, roomInstance, sessionId, module, authorize, readExternal: read } = (input ?? {}) as ServerRequest;
+  const { handler, roomInstance, sessionId, module, authorize, readExternal: read, writeExternal: write } = (input ?? {}) as ServerRequest;
   if (!roomInstance || roomInstance !== session.roomInstance || sessionId !== session.sessionId
     || (authorize !== undefined && (module !== undefined || !validAuthorization(authorize)))
     || (read !== undefined && (read !== true || authorize?.action.kind !== "subscribe"))
+    || (write !== undefined && (!handler || authorize?.action.kind !== "command" || !Number.isSafeInteger(write?.expiresAtMs)))
     || (handler !== null && (!uuid(handler?.instanceId) || typeof handler.generation !== "string"
       || !/^[1-9]\d{0,18}$/.test(handler.generation)))
     || (module !== undefined && (!uuid(module?.bindingId) || !uuid(module?.packageId)
@@ -59,6 +62,7 @@ export async function releaseServerPlugins(storage: Storage, session: VerifiedRo
   const actor = { actorType: "room-session" as const, proof: { tenantId, roomId, identityId, participantId, authEpoch },
     expiresAtSeconds: session.expiresAtSeconds };
   const denied = () => json(response, 403, { error: "plugin_action_denied" });
+  let deliveryUnknown = false;
   try {
     if (authorize) {
       if (authorize.identityId !== identityId || authorize.authorityRevision !== session.authority.revision
@@ -69,20 +73,34 @@ export async function releaseServerPlugins(storage: Storage, session: VerifiedRo
       const cancellation = new AbortController();
       const cancel = () => cancellation.abort();
       response.once("close", cancel);
-      const decide = async (capture?: (target: ExternalRead) => void) => {
+      const decide = async (capture?: (target: ExternalRead) => void, action = authorize.action) => {
         const scene = await loadPluginScene(storage, roomId);
         if (Date.now() >= leaseExpiresAtMs || response.destroyed || cancellation.signal.aborted) return false;
         return storage.roomPluginAccess.server({ ...actor,
           serverAuthority: { role: session.role, isOwner: session.isOwner, revision: session.authority.revision },
           roomAdministratorAssignmentId: session.roomAdministratorAssignmentId
-        }, handler, scene).authorize({ ...authorize, roomInstance }, capture);
+        }, handler, scene).authorize({ ...authorize, roomInstance, action }, capture,
+          write && action.kind === "outcome" ? "external-result" : undefined);
       };
       let timer: NodeJS.Timeout | undefined;
       try {
         const timeout = new Promise<false>(resolve => { timer = setTimeout(() => { cancel(); resolve(false); }, remaining); });
         let target: ExternalRead | undefined;
-        const allowed = await Promise.race([decide(read ? value => { target = value; } : undefined), timeout]);
+        const allowed = await Promise.race([decide(read || write ? value => { target = value; } : undefined), timeout]);
         if (!allowed || Date.now() >= leaseExpiresAtMs || response.destroyed) return denied();
+        if (write && handler && authorize.action.kind === "command") {
+          const expires = Math.min(leaseExpiresAtMs, write.expiresAtMs);
+          if (!target || Date.now() >= expires) return denied();
+          const result = await writeExternal(target, write.command, authorize.action.operation, handler, participantId,
+            expires, cancellation.signal, () => decide(() => {}));
+          if (result.status === "denied") return denied();
+          deliveryUnknown = true;
+          const outcome = { kind: "outcome" as const, channel: authorize.action.channel, senderIdentityId: identityId };
+          if (!await Promise.race([decide(undefined, outcome), timeout]) || response.destroyed || Date.now() >= expires) {
+            return json(response, 503, { error: "plugin_outcome_unavailable" });
+          }
+          return json(response, 200, { allowed: true, leaseExpiresAtMs, result });
+        }
         if (read) {
           if (!target) return denied();
           // HTTPS must never hold the room lock. Recheck the whole grant after I/O.
@@ -113,11 +131,13 @@ export async function releaseServerPlugins(storage: Storage, session: VerifiedRo
     }
   } catch (error) {
     if (response.headersSent) throw error;
-    if (error instanceof PluginHandlerReplaced) return json(response, 409, { error: "surface_handler_replaced" });
+    const delivery = deliveryUnknown ? { deliveryUnknown } : {};
+    if (error instanceof PluginHandlerReplaced) return json(response, 409, { error: "surface_handler_replaced", ...delivery });
     if (error instanceof IdentityStorageError && error.code === "room_blocked") {
-      return json(response, 403, { error: "room_access_denied" });
+      return json(response, 403, { error: "room_access_denied", ...delivery });
     }
+    if (deliveryUnknown) return json(response, 503, { error: "plugin_outcome_unavailable" });
     if (authorize && error instanceof IdentityStorageError) return denied();
-    json(response, 503, { error: "plugin_configuration_unavailable" });
+    json(response, 503, { error: "plugin_configuration_unavailable", ...(write ? { deliveryUnknown: false } : {}) });
   }
 }

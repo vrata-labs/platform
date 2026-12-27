@@ -339,17 +339,23 @@ class RoomBindings {
           signal: lifetime.signal, current,
           member: member => this.members.has(member) && this.isLive(member)
             && !!this.configuration && performance.now() < this.configuration.sessionDeadline(member.session),
-          authorize: async (member, action, signal, receive) => {
+          authorize: async (member, action, signal, receive, write) => {
             // Only external reads are repeatable. A library edit can invalidate
             // the request revision without replacing this generation.
             const external = !slot.binding.roomSha256 && action.kind === "subscribe";
             for (let attempt = 0; attempt < 2; attempt++) {
               const grant = this.configuration;
-              if (!grant || !current() || signal.aborted) return 0;
+              if (!grant || !current() || signal.aborted) {
+                if (write) receive?.({ status: "denied" });
+                return 0;
+              }
               try {
-                const until = await grant.authorize(slot.binding, member.session, member.token, action, signal, receive);
+                const until = await grant.authorize(slot.binding, member.session, member.token, action, signal, receive, write);
                 if (!until || this.revision === grant.snapshot.revision) return until;
               } catch (error) {
+                if (write && (error instanceof ActionDenied || (error instanceof RoomAccessDenied && !error.deliveryUnknown))) {
+                  receive?.({ status: "denied" });
+                }
                 if (error instanceof RoomAccessDenied && !signal.aborted) this.revokeAccess();
                 if (!(error instanceof ActionDenied)) {
                   if (receive && !signal.aborted) throw error;

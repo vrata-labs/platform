@@ -208,8 +208,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         const descriptor = binding.descriptor;
         if (!descriptor || pkg.manifest.schemaVersion !== 2) return false;
         if (descriptor.owner === "external") {
-          if (!descriptor.capabilities.includes("shared.snapshot.read") || descriptor.capabilities.includes("shared.command.send")
-            || descriptor.catalogRefs.some(ref => ref.access !== "read") || pkg.manifest.roomSha256) return false;
+          if (!descriptor.capabilities.includes("shared.snapshot.read") || pkg.manifest.roomSha256) return false;
         } else if (!descriptor.capabilities.includes("room.execute") || !descriptor.channels.some(c => c.owner === "room")
           || !pkg.manifest.roomSha256) return false;
         const policy = bindingPolicy ?? (() => serverBindingPolicy(tx, binding, scene));
@@ -221,14 +220,16 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         }
       };
       return {
-        async authorize(request, capture) {
+        async authorize(request, capture, phase) {
           const { roomInstance, revision, bindingId, generation, packageId, artifactSha256, descriptorSha256,
             leaseExpiresAtMs, action } = structuredClone(request);
           if (!actor.serverAuthority || !Number.isSafeInteger(leaseExpiresAtMs) || now() >= leaseExpiresAtMs
             || (action.kind !== "command" && action.kind !== "subscribe" && action.kind !== "outcome")
             || (action.kind === "outcome" && action.senderIdentityId !== actor.proof.identityId)) return false;
           const allowed = await transact(async tx => {
-            if (tx.roomInstance !== roomInstance || tx.state.revision !== revision) return false;
+            // Only a result already received from the owner may outlive an unrelated library edit.
+            const releasing = phase === "external-result" && action.kind === "outcome";
+            if (tx.roomInstance !== roomInstance || (releasing ? tx.state.revision < revision : tx.state.revision !== revision)) return false;
             const pkg = await tx.getPackage(packageId);
             if (!pkg || pkg.artifactSha256 !== artifactSha256) return false;
             const binding = await tx.getBinding(pkg.pluginId);
@@ -237,10 +238,15 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
               || (action.kind === "outcome" && !binding.descriptor.capabilities.includes("shared.command.send"))
               || !eligible(tx, binding, pkg)) return false;
             const channel = binding.descriptor.channels.find(c => c.name === action.channel);
-            if (!channel || (channel.owner === "external" && action.kind !== "subscribe")) return false;
+            if (!channel || (releasing && channel.owner !== "external")) return false;
+            if (channel.owner === "external" && action.kind !== "subscribe") {
+              const ref = binding.descriptor.catalogRefs.find(r => r.logicalName === channel.catalogRef);
+              if (!handler || ref?.access !== "write" || (action.kind === "command" && !capture)) return false;
+            }
             // Memory authority can change during either read. No await between the fence and the matrix.
             check(tx);
             const permitted = now() < leaseExpiresAtMs && leaseExpiresAtMs <= leaseLimit(tx)
+              && (channel.owner !== "external" || allowsPluginChannel(binding, tx.sessionRoles ?? [], { kind: "read", channel: channel.name }))
               && allowsPluginChannel(binding, tx.sessionRoles ?? [], action.kind === "command"
                 ? action : { kind: "read", channel: action.channel });
             if (permitted && capture) {
@@ -267,6 +273,8 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
             if (!binding.descriptor || pkg.manifest.schemaVersion !== 2 || !eligible(tx, binding, pkg)) continue;
             const { bindingId, generation, packageId, artifactSha256, config } = binding;
             bindings.push({ bindingId, generation, packageId, artifactSha256, config, manifest: pkg.manifest,
+              ...(binding.descriptor.owner === "external" && binding.descriptor.capabilities.includes("shared.command.send")
+                ? { externalCommandEnabled: true } : {}),
               channels: binding.descriptor.channels.map(({ name: channel, permissions }) => ({
                 name: channel,
                 readers: ROOM_PLUGIN_ACCESS_ROLES.filter(role => allowsPluginChannel(binding, [role], { kind: "read", channel })),

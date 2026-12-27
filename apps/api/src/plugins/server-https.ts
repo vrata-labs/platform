@@ -40,8 +40,15 @@ async function responseBytes(response: IncomingMessage, maxBytes: number) {
   return Buffer.concat(chunks, size);
 }
 
+export interface ConnectionContext {
+  signal: AbortSignal;
+  scope: import("./external-reader.js").ExternalRead["scope"];
+  beforeSend?: () => Promise<() => void>;
+}
+
 export async function exchange(entry: ServerConnection, directory: string, policy: ServerConnection["methods"][number],
-  payload: unknown, signal: AbortSignal, checkDeadline: () => void, scope?: import("./external-reader.js").ExternalRead["scope"]) {
+  payload: unknown, signal: AbortSignal, checkDeadline: () => void, context?: ConnectionContext) {
+  const scope = context?.scope;
   const { maxBytes } = entry;
   if (policy.method === "GET" && payload !== undefined) throw Error();
   const body = policy.method === "POST"
@@ -73,11 +80,15 @@ export async function exchange(entry: ServerConnection, directory: string, polic
       req.on("error", reject);
       req.on("upgrade", () => reject(Error()));
       // Node assigns the socket on the next tick. Do not queue bytes before that point.
-      req.once("socket", assigned => {
+      req.once("socket", async assigned => {
         try {
           if (assigned !== socket || socket.destroyed) throw Error();
+          checkDeadline();
+          const commitSend = context?.beforeSend && await context.beforeSend();
+          if (socket.destroyed || req.destroyed) throw Error();
           req.setHeader("Authorization", `Bearer ${key}`);
           checkDeadline();
+          commitSend?.();
           req.end(body);
         } catch (error) {
           req.destroy();

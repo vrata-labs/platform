@@ -17,7 +17,7 @@ export interface Host extends Omit<TransitionHost, "manifest" | "actorGeneration
   current(): boolean;
   member(member: Member): boolean;
   authorize(actor: Pick<Member, "session" | "token">, action: PluginAction, signal: AbortSignal,
-    receive?: (snapshot: unknown) => void): Promise<number>;
+    receive?: (value: unknown) => void, write?: { command: RoomPluginV2CommandMessage; deadline: number }): Promise<number>;
 }
 
 interface Position {
@@ -45,6 +45,7 @@ interface Ticket {
   participantId: string;
   channel: string;
   epoch: number;
+  maxExternalRevision?: number;
   deadline: number;
   canonical?: string;
   outcome?: Outcome;
@@ -52,8 +53,10 @@ interface Ticket {
 
 class CommandKeys {
   private readonly tickets = new Map<string, Ticket>();
+  // Survives socket/queue replacement and ticket expiry. Only a definitive answer clears it.
+  pendingExternal?: string;
 
-  issue(member: Member, channel: string, epoch: number) {
+  issue(member: Member, channel: string, epoch: number, maxExternalRevision?: number) {
     const now = performance.now();
     for (const [id, ticket] of this.tickets) {
       if (ticket.deadline > now) break;
@@ -63,7 +66,7 @@ class CommandKeys {
     const commandId = randomUUID();
     const { identityId, participantId } = member.session;
     const deadline = now + retryWindowMs;
-    this.tickets.set(commandId, { identityId, participantId, channel, epoch, deadline });
+    this.tickets.set(commandId, { identityId, participantId, channel, epoch, deadline, maxExternalRevision });
     return { status: "issued", commandId, epoch, validForMs: retryWindowMs, until: deadline } as const;
   }
 
@@ -173,16 +176,16 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
   }
 
   function issueKey(member: Member, channel: string) {
-    if (external.has(channel) || !host.current() || !host.member(member) || member.socket.aborted || member.authority.aborted) {
+    if (!host.current() || !host.member(member) || member.socket.aborted || member.authority.aborted) {
       return { status: "denied" } as const;
     }
     const access = host.binding.channels.find(c => c.name === channel);
     if (!access || !allowed(member, access.readers) || !access.commands.some(c => allowed(member, c.roles))) {
       return { status: "denied" } as const;
     }
-    const position = positions.get(channel);
-    if (!position) return { status: "invalid" } as const;
-    return keys.issue(member, channel, position.snapshot.epoch);
+    const snapshot = externalSnapshots.get(channel) ?? positions.get(channel)?.snapshot;
+    if (!snapshot) return { status: "invalid" } as const;
+    return keys.issue(member, channel, snapshot.epoch, externalSnapshots.get(channel)?.revision);
   }
 
   async function submit(member: Member, channel: string,
@@ -198,14 +201,12 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
       && session.roomAdministratorAssignmentId === roomAdministratorAssignmentId;
     if (!live()) return { status: "denied" };
     const definition = manifest.channels?.find(c => c.name === channel);
-    if (definition?.owner === "external") {
-      if (request.kind !== "read") return { status: "denied" };
-      return external.get(channel)!.read(member, cancelled);
-    }
-    if (definition?.owner !== "room") return { status: "invalid" };
+    if (!definition) return { status: "invalid" };
+    if (definition.owner === "external" && request.kind === "read") return external.get(channel)!.read(member, cancelled);
     const access = host.binding.channels.find(c => c.name === channel);
     // A command also returns a personal outcome, which requires channel read access.
     if (!access || !allowed(member, access.readers)) return { status: "denied" };
+    if (definition.owner === "external" && !access.commands.some(c => c.roles.length)) return { status: "denied" };
     let command: RoomPluginV2CommandMessage | undefined;
     if (request.kind === "command") {
       const { input } = request;
@@ -227,14 +228,16 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
     const ticket = id ? keys.lookup(member, channel, id) : undefined;
     if (request.kind !== "read" && (!ticket || (command && command.epoch !== ticket.epoch))) return { status: "invalid" };
     const current = () => live() && (!ticket || (performance.now() < ticket.deadline
-      && positions.get(channel)?.snapshot.epoch === ticket.epoch));
+      && (externalSnapshots.get(channel) ?? positions.get(channel)?.snapshot)?.epoch === ticket.epoch));
     if (ticket && command) {
+      // The displayed revision may lag behind a poll, but cannot come from a future decision.
+      if (ticket.maxExternalRevision !== undefined && command.expectedRevision > ticket.maxExternalRevision) return { status: "invalid" };
       const canonical = canonicalPluginDescriptor(command);
       ticket.canonical ??= canonical;
       if (ticket.canonical !== canonical) return { status: "invalid" };
     }
     const first = ticket && inFlight.get(ticket);
-    if (ticket && (!command || first || ticket.outcome)) {
+    if (ticket && (!command || first || ticket.outcome || keys.pendingExternal === id)) {
       // Join without taking another execution slot. Each reader needs its own fresh grant.
       if (readingOutcomes >= ROOM_PLUGIN_LIMITS.requestQueueSize) return { status: "busy" };
       readingOutcomes++;
@@ -242,12 +245,14 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
         const completed = first && await first;
         if (!current()) return { status: "denied" };
         // Pin a retry to its attempt. A separate lookup reads the latest outcome after authorization.
-        const attempt = command ? completed ?? ticket.outcome : undefined;
+        const attempt = command ? ticket.outcome ?? completed : undefined;
+        const pendingAttempt = command && keys.pendingExternal === id;
         const grant = await host.authorize(actor, { kind: "outcome", channel, senderIdentityId: ticket.identityId }, signal);
         const until = Math.min(grant, ticket.deadline);
         if (!current() || !(performance.now() < until)) return { status: "denied" };
         const result = attempt ?? ticket.outcome;
-        if (!result || result.status === "unknown") return { status: "unknown", until };
+        // A disconnected sender loses its grant, but its POST may have reached the owner.
+        if (pendingAttempt || !result || result.status === "unknown") return { status: "unknown", until };
         if (!("personal" in result || "snapshot" in result)) return { status: result.status };
         // Replace the first caller's deadline with this reader's bounded grant.
         return { ...structuredClone(result), until };
@@ -258,6 +263,40 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
     if (waiting.size + Number(running) >= ROOM_PLUGIN_LIMITS.requestQueueSize) return { status: "busy" };
     const execute = async (): Promise<Result> => {
       if (!current()) return { status: "denied" };
+      if (command && keys.pendingExternal) return { status: "busy" };
+      if (definition.owner === "external") {
+        if (!command || !ticket) return { status: "invalid" };
+        const before = externalSnapshots.get(channel)!;
+        keys.pendingExternal = command.commandId;
+        let value: unknown;
+        let grant = await host.authorize(actor, { kind: "command", channel, operation: command.name }, signal,
+          result => { value = result; }, { command, deadline: ticket.deadline }).catch(() => 0);
+        if (value && typeof value === "object" && "status" in value && value.status === "denied") {
+          keys.pendingExternal = undefined;
+          return { status: "denied" };
+        }
+        // The owner's decision survives loss of the sender's read grant.
+        const last = externalSnapshots.get(channel)!;
+        const outcome = external.get(channel)!.parseOutcome(command, value, before);
+        if (outcome) keys.pendingExternal = undefined;
+        // A definitive reply settles the old POST, but cannot update or report into a new epoch.
+        if (last.epoch !== ticket.epoch) return { status: "denied" };
+        if (outcome) {
+          if (outcome.snapshot && outcome.snapshot.revision > last.revision) {
+            externalSnapshots.set(channel, outcome.snapshot);
+          }
+          ticket.outcome = outcome;
+        }
+        if (!current()) return { status: "denied" };
+        // A library edit can invalidate the grant while the command result is in transit.
+        if (!(performance.now() < grant)) {
+          grant = await host.authorize(actor, { kind: "outcome", channel, senderIdentityId: identityId }, signal);
+        }
+        const until = Math.min(ticket.deadline, grant);
+        if (!current() || !(performance.now() < until)) return { status: "denied" };
+        if (!outcome) return { status: "unknown", until };
+        return { ...outcome, until };
+      }
       const before = positions.get(channel);
       const valid = (until: number) => current() && performance.now() < until && positions.get(channel) === before;
       const context = { channel, participantId };

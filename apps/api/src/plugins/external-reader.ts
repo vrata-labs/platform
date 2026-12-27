@@ -52,7 +52,7 @@ export interface ExternalRead {
 
 export async function readExternal({ ref, manifest, scope }: ExternalRead, signal: AbortSignal, catalog = serverConnections()) {
   const channel = manifest.channels?.find(c => c.name === scope.channel);
-  if (channel?.owner !== "external" || channel.connection !== ref.logicalName || ref.access !== "read"
+  if (channel?.owner !== "external" || channel.connection !== ref.logicalName
     || channel.protocolVersion !== ref.protocolVersion) invalid();
   const response = await catalog.call(ref, "GET", undefined, { signal, scope });
   if (!response || typeof response !== "object" || !("protocolVersion" in response) || !("stateVersion" in response)) invalid();

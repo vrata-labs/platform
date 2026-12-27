@@ -97,7 +97,7 @@ export interface ServerPluginSnapshot {
   leaseExpiresAtMs: number;
   installedBindingIds: string[];
   bindings: Array<Pick<StoredRoomPluginBinding, "bindingId" | "generation" | "packageId" | "artifactSha256" | "config">
-    & { manifest: RoomPluginV2Manifest; roomSha256?: string; descriptorSha256: string;
+    & { manifest: RoomPluginV2Manifest; roomSha256?: string; descriptorSha256: string; externalCommandEnabled?: true;
       channels: { name: string; readers: RoomPluginAccessRole[]; commands: { name: string; roles: RoomPluginAccessRole[] }[] }[] }>;
 }
 export type ServerPluginAction =
@@ -117,7 +117,8 @@ export interface ServerPluginAuthorization {
 }
 export interface RoomPluginAccessFactory {
   server(actor: RoomPluginSessionActor, handler: PluginHandler, scene?: PluginScene): {
-    authorize(request: ServerPluginAuthorization, capture?: (target: import("./external-reader.js").ExternalRead) => void): Promise<boolean>;
+    authorize(request: ServerPluginAuthorization, capture?: (target: import("./external-reader.js").ExternalRead) => void,
+      phase?: "external-result"): Promise<boolean>;
     snapshot(send: (value: ServerPluginSnapshot) => undefined): Promise<void>;
     module(target: { roomInstance: string; bindingId: string; generation: number; revision: number; leaseExpiresAtMs: number }):
       RoomPluginContentAccess<{ bytes: Uint8Array; roomSha256: string }>;

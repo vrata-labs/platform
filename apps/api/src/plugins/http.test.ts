@@ -7,7 +7,12 @@ import { roomSceneManifestPath } from "@vrata/shared-types";
 import { resourceGlb } from "@vrata/shared-types/testing/scene-resources";
 import { createStoredZip } from "../stored-zip.js";
 import { createRoomPluginArtifact, validateRoomPluginV2ClientArtifact } from "@vrata/room-plugin-sdk/artifact";
-import { clientModuleReader, roomModuleReader } from "./access.js";
+import { clientModuleReader, createRoomPluginAccess, roomModuleReader } from "./access.js";
+import { bindingDescriptorSha256 } from "./access-policy.js";
+import { PluginHandlerReplaced } from "./access-contracts.js";
+import { IdentityStorageError } from "../identity/contracts.js";
+import { RoomFenceUnavailable } from "../identity/fence-transaction.js";
+import type { RoomPluginBindingDescriptorV2 } from "./contracts.js";
 import { releasePackagePart } from "./package-http-service.js";
 import { createMemoryRoomPlugins } from "./memory.js";
 import { fixturePolicy, seedMixedLibraryFixture } from "./rw-storage-fixture.test-helper.js";
@@ -354,7 +359,39 @@ function configureServer(t: import("node:test").TestContext) {
     methods: [{ method: "GET", response: feed.schema }], maxBytes: 512 }]);
 }
 
-test("external reader: approved GET only, independent HTTPS owner, version, schema, cancellation and revocation", { timeout: 15000 }, async t => {
+test("external writes are definitively unsent when protocol or room lookup fails before admission", () => {
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { once } from "node:events";
+    import { PostgresStorage } from "./storage.js";
+    let checks = 0, reads = 0;
+    PostgresStorage.prototype.init = async function () {
+      this.identityProtocol.minimum = async () => {
+        if (++checks === 1) throw Error("offline");
+        return 2;
+      };
+    };
+    PostgresStorage.prototype.getRoom = async () => { reads++; throw Error("offline"); };
+    const { startApiServer } = await import("./index.js");
+    const server = startApiServer(0);
+    await once(server, "listening");
+    try {
+      for (const expectedReads of [0, 1]) {
+        const response = await fetch("http://127.0.0.1:" + server.address().port + "/api/internal/identity-session/verify", {
+          method: "POST", headers: { "content-type": "application/json", "x-vrata-internal-token": process.env.VRATA_INTERNAL_SERVICE_TOKEN },
+          body: JSON.stringify({ roomId: "room", participantId: "actor", sessionToken: "test", pluginRequest: { writeExternal: {} } })
+        });
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), { error: "plugin_configuration_unavailable", deliveryUnknown: false });
+        assert.equal(reads, expectedReads);
+      }
+    } finally { server.close(); }
+  `], { cwd: new URL("../", import.meta.url), timeout: 10000, stdio: "pipe",
+    env: { NODE_ENV: "test", POSTGRES_URL: "postgres://127.0.0.1:1/test", STATE_TOKEN_SECRET: randomBytes(32).toString("hex"),
+      VRATA_INTERNAL_SERVICE_TOKEN: randomBytes(32).toString("hex") } });
+});
+
+test("external HTTPS owner: read-only registry, protected delivery, replay, revocation and lost reply", { timeout: 15000 }, async t => {
   configureServer(t);
   const dir = await mkdtemp(join(tmpdir(), "plugin-owner-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -384,9 +421,13 @@ test("external reader: approved GET only, independent HTTPS owner, version, sche
   const text = { type: "string", minBytes: 1, maxBytes: 64 };
   const properties = { protocolVersion: number, stateVersion: number, schemaVersion: number, epoch: number, revision: number,
     sdkApiVersion: number, kind: text, direction: text, channel: text, payload: number };
+  const { revision: _, ...common } = properties;
+  const schema = (properties: object) => ({ type: "object", properties, required: Object.keys(properties) });
   const settings = JSON.stringify([{ catalogId: "model", protocolVersion: 2, addresses: [pin], secretRef: "model.key",
     url: `https://model.example.test:${port}/state`, timeoutMs: 500, maxBytes: 1024,
-    methods: [{ method: "GET", response: { type: "object", properties, required: Object.keys(properties) } }] }]);
+    methods: [{ method: "GET", response: schema(properties) }, { method: "POST",
+      request: schema({ ...common, payload: { type: "null" }, expectedRevision: number, commandId: text, name: text }),
+      response: schema({ ...properties, status: text, commandId: text }) }] }]);
   process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = settings;
   // Use only the temporary key directory; retain catalog, pinning and TLS checks.
   const catalog = parseServerConnections(settings, dir);
@@ -488,6 +529,137 @@ test("external reader: approved GET only, independent HTTPS owner, version, sche
   assert.equal(await change(state), 10);
   process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = "[]";
   assert.deepEqual((await request()).json().bindings, []);
+
+  // Supply an approved writer only in this fixture. The installer above still refuses it.
+  role = "host";
+  revokeOnResponse = false;
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = settings;
+  const handler = { instanceId: "12345678-1234-1234-1234-123456789abc", generation: "7" };
+  const baseDescriptor = descriptor as RoomPluginBindingDescriptorV2;
+  const operationRoles = { start: ["host"] } as const;
+  const writable: RoomPluginBindingDescriptorV2 = { ...baseDescriptor,
+    capabilities: [...baseDescriptor.capabilities, "shared.command.send"],
+    fallbackModes: ["standard"],
+    catalogRefs: [{ ...baseDescriptor.catalogRefs[0], access: "write" }],
+    channels: baseDescriptor.channels.map(c => ({ ...c, permissions: { ...c.permissions, operationRoles } })),
+    operationRoles: { count: operationRoles } };
+  let refusal: { check: number; error: Error } | undefined;
+  let libraryRevision = config.revision;
+  let editOnResponse = false;
+  const writer = createRoomPluginAccess({
+    transaction(scope, operation, options) {
+      if (refusal && --refusal.check === 0) throw refusal.error;
+      assert.deepEqual(options?.access?.handler, handler);
+      return adapter.repository.transaction(scope, tx => operation({ ...tx,
+        state: { ...tx.state, revision: libraryRevision },
+        async listBindings() {
+          return (await tx.listBindings()).map(value => ({ ...value, descriptor: writable }));
+        },
+        async getBinding(id) {
+          const value = await tx.getBinding(id);
+          return value && { ...value, descriptor: writable };
+        },
+        async getPackage(id) {
+          const value = await tx.getPackage(id);
+          return value && { ...value, manifest: { ...pkg.artifact.manifest, capabilities: [
+            ...pkg.artifact.manifest.capabilities!, { name: "send", capability: "future.send",
+              version: 1, access: "write", required: false,
+              fallback: { mode: "standard", capability: "shared.command.send", capabilityVersion: 1 } }
+          ] } };
+        }
+      }), { ...options, access: { ...options?.access, handler: null } });
+    }
+  }, Date.now, undefined, () => fixturePolicy(writable));
+  t.mock.method(adapter.access, "server", writer.server);
+  const [selected] = (await request({ handler })).json().bindings;
+  assert.equal(selected.externalCommandEnabled, true);
+  assert.deepEqual(selected.channels[0].commands[0].roles, ["host"]);
+  let revokeBeforeSend = false;
+  let attempted = 0;
+  t.mock.method(serverConnections(), "call", async (...args: Parameters<typeof catalog.call>) => {
+    attempted++;
+    if (revokeBeforeSend) role = "member";
+    const result = await catalog.call(...args);
+    if (editOnResponse) libraryRevision++;
+    if (revokeOnResponse) role = "member";
+    return result;
+  });
+  const makeCommand = (commandId: string, expectedRevision: number) => ({
+    sdkApiVersion: 2, kind: "command", direction: "host->room", channel: "count", name: "start",
+    schemaVersion: 1, commandId, epoch: 8, expectedRevision, payload: null
+  });
+  const post = async (commandId: string, expectedRevision: number) => {
+    const expiresAtMs = Date.now() + 3000;
+    return request({ handler, authorize: { ...command, revision: libraryRevision,
+      descriptorSha256: bindingDescriptorSha256(writable), leaseExpiresAtMs: expiresAtMs },
+      writeExternal: { expiresAtMs, command: makeCommand(commandId, expectedRevision) } });
+  };
+  const inspect = async () => {
+    child.send("inspect");
+    return (await once(child, "message"))[0];
+  };
+  revokeBeforeSend = true;
+  assert.equal((await post("first", 0)).captured.statusCode, 403);
+  assert.equal(attempted, 1);
+  assert.equal((await inspect()).posts, 0);
+  role = "host";
+  revokeBeforeSend = false;
+  editOnResponse = true;
+  const accepted = (await post("first", 0)).json().result;
+  editOnResponse = false;
+  assert.equal(libraryRevision, config.revision + 1);
+  assert.equal((await inspect()).posts, 1);
+  assert.equal(accepted.status, "accepted");
+  assert.deepEqual(accepted.snapshot, { ...snapshot, revision: 1, payload: 5 });
+  assert.deepEqual((await post("first", 0)).json().result, accepted);
+  // Load a separate adapter instance while sharing the same HTTPS owner and configuration.
+  const replica: typeof import("./external-writer.js") = await import(new URL("./external-writer.js?replica", import.meta.url).href);
+  const replay = await replica.writeExternal({ ref: writable.catalogRefs[0], manifest: selected.manifest,
+    scope: { tenantId: room.tenantId, roomInstance, bindingId, generation, channel: "count" } },
+    makeCommand("first", 0), "start", handler, identity.participantId, Date.now() + 3000,
+    new AbortController().signal, async () => true);
+  assert.equal(canonicalPluginDescriptor(replay), canonicalPluginDescriptor(accepted));
+  assert.equal((await inspect()).posts, 3);
+  assert.equal((await post("stale", 0)).json().result.status, "conflict");
+  assert.equal((await post("regressed", 2)).json().result.status, "unknown");
+  assert.equal((await post("first", 1)).json().result.status, "unknown");
+  assert.equal((await inspect()).snapshot.revision, 1);
+  assert.equal((await post("lose-reply", 1)).json().result.status, "unknown");
+  assert.equal((await inspect()).snapshot.revision, 2);
+  revokeOnResponse = true;
+  editOnResponse = true;
+  const revoked = await post("revoked", 2);
+  editOnResponse = false;
+  assert.equal(revoked.captured.statusCode, 503);
+  assert.equal(revoked.json().result, undefined);
+  assert.equal((await inspect()).snapshot.revision, 3);
+  role = "host";
+  revokeOnResponse = false;
+  const rejected = (await post("reject", 3)).json().result;
+  assert.equal(rejected.status, "rejected");
+  assert.deepEqual(rejected.snapshot, { ...snapshot, revision: 3, payload: 7 });
+  const baseline = await inspect();
+  for (const check of [1, 2, 3]) {
+    refusal = { check, error: new RoomFenceUnavailable(new Error("offline")) };
+    const response = await post("offline", baseline.snapshot.revision);
+    assert.equal(response.captured.statusCode, 503);
+    assert.deepEqual(response.json(), check === 3 ? { error: "plugin_outcome_unavailable" }
+      : { error: "plugin_configuration_unavailable", deliveryUnknown: false });
+    assert.equal((await inspect()).posts, baseline.posts + Number(check === 3));
+  }
+  for (const [error, code, status] of [
+    [new PluginHandlerReplaced(), "surface_handler_replaced", 409],
+    [new IdentityStorageError("room_blocked"), "room_access_denied", 403]
+  ] as const) {
+    const before = await inspect();
+    for (const check of [2, 3]) {
+      refusal = { check, error };
+      const response = await post(code, before.snapshot.revision);
+      assert.equal(response.captured.statusCode, status);
+      assert.deepEqual(response.json(), { error: code, ...(check === 3 ? { deliveryUnknown: true } : {}) });
+      assert.equal((await inspect()).posts, before.posts + Number(check === 3));
+    }
+  }
 });
 
 test("only the admitted host receives its assigned input; catalog changes revoke content and require new approval", async t => {

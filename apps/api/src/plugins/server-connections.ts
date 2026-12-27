@@ -5,7 +5,7 @@ import { canonicalPluginDescriptor, isPluginPublicUrl, parseRoomPluginJson, ROOM
   type RoomPluginDataSchema } from "@vrata/room-plugin-sdk";
 import type { RoomPluginBindingCatalogRef } from "./contracts.js";
 import { isPluginCatalogId } from "./format.js";
-import { exchange, checkConnectionKey } from "./server-https.js";
+import { exchange, checkConnectionKey, type ConnectionContext } from "./server-https.js";
 
 type Method = { method: "GET"; response: RoomPluginDataSchema }
   | { method: "POST"; request: RoomPluginDataSchema; response: RoomPluginDataSchema };
@@ -79,9 +79,8 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
           for (const entry of entries) await checkConnectionKey(directory, entry.secretRef);
         } catch { throw Error("Invalid ROOM_PLUGIN_SERVER_CONNECTIONS secret"); }
       },
-      async call(ref: RoomPluginBindingCatalogRef, method: Method["method"], payload?: unknown,
-        read?: { signal: AbortSignal; scope: import("./external-reader.js").ExternalRead["scope"] }) {
-        read?.signal.throwIfAborted();
+      async call(ref: RoomPluginBindingCatalogRef, method: Method["method"], payload?: unknown, context?: ConnectionContext) {
+        context?.signal.throwIfAborted();
         const entry = byId.get(ref.catalogId);
         const policy = entry?.methods.find(m => m.method === method);
         if (!entry || !policy || ref.kind !== "external-api" || ref.protocolVersion !== entry.protocolVersion
@@ -93,7 +92,7 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
         active.set(entry.catalogId, count + 1);
         const controller = new AbortController();
         const cancel = () => controller.abort();
-        read?.signal.addEventListener("abort", cancel, { once: true });
+        context?.signal.addEventListener("abort", cancel, { once: true });
         const deadline = performance.now() + entry.timeoutMs;
         // An I/O continuation can run before an already due timer.
         function checkDeadline() {
@@ -103,7 +102,7 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
         const timeout = setTimeout(() => controller.abort(), entry.timeoutMs);
         try {
           // Keep the slot until even a non-cancellable OS lookup has settled.
-          const result = exchange(entry, directory, policy, payload, controller.signal, checkDeadline, read?.scope).finally(() => {
+          const result = exchange(entry, directory, policy, payload, controller.signal, checkDeadline, context).finally(() => {
             active.set(entry.catalogId, active.get(entry.catalogId)! - 1);
           });
           return await Promise.race([result, new Promise<never>((_, reject) =>
@@ -113,7 +112,7 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
           throw Error(expired ? "plugin_connection_timeout" : "plugin_connection_failed");
         } finally {
           clearTimeout(timeout);
-          read?.signal.removeEventListener("abort", cancel);
+          context?.signal.removeEventListener("abort", cancel);
         }
       }
     };

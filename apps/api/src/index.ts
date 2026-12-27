@@ -2715,14 +2715,23 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       || typeof payload?.sessionToken !== "string" || payload.sessionToken.length > 4096) {
       return json(response, 400, { error: "invalid_identity_session_request" });
     }
-    if (await legacyIdentityBoundary.minimum() < 2) return json(response, 409, { error: "identity_required", reason: "identity_upgrade_required" });
-    const admissionRoom = await storage.getRoom(payload.roomId);
-    if (!admissionRoom) return json(response, 401, { error: "identity_required", reason: "identity_recovery_required" });
-    // Room-state re-verifies every socket each second, so a withdrawn managed room drops its sockets within that.
-    const managedVerifyBlock = getManagedAccessBlockReason(admissionRoom);
-    if (managedVerifyBlock) return json(response, 403, { error: "room_access_denied", reason: managedVerifyBlock });
-    const session = await resolveRoomRequestV2({ storage, secret: getStateTokenSecret(), token: payload.sessionToken,
-      expectedRoomId: payload.roomId, participantId: payload.participantId });
+    let session: VerifiedRoomRequestV2 | null;
+    try {
+      if (await legacyIdentityBoundary.minimum() < 2) return json(response, 409, { error: "identity_required", reason: "identity_upgrade_required" });
+      const admissionRoom = await storage.getRoom(payload.roomId);
+      if (!admissionRoom) return json(response, 401, { error: "identity_required", reason: "identity_recovery_required" });
+      // Room-state re-verifies every socket each second, so a withdrawn managed room drops its sockets within that.
+      const managedVerifyBlock = getManagedAccessBlockReason(admissionRoom);
+      if (managedVerifyBlock) return json(response, 403, { error: "room_access_denied", reason: managedVerifyBlock });
+      session = await resolveRoomRequestV2({ storage, secret: getStateTokenSecret(), token: payload.sessionToken,
+        expectedRoomId: payload.roomId, participantId: payload.participantId });
+    } catch (error) {
+      // Only failures before releaseServerPlugins can rule out delivery here.
+      const plugin = payload.pluginRequest;
+      if (!plugin || typeof plugin !== "object" || !("writeExternal" in plugin)
+        || error instanceof ManagedRoomAccessBlocked || (error instanceof IdentityBoundaryError && error.status !== 503)) throw error;
+      return json(response, 503, { error: "plugin_configuration_unavailable", deliveryUnknown: false });
+    }
     if (!session || session.identity.participantId !== payload.participantId) {
       return json(response, 401, { error: "identity_required", reason: "identity_recovery_required" });
     }
