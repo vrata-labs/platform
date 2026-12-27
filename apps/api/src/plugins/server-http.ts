@@ -8,12 +8,14 @@ import { PluginHandlerReplaced, type PluginHandler, type ServerPluginAuthorizati
 import type { RoomPluginBlobStorage } from "./blob-storage.js";
 import { loadPluginScene } from "./local-binding.js";
 import { releasePackagePart } from "./package-http-service.js";
+import { readExternal, type ExternalRead } from "./external-reader.js";
 
 const uuid = (id: unknown) => typeof id === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 interface ServerRequest {
   handler: PluginHandler;
   roomInstance: string;
   sessionId: string;
+  readExternal?: true;
   authorize?: Omit<ServerPluginAuthorization, "roomInstance"> & {
     identityId: string; authorityRevision: number; roomAdministratorAssignmentId: string | null;
   };
@@ -41,9 +43,10 @@ function validAuthorization(value: NonNullable<ServerRequest["authorize"]>) {
 export async function releaseServerPlugins(storage: Storage, session: VerifiedRoomRequestV2, input: unknown,
   response: ServerResponse, getBlobs: () => RoomPluginBlobStorage) {
   response.setHeader("cache-control", "no-store");
-  const { handler, roomInstance, sessionId, module, authorize } = (input ?? {}) as ServerRequest;
+  const { handler, roomInstance, sessionId, module, authorize, readExternal: read } = (input ?? {}) as ServerRequest;
   if (!roomInstance || roomInstance !== session.roomInstance || sessionId !== session.sessionId
     || (authorize !== undefined && (module !== undefined || !validAuthorization(authorize)))
+    || (read !== undefined && (read !== true || authorize?.action.kind !== "subscribe"))
     || (handler !== null && (!uuid(handler?.instanceId) || typeof handler.generation !== "string"
       || !/^[1-9]\d{0,18}$/.test(handler.generation)))
     || (module !== undefined && (!uuid(module?.bindingId) || !uuid(module?.packageId)
@@ -63,21 +66,36 @@ export async function releaseServerPlugins(storage: Storage, session: VerifiedRo
       const { leaseExpiresAtMs } = authorize;
       const remaining = leaseExpiresAtMs - Date.now();
       if (remaining <= 0 || remaining > ROOM_PLUGIN_LIMITS.bindingLeaseMs) return denied();
-      const decide = async () => {
+      const cancellation = new AbortController();
+      const cancel = () => cancellation.abort();
+      response.once("close", cancel);
+      const decide = async (capture?: (target: ExternalRead) => void) => {
         const scene = await loadPluginScene(storage, roomId);
-        if (Date.now() >= leaseExpiresAtMs || response.destroyed) return false;
+        if (Date.now() >= leaseExpiresAtMs || response.destroyed || cancellation.signal.aborted) return false;
         return storage.roomPluginAccess.server({ ...actor,
           serverAuthority: { role: session.role, isOwner: session.isOwner, revision: session.authority.revision },
           roomAdministratorAssignmentId: session.roomAdministratorAssignmentId
-        }, handler, scene).authorize({ ...authorize, roomInstance });
+        }, handler, scene).authorize({ ...authorize, roomInstance }, capture);
       };
       let timer: NodeJS.Timeout | undefined;
       try {
-        const timeout = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), remaining); });
-        const allowed = await Promise.race([decide(), timeout]);
+        const timeout = new Promise<false>(resolve => { timer = setTimeout(() => { cancel(); resolve(false); }, remaining); });
+        let target: ExternalRead | undefined;
+        const allowed = await Promise.race([decide(read ? value => { target = value; } : undefined), timeout]);
         if (!allowed || Date.now() >= leaseExpiresAtMs || response.destroyed) return denied();
+        if (read) {
+          if (!target) return denied();
+          // HTTPS must never hold the room lock. Recheck the whole grant after I/O.
+          const snapshot = await Promise.race([readExternal(target, cancellation.signal), timeout]);
+          if (!snapshot || !await Promise.race([decide(), timeout]) || response.destroyed || Date.now() >= leaseExpiresAtMs) return denied();
+          return json(response, 200, { allowed: true, leaseExpiresAtMs, snapshot });
+        }
         return json(response, 200, { allowed: true, leaseExpiresAtMs });
-      } finally { clearTimeout(timer); }
+      } finally {
+        clearTimeout(timer);
+        response.off("close", cancel);
+        cancel();
+      }
     }
     const server = storage.roomPluginAccess.server({ ...actor,
       roomAdministratorAssignmentId: session.role !== "host" && !session.isOwner ? session.roomAdministratorAssignmentId : undefined

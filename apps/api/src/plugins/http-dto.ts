@@ -118,12 +118,12 @@ function runtimeFits(dto: ReturnType<typeof runtimeDto>) {
 /** Upper bound across participants, including multiple roles and later lease renewals. */
 function sharedRuntimeFits(roomId: string, bindings: RoomPluginRuntimeSnapshot["bindings"]) {
   const enabled = bindings.filter(binding => binding.enabled);
-  if (!enabled.some(binding => binding.descriptor?.owner === "room")) return true;
+  if (!enabled.some(binding => binding.descriptor?.channels.length)) return true;
   const local: NonNullable<RoomPluginRuntimeSnapshot["local"]> = new Map();
   const parts = new Map<string, string>();
   const hash = "0".repeat(64);
   for (const { descriptor, packageId, artifactSha256 } of enabled) {
-    if (!descriptor) continue;
+    if (!descriptor || descriptor.owner === "external") continue;
     if (descriptor.catalogRefs.length && !descriptor.catalogRefs.every(publicInputs().available)) continue;
     const shared = descriptor.channels.map(({ name, permissions }) => ({
       name, commands: Object.keys(permissions.operationRoles).filter(key => permissions.operationRoles[key].length)
@@ -144,7 +144,7 @@ export function assertSharedRuntimeFits(roomId: string, bindings: StoredRoomPlug
 export function roomPluginRuntimeHttpDto(roomId: string, value: RoomPluginRuntimeSnapshot, format: 1 | 2 = 1,
   parts?: ReadonlyMap<string, string>, withPublicInputs = false, withShared = false) {
   // A catalog entry can return without a binding write. Reserve commands only for shared clients.
-  const hasInputs = withPublicInputs && value.bindings.some(b => b.descriptor?.catalogRefs.length);
+  const hasInputs = withPublicInputs && value.bindings.some(b => b.descriptor?.capabilities.includes("data.public.read"));
   const deferInputs = hasInputs && withShared && !sharedRuntimeFits(roomId, value.bindings);
   const dto = runtimeDto(roomId, value, format, parts, withPublicInputs, withShared, deferInputs);
   if (hasInputs && !withShared && !runtimeFits(dto)) {
@@ -160,7 +160,7 @@ function runtimeDto(roomId: string, value: RoomPluginRuntimeSnapshot, format: 1 
     bindings: value.bindings.filter(binding => binding.enabled && (!binding.descriptor || format === 2)).map(binding => {
       const local = value.local?.get(binding.packageId), clientPartSha256 = parts?.get(binding.artifactSha256);
       if (binding.descriptor && local && !(deferInputs && binding.descriptor.catalogRefs.length)
-        && (binding.descriptor.owner !== "room" || withShared) && (withPublicInputs
+        && (!binding.descriptor.channels.length || (withShared && binding.descriptor.owner === "room")) && (withPublicInputs
         || (!binding.descriptor.catalogRefs.length && !binding.descriptor.capabilities.includes("view.series")))) {
         // A missing hash after re-admission is retryable. An unavailable entry withdraws this generation.
         if (!clientPartSha256) throw new RoomPluginStorageError("plugin_package_not_ready");

@@ -20,6 +20,16 @@ import { serveStatic } from "../http-responses.js";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync, fork } from "node:child_process";
+import { once } from "node:events";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import tls from "node:tls";
+import dns from "node:dns/promises";
+import { externalDescriptor } from "./external-reader.js";
+import { parseServerConnections, serverConnections } from "./server-connections.js";
+import { releaseServerPlugins } from "./server-http.js";
+import type { VerifiedRoomRequestV2 } from "../identity/http-authority.js";
 
 const base = "https://example.test/api/rooms/room/plugins/";
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -343,6 +353,142 @@ function configureServer(t: import("node:test").TestContext) {
     url: "https://private.example.org/state", addresses: ["8.8.8.8"], secretRef: "simulation.key", timeoutMs: 2000,
     methods: [{ method: "GET", response: feed.schema }], maxBytes: 512 }]);
 }
+
+test("external reader: approved GET only, independent HTTPS owner, version, schema, cancellation and revocation", { timeout: 15000 }, async t => {
+  configureServer(t);
+  const dir = await mkdtemp(join(tmpdir(), "plugin-owner-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+    "-subj", "/CN=model.example.test", "-addext", "subjectAltName=DNS:model.example.test", "-keyout", "tls.key", "-out", "cert.pem"],
+  { cwd: dir, stdio: "ignore" });
+  await writeFile(join(dir, "model.key"), randomBytes(24).toString("hex"));
+  const child = fork(new URL("./external-owner.test-helper.js", import.meta.url), [], { cwd: dir, env: {} });
+  t.after(() => { child.kill(); });
+  const [{ port }] = await once(child, "message");
+  const change = async (value: object | false) => {
+    child.send(value);
+    return (await once(child, "message"))[0].reads;
+  };
+  const ca = await readFile(join(dir, "cert.pem"));
+  const pin = "8.8.8.8";
+  t.mock.method(dns, "lookup", async () => [{ address: pin, family: 4 }]);
+  const connect = tls.connect;
+  t.mock.method(tls, "connect", (options: tls.ConnectionOptions) => {
+    assert.equal(options.host, pin);
+    assert.equal(options.port, port);
+    const socket = connect({ ...options, host: "127.0.0.1", ca });
+    Object.defineProperty(socket, "remoteAddress", { value: pin });
+    return socket;
+  });
+  const number = { type: "number", minimum: 0, maximum: 100 };
+  const text = { type: "string", minBytes: 1, maxBytes: 64 };
+  const properties = { protocolVersion: number, stateVersion: number, schemaVersion: number, epoch: number, revision: number,
+    sdkApiVersion: number, kind: text, direction: text, channel: text, payload: number };
+  const settings = JSON.stringify([{ catalogId: "model", protocolVersion: 2, addresses: [pin], secretRef: "model.key",
+    url: `https://model.example.test:${port}/state`, timeoutMs: 500, maxBytes: 1024,
+    methods: [{ method: "GET", response: { type: "object", properties, required: Object.keys(properties) } }] }]);
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = settings;
+  // Use only the temporary key directory; retain catalog, pinning and TLS checks.
+  const catalog = parseServerConnections(settings, dir);
+  let revokeOnResponse = false;
+  t.mock.method(serverConnections(), "call", async (...args: Parameters<typeof catalog.call>) => {
+    const result = await catalog.call(...args);
+    if (revokeOnResponse) role = "member";
+    return result;
+  });
+  const f = pluginHttpFixture();
+  const room = { tenantId: "tenant", roomId: "room" }, roomInstance = "1".repeat(32);
+  const identity = { ...room, identityId: "identity", participantId: "participant", authEpoch: 1 };
+  let role: "member" | "host" = "host";
+  const adapter = createMemoryRoomPlugins(() => room, { roomInstance: () => roomInstance,
+    minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
+    check: () => ({ identity, role, permissions: [], isOwner: false }) });
+  Object.defineProperty(f.deps.storage, "roomPluginAccess", { value: adapter.access });
+  Object.assign(f.deps, { roomExecutionGeneration: async () => null });
+  const headers = { authorization: httpTestBearer, accept: ROOM_PLUGIN_SHARED_ACCEPT };
+  const pkg = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "external.model", version: "1.0.0",
+    displayName: "Model", configSchema: {}, capabilities: [
+      { name: "read", capability: "shared.snapshot.read", version: 1, access: "read", required: true }
+    ], channels: [{ name: "count", owner: "external", connection: "source", protocolVersion: 2, stateVersion: 3,
+      commands: [{ name: "start", schemaVersion: 1, payloadSchema: { type: "null" } }],
+      publicSnapshot: { schemaVersion: 1, schema: { type: "number", minimum: 0, maximum: 10 } } }] }, "export function init() {}");
+  const uploaded = (await call(f, "POST", "packages?schemaVersion=2", pkg.bytes)).json().package;
+  const policy = (await call(f, "GET", "packages?schemaVersion=2", undefined, headers)).json().local;
+  const readRoles = ["host"];
+  const choice = { assignments: { source: 0 }, readRoles, channels: [{ name: "count", readRoles, operationRoles: { start: [] } }] };
+  const descriptor = externalDescriptor(pkg.artifact.manifest, policy, choice);
+  const descriptorSha256 = roomPluginSha256(Buffer.from(canonicalPluginDescriptor(descriptor)));
+  const put = (start: string[]) => call(f, "PUT", "bindings/external.model", encode({ schemaVersion: 2, expectedRevision: 0,
+    packageId: uploaded.packageId, version: uploaded.version, artifactSha256: pkg.artifactSha256, config: {},
+    approvedCapabilities: [], enabled: true, choice: { ...choice, channels: [{ ...choice.channels[0], operationRoles: { start } }] },
+    bindingApproval: { artifactSha256: pkg.artifactSha256, descriptorSha256 } }), headers);
+  assert.equal((await put(["host"])).captured.statusCode, 400);
+  assert.equal((await put([])).captured.statusCode, 200);
+  const runtime = (await call(f, "GET", "runtime?schemaVersion=2&publicInputs=1", undefined, headers)).json();
+  // verifyRoomPluginArtifact accepts only room-owned channels for the shared profile.
+  const [entry] = runtime.bindings;
+  assert.equal(entry.packageId, uploaded.packageId);
+  assert.equal(entry.available, false);
+  assert.equal(entry.shared, undefined);
+  assert.equal(entry.contentUrl, undefined);
+  const content = `packages/${entry.packageId}/content?schemaVersion=2&bindingId=${entry.bindingId}&generation=${entry.generation}`;
+  assert.equal((await call(f, "GET", content, undefined, headers)).captured.statusCode, 403);
+  assert.doesNotMatch(JSON.stringify(runtime), /model\.example|model\.key|serverTargets|publicInputs/);
+  const session = { room, roomInstance, identity, sessionId: "s", role, authority: { revision: 1 },
+    isOwner: false, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 } as VerifiedRoomRequestV2;
+  const request = async (extra = {}, result = pluginHttpResponse()) => {
+    await releaseServerPlugins(f.deps.storage, session, { handler: null, roomInstance, sessionId: "s", ...extra },
+      result.response, f.deps.getBlobs);
+    return result;
+  };
+  const config = (await request()).json();
+  assert.doesNotMatch(JSON.stringify(config), /model\.example|model\.key|serverTargets|roomSha256/);
+  const { bindingId, generation, packageId, artifactSha256 } = config.bindings[0];
+  const authorize = { bindingId, generation, packageId, artifactSha256, descriptorSha256, revision: config.revision,
+    leaseExpiresAtMs: config.leaseExpiresAtMs, identityId: "identity", authorityRevision: 1,
+    roomAdministratorAssignmentId: null, action: { kind: "subscribe", channel: "count" } };
+  const read = { authorize, readExternal: true };
+  const command = { ...authorize, action: { kind: "command", operation: "start", channel: "count" } };
+  assert.equal((await request({ authorize: command })).captured.statusCode, 403);
+  assert.equal((await request({ authorize: command, readExternal: true })).captured.statusCode, 400);
+  const snapshot = { sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "count",
+    schemaVersion: 1, epoch: 8, revision: 0, payload: 4 };
+  const state = { ...snapshot, protocolVersion: 2, stateVersion: 3 };
+  assert.equal(await change(state), 0);
+  for (const revision of [0, 1]) {
+    assert.equal(await change({ ...state, revision }), revision);
+    const message = once(child, "message");
+    const result = await request(read);
+    assert.deepEqual((await message)[0].scope, { tenantId: "tenant", roomInstance, bindingId, generation, channel: "count" });
+    assert.deepEqual(result.json().snapshot, { ...snapshot, revision });
+  }
+  for (const invalid of [{ protocolVersion: 3 }, { stateVersion: 4 }, { schemaVersion: 2 }, { payload: 11 }, { payload: "bad" }]) {
+    await change({ ...state, ...invalid });
+    const message = once(child, "message");
+    assert.equal((await request(read)).captured.statusCode, 503);
+    await message;
+  }
+  await change(false);
+  for (const cancel of [true, false]) {
+    const result = pluginHttpResponse();
+    const started = once(child, "message");
+    const pending = request(read, result);
+    await started;
+    const closed = once(child, "message");
+    if (cancel) result.response.emit("close");
+    assert.equal((await pending).captured.statusCode, 503);
+    assert.ok((await closed)[0].closed);
+  }
+  assert.equal(await change(state), 9);
+  revokeOnResponse = true;
+  const started = once(child, "message");
+  assert.equal((await request(read)).captured.statusCode, 403);
+  assert.equal((await started)[0].reads, 10);
+  assert.equal((await request(read)).captured.statusCode, 403);
+  assert.equal(await change(state), 10);
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = "[]";
+  assert.deepEqual((await request()).json().bindings, []);
+});
 
 test("only the admitted host receives its assigned input; catalog changes revoke content and require new approval", async t => {
   configureFeeds(t);

@@ -138,7 +138,7 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
         const snapshotResponse = (prepare: boolean) => fenced(release => runtime.releaseSnapshot(snapshot => {
           if (prepare && format === 2 && snapshot.local) {
             for (const binding of snapshot.bindings) {
-              if (!withPublicInputs && binding.descriptor?.catalogRefs.length) continue;
+              if (!withPublicInputs && binding.descriptor?.capabilities.includes("data.public.read")) continue;
               if (!snapshot.local.has(binding.packageId) || clientHashes.has(binding.artifactSha256)) continue;
               missing.push(async () => {
                 const reader = runtime.client!(binding.bindingId, binding.generation);

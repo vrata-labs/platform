@@ -11,6 +11,8 @@ import { ROOM_PLUGIN_ACCESS_ROLES, RoomPluginStorageError, type RoomPluginPackag
 import { validateRoomPluginBindingDescriptor } from "./format.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
 import { publicInputs } from "./public-inputs.js";
+import { externalDescriptor, readCapabilities } from "./external-reader.js";
+import { serverConnections } from "./server-connections.js";
 
 const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 const availableCapabilities = LOCAL_PLUGIN_CAPABILITIES.map(capability => ({ capability,
@@ -29,6 +31,13 @@ export function serverBindingPolicy(tx: RoomPluginTransaction, binding: StoredRo
     throw new RoomPluginStorageError("plugin_package_not_ready");
   }
   const currentScene = localPolicy(tx, binding.roomId, scene).scene;
+  if (descriptor.owner === "external") {
+    const { targets } = serverConnections();
+    const availableCatalogRefs = descriptor.catalogRefs.filter(ref => ref.kind === "external-api" && ref.access === "read"
+      && targets.some(t => t.catalogId === ref.catalogId && t.targetFingerprint === ref.targetFingerprint
+        && t.protocolVersion === ref.protocolVersion && t.methods.includes("GET")));
+    return { descriptor, currentScene, availableCapabilities: readCapabilities, availableCatalogRefs, availableResources: [] };
+  }
   return { descriptor, currentScene, availableCapabilities: serverCapabilities, availableCatalogRefs: [],
     availableResources: descriptor.resources, sceneInventory: scene?.inventory };
 }
@@ -76,12 +85,14 @@ export function localPolicy(tx: RoomPluginTransaction, roomId: string, scene?: P
 
 export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPolicy, scene?: PluginScene, choice?: LocalPluginChoice) {
   if (!choice || pkg.manifest.schemaVersion !== 2) throw new RoomPluginStorageError("plugin_invalid_binding");
-  const descriptor = validateRoomPluginBindingDescriptor(localPluginDescriptor(pkg.manifest, policy, choice), pkg.manifest);
+  const external = pkg.manifest.channels?.some(channel => channel.owner === "external");
+  const descriptor = validateRoomPluginBindingDescriptor(external ? externalDescriptor(pkg.manifest, policy, choice)
+    : localPluginDescriptor(pkg.manifest, policy, choice), pkg.manifest);
   const availableCatalogRefs = descriptor.catalogRefs.map(ref => {
-    publicInputs().resolve(ref);
+    if (ref.kind === "public-data") publicInputs().resolve(ref);
     return ref;
   });
-  const capabilities = descriptor.owner === "room" ? serverCapabilities : localPluginCapabilities(availableCatalogRefs.length > 0).map(capability => ({ capability,
+  const capabilities = external ? readCapabilities : descriptor.owner === "room" ? serverCapabilities : localPluginCapabilities(availableCatalogRefs.length > 0).map(capability => ({ capability,
     versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
   return resolvePluginBinding(() => ({ descriptor, availableCapabilities: capabilities, currentScene: policy.scene,
     sceneInventory: scene?.inventory, availableResources: descriptor.resources, availableCatalogRefs }), pkg);
@@ -89,6 +100,7 @@ export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPo
 
 export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage, scene?: PluginScene | null) {
   const descriptor = binding.descriptor;
+  // The shared browser profile only verifies channels backed by a room module.
   if (tx.pluginSchemaVersion !== 2 || !descriptor || !["client", "room"].includes(descriptor.owner)
     || !tx.sessionRoles?.some(role => descriptor.readRoles.includes(role))) return false;
   // The locked room still points at the approved archive, but the lookup failed or raced a scene change.

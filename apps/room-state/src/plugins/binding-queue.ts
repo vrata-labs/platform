@@ -8,14 +8,16 @@ import {
 import type { PluginAction, ServerBinding } from "./configuration.js";
 import type { Member } from "./room-bindings.js";
 import { runTransition, type TransitionHost } from "./transition.js";
+import { ExternalChannel } from "./external-channel.js";
 
-interface Host extends Omit<TransitionHost, "manifest" | "actorGeneration"> {
+export interface Host extends Omit<TransitionHost, "manifest" | "actorGeneration"> {
   binding: ServerBinding;
   roomId: string;
   signal: AbortSignal;
   current(): boolean;
   member(member: Member): boolean;
-  authorize(actor: Pick<Member, "session" | "token">, action: PluginAction, signal: AbortSignal): Promise<number>;
+  authorize(actor: Pick<Member, "session" | "token">, action: PluginAction, signal: AbortSignal,
+    receive?: (snapshot: unknown) => void): Promise<number>;
 }
 
 interface Position {
@@ -76,7 +78,7 @@ class CommandKeys {
 // Only the slot retains positions. Neither a socket nor an old queue can open a successor.
 export class BindingMemory {
   private previous?: { generation: number; actorGeneration: number; manifest: RoomPluginV2Manifest;
-    positions: Map<string, Position>; keys: CommandKeys }
+    positions: Map<string, Position>; externalSnapshots: Map<string, RoomPluginV2SnapshotMessage>; keys: CommandKeys }
     | { generation: number };
   // Process restarts lose the in-memory counters. Seed once per binding, then advance on reset.
   private nextEpoch = randomInt(2 ** 48 - 1);
@@ -100,15 +102,17 @@ export class BindingMemory {
     return (change?: Change) => {
       if (!host.current()) throw new Error("inactive_binding");
       const { generation, roomSha256 } = host.binding;
-      if (!roomSha256 || manifest.roomSha256 !== roomSha256) throw new Error("wrong_room_module");
+      if (manifest.roomSha256 !== roomSha256 || (!roomSha256 && !manifest.channels?.length)) throw new Error("wrong_room_module");
       validateRoomPluginConfig(manifest.configSchema, host.binding.config);
       const old = this.previous;
       let actorGeneration = generation;
       let positions = new Map<string, Position>();
+      let externalSnapshots = new Map<string, RoomPluginV2SnapshotMessage>();
       let keys = new CommandKeys();
       if (old?.generation === generation) {
         if (change || !("manifest" in old) || !isDeepStrictEqual(manifest, old.manifest)) throw new Error("binding_changed");
         positions = old.positions;
+        externalSnapshots = old.externalSnapshots;
         keys = old.keys;
         actorGeneration = old.actorGeneration;
       } else if (old) {
@@ -130,20 +134,25 @@ export class BindingMemory {
       } else if (change) {
         throw new Error("missing_state");
       }
-      this.previous = { generation, actorGeneration, manifest, positions, keys };
-      return queue ??= createQueue(host, manifest, actorGeneration, positions, keys, () => this.nextEpoch++);
+      this.previous = { generation, actorGeneration, manifest, positions, externalSnapshots, keys };
+      return queue ??= createQueue(host, manifest, actorGeneration, positions, externalSnapshots, keys, () => this.nextEpoch++);
     };
   }
 }
 
 function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration: number,
-  positions: Map<string, Position>, keys: CommandKeys, newEpoch: () => number) {
+  positions: Map<string, Position>, externalSnapshots: Map<string, RoomPluginV2SnapshotMessage>,
+  keys: CommandKeys, newEpoch: () => number) {
   const executor = { ...host, manifest, actorGeneration };
   const { sdkApiVersion } = manifest;
   const waiting = new Set<() => Promise<void>>();
   let running = false;
   const inFlight = new Map<Ticket, Promise<Result>>();
   const listeners = new Set<Notify>();
+  const external = new Map<string, ExternalChannel>();
+  for (const channel of manifest.channels ?? []) {
+    if (channel.owner === "external") external.set(channel.name, new ExternalChannel(host, channel, allowed, externalSnapshots));
+  }
   let readingOutcomes = 0;
 
   async function drain() {
@@ -159,12 +168,12 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
   function allowed(member: Member, roles: string[]) {
     const { session } = member;
     return roles.includes(session.role === "admin" ? "administrator" : session.role)
-      || (session.isOwner && roles.includes("owner"))
-      || (session.roomAdministratorAssignmentId && roles.includes("administrator"));
+      || (!!session.isOwner && roles.includes("owner"))
+      || (!!session.roomAdministratorAssignmentId && roles.includes("administrator"));
   }
 
   function issueKey(member: Member, channel: string) {
-    if (!host.current() || !host.member(member) || member.socket.aborted || member.authority.aborted) {
+    if (external.has(channel) || !host.current() || !host.member(member) || member.socket.aborted || member.authority.aborted) {
       return { status: "denied" } as const;
     }
     const access = host.binding.channels.find(c => c.name === channel);
@@ -189,6 +198,10 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
       && session.roomAdministratorAssignmentId === roomAdministratorAssignmentId;
     if (!live()) return { status: "denied" };
     const definition = manifest.channels?.find(c => c.name === channel);
+    if (definition?.owner === "external") {
+      if (request.kind !== "read") return { status: "denied" };
+      return external.get(channel)!.read(member, cancelled);
+    }
     if (definition?.owner !== "room") return { status: "invalid" };
     const access = host.binding.channels.find(c => c.name === channel);
     // A command also returns a personal outcome, which requires channel read access.
@@ -321,6 +334,7 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
 
   return {
     issueKey,
+    external: (channel: string) => external.get(channel),
     watch(notify: Notify) {
       listeners.add(notify);
       return () => listeners.delete(notify);

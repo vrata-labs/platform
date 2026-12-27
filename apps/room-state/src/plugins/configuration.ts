@@ -4,6 +4,8 @@ import type { createDocumentSurfaceGuard } from "../document-surface-guard.js";
 import { verificationTimeoutMs, verifySessionPath, type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
 
 export class RoomAccessDenied extends Error {}
+export class ActionDenied extends Error {}
+export class SessionDenied extends Error {}
 
 export type PluginAction =
   | { kind: "command"; channel: string; operation: string }
@@ -19,7 +21,7 @@ export interface ServerBinding {
   config: Record<string, unknown>;
   artifactSha256: string;
   descriptorSha256: string;
-  roomSha256: string;
+  roomSha256?: string;
 }
 
 type Registration = Pick<ReturnType<typeof createDocumentSurfaceGuard>, "registration" | "superseded">;
@@ -57,7 +59,10 @@ function valid(snapshot: Snapshot, session: VerifiedRoomSessionV2, handler: Hand
       && b.channels.every(c => typeof c.name === "string" && validRoles(c.readers) && Array.isArray(c.commands)
         && c.commands.every(command => typeof command.name === "string" && validRoles(command.roles)))
       && Number.isSafeInteger(b.generation) && b.generation > 0 && b.generation <= snapshot.revision
-      && hash(b.artifactSha256) && hash(b.roomSha256) && hash(b.descriptorSha256)
+      && hash(b.artifactSha256) && hash(b.descriptorSha256)
+      && (b.roomSha256 !== undefined ? hash(b.roomSha256) : b.manifest?.channels?.length
+        && b.manifest.channels.every(c => c.owner === "external" && c.protocolVersion !== undefined)
+        && b.channels.every(c => c.commands.every(command => !command.roles.length)))
       && b.manifest?.roomSha256 === b.roomSha256
       && b.config && typeof b.config === "object" && !Array.isArray(b.config))
     && new Set(snapshot.bindings.map(b => b.bindingId)).size === snapshot.bindings.length;
@@ -78,6 +83,7 @@ export function createConfigurationReader(options: {
       actor?: VerifiedRoomSessionV2;
       token?: string;
       authorize?: object;
+      readExternal?: true;
     } = {}) {
       const { actor = session, token = sessionToken, module, authorize } = optionsForRequest;
       requestSignal.throwIfAborted();
@@ -85,16 +91,21 @@ export function createConfigurationReader(options: {
         method: "POST", cache: "no-store", redirect: "error", signal: requestSignal,
         headers: { "content-type": "application/json", "x-vrata-internal-token": internalToken! },
         body: JSON.stringify({ roomId, participantId: actor.participantId, sessionToken: token,
-          pluginRequest: { roomInstance, sessionId: actor.sessionId, handler, module, authorize } })
+          pluginRequest: { roomInstance, sessionId: actor.sessionId, handler, module, authorize, readExternal: optionsForRequest.readExternal } })
       });
       if (response.status === 410 || response.status === 423) {
         void response.body?.cancel().catch(() => undefined);
         throw new RoomAccessDenied();
       }
+      if (response.status === 401) {
+        void response.body?.cancel().catch(() => undefined);
+        throw new SessionDenied();
+      }
       if (response.status === 403 || response.status === 409) {
         const { error } = await response.json() as { error?: string };
         if (response.status === 403 && error === "room_access_denied") throw new RoomAccessDenied();
         if (response.status === 409 && error === "surface_handler_replaced") guard.superseded();
+        if (response.status === 403 && error === "plugin_action_denied") throw new ActionDenied();
       }
       if (!response.ok) throw new Error("plugin_configuration_unavailable");
       return response;
@@ -110,7 +121,7 @@ export function createConfigurationReader(options: {
     return {
       snapshot, deadline, sessionDeadline,
       async authorize(binding: ServerBinding, actor: VerifiedRoomSessionV2, token: string, action: PluginAction,
-        cancelled: AbortSignal) {
+        cancelled: AbortSignal, receive?: (snapshot: unknown) => void) {
         const { bindingId, generation, packageId, artifactSha256, descriptorSha256 } = binding;
         const { identityId, authorityRevision, roomAdministratorAssignmentId } = actor;
         const expires = Math.min(leaseExpiresAtMs, actor.expiresAtSeconds * 1000);
@@ -124,17 +135,21 @@ export function createConfigurationReader(options: {
         const timer = setTimeout(() => controller.abort(), Math.ceil(until - performance.now()));
         try {
           const decision = async () => {
-            const response = await request(signal, { actor, token, authorize: {
+            const response = await request(signal, { actor, token, readExternal: receive ? true : undefined, authorize: {
               bindingId, generation, packageId, artifactSha256, descriptorSha256, revision, leaseExpiresAtMs: expires,
               identityId, authorityRevision, roomAdministratorAssignmentId: roomAdministratorAssignmentId ?? null, action
             } });
-            const result = await response.json() as { allowed: boolean; leaseExpiresAtMs: number };
-            return result.allowed === true && result.leaseExpiresAtMs === expires && !signal.aborted
-              && performance.now() < until ? until : 0;
+            const result = await response.json() as { allowed: boolean; leaseExpiresAtMs: number; snapshot?: unknown };
+            if (result.allowed !== true || result.leaseExpiresAtMs !== expires || signal.aborted || performance.now() >= until) return 0;
+            receive?.(result.snapshot);
+            return until;
           };
           return await Promise.race([decision(), new Promise<number>(resolve => {
             signal.addEventListener("abort", () => resolve(0), { once: true });
           })]);
+        } catch (error) {
+          if (error instanceof SessionDenied) return 0;
+          throw error;
         } finally {
           clearTimeout(timer);
           controller.abort();

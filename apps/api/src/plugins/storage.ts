@@ -219,7 +219,7 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
         // The installer cannot attest a state transfer. Require explicit removal
         // before starting another generation of the same in-memory application.
         if (!options.bindingPolicy && input.enabled && previous &&
-            (previous.descriptor?.owner === "room" || descriptor?.owner === "room")) {
+            (previous.descriptor?.channels.length || descriptor?.channels.length)) {
           throw new RoomPluginStorageError("plugin_invalid_binding");
         }
         if (input.enabled && descriptor?.resources.some(ref => ref.access === "write" && bindings.some(other =>

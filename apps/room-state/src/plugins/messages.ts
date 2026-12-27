@@ -33,6 +33,27 @@ function subscribe(queue: Queue, member: Member, channel: string, lifetime: Abor
   const cancelled = new AbortController();
   const signal = AbortSignal.any([lifetime, cancelled.signal]);
   let epoch: number | undefined;
+  const external = queue.external(channel);
+  if (external) {
+    const stop = () => {
+      cancelled.abort();
+      remove();
+    };
+    queueMicrotask(() => {
+      if (cancelled.signal.aborted) return;
+      external.listen(member, signal, result => {
+        if (cancelled.signal.aborted) return;
+        if (result.status === "snapshot") {
+          // A client accepts a new epoch only on a fresh subscription.
+          epoch ??= result.snapshot.epoch;
+          if (epoch === result.snapshot.epoch && reply({ status: result.status, snapshot: result.snapshot }, result.until)) return;
+        }
+        stop();
+        reply({ status: lifetime.aborted || result.status === "snapshot" ? "revoked" : result.status });
+      });
+    });
+    return stop;
+  }
   let delivered = -1, latest = -1;
   let reading = false;
   const stop = (status?: string) => {
@@ -140,6 +161,10 @@ export function createPluginMessages(socket: WebSocket) {
     try {
       const queue = active.openQueue();
       switch (kind) {
+        case "read":
+          if (!queue.external(channel)) return reply({ status: "unsupported" });
+          void queue.read(member, channel, lifetime).then(respond).catch(() => error("failed"));
+          return;
         case "subscribe":
           subscriptions.get(key)?.();
           subscriptions.set(key, subscribe(queue, member, channel, lifetime, guardedReply, () => subscriptions.delete(key)));

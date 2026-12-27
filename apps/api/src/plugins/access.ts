@@ -206,8 +206,12 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
       }, { readOnly: true, access: { actor, channel: true, handler } });
       const eligible = (tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage) => {
         const descriptor = binding.descriptor;
-        if (!descriptor?.capabilities.includes("room.execute") || !descriptor.channels.some(c => c.owner === "room")
-          || pkg.manifest.schemaVersion !== 2 || !pkg.manifest.roomSha256) return false;
+        if (!descriptor || pkg.manifest.schemaVersion !== 2) return false;
+        if (descriptor.owner === "external") {
+          if (!descriptor.capabilities.includes("shared.snapshot.read") || descriptor.capabilities.includes("shared.command.send")
+            || descriptor.catalogRefs.some(ref => ref.access !== "read") || pkg.manifest.roomSha256) return false;
+        } else if (!descriptor.capabilities.includes("room.execute") || !descriptor.channels.some(c => c.owner === "room")
+          || !pkg.manifest.roomSha256) return false;
         const policy = bindingPolicy ?? (() => serverBindingPolicy(tx, binding, scene));
         try {
           return bindingDescriptorSha256(resolvePluginBinding(policy, pkg)) === bindingDescriptorSha256(descriptor);
@@ -217,7 +221,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         }
       };
       return {
-        async authorize(request) {
+        async authorize(request, capture) {
           const { roomInstance, revision, bindingId, generation, packageId, artifactSha256, descriptorSha256,
             leaseExpiresAtMs, action } = structuredClone(request);
           if (!actor.serverAuthority || !Number.isSafeInteger(leaseExpiresAtMs) || now() >= leaseExpiresAtMs
@@ -231,13 +235,21 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
             if (!binding?.descriptor || binding.bindingId !== bindingId || binding.generation !== generation
               || !bound(binding, pkg) || bindingDescriptorSha256(binding.descriptor) !== descriptorSha256
               || (action.kind === "outcome" && !binding.descriptor.capabilities.includes("shared.command.send"))
-              || !binding.descriptor.channels.some(c => c.name === action.channel && c.owner === "room")
               || !eligible(tx, binding, pkg)) return false;
+            const channel = binding.descriptor.channels.find(c => c.name === action.channel);
+            if (!channel || (channel.owner === "external" && action.kind !== "subscribe")) return false;
             // Memory authority can change during either read. No await between the fence and the matrix.
             check(tx);
-            return now() < leaseExpiresAtMs && leaseExpiresAtMs <= leaseLimit(tx)
+            const permitted = now() < leaseExpiresAtMs && leaseExpiresAtMs <= leaseLimit(tx)
               && allowsPluginChannel(binding, tx.sessionRoles ?? [], action.kind === "command"
                 ? action : { kind: "read", channel: action.channel });
+            if (permitted && capture) {
+              const ref = binding.descriptor.catalogRefs.find(r => r.logicalName === channel.catalogRef);
+              if (!ref || channel.owner !== "external" || pkg.manifest.schemaVersion !== 2) return false;
+              capture({ ref, manifest: pkg.manifest, scope: { tenantId: scope.tenantId, roomInstance,
+                bindingId, generation, channel: channel.name } });
+            }
+            return permitted;
           });
           return allowed && now() < leaseExpiresAtMs;
         },
@@ -246,7 +258,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           const bindings: ServerPluginSnapshot["bindings"] = [];
           const installed = await tx.listBindings();
           for (const binding of installed) {
-            if (!binding.enabled || !binding.descriptor?.capabilities.includes("room.execute")) continue;
+            if (!binding.enabled || !binding.descriptor?.channels.length) continue;
             const pkg = await tx.getPackage(binding.packageId);
             if (bound(binding, pkg)) candidates.push({ binding, pkg });
           }
@@ -255,7 +267,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
             if (!binding.descriptor || pkg.manifest.schemaVersion !== 2 || !eligible(tx, binding, pkg)) continue;
             const { bindingId, generation, packageId, artifactSha256, config } = binding;
             bindings.push({ bindingId, generation, packageId, artifactSha256, config, manifest: pkg.manifest,
-              channels: binding.descriptor.channels.filter(c => c.owner === "room").map(({ name: channel, permissions }) => ({
+              channels: binding.descriptor.channels.map(({ name: channel, permissions }) => ({
                 name: channel,
                 readers: ROOM_PLUGIN_ACCESS_ROLES.filter(role => allowsPluginChannel(binding, [role], { kind: "read", channel })),
                 commands: Object.keys(permissions.operationRoles).sort().map(operation => ({
@@ -263,7 +275,8 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
                     allowsPluginChannel(binding, [role], { kind: "command", channel, operation }))
                 }))
               })),
-              roomSha256: pkg.manifest.roomSha256!, descriptorSha256: bindingDescriptorSha256(binding.descriptor) });
+              ...(pkg.manifest.roomSha256 ? { roomSha256: pkg.manifest.roomSha256 } : {}),
+              descriptorSha256: bindingDescriptorSha256(binding.descriptor) });
           }
           release(tx, send, { roomInstance: tx.roomInstance!, revision: tx.state.revision, bindings,
             installedBindingIds: installed.map(binding => binding.bindingId),
@@ -274,6 +287,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           return boundContent(transact, (tx, binding, pkg) => tx.roomInstance === roomInstance && tx.state.revision === revision
             && binding.bindingId === bindingId && binding.generation === generation && now() < leaseExpiresAtMs
             && leaseExpiresAtMs <= leaseLimit(tx)
+            && !!(pkg.manifest.schemaVersion === 2 && pkg.manifest.roomSha256)
             && eligible(tx, binding, pkg), roomPart, () => now() < leaseExpiresAtMs);
         }
       };
@@ -306,7 +320,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         async putBinding(pluginId, input, expected, scene, generation) {
           const owned = input.schemaVersion === 2 ? structuredClone(input) : input;
           return transact(async tx => {
-            if (!shared && (await tx.getBinding(pluginId))?.descriptor?.owner === "room") {
+            if (!shared && (await tx.getBinding(pluginId))?.descriptor?.channels.length) {
               throw new RoomPluginStorageError("plugin_invalid_binding");
             }
             const room = shared && generation !== undefined && await tx.supportsRoomExecution?.(generation);
@@ -319,7 +333,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         },
         removeBinding: (pluginId, expected, format) => transact(async tx => {
           const previous = await tx.getBinding(pluginId);
-          if (!shared && previous?.descriptor?.owner === "room") throw new RoomPluginStorageError("plugin_invalid_binding");
+          if (!shared && previous?.descriptor?.channels.length) throw new RoomPluginStorageError("plugin_invalid_binding");
           const result = await metadata(tx, undefined, format === 2).removeBinding(scope, pluginId, expected);
           await tx.recordPageChange?.(previous ? "updated" : "unchanged");
           return { ...result, previous: previous ? { version: previous.version, artifactSha256: previous.artifactSha256 } : undefined };
@@ -343,7 +357,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           const packages = await tx.listPackages(), bindings = await tx.listBindings();
           const room = shared && generation !== undefined && await tx.supportsRoomExecution?.(generation);
           release(tx, send, { revision: tx.state.revision, packages,
-            bindings: shared ? bindings : bindings.filter(binding => binding.descriptor?.owner !== "room"),
+            bindings: shared ? bindings : bindings.filter(binding => !binding.descriptor?.channels.length),
             ...(tx.pluginSchemaVersion === 2 ? { local: localPolicy(tx, scope.roomId, scene, room) } : {}) });
         }, true)
       };
@@ -391,7 +405,7 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
           // Memory refreshes session roles on checkAccess. Do not await between this check and release.
           check(tx);
           for (const { binding, pkg } of candidates) {
-            if (!withShared && binding.descriptor?.owner === "room") continue;
+            if (!withShared && binding.descriptor?.channels.length) continue;
             if (pkg.manifest.schemaVersion === 2 && admitsLocalPlugin(tx, binding, pkg, scene)) {
               const roles = tx.sessionRoles ?? [];
               const shared = binding.descriptor!.channels.filter(({ name }) =>

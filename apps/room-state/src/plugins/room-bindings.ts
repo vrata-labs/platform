@@ -2,11 +2,12 @@ import { isDeepStrictEqual } from "node:util";
 import { identityPollIntervalMs } from "../identity-boundary.js";
 import { latestVerifiedParticipantAuthority, latestVerifiedRoomSession, type VerifiedParticipantAuthority,
   type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
-import { RoomAccessDenied, type createConfigurationReader, type ServerBinding } from "./configuration.js";
+import { ActionDenied, RoomAccessDenied, SessionDenied, type createConfigurationReader, type ServerBinding } from "./configuration.js";
 import { BindingMemory } from "./binding-queue.js";
 
 type ReadConfiguration = ReturnType<typeof createConfigurationReader>;
 type Configuration = Awaited<ReturnType<ReadConfiguration>>;
+type RenewalResult = "done" | "handoff";
 type Scope = Pick<VerifiedRoomSessionV2, "tenantId" | "roomId" | "roomInstance">;
 
 /** Queue, executor and subscriptions share one cancellation signal per active generation. */
@@ -76,7 +77,7 @@ class RoomBindings {
   private deadline = 0;
   private leaseExpiresAtMs = 0;
   private expiry?: NodeJS.Timeout;
-  private pending?: { controller: AbortController; socket: AbortSignal; early: boolean };
+  private pending?: { controller: AbortController; socket: AbortSignal; early: boolean; ready: Promise<RenewalResult> };
   private renewAt = 0;
   private readonly members = new Set<Member>();
   private readonly participants = new Map<string, ParticipantAuthority>();
@@ -253,10 +254,14 @@ class RoomBindings {
       if (alternate) this.pending.early = true;
       return;
     }
-    const request = this.pending = { controller: new AbortController(), socket, early: false };
+    let finish!: (result: RenewalResult) => void;
+    const ready = new Promise<RenewalResult>(resolve => { finish = resolve; });
+    const request = this.pending = { controller: new AbortController(), socket, early: false, ready };
     // Concurrent admissions share the retry interval after a failed API call.
     this.renewAt = performance.now() + identityPollIntervalMs;
     const signal = AbortSignal.any([socket, request.controller.signal]);
+    const handoff = () => finish("handoff");
+    signal.addEventListener("abort", handoff, { once: true });
     const previous = this.owner.current;
     try {
       const config = await this.readWhileOpen(member, signal);
@@ -271,6 +276,7 @@ class RoomBindings {
       }
       // Only snapshots serialize. A slow package must not hold up renewals or other bindings.
       this.pending = undefined;
+      finish("done");
       // Another session may outlive this grant. Retry once, before the next poll
       // can miss expiry, without extending the deadline on our own.
       if ((!alternate || request.early) && (shortened || this.needsEarlyRenewal())) {
@@ -278,9 +284,12 @@ class RoomBindings {
       }
       await Promise.all([...this.slots.values()].map(slot => this.load(slot, config, member)));
     } catch (error) {
+      if (error instanceof SessionDenied) handoff();
       if (error instanceof RoomAccessDenied && !signal.aborted) this.revokeAccess();
       // Transport failures leave the independent expiry timer in force.
     } finally {
+      signal.removeEventListener("abort", handoff);
+      finish("done");
       if (this.pending === request) {
         this.pending = undefined;
         // A refusal may settle before close() can hand off the pending request.
@@ -291,11 +300,32 @@ class RoomBindings {
     }
   }
 
+  private async renewExternalRead(actor: Pick<Member, "session" | "token">, revision: number,
+    signal: AbortSignal, current: () => boolean) {
+    // A renewal already in flight may have captured the library before the edit.
+    if (this.revision === revision && this.pending) await this.pending.ready;
+    if (this.revision !== revision) return true;
+    const reader = [...this.members].find(candidate => candidate === actor);
+    if (!reader) return false;
+    // Follow a lost session's replacement or take over with this reader.
+    // Limit the chain even if more sockets join during the handoff.
+    for (let remaining = this.members.size; remaining > 0; remaining--) {
+      if (signal.aborted || !current()) return false;
+      if (!this.pending) void this.refresh(reader, true);
+      const request = this.pending;
+      if (!request) return false;
+      const outcome = await request.ready;
+      if (this.revision !== revision) return true;
+      if (outcome !== "handoff" || request.socket === reader.socket) return false;
+    }
+    return false;
+  }
+
   private async load(slot: Slot, config: Configuration, member: Member) {
     if (slot.active || slot.loading || !this.isLive(member)) return;
     const loading = slot.loading = new AbortController();
     try {
-      const module = await config.load(slot.binding, loading.signal);
+      const module = slot.binding.roomSha256 ? await config.load(slot.binding, loading.signal) : new Uint8Array();
       if (loading.signal.aborted || !this.isLive(member) || performance.now() >= Math.min(config.deadline, this.deadline)) return;
       const lifetime = new AbortController();
       const { bindingId, generation } = slot.binding;
@@ -309,16 +339,27 @@ class RoomBindings {
           signal: lifetime.signal, current,
           member: member => this.members.has(member) && this.isLive(member)
             && !!this.configuration && performance.now() < this.configuration.sessionDeadline(member.session),
-          authorize: async (member, action, signal) => {
-            const grant = this.configuration;
-            if (!grant || !current()) return 0;
-            try {
-              const until = await grant.authorize(slot.binding, member.session, member.token, action, signal);
-              return this.revision === grant.snapshot.revision ? until : 0;
-            } catch (error) {
-              if (error instanceof RoomAccessDenied && !signal.aborted) this.revokeAccess();
-              return 0;
+          authorize: async (member, action, signal, receive) => {
+            // Only external reads are repeatable. A library edit can invalidate
+            // the request revision without replacing this generation.
+            const external = !slot.binding.roomSha256 && action.kind === "subscribe";
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const grant = this.configuration;
+              if (!grant || !current() || signal.aborted) return 0;
+              try {
+                const until = await grant.authorize(slot.binding, member.session, member.token, action, signal, receive);
+                if (!until || this.revision === grant.snapshot.revision) return until;
+              } catch (error) {
+                if (error instanceof RoomAccessDenied && !signal.aborted) this.revokeAccess();
+                if (!(error instanceof ActionDenied)) {
+                  if (receive && !signal.aborted) throw error;
+                  return 0;
+                }
+              }
+              if (!external || attempt || signal.aborted || !current()) return 0;
+              if (!await this.renewExternalRead(member, grant.snapshot.revision, signal, current)) return 0;
             }
+            return 0;
           }
         })
       };

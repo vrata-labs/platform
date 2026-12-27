@@ -79,7 +79,9 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
           for (const entry of entries) await checkConnectionKey(directory, entry.secretRef);
         } catch { throw Error("Invalid ROOM_PLUGIN_SERVER_CONNECTIONS secret"); }
       },
-      async call(ref: RoomPluginBindingCatalogRef, method: Method["method"], payload?: unknown) {
+      async call(ref: RoomPluginBindingCatalogRef, method: Method["method"], payload?: unknown,
+        read?: { signal: AbortSignal; scope: import("./external-reader.js").ExternalRead["scope"] }) {
+        read?.signal.throwIfAborted();
         const entry = byId.get(ref.catalogId);
         const policy = entry?.methods.find(m => m.method === method);
         if (!entry || !policy || ref.kind !== "external-api" || ref.protocolVersion !== entry.protocolVersion
@@ -90,6 +92,8 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
         if (count >= ROOM_PLUGIN_LIMITS.requestQueueSize) throw Error("plugin_connection_busy");
         active.set(entry.catalogId, count + 1);
         const controller = new AbortController();
+        const cancel = () => controller.abort();
+        read?.signal.addEventListener("abort", cancel, { once: true });
         const deadline = performance.now() + entry.timeoutMs;
         // An I/O continuation can run before an already due timer.
         function checkDeadline() {
@@ -99,7 +103,7 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
         const timeout = setTimeout(() => controller.abort(), entry.timeoutMs);
         try {
           // Keep the slot until even a non-cancellable OS lookup has settled.
-          const result = exchange(entry, directory, policy, payload, controller.signal, checkDeadline).finally(() => {
+          const result = exchange(entry, directory, policy, payload, controller.signal, checkDeadline, read?.scope).finally(() => {
             active.set(entry.catalogId, active.get(entry.catalogId)! - 1);
           });
           return await Promise.race([result, new Promise<never>((_, reject) =>
@@ -107,7 +111,10 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
         } catch {
           const expired = controller.signal.aborted || performance.now() >= deadline;
           throw Error(expired ? "plugin_connection_timeout" : "plugin_connection_failed");
-        } finally { clearTimeout(timeout); }
+        } finally {
+          clearTimeout(timeout);
+          read?.signal.removeEventListener("abort", cancel);
+        }
       }
     };
   } catch { throw Error("Invalid ROOM_PLUGIN_SERVER_CONNECTIONS"); }

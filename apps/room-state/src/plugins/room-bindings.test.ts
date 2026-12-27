@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
@@ -56,7 +57,7 @@ function fixture(t: TestContext, automatic = false) {
   const api = { revision: 3, bindings: [binding], source, unavailable: false, replaced: false, corrupt: false,
     hidden: [] as string[],
     authorize: async (_body: { sessionToken: string; participantId: string; pluginRequest: {
-      sessionId: string; authorize: { action: PluginAction; generation: number; revision: number; identityId: string; authorityRevision: number }
+      sessionId: string; readExternal?: true; authorize: { action: PluginAction; generation: number; revision: number; identityId: string; authorityRevision: number; leaseExpiresAtMs: number }
     } }, _signal: AbortSignal): Promise<Response | void> => {},
     activations: 0, snapshots: 0, modules: 0, issuedAt: () => Date.now(), lease: (_sessionId: string) => 4000,
     waitSnapshot: async (_sessionId: string, _signal: AbortSignal): Promise<Response | void> => {},
@@ -85,12 +86,13 @@ function fixture(t: TestContext, automatic = false) {
       });
     }
     api.snapshots++;
+    const revision = api.revision;
     const refusal = await api.waitSnapshot(sessionId, init!.signal!);
     if (refusal) return refusal;
     const issuedAtMs = api.issuedAt();
     return Response.json({ sessionId, roomInstance, handler, roomId: body.roomId, tenantId: session.tenantId,
       installedBindingIds: [...api.hidden, ...api.bindings.map(b => b.bindingId)],
-      revision: api.revision, bindings: api.bindings, issuedAtMs, leaseExpiresAtMs: issuedAtMs + api.lease(sessionId) });
+      revision, bindings: api.bindings, issuedAtMs, leaseExpiresAtMs: issuedAtMs + api.lease(sessionId) });
   };
   const guard = createDocumentSurfaceGuard({ baseUrl, fetch: request, token: "test", onReplaced: () => rooms.dispose() });
   const read = createConfigurationReader({ baseUrl, internalToken: "test", guard, fetch: request });
@@ -926,6 +928,321 @@ function recordingSocket(onFrame: (frame: WireFrame) => void) {
     send(data: string, done: () => void) { onFrame(JSON.parse(data)); done(); }
   } as unknown as WebSocket;
 }
+
+function externalBinding(original: ServerBinding): ServerBinding {
+  const { roomSha256: _hash, ...base } = original;
+  const { roomSha256: _module, ...manifest } = base.manifest;
+  return { ...base, channels: base.channels.map(c => ({ ...c, commands: [] })),
+    manifest: { ...manifest, capabilities: manifest.capabilities?.filter(c =>
+      c.capability !== "shared.command.send" && c.capability !== "room.execute"), channels: manifest.channels!.map(c => ({
+      ...c, owner: "external", connection: "model", protocolVersion: 2
+    })) } };
+}
+
+test("external channel: one GET per poll, separate grants, no execution, stop on last disconnect", async t => {
+  const { api, rooms, starts, advance } = fixture(t);
+  api.bindings = [externalBinding(binding)];
+  const first = rooms.join(session, "first")!;
+  const second = rooms.join({ ...session, sessionId: "other", participantId: "other" }, "other")!;
+  await first.refresh();
+  assert.equal(api.modules, 0);
+  const queue = starts[0].openQueue();
+  let reads = 0, epoch = 5, revision = 0, block = false;
+  let pending: AbortSignal | undefined;
+  const grants: string[] = [];
+  api.authorize = async ({ pluginRequest: request }, signal) => {
+    assert.equal(request.authorize.action.kind, "subscribe");
+    grants.push(request.sessionId);
+    if (!request.readExternal) return;
+    reads++;
+    if (block) {
+      pending = signal;
+      await once(signal, "abort");
+    }
+    return Response.json({ allowed: true, leaseExpiresAtMs: request.authorize.leaseExpiresAtMs, snapshot: {
+      sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "count", schemaVersion: 1,
+      epoch, revision, payload: revision
+    } });
+  };
+  const tick = async () => { advance(ROOM_PLUGIN_LIMITS.timerMinIntervalMs); await delay(0); };
+  assert.equal((await queue.read(first.member, "count")).status, "snapshot");
+  await tick();
+  assert.equal(reads, 1);
+  assert.equal(queue.issueKey(first.member, "count").status, "denied");
+  assert.equal((await queue.command(first.member, add(5))).status, "denied");
+  assert.equal((await queue.outcome(first.member, "count", randomUUID())).status, "denied");
+  const watch = (client: typeof first) => {
+    const frames: WireFrame[] = [];
+    const dispatch = createPluginMessages(recordingSocket(frame => frames.push(frame)));
+    const payload = { kind: "subscribe", version: 1, bindingId: binding.bindingId, generation: 2, channel: "count", requestId: "1" };
+    dispatch(payload, JSON.stringify(payload), client);
+    return frames;
+  };
+  const a = watch(first), b = watch(second);
+  await delay(0);
+  assert.deepEqual(grants, ["session", "session", "other"]);
+  assert.equal(reads, 2);
+  assert.deepEqual(a, b);
+  assert.equal(a[0].snapshot?.revision, 0);
+  await tick();
+  assert.equal(a.length, 1);
+  revision = 2;
+  await tick();
+  assert.equal(reads, 4);
+  assert.deepEqual(a, b);
+  assert.equal(a[1].snapshot?.revision, 2);
+  first.close();
+  revision++;
+  await tick();
+  assert.equal(b[2].snapshot?.revision, 3);
+  assert.equal(grants.at(-1), "other");
+  epoch++;
+  revision = 0;
+  await tick();
+  assert.equal(b[3].status, "revoked");
+  await tick();
+  assert.equal(reads, 6);
+  const renewed = watch(second);
+  await delay(0);
+  assert.equal(renewed[0].snapshot?.epoch, epoch);
+  block = true;
+  await tick();
+  assert.ok(pending && !pending.aborted);
+  second.close();
+  assert.ok(pending.aborted);
+  await tick();
+  assert.equal(reads, 8);
+  assert.equal(b.filter(frame => frame.snapshot).length, 3);
+});
+
+test("external poll renews a stale library and hands off a revoked session without losing other viewers", async t => {
+  const { api, rooms, starts, advance } = fixture(t);
+  api.bindings = [externalBinding(binding)];
+  const first = rooms.join(session, "first")!;
+  const other = rooms.join({ ...session, sessionId: "other", participantId: "other" }, "other")!;
+  await first.refresh();
+  const channel = starts[0].openQueue().external("count")!;
+  let revoked = false, revision = 0;
+  const owners: string[] = [];
+  api.authorize = async ({ pluginRequest: request }) => {
+    if (revoked && request.sessionId === session.sessionId) return new Response(null, { status: 401 });
+    if (request.authorize.revision !== api.revision) return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+    if (!request.readExternal) return;
+    owners.push(request.sessionId);
+    return Response.json({ allowed: true, leaseExpiresAtMs: request.authorize.leaseExpiresAtMs, snapshot: {
+      sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "count", schemaVersion: 1,
+      epoch: 1, revision, payload: revision
+    } });
+  };
+  const watch = (member: Member) => {
+    const results: (number | string)[] = [];
+    channel.listen(member, undefined, result => results.push(result.status === "snapshot" ? result.snapshot.revision : result.status));
+    return results;
+  };
+  const a = watch(first.member), b = watch(other.member);
+  await delay(0);
+  const tick = async () => { advance(ROOM_PLUGIN_LIMITS.timerMinIntervalMs); await delay(0); };
+  api.revision++;
+  api.hidden.push(randomUUID());
+  revision++;
+  await tick();
+  assert.equal(api.snapshots, 2);
+  assert.equal(starts.length, 1);
+  assert.deepEqual(a, [0, 1]);
+  assert.deepEqual(b, a);
+  revoked = true;
+  revision++;
+  await tick();
+  await tick();
+  assert.deepEqual(a, [0, 1, "denied"]);
+  assert.deepEqual(b, [0, 1, 2]);
+  assert.deepEqual(owners, ["session", "session", "other"]);
+  api.authorize = async () => new Response(null, { status: 503 });
+  await tick();
+  assert.deepEqual(b, [0, 1, 2, "failed"]);
+});
+
+for (const failure of ["disconnect", "401"]) {
+  test(`external subscriber keeps its grant retry after a shared renewal loses its session: ${failure}`, async t => {
+    const { api, rooms, starts, advance, delayTimers } = fixture(t);
+    api.bindings = [externalBinding(binding)];
+    const a = rooms.join(session, "first")!;
+    const b = rooms.join({ ...session, sessionId: "B", participantId: "B" }, "second")!;
+    const c = rooms.join({ ...session, sessionId: "C", participantId: "C" }, "third")!;
+    await a.refresh();
+    delayTimers(2000);
+    let release!: () => void;
+    const stale = new Promise<void>(resolve => { release = resolve; });
+    let publish!: () => void;
+    const fresh = new Promise<void>(resolve => { publish = resolve; });
+    const renewals: string[] = [];
+    api.waitSnapshot = async (id, signal) => {
+      renewals.push(id);
+      if (renewals.length === 1) return stale;
+      if (id === "B") {
+        if (failure === "disconnect") {
+          await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+        }
+        return new Response(null, { status: 401 });
+      }
+      return fresh;
+    };
+    const renewal = a.refresh();
+    await delay(0);
+    const grants: number[] = [];
+    let revision = 0;
+    api.authorize = async ({ pluginRequest: { readExternal, authorize, sessionId } }) => {
+      if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot: {
+        sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "count", schemaVersion: 1,
+        epoch: 1, revision: ++revision, payload: 0
+      } });
+      if (sessionId === "C") grants.push(authorize.revision);
+      if (authorize.revision !== api.revision) return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+    };
+    const channel = starts[0].openQueue().external("count")!;
+    const results: string[] = [];
+    channel.listen(a.member, undefined, () => { api.revision = 4; });
+    channel.listen(b.member, undefined, () => {});
+    channel.listen(c.member, undefined, result => results.push(result.status));
+    await delay(0);
+    assert.deepEqual(grants, [3]);
+    release();
+    await renewal;
+    await delay(0);
+    if (failure === "disconnect") b.close();
+    await delay(0);
+    assert.deepEqual(results, []);
+    assert.deepEqual(renewals, ["session", "B", failure === "disconnect" ? "session" : "C"]);
+    publish();
+    await delay(0);
+    assert.deepEqual(results, ["snapshot"]);
+    assert.deepEqual(grants, [3, 4]);
+    advance(ROOM_PLUGIN_LIMITS.timerMinIntervalMs);
+    await delay(0);
+    assert.deepEqual(results, ["snapshot", "snapshot"]);
+  });
+}
+
+test("external subscription retries after an in-flight renewal returns the old library revision", async t => {
+  const { api, rooms, starts, advance, delayTimers } = fixture(t);
+  api.bindings = [externalBinding(binding)];
+  const first = rooms.join(session, "first")!;
+  await first.refresh();
+  const revisions: number[] = [];
+  api.authorize = async ({ pluginRequest: { authorize } }) => {
+    revisions.push(authorize.revision);
+    if (authorize.revision !== api.revision) return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+    return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot: {
+      sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "count", schemaVersion: 1,
+      epoch: 1, revision: revisions.length, payload: 0
+    } });
+  };
+  const results: string[] = [];
+  starts[0].openQueue().external("count")!.listen(first.member, undefined, result => results.push(result.status));
+  await delay(0);
+  delayTimers(2000);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  api.waitSnapshot = async () => held;
+  const renewal = first.refresh();
+  await delay(0);
+  assert.equal(api.snapshots, 2);
+  api.revision++;
+  advance(ROOM_PLUGIN_LIMITS.timerMinIntervalMs);
+  await delay(0);
+  assert.deepEqual(revisions, [3, 3]);
+  release();
+  await renewal;
+  await delay(0);
+  assert.deepEqual(results, ["snapshot", "snapshot"]);
+  assert.deepEqual(revisions, [3, 3, 4]);
+  assert.equal(api.snapshots, 3);
+  assert.equal(starts.length, 1);
+});
+
+for (const failed of [false, true]) test(`late external subscribers skip an earlier GET (failed=${failed})`, async t => {
+  const { api, rooms, starts, advance } = fixture(t);
+  api.bindings = [externalBinding(binding)];
+  const first = rooms.join(session, "first")!;
+  await first.refresh();
+  const queue = starts[0].openQueue();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  api.authorize = async ({ pluginRequest: request }) => {
+    if (!request.readExternal) return;
+    const revision = reads++;
+    if (!revision) {
+      await held;
+      if (failed) return new Response(null, { status: 503 });
+    }
+    return Response.json({ allowed: true, leaseExpiresAtMs: request.authorize.leaseExpiresAtMs, snapshot: {
+      sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "count", schemaVersion: 1,
+      epoch: revision + 1, revision: 0, payload: revision
+    } });
+  };
+  const read = () => queue.read(first.member, "count").then(result =>
+    result.status === "snapshot" ? result.snapshot.epoch : result.status);
+  const initial = read();
+  await delay(0);
+  assert.equal(reads, 1);
+  const late = [read(), read()];
+  const seen: (number | string)[] = [];
+  queue.external("count")!.listen(first.member, undefined, result =>
+    seen.push(result.status === "snapshot" ? result.snapshot.epoch : result.status));
+  advance(ROOM_PLUGIN_LIMITS.timerMinIntervalMs);
+  assert.equal(reads, 1);
+  release();
+  assert.equal(await initial, failed ? "failed" : 1);
+  await delay(0);
+  assert.deepEqual(seen, []);
+  advance(ROOM_PLUGIN_LIMITS.timerMinIntervalMs);
+  assert.deepEqual(await Promise.all(late), [2, 2]);
+  await delay(0);
+  assert.deepEqual(seen, [2]);
+  assert.equal(reads, 2);
+});
+
+test("external snapshots match the Task 27 chess view and reject invalid or regressing versions", async t => {
+  const { api, rooms, starts } = fixture(t);
+  const example = new URL("../../../../packages/room-plugin-sdk/examples/chess/", import.meta.url);
+  api.source = await readFile(new URL("room.js", example), "utf8");
+  const hash = createHash("sha256").update(api.source).digest("hex");
+  const manifest = { ...JSON.parse(await readFile(new URL("manifest.json", example), "utf8")),
+    clientSha256: counter.clientSha256, roomSha256: hash };
+  const chess = { ...binding, roomSha256: hash, manifest, channels: [{ name: "board", readers: ["member"], commands: [] }] };
+  const external = externalBinding({ ...chess, bindingId: randomUUID(), packageId: randomUUID() });
+  api.bindings = [chess, external];
+  const first = rooms.join(session, "first")!;
+  await first.refresh();
+  assert.equal(api.modules, 1);
+  const local = await starts.find(s => s.binding.bindingId === chess.bindingId)!.openQueue().read(first.member, "board");
+  assert.equal(local.status, "snapshot");
+  const queue = first.resolve(external.bindingId, external.generation)!.openQueue();
+  const original = { sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "board",
+    epoch: 7, revision: 1, schemaVersion: 1, payload: "1. f3 e5 · White to move" };
+  let snapshot = original;
+  api.authorize = async ({ pluginRequest: request }) => Response.json({
+    allowed: true, leaseExpiresAtMs: request.authorize.leaseExpiresAtMs, snapshot
+  });
+  const result = await queue.read(first.member, "board");
+  assert.equal(result.status, "snapshot");
+  assert.deepEqual(result.snapshot, { ...local.snapshot, epoch: 7, revision: 1 });
+  first.close();
+  const next = rooms.join(session, "reconnected")!;
+  await next.refresh();
+  const resumed = next.resolve(external.bindingId, external.generation)!.openQueue();
+  assert.notEqual(resumed, queue);
+  const read = () => resumed.read(next.member, "board");
+  for (const change of [{ revision: 0 }, { payload: "different" }, { schemaVersion: 2 }, { channel: "other" }]) {
+    snapshot = { ...original, ...change };
+    assert.equal((await read()).status, "failed");
+  }
+  snapshot = original;
+  assert.equal((await read()).status, "snapshot");
+  snapshot = { ...original, epoch: 8, revision: 0 };
+  assert.equal((await read()).status, "snapshot");
+});
 
 for (const expiry of ["binding", "key"]) {
   test(`plugin sockets: expire the ${expiry} while encoding issued`, async t => {

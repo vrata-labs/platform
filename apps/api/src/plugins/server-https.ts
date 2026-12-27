@@ -41,7 +41,7 @@ async function responseBytes(response: IncomingMessage, maxBytes: number) {
 }
 
 export async function exchange(entry: ServerConnection, directory: string, policy: ServerConnection["methods"][number],
-  payload: unknown, signal: AbortSignal, checkDeadline: () => void) {
+  payload: unknown, signal: AbortSignal, checkDeadline: () => void, scope?: import("./external-reader.js").ExternalRead["scope"]) {
   const { maxBytes } = entry;
   if (policy.method === "GET" && payload !== undefined) throw Error();
   const body = policy.method === "POST"
@@ -68,6 +68,7 @@ export async function exchange(entry: ServerConnection, directory: string, polic
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const req = request({ createConnection: () => socket, method: policy.method, path: url.pathname, signal,
         headers: { Host: url.host, Accept: "application/json", Connection: "close",
+          ...(scope ? { "X-Vrata-Scope": Buffer.from(JSON.stringify(scope)).toString("base64url") } : {}),
           ...(body ? { "Content-Type": "application/json", "Content-Length": body.length } : {}) } }, resolve);
       req.on("error", reject);
       req.on("upgrade", () => reject(Error()));
