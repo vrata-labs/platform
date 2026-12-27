@@ -15,6 +15,7 @@ import { RoomPluginAccessError } from "./access-contracts.js";
 import { httpTestBearer, pluginHttpFixture, pluginHttpRequest, pluginHttpResponse } from "./http-test-helper.js";
 import { handleRoomPluginHttp } from "./http.js";
 import { parsePublicInputs } from "./public-inputs.js";
+import { loadPluginScene } from "./local-binding.js";
 import { serveStatic } from "../http-responses.js";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -332,8 +333,20 @@ test("only the trusted runtime reader receives the catalog origins, without immu
   assert.match((await headers(reader))["content-security-policy"], /connect-src 'none'/);
 });
 
+function configureServer(t: import("node:test").TestContext) {
+  const previous = process.env.ROOM_PLUGIN_SERVER_CONNECTIONS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ROOM_PLUGIN_SERVER_CONNECTIONS;
+    else process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = previous;
+  });
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify([{ catalogId: "simulation", protocolVersion: 2,
+    url: "https://private.example.org/state", addresses: ["8.8.8.8"], secretRef: "simulation.key", timeoutMs: 2000,
+    methods: [{ method: "GET", response: feed.schema }], maxBytes: 512 }]);
+}
+
 test("only the admitted host receives its assigned input; catalog changes revoke content and require new approval", async t => {
   configureFeeds(t);
+  configureServer(t);
   const f = pluginHttpFixture();
   let role: "host" | "member" = "host";
   const adapter = createMemoryRoomPlugins(() => ({ tenantId: "tenant", roomId: "room" }), {
@@ -350,6 +363,9 @@ test("only the admitted host receives its assigned input; catalog changes revoke
   const uploaded = (await call(f, "POST", "packages?schemaVersion=2", pkg.bytes)).json().package;
   const library = async () => (await call(f, "GET", "packages?schemaVersion=2")).json();
   const { local } = await library();
+  assert.deepEqual(local.serverTargets, [{ catalogId: "simulation", protocolVersion: 2, methods: ["GET"],
+    targetFingerprint: local.serverTargets[0].targetFingerprint }]);
+  assert.doesNotMatch(JSON.stringify(await library()), /private\.example|simulation\.key|8\.8\.8\.8/);
   const choice = { readRoles: ["host"], assignments: { prices: 0 } };
   const approval = (policy: typeof local) => ({ artifactSha256: pkg.artifactSha256,
     descriptorSha256: roomPluginSha256(Buffer.from(canonicalPluginDescriptor(localPluginDescriptor(pkg.artifact.manifest, policy, choice)))) });
@@ -366,6 +382,7 @@ test("only the admitted host receives its assigned input; catalog changes revoke
   assert.equal((await call(f, "GET", `${path}&periodMs=1`)).captured.statusCode, 400);
   assert.equal((await call(f, "GET", "runtime?schemaVersion=2")).json().bindings[0].available, false);
   const current = await grant();
+  assert.doesNotMatch(JSON.stringify((await call(f, "GET", path)).json()), /private\.example|simulation|8\.8\.8\.8|serverTargets/);
   assert.deepEqual(current.ui, ["view.series"]);
   assert.deepEqual(current.publicInputs, [{ ...feed, logicalName: "prices", targetFingerprint: local.publicTargets[0].targetFingerprint }]);
   const content = current.contentUrl.split("/plugins/")[1];
@@ -476,7 +493,8 @@ for (const scenario of ["changed", "removed", "removed near legacy v2 limit"]) t
   assert.ok(encode(player).length > ROOM_PLUGIN_RUNTIME_CONFIG_BYTES);
 });
 
-test("room installation rechecks execution support and command consent; a viewer receives only read access", async () => {
+test("room installation rechecks execution support and command consent; a viewer receives only read access", async t => {
+  configureServer(t);
   const f = pluginHttpFixture();
   const manifest = { glbPath: "scene.glb", sceneResources: [
     { id: "counter", node: "Counter", actions: ["pick"], properties: { visibility: "boolean" } }
@@ -491,6 +509,7 @@ test("room installation rechecks execution support and command consent; a viewer
   } }, readRoomSceneArchive: { value: async () => archive } });
   let role: "host" | "member" = "host";
   const adapter = createMemoryRoomPlugins(() => room, {
+    roomInstance: () => "1".repeat(32),
     minimum: () => 2, pluginSchemaVersion: () => 2, now: Date.now,
     check: () => ({ identity: { tenantId: "tenant", roomId: "room", identityId: "identity", participantId: "participant", authEpoch: 1 },
       role, permissions: [], isOwner: false })
@@ -538,6 +557,13 @@ test("room installation rechecks execution support and command consent; a viewer
   assert.equal((await put({ choice: { ...choice, channels: [{ ...choice.channels[0], operationRoles: { increment: readRoles } }] } })).captured.statusCode, 403);
   const installed = await put();
   assert.equal(installed.captured.statusCode, 200);
+  const server = adapter.access.server({ actorType: "room-session", expiresAtSeconds: Math.floor(Date.now() / 1000) + 60,
+    proof: { tenantId: "tenant", roomId: "room", identityId: "identity", participantId: "participant", authEpoch: 1 } },
+    null, await loadPluginScene(f.deps.storage, room.roomId));
+  await server.snapshot(snapshot => {
+    assert.equal(snapshot.bindings.length, 1);
+    assert.doesNotMatch(JSON.stringify(snapshot), /private\.example|simulation|8\.8\.8\.8|serverTargets/);
+  });
   assert.equal((await put({ expectedRevision: installed.json().revision })).captured.statusCode, 400);
   // Switching away from a room owner would silently discard the running game.
   const client = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "shared.counter", version: "2.0.0",

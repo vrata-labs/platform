@@ -5,6 +5,7 @@ import type { RoomPluginAuthorLibrary, RoomPluginRuntimeSnapshot } from "./acces
 import { RoomPluginStorageError, type RoomPluginBindingInput, type RoomPluginPackage, type StoredRoomPluginBinding } from "./contracts.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
 import { publicInputs } from "./public-inputs.js";
+import { serverConnections } from "./server-connections.js";
 
 export const ROOM_PLUGIN_BINDING_HTTP_BYTES = ROOM_PLUGIN_STORAGE_LIMITS.bindingEnvelopeBytes + ROOM_PLUGIN_STORAGE_LIMITS.choiceBytes + 128;
 
@@ -103,7 +104,9 @@ export function roomPluginBindingHttpDto(value: StoredRoomPluginBinding) {
 export function roomPluginLibraryHttpDto(value: RoomPluginAuthorLibrary, format: 1 | 2 = 1) {
   const packages = value.packages.filter(pkg => pkg.manifest.schemaVersion === 1 || format === 2);
   const bindings = value.bindings.filter(binding => !binding.descriptor || format === 2);
-  return { ...(format === 2 ? { schemaVersion: format, ...(value.local ? { local: value.local } : {}) } : {}), packages: packages.map(roomPluginPackageHttpDto),
+  const targets = format === 2 && value.local ? serverConnections().targets : [];
+  const local = targets.length ? { ...value.local, serverTargets: structuredClone(targets) } : value.local;
+  return { ...(format === 2 ? { schemaVersion: format, ...(local ? { local } : {}) } : {}), packages: packages.map(roomPluginPackageHttpDto),
     bindings: bindings.map(binding => ({ ...roomPluginBindingHttpDto(binding),
       ...(binding.descriptor ? { descriptor: structuredClone(binding.descriptor) } : {}) })),
     revision: value.revision };

@@ -114,6 +114,7 @@ import { DOCUMENT_MULTIPART_OVERHEAD_BYTES, getDocumentUploadPolicy } from "./do
 
 import { serveStatic, json, text } from "./http-responses.js";
 import { publicInputs } from "./plugins/public-inputs.js";
+import { serverConnections } from "./plugins/server-connections.js";
 
 import { createApiMetrics, incrementCounter } from "./api-metrics.js";
 
@@ -316,6 +317,7 @@ const runtimePublicRoot = normalize(join(fileURLToPath(new URL("../../runtime-we
 const controlPlaneStaticRoot = normalize(join(fileURLToPath(new URL("../../control-plane/dist", import.meta.url))));
 const presenceTtlMs = ROOM_PRESENCE_TTL_MS;
 publicInputs(); // Reject invalid operator configuration before opening storage or listening.
+await serverConnections().checkSecrets();
 const storagePromise = createStorage();
 const legacyIdentityBoundary = createLegacyIdentityBoundary(storagePromise);
 const requiredProductionApiEnvVars = ["CONTROL_PLANE_ADMIN_TOKEN", "ROOM_STATE_PUBLIC_URL", "RUNTIME_BASE_URL", "STATE_TOKEN_SECRET", "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"] as const;

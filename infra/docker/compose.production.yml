@@ -240,6 +240,8 @@ services:
     restart: "no"
 
   api:
+    volumes:
+      - ${ROOM_PLUGIN_SECRET_DIR:-plugin-secrets}:/run/vrata-plugin-secrets:ro
     image: ${API_IMAGE_REPO}:${IMAGE_TAG}
     networks: [default, remote-browser-internal]
     build:
@@ -306,6 +308,7 @@ services:
       VRATA_DEPLOY_SHA: ${IMAGE_TAG:-}
       ROOM_PLUGIN_ANONYMOUS_ENDPOINT: ${ROOM_PLUGIN_ANONYMOUS_ENDPOINT:-}
       ROOM_PLUGIN_PUBLIC_INPUTS: ${ROOM_PLUGIN_PUBLIC_INPUTS:-[]}
+      ROOM_PLUGIN_SERVER_CONNECTIONS: ${ROOM_PLUGIN_SERVER_CONNECTIONS:-[]}
       SCENE_BUNDLE_PROVIDER: ${SCENE_BUNDLE_PROVIDER:-minio-default}
       FEATURE_SCENE_BUNDLE_UPLOAD: ${FEATURE_SCENE_BUNDLE_UPLOAD:-true}
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
@@ -358,6 +361,7 @@ services:
       - caddy-config:/config
 
 volumes:
+  plugin-secrets:
   postgres-data:
   storage-data:
   caddy-data:
