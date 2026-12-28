@@ -13,12 +13,12 @@ import { createDocumentSurfaceGuard, SurfaceHandlerReplaced } from "../document-
 import { latestVerifiedRoomSession, type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
 import { createConfigurationReader, type PluginAction, type ServerBinding } from "./configuration.js";
 import { createRoomBindings, type ActiveBinding, type Member } from "./room-bindings.js";
-import { createPluginMessages } from "./messages.js";
+import { createPluginMessages, pluginQueueObservers } from "./messages.js";
 import { startRoomStateService } from "../index.js";
 
 const session: VerifiedRoomSessionV2 = {
   roomId: "room", tenantId: "tenant", roomInstance: "a".repeat(32), participantId: "member", identityId: "id",
-  sessionId: "session", authEpoch: 1, authorityRevision: 1, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60,
+  sessionId: "session", authEpoch: 1, authorityRevision: 1, expiresAtSeconds: Math.floor(Date.now() / 1000) + 600,
   displayName: "Member", role: "member", permissions: getRoomPermissions("member")
 };
 const source = `
@@ -639,14 +639,15 @@ async function wire(t: TestContext) {
     let data = "";
     request.on("data", chunk => { data += chunk; });
     request.on("end", () => {
-      const { participantId, pluginRequest } = JSON.parse(data);
+      const { roomId, participantId, pluginRequest } = JSON.parse(data);
+      const roomInstance = roomId === "room" ? session.roomInstance : "b".repeat(32);
       const json = (body: object) => response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
       const sessionId = `session-${participantId}`;
       if (!pluginRequest) {
         checks.verified++;
         if (participantId === "assigned") return void admission.then(() =>
           json({ ...session, sessionId, participantId, identityId: `identity-${participantId}`, ...assignment }));
-        return json({ ...session, sessionId, participantId, identityId: `identity-${participantId}` });
+        return json({ ...session, roomId, roomInstance, sessionId, participantId, identityId: `identity-${participantId}` });
       }
       if (pluginRequest.module) return response.writeHead(200, { "x-room-sha256": binding.roomSha256 }).end(source);
       const grant = pluginRequest.authorize;
@@ -660,7 +661,7 @@ async function wire(t: TestContext) {
         return answer();
       }
       const issuedAtMs = Date.now();
-      json({ tenantId: session.tenantId, roomId: session.roomId, roomInstance: session.roomInstance, sessionId,
+      json({ tenantId: session.tenantId, roomId, roomInstance, sessionId,
         handler: pluginRequest.handler, revision: 3, installedBindingIds: bindings.map(b => b.bindingId),
         bindings, issuedAtMs, leaseExpiresAtMs: issuedAtMs + ROOM_PLUGIN_LIMITS.bindingLeaseMs });
     });
@@ -697,10 +698,10 @@ async function wire(t: TestContext) {
     }
     assert.fail("plugin socket timeout");
   };
-  const connect = async (participantId: string) => {
+  const connect = async (participantId: string, roomId = "room") => {
     let transport!: Duplex;
     server.once("upgrade", (_, socket) => { transport = socket; });
-    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}?roomId=room&participantId=${participantId}`;
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}?roomId=${roomId}&participantId=${participantId}`;
     const socket = new WebSocket(`${url}&accessToken=rs2.fixture`);
     sockets.push(socket);
     const frames: WireFrame[] = [];
@@ -892,6 +893,42 @@ test("plugin sockets: join during commit, independent presence and binding, priv
   const resumed = await connect("writer");
   assert.equal((await resumed.subscribe()).snapshot?.revision, 3);
   assert.equal((await resumed.receive(resumed.send("outcome", binding, { commandId }))).personal?.payload, 88);
+});
+
+test("plugin sockets: saturated writer still gets room acknowledgements and cannot reach a neighboring room", { timeout: 15000 }, async t => {
+  const { connect, checks, wait } = await wire(t);
+  const writer = await connect("writer");
+  const neighbor = await connect("writer", "neighbor");
+  const initial = await writer.subscribe();
+  const other = await neighbor.subscribe();
+  assert.notEqual(initial.snapshot!.epoch, other.snapshot!.epoch);
+  const keys = await Promise.all(Array.from({ length: ROOM_PLUGIN_LIMITS.requestQueueSize + 2 },
+    () => writer.receive(writer.send("key"))));
+  const submit = (key: WireFrame, payload = 1) => {
+    assert.equal(key.status, "issued");
+    return writer.receive(writer.send("command", binding, { input: add(key.epoch!, 0, payload, key.commandId!) }));
+  };
+  // The infinite guest loop must time out without changing the position.
+  assert.equal((await submit(keys.shift()!, 99)).status, "failed");
+  checks.hold = "command";
+  const firstKey = keys.shift()!;
+  const first = submit(firstKey);
+  await wait(() => !!checks.release);
+  const rest = keys.map(key => submit(key));
+  assert.equal((await rest.pop()!).status, "busy");
+  writer.socket.send(JSON.stringify({ type: "participant_update", participant: { seq: 73 } }));
+  await wait(() => writer.frames.some(f => f.room?.participants.some(p => p.seq === 73)));
+  assert.equal((await neighbor.receive(neighbor.send("outcome", binding, { commandId: keys[0].commandId }))).status, "invalid");
+  assert.equal((await (await neighbor.command(binding, 0)).result).status, "accepted");
+  checks.release!();
+  assert.equal((await first).status, "accepted");
+  assert.ok((await Promise.all(rest)).every(reply => reply.status === "conflict"));
+  const outcome = { commandId: firstKey.commandId };
+  assert.equal((await writer.receive(writer.send("outcome", binding, outcome))).status, "accepted");
+  assert.equal((await neighbor.receive(neighbor.send("outcome", binding, outcome))).status, "invalid");
+  assert.equal((await neighbor.receive(other.requestId!, 1)).snapshot?.epoch, other.snapshot!.epoch);
+  assert.ok(!neighbor.frames.some(f => f.snapshot?.epoch === initial.snapshot!.epoch || f.room?.participants.some(p => p.seq === 73)));
+  assert.ok(!writer.frames.some(f => f.snapshot?.epoch === other.snapshot!.epoch));
 });
 
 test("plugin sockets: bound unfinished writes on a stalled subscriber and keep the other connection live", { timeout: 15000 }, async t => {
@@ -1231,7 +1268,14 @@ test("external motion shares a cut, coalesces only unsent samples and fences rew
     const before = fast.frames.length;
     fast.socket.holdAll = true;
     const count = ROOM_PLUGIN_LIMITS.requestQueueSize;
+    let replacements = 0;
+    pluginQueueObservers.set(fast.socket as unknown as WebSocket, (_, __, replaced) => {
+      if (replaced) replacements++;
+    });
     for (let i = 1; i <= count; i++) await tick(frame(`run${i}`, origin + i * 5, 1));
+    await tick(motion);
+    // The first sample is writing, the second is waiting. Repeating the last cut changes nothing.
+    assert.equal(replacements, count - 2);
     holdDecision = new Promise(resolve => { resume = resolve; });
     fast.send("command", add(snapshot.epoch, snapshot.revision, 0, commandId));
     await new Promise(resolve => setImmediate(resolve));
@@ -3228,6 +3272,19 @@ test("authorization uses the API clock and bounds the grant by the sender's shor
   assert.deepEqual(resumed.issueKey(sender.member, "count"), { status: "denied" });
   assert.equal((await resumed.command(sender.member, shortCommand)).status, "denied");
   assert.equal((await resumed.read(next.member, "count")).status, "snapshot");
+});
+
+test("a looping guest cannot grow the queue or consume the next command", async t => {
+  const { queue, member, epoch } = await running(t);
+  const loop = send(queue, member, epoch, 0, 99);
+  const queued = Array.from({ length: ROOM_PLUGIN_LIMITS.requestQueueSize - 1 }, () => send(queue, member, epoch));
+  const overflow = Array.from({ length: 3 }, () => send(queue, member, epoch));
+  assert.ok((await Promise.all(overflow)).every(result => result.status === "busy"));
+  assert.equal((await loop).status, "failed");
+  const [next, ...rest] = await Promise.all(queued);
+  assert.equal(next.status, "accepted");
+  assert.equal(next.snapshot.revision, 1);
+  assert.ok(rest.every(result => result.status === "conflict"));
 });
 
 test("a full queue and a hung grant do not block another room; timeout cancels without a write", async t => {

@@ -10,6 +10,8 @@ type Reply = (result: ReplyBody, until?: number) => boolean;
 
 const { requestQueueSize, messageBytes, identifierBytes } = ROOM_PLUGIN_LIMITS;
 const byteBudget = requestQueueSize * messageBytes;
+// Report only frames not yet passed to send(). The transport owns all unfinished writes.
+export const pluginQueueObservers = new WeakMap<WebSocket, (depth: number, bytes: number, replaced: boolean) => void>();
 const identifier = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= identifierBytes;
 
@@ -110,8 +112,22 @@ export function createPluginMessages(socket: WebSocket) {
   const controlSlots = 2;
   const controlBytes = (3 + controlSlots) * messageBytes;
   type Frame = { size: number; flush(): boolean };
-  const waiting = new Map<AbortSignal, { boundary?: Frame; sample?: Frame; pause(): void }>();
+  type Sample = Frame & { seriesId: string; epoch: number; seq: number };
+  const waiting = new Map<AbortSignal, { boundary?: Frame; sample?: Sample; pause(): void }>();
   let writing = false, writingBoundary = false, draining = false;
+  function report(replaced = false) {
+    const observe = pluginQueueObservers.get(socket);
+    if (!observe) return;
+    let depth = 0, queuedBytes = 0;
+    for (const { boundary, sample } of waiting.values()) {
+      depth += Number(!!boundary) + Number(!!sample);
+      queuedBytes += (boundary?.size ?? 0) + (sample?.size ?? 0);
+    }
+    observe(depth, queuedBytes, replaced);
+  }
+  function remove(signal: AbortSignal) {
+    if (waiting.delete(signal)) report();
+  }
   function fits(size: number, motion = false) {
     let total = Math.max(bytes, socket.bufferedAmount) + size;
     let slots = pending + (motion ? controlSlots : 0) + (size > 0 ? 1 : 0);
@@ -135,13 +151,14 @@ export function createPluginMessages(socket: WebSocket) {
           if (writingBoundary) continue;
           const boundary = next.boundary;
           next.boundary = undefined;
+          report();
           if (!boundary.flush()) {
             next.pause();
             continue;
           }
         }
         if (next.sample && writing) continue;
-        waiting.delete(signal);
+        remove(signal);
         next.sample?.flush();
       }
     } finally {
@@ -169,13 +186,13 @@ export function createPluginMessages(socket: WebSocket) {
     let series: Pick<MotionCut, "epoch" | "seriesId" | "referenceTimeMs" | "seqBoundary"> | undefined;
     let written: MotionCut["measurement"];
     const pause = () => {
-      waiting.delete(signal);
+      remove(signal);
       series = undefined;
     };
     signal.addEventListener("abort", pause, { once: true });
     return ({ seriesId, epoch, referenceTimeMs, seqBoundary, measurement }, revision, valid) => {
       if (signal.aborted || !valid()) return;
-      let boundary: Frame | undefined, sample: Frame | undefined;
+      let boundary: Frame | undefined, sample: Sample | undefined;
       if (series?.seriesId !== seriesId || series.epoch !== epoch
         || series.referenceTimeMs !== referenceTimeMs || series.seqBoundary !== seqBoundary) {
         series = undefined;
@@ -192,7 +209,7 @@ export function createPluginMessages(socket: WebSocket) {
       if (measurement && measurement !== written) {
         const data = JSON.stringify({ type: "room_plugin", version, ...fields, status: "measurement", epoch, measurement });
         const size = Buffer.byteLength(data);
-        sample = { size, flush() {
+        sample = { size, seriesId, epoch, seq: measurement.seq, flush() {
           if (!fits(size, true)) { pause(); return false; }
           if (socket.readyState !== socket.OPEN || signal.aborted || !valid() || !fresh(measurement.sampleTimeMs)
             || !write(data, size, "sample")) return false;
@@ -201,14 +218,17 @@ export function createPluginMessages(socket: WebSocket) {
         } };
       }
       if (!boundary && !sample) {
-        waiting.delete(signal);
+        remove(signal);
         return;
       }
       // Refresh a waiting boundary in place. A new rewind cannot inherit
       // an older sample's place ahead of other channels waiting for a boundary.
-      if (boundary && !waiting.get(signal)?.boundary) waiting.delete(signal);
+      const previous = waiting.get(signal);
+      if (boundary && !previous?.boundary) waiting.delete(signal);
       waiting.set(signal, { boundary, sample, pause });
       if (!fits(0, true)) return pause();
+      const old = previous?.sample;
+      report(!!old && !!sample && (old.seriesId !== sample.seriesId || old.epoch !== sample.epoch || old.seq !== sample.seq));
       drain();
     };
   }
