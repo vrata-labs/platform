@@ -225,7 +225,7 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
           assertWritable();
           const pkgRow = (await query("select * from room_plugin_packages where tenant_id=$1 and room_id=$2 and package_id=$3", [value.packageId])).rows[0];
           if (!pkgRow) throw new RoomPluginStorageError("plugin_invalid_binding");
-          const normalized = validatePersistedRoomPluginBinding(value, mapPackage(pkgRow));
+          const normalized = validatePersistedRoomPluginBinding(value, mapPackage(pkgRow), "write");
           await write(`insert into room_plugin_bindings(tenant_id,room_id,plugin_id,package_id,version,artifact_sha256,binding_id,generation,binding_revision,enabled,approved_capabilities,config,descriptor)
             values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb)
             on conflict(tenant_id,room_id,plugin_id) do update set package_id=excluded.package_id,version=excluded.version,

@@ -1,6 +1,7 @@
 import { parseRoomPluginJson, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SOCKET_VERSION as version, type RoomPluginV2CommandMessage } from "@vrata/room-plugin-sdk";
 import type { WebSocket } from "ws";
 import type { ActiveBinding, createRoomBindings, Member } from "./room-bindings.js";
+import { fresh, type MotionCut } from "./external-motion.js";
 
 type Session = ReturnType<ReturnType<typeof createRoomBindings>["join"]>;
 type Queue = ReturnType<ActiveBinding["openQueue"]>;
@@ -30,7 +31,7 @@ function fitsCommandBudget(text: string) {
 }
 
 function subscribe(queue: Queue, member: Member, channel: string, lifetime: AbortSignal, reply: Reply,
-  remove: () => void) {
+  remove: () => void, motion: (signal: AbortSignal) => MotionSink) {
   const cancelled = new AbortController();
   const signal = AbortSignal.any([lifetime, cancelled.signal]);
   let epoch: number | undefined;
@@ -51,7 +52,7 @@ function subscribe(queue: Queue, member: Member, channel: string, lifetime: Abor
         }
         stop();
         reply({ status: lifetime.aborted || result.status === "snapshot" ? "revoked" : result.status });
-      });
+      }, false, motion(signal));
     });
     return stop;
   }
@@ -99,31 +100,134 @@ function subscribe(queue: Queue, member: Member, channel: string, lifetime: Abor
   return stop;
 }
 
+type MotionSink = (cut: MotionCut, revision: number, valid: () => boolean) => void;
+
 export function createPluginMessages(socket: WebSocket) {
   const subscriptions = new Map<string, () => void>();
   let pending = 0, bytes = 0;
-  function send(fields: object, result: object, valid?: () => boolean) {
-    if (socket.readyState !== socket.OPEN) return false;
-    const data = JSON.stringify({ type: "room_plugin", version, ...fields, ...result });
-    const size = Buffer.byteLength(data);
-    // Include unfinished writes and bytes already queued by other room traffic.
-    // Break the connection on overflow: the sender can reconcile by commandId.
-    if (pending >= requestQueueSize || Math.max(bytes, socket.bufferedAmount) + size > byteBudget) {
-      socket.terminate();
-      return false;
+  // At most one unfinished boundary and one sample per socket. A control
+  // snapshot and an accepted reply (snapshot + personal) also need envelopes.
+  const controlSlots = 2;
+  const controlBytes = (3 + controlSlots) * messageBytes;
+  type Frame = { size: number; flush(): boolean };
+  const waiting = new Map<AbortSignal, { boundary?: Frame; sample?: Frame; pause(): void }>();
+  let writing = false, writingBoundary = false, draining = false;
+  function fits(size: number, motion = false) {
+    let total = Math.max(bytes, socket.bufferedAmount) + size;
+    let slots = pending + (motion ? controlSlots : 0) + (size > 0 ? 1 : 0);
+    for (const queued of waiting.values()) {
+      for (const frame of [queued.boundary, queued.sample]) {
+        if (!frame) continue;
+        total += frame.size;
+        slots++;
+      }
     }
-    // Copying and encoding a reply can outlast the grant that authorized it.
-    if (valid && !valid()) return false;
+    return slots <= requestQueueSize
+      && total <= byteBudget - (motion ? controlBytes : 0);
+  }
+  function drain() {
+    // Socket doubles may complete synchronously inside send().
+    if (draining) return;
+    draining = true;
+    try {
+      for (const [signal, next] of waiting) {
+        if (next.boundary) {
+          if (writingBoundary) continue;
+          const boundary = next.boundary;
+          next.boundary = undefined;
+          if (!boundary.flush()) {
+            next.pause();
+            continue;
+          }
+        }
+        if (next.sample && writing) continue;
+        waiting.delete(signal);
+        next.sample?.flush();
+      }
+    } finally {
+      draining = false;
+    }
+  }
+  function write(data: string, size: number, kind: "sample" | "boundary" | "control") {
+    if (kind === "sample") writing = true;
+    if (kind === "boundary") writingBoundary = true;
     pending++;
     bytes += size;
     try {
       socket.send(data, error => {
         pending--;
         bytes -= size;
+        if (kind === "sample") writing = false;
+        if (kind === "boundary") writingBoundary = false;
         if (error) socket.terminate();
+        else if (kind !== "control") drain();
       });
       return true;
     } catch { socket.terminate(); return false; }
+  }
+  function motionSink(fields: object, signal: AbortSignal): MotionSink {
+    let series: Pick<MotionCut, "epoch" | "seriesId" | "referenceTimeMs" | "seqBoundary"> | undefined;
+    let written: MotionCut["measurement"];
+    const pause = () => {
+      waiting.delete(signal);
+      series = undefined;
+    };
+    signal.addEventListener("abort", pause, { once: true });
+    return ({ seriesId, epoch, referenceTimeMs, seqBoundary, measurement }, revision, valid) => {
+      if (signal.aborted || !valid()) return;
+      let boundary: Frame | undefined, sample: Frame | undefined;
+      if (series?.seriesId !== seriesId || series.epoch !== epoch
+        || series.referenceTimeMs !== referenceTimeMs || series.seqBoundary !== seqBoundary) {
+        series = undefined;
+        const snapshot = { status: "motion_snapshot", epoch, revision, seriesId, referenceTimeMs, seqBoundary };
+        const data = JSON.stringify({ type: "room_plugin", version, ...fields, ...snapshot });
+        const size = Buffer.byteLength(data);
+        boundary = { size, flush() {
+          if (!fits(size, true) || socket.readyState !== socket.OPEN || signal.aborted || !valid()
+            || !write(data, size, "boundary")) return false;
+          series = snapshot;
+          return true;
+        } };
+      }
+      if (measurement && measurement !== written) {
+        const data = JSON.stringify({ type: "room_plugin", version, ...fields, status: "measurement", epoch, measurement });
+        const size = Buffer.byteLength(data);
+        sample = { size, flush() {
+          if (!fits(size, true)) { pause(); return false; }
+          if (socket.readyState !== socket.OPEN || signal.aborted || !valid() || !fresh(measurement.sampleTimeMs)
+            || !write(data, size, "sample")) return false;
+          written = measurement;
+          return true;
+        } };
+      }
+      if (!boundary && !sample) {
+        waiting.delete(signal);
+        return;
+      }
+      // Refresh a waiting boundary in place. A new rewind cannot inherit
+      // an older sample's place ahead of other channels waiting for a boundary.
+      if (boundary && !waiting.get(signal)?.boundary) waiting.delete(signal);
+      waiting.set(signal, { boundary, sample, pause });
+      if (!fits(0, true)) return pause();
+      drain();
+    };
+  }
+  function send(fields: object, result: object, valid?: () => boolean) {
+    if (socket.readyState !== socket.OPEN) return false;
+    const data = JSON.stringify({ type: "room_plugin", version, ...fields, ...result });
+    const size = Buffer.byteLength(data);
+    // Include unfinished writes and bytes already queued by other room traffic.
+    // Break the connection on overflow: the sender can reconcile by commandId.
+    if (!fits(size)) {
+      for (const queued of waiting.values()) queued.pause();
+    }
+    if (!fits(size)) {
+      socket.terminate();
+      return false;
+    }
+    // Copying and encoding a reply can outlast the grant that authorized it.
+    if (valid && !valid()) return false;
+    return write(data, size, "control");
   }
 
   return (payload: unknown, text: string, session: Session, assignmentId?: string) => {
@@ -171,7 +275,8 @@ export function createPluginMessages(socket: WebSocket) {
           return;
         case "subscribe":
           subscriptions.get(key)?.();
-          subscriptions.set(key, subscribe(queue, member, channel, lifetime, guardedReply, () => subscriptions.delete(key)));
+          subscriptions.set(key, subscribe(queue, member, channel, lifetime, guardedReply, () => subscriptions.delete(key),
+            signal => motionSink(fields, signal)));
           return;
         case "key":
           return respond(queue.issueKey(member, channel));

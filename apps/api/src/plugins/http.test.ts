@@ -32,6 +32,7 @@ import { readFile } from "node:fs/promises";
 import tls from "node:tls";
 import dns from "node:dns/promises";
 import { externalDescriptor, readExternal } from "./external-reader.js";
+import { validatePersistedRoomPluginBinding, validateRoomPluginBindingDescriptor } from "./format.js";
 import { parseServerConnections, serverConnections } from "./server-connections.js";
 import { releaseServerPlugins } from "./server-http.js";
 import type { VerifiedRoomRequestV2 } from "../identity/http-authority.js";
@@ -773,6 +774,106 @@ test("external HTTPS owner: explicit access, protected delivery, replay, fencing
   assert.equal((await started)[0].reads, 10);
   assert.equal((await request(read)).captured.statusCode, 403);
   assert.equal(await change(state), 10);
+  const moving = JSON.parse(settings);
+  const get = moving[0].methods[0];
+  const vector = (length: number) => ({ type: "array", minItems: length, maxItems: length, items: { ...number, minimum: -100 } });
+  const sampleSchema = schema({ seriesId: text, seq: number, sampleTimeMs: positive,
+    payload: schema({ position: vector(3), orientation: vector(4) }) });
+  const boundarySchema = schema({ seriesId: text, referenceTimeMs: positive, seqBoundary: number });
+  get.response = schema({ ...properties, motion: { ...boundarySchema, properties: { ...boundarySchema.properties,
+    sample: sampleSchema } } });
+  get.motion = { upAxis: "Z", metresPerUnit: 0.01, intervalMs: 50 };
+  const motionSettings = JSON.stringify(moving);
+  const movingCatalog = parseServerConnections(motionSettings, dir);
+  for (const [field, value] of Object.entries(boundarySchema.properties)) {
+    const config = JSON.parse(motionSettings);
+    const post = config[0].methods[1];
+    const cut = post.recovery.response.properties;
+    const decision = cut.decision.properties.result;
+    const denyWrite = (source: string) => assert.equal(parseServerConnections(JSON.stringify(config), dir).targets[0].recovery,
+      undefined, `${source} cannot add optional ${field} outside motion`);
+    cut.snapshot.properties[field] = value;
+    denyWrite("recovery snapshot");
+    delete cut.snapshot.properties[field];
+    decision.properties[field] = value;
+    denyWrite("recovered result");
+    // Both replay targets cover POST, but a subsequent GET cannot echo the field.
+    cut.snapshot.properties[field] = post.response.properties[field] = value;
+    denyWrite("accepted POST");
+  }
+  const manifestWithMotion = { ...commandManifest, capabilities: [...commandManifest.capabilities!,
+    { name: "count", capability: "motion.stream.read", version: 1, access: "read" as const, required: true }] };
+  assert.throws(() => externalDescriptor(manifestWithMotion, policy, controlChoice));
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = motionSettings;
+  const motionDescriptor = resolveLocalPlugin({ ...uploaded, manifest: manifestWithMotion }, policy, undefined, controlChoice);
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify([...moving, { ...JSON.parse(settings)[0], catalogId: "still" }]);
+  const dualChoice = { ...controlChoice, assignments: { source: 0, other: 1 },
+    channels: [...controlChoice.channels, { ...choice.channels[0], name: "still" }] };
+  const dual = { ...manifestWithMotion, channels: [...manifestWithMotion.channels!,
+    { ...manifestWithMotion.channels![0], name: "still", connection: "other" }] };
+  const optional = { name: "still", required: false, access: "read" as const, version: 99 };
+  assert.throws(() => externalDescriptor({ ...dual, capabilities: [...dual.capabilities,
+    { ...optional, capability: "future.stream", fallback: { mode: "moving", capability: "motion.stream.read", capabilityVersion: 1 } }]
+  }, policy, dualChoice));
+  for (const { name, manifest, choice } of [
+    { name: "still", manifest: dual, choice: dualChoice },
+    { name: "optional", manifest: manifestWithMotion, choice: controlChoice }
+  ]) for (const version of [1, 99]) {
+    const mixed = { ...uploaded, manifest: { ...manifest, capabilities: [...manifest.capabilities,
+      { ...optional, name, version, capability: "motion.stream.read", fallback: { mode: "static" } }] } };
+    const selected = resolveLocalPlugin(mixed, policy, undefined, choice);
+    assert.deepEqual(selected.fallbackModes, ["static"]);
+    const saved = validatePersistedRoomPluginBinding({ ...mixed, descriptor: selected, bindingId, generation,
+      bindingRevision: generation, enabled: true, approvedCapabilities: [], config: {} }, mixed, "write");
+    assert.deepEqual(saved.descriptor?.fallbackModes, version === 1 ? [] : ["static"]);
+    const restored = validatePersistedRoomPluginBinding(saved, mixed);
+    assert.deepEqual(restored.descriptor, selected);
+    assert.throws(() => validateRoomPluginBindingDescriptor({ ...selected, fallbackModes: [] }, mixed.manifest));
+  }
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = motionSettings;
+  const motionSource = { ref: motionDescriptor.catalogRefs[0], manifest: manifestWithMotion,
+    scope: { tenantId: room.tenantId, roomInstance, bindingId, generation, channel: "count" } };
+  const roomNow = Date.now();
+  const boundaryTime = roomNow - 20;
+  const sample = { seriesId: "run", seq: 6, sampleTimeMs: roomNow - 10,
+    payload: { position: [100, 50, 25], orientation: [0, 2, 0, 0] } };
+  const boundary = { seriesId: "run", referenceTimeMs: boundaryTime, seqBoundary: 5 };
+  const readMotion = async (patch?: object) => {
+    await change({ ...state, motion: patch ? { ...boundary, sample: { ...sample, ...patch } } : boundary });
+    // Drain the owner's GET notification even when parsing the response fails.
+    const observed = once(child, "message");
+    try { return await readExternal(motionSource, new AbortController().signal, movingCatalog); }
+    finally { await observed; }
+  };
+  assert.deepEqual((await readMotion()).motion, { ...boundary, intervalMs: 50 });
+  const apiClock = t.mock.method(Date, "now", () => roomNow - 50);
+  const movingFrame = await readMotion({}).finally(() => apiClock.mock.restore());
+  assert.deepEqual({ ...movingFrame.snapshot }, snapshot);
+  assert.deepEqual(movingFrame.motion, { seriesId: "run", referenceTimeMs: boundaryTime, seqBoundary: 5, intervalMs: 50,
+    measurement: { sdkApiVersion: 2, kind: "measurement", direction: "host->client", name: "count", schemaVersion: 1,
+      seriesId: "run", seq: 6, sampleTimeMs: sample.sampleTimeMs,
+      payload: { position: [1, 0.25, -0.5], orientation: [0, 0, -1, 0] } } });
+  const tiny = await readMotion({ payload: { ...sample.payload, orientation: [Number.MIN_VALUE, 0, 0, Number.MIN_VALUE] } });
+  assert.ok(tiny.motion && "measurement" in tiny.motion);
+  assert.ok(Math.abs(Math.hypot(...tiny.motion.measurement.payload.orientation) - 1) <= Number.EPSILON);
+  for (const patch of [{ seq: 5 }, { seq: 6.5 }, { seriesId: "retired" }, { sampleTimeMs: boundaryTime - 1 },
+    { sampleTimeMs: Number.MAX_SAFE_INTEGER + 1 }, { payload: { ...sample.payload, orientation: [0, 0, 0, 0] } }]) {
+    await assert.rejects(readMotion(patch));
+  }
+  for (const incompatible of [schema({ onlyText: text }), ...[
+    { seriesId: number }, { seq: { ...number, maximum: 0 } }, { sampleTimeMs: text },
+    { payload: schema({ position: vector(4), orientation: vector(4) }) },
+    { payload: schema({ position: vector(3), orientation: { ...vector(4), items: text } }) }
+  ].map(patch => schema({ ...sampleSchema.properties, ...patch }))]) {
+    const config = JSON.parse(motionSettings);
+    config[0].methods[0].response.properties.motion.properties.sample = incompatible;
+    assert.throws(() => parseServerConnections(JSON.stringify(config), dir));
+  }
+  for (const patch of [{ metresPerUnit: 0 }, { intervalMs: -1 }, { upAxis: "unknown" }]) {
+    get.motion = { ...JSON.parse(motionSettings)[0].methods[0].motion, ...patch };
+    assert.throws(() => parseServerConnections(JSON.stringify(moving), dir));
+  }
+  await change(state);
   process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = "[]";
   assert.deepEqual((await request()).json().bindings, []);
 
@@ -932,7 +1033,7 @@ test("external HTTPS owner: explicit access, protected delivery, replay, fencing
     scope: { tenantId: room.tenantId, roomInstance, bindingId, generation, channel: "count" } };
   const separate = { ...target, scope: { ...target.scope, roomInstance: randomUUID() } };
   const signal = new AbortController().signal;
-  const readOwner = async (source: typeof target) => (await Promise.all([readExternal(source, signal), once(child, "message")]))[0];
+  const readOwner = async (source: typeof target) => (await Promise.all([readExternal(source, signal), once(child, "message")]))[0].snapshot;
   assert.deepEqual({ ...await readOwner(separate) }, snapshot);
   const resumeSeparate = (sequence: number) => replica.recoverExternal(separate, handler, identity.participantId,
     Date.now() + 3000, signal, async () => true, sequence, applied);
@@ -1111,7 +1212,7 @@ test("external HTTPS owner: explicit access, protected delivery, replay, fencing
     assert.ok("result" in restored && restored.result.status === "accepted");
     assert.equal(restored.snapshot.revision, limit);
     const [current] = await Promise.all([readExternal(boundary, signal), once(child, "message")]);
-    assert.equal(current.revision, limit);
+    assert.equal(current.snapshot.revision, limit);
     const before = await inspect();
     assert.equal((await send(randomUUID(), limit, restored.connection)).status, "denied");
     assert.equal((await inspect()).posts, before.posts);

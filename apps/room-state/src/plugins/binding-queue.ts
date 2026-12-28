@@ -9,6 +9,7 @@ import type { ExternalRequest, PluginAction, ServerBinding } from "./configurati
 import type { Member } from "./room-bindings.js";
 import { runTransition, type TransitionHost } from "./transition.js";
 import { ExternalChannel, isExternalUuid, type RecoveryDispute } from "./external-channel.js";
+import { MotionHistory } from "./external-motion.js";
 
 export interface Host extends Omit<TransitionHost, "manifest" | "actorGeneration"> {
   binding: ServerBinding;
@@ -276,7 +277,8 @@ class CommandKeys {
 // Only the slot retains positions. Neither a socket nor an old queue can open a successor.
 export class BindingMemory {
   private previous?: { generation: number; actorGeneration: number; manifest: RoomPluginV2Manifest;
-    positions: Map<string, Position>; externalSnapshots: Map<string, RoomPluginV2SnapshotMessage>; keys: CommandKeys }
+    positions: Map<string, Position>; externalSnapshots: Map<string, RoomPluginV2SnapshotMessage>;
+    motion: Map<string, MotionHistory>; keys: CommandKeys }
     | { generation: number };
   // Process restarts lose the in-memory counters. Seed once per binding, then advance on reset.
   private nextEpoch = randomInt(2 ** 48 - 1);
@@ -306,11 +308,13 @@ export class BindingMemory {
       let actorGeneration = generation;
       let positions = new Map<string, Position>();
       let externalSnapshots = new Map<string, RoomPluginV2SnapshotMessage>();
+      let motion = new Map<string, MotionHistory>();
       let keys = new CommandKeys();
       if (old?.generation === generation) {
         if (change || !("manifest" in old) || !isDeepStrictEqual(manifest, old.manifest)) throw new Error("binding_changed");
         positions = old.positions;
         externalSnapshots = old.externalSnapshots;
+        motion = old.motion;
         keys = old.keys;
         actorGeneration = old.actorGeneration;
       } else if (old) {
@@ -332,15 +336,15 @@ export class BindingMemory {
       } else if (change) {
         throw new Error("missing_state");
       }
-      this.previous = { generation, actorGeneration, manifest, positions, externalSnapshots, keys };
-      return queue ??= createQueue(host, manifest, actorGeneration, positions, externalSnapshots, keys, () => this.nextEpoch++);
+      this.previous = { generation, actorGeneration, manifest, positions, externalSnapshots, motion, keys };
+      return queue ??= createQueue(host, manifest, actorGeneration, positions, externalSnapshots, motion, keys, () => this.nextEpoch++);
     };
   }
 }
 
 function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration: number,
   positions: Map<string, Position>, externalSnapshots: Map<string, RoomPluginV2SnapshotMessage>,
-  keys: CommandKeys, newEpoch: () => number) {
+  motion: Map<string, MotionHistory>, keys: CommandKeys, newEpoch: () => number) {
   const executor = { ...host, manifest, actorGeneration };
   const { sdkApiVersion } = manifest;
   const waiting = new Set<() => Promise<void>>();
@@ -358,7 +362,12 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
     matchesKnownCommand: keys.matchesKnownCommand.bind(keys)
   };
   for (const channel of manifest.channels ?? []) {
-    if (channel.owner === "external") external.set(channel.name, new ExternalChannel(host, channel, allowed, externalSnapshots, history));
+    if (channel.owner !== "external") continue;
+    if (!motion.has(channel.name) && manifest.capabilities?.some(c =>
+      c.required && c.capability === "motion.stream.read" && c.name === channel.name)) {
+      motion.set(channel.name, new MotionHistory());
+    }
+    external.set(channel.name, new ExternalChannel(host, channel, allowed, externalSnapshots, history, motion.get(channel.name)));
   }
   let readingOutcomes = 0;
   let checkingFallbacks = 0;

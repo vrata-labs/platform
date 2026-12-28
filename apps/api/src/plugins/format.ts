@@ -289,6 +289,7 @@ export function validatePersistedRoomPluginManifest(
 }
 
 export interface BindingAvailability {
+  motionChannels?: ReadonlySet<string>;
   availableCapabilities: readonly Pick<RoomPluginV2HostCapability, "capability" | "versions">[];
   availableResources: RoomPluginBindingDescriptorV2["resources"];
   availableCatalogRefs: RoomPluginBindingDescriptorV2["catalogRefs"];
@@ -303,9 +304,21 @@ function capabilityResources(resources: BindingAvailability["availableResources"
   ];
 }
 
-function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: RoomPluginBindingDescriptorV2,
-  availability?: BindingAvailability): void {
+// A moving channel must declare a required stream. Every optional stream
+// needs its own resource, even when no channel has that name.
+export function channelRequirements(manifest: RoomPluginV2Manifest, moving?: ReadonlySet<string>) {
   const requirements = manifest.capabilities ?? [];
+  if (moving) {
+    const declared = requirements.filter(req => req.capability === "motion.stream.read" && req.required);
+    if (declared.length !== moving.size || declared.some(req => !moving.has(req.name))) invalidBinding();
+  }
+  return requirements.map(req => req.capability === "motion.stream.read" && !req.required
+    ? { ...req, resource: req.resource ?? req.name } : req);
+}
+
+function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: RoomPluginBindingDescriptorV2,
+  availability?: BindingAvailability, storage?: "read" | "write"): RoomPluginBindingDescriptorV2 {
+  const requirements = channelRequirements(manifest, availability?.motionChannels);
   const bound = capabilityResources(descriptor.resources, descriptor.catalogRefs);
   // On read, replay only the recorded grants. Admission instead uses the independent
   // host inventory, including primary modes that the proposed descriptor omitted.
@@ -314,7 +327,7 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
   const offers = availability ? availability.availableCapabilities : descriptor.capabilities.map(capability => ({
     capability, versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions
   }));
-  let selection;
+  let selection, aggregate;
   try {
     // SDK resource names are logical aliases. Physical node/property and catalog
     // identities are checked separately against the exact trusted records.
@@ -326,14 +339,23 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
       }))
     }));
     selection = selectRoomPluginV2Capabilities(requirements, host);
+    // R replays package-wide offers. Translate only derived modes on disk;
+    // the same grants must satisfy both readers without changing the manifest.
+    if (descriptor.owner === "external" && descriptor.capabilities.includes("motion.stream.read")
+      && requirements.some(req => !req.required && req.capability === "motion.stream.read")) {
+      aggregate = selectRoomPluginV2Capabilities(manifest.capabilities, host);
+      if (aggregate.enabledCapabilities.length !== descriptor.capabilities.length
+        || aggregate.enabledCapabilities.some(id => !descriptor.capabilities.includes(id))) invalidBinding();
+    }
   } catch {
     invalidBinding();
   }
   const modes = descriptor.fallbackModes ?? [];
+  const expected = storage === "read" && aggregate ? aggregate : selection;
   if (selection.enabledCapabilities.length !== descriptor.capabilities.length
     || selection.enabledCapabilities.some(id => !descriptor.capabilities.includes(id))
-    || selection.activeFallbackModes.length !== modes.length
-    || selection.activeFallbackModes.some(mode => !modes.includes(mode))) invalidBinding();
+    || expected.activeFallbackModes.length !== modes.length
+    || expected.activeFallbackModes.some(mode => !modes.includes(mode))) invalidBinding();
   const grants = new Map(bound.map(ref => [ref.logicalName, ref]));
   if (grants.size !== bound.length) invalidBinding();
   for (const entry of selection.capabilities) {
@@ -344,13 +366,16 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
     if (!ref && entry.hostResource !== null) invalidBinding();
   }
   if (grants.size !== 0) invalidBinding();
+  if (!aggregate || !storage) return descriptor;
+  return { ...descriptor, fallbackModes: (storage === "write" ? aggregate : selection).activeFallbackModes };
 }
 
 /** Validates a versioned v2 binding JSONB descriptor and optionally cross-checks it against its v2 manifest. */
 export function validateRoomPluginBindingDescriptor(
   raw: unknown,
   manifest?: RoomPluginV2Manifest,
-  availability?: BindingAvailability
+  availability?: BindingAvailability,
+  storage?: "read" | "write"
 ): RoomPluginBindingDescriptorV2 {
   let copied: unknown;
   try {
@@ -513,8 +538,7 @@ export function validateRoomPluginBindingDescriptor(
     stateVersion,
     channels
   });
-  if (manifest) checkCapabilitySelection(manifest, descriptor, availability);
-  return descriptor;
+  return manifest ? checkCapabilitySelection(manifest, descriptor, availability, storage) : descriptor;
 }
 
 /** Validates a complete room_plugin_packages record identically in Postgres and Memory adapters. */
@@ -570,7 +594,8 @@ export function validateBindingConfig(manifest: AnyRoomPluginManifest, value: un
 /** Validates a room_plugin_bindings record against its target package (v1 => NULL descriptor, v2 => v2 descriptor). */
 export function validatePersistedRoomPluginBinding(
   value: StoredRoomPluginBinding,
-  pkg: RoomPluginPackage
+  pkg: RoomPluginPackage,
+  direction: "read" | "write" = "read"
 ): StoredRoomPluginBinding {
   if (value.tenantId !== pkg.tenantId || value.roomId !== pkg.roomId || value.packageId !== pkg.packageId
     || value.pluginId !== pkg.pluginId || value.version !== pkg.version || value.artifactSha256 !== pkg.artifactSha256) {
@@ -617,7 +642,7 @@ export function validatePersistedRoomPluginBinding(
 
   if (value.descriptor === undefined || value.descriptor === null) invalidBinding();
   if (!Array.isArray(value.approvedCapabilities) || value.approvedCapabilities.length !== 0) invalidBinding();
-  const descriptor = validateRoomPluginBindingDescriptor(value.descriptor, pkg.manifest);
+  const descriptor = validateRoomPluginBindingDescriptor(value.descriptor, pkg.manifest, undefined, direction);
   return {
     tenantId: value.tenantId,
     roomId: value.roomId,

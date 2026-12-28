@@ -11,7 +11,7 @@ import { ROOM_PLUGIN_ACCESS_ROLES, RoomPluginStorageError, type RoomPluginPackag
 import { validateRoomPluginBindingDescriptor } from "./format.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
 import { publicInputs } from "./public-inputs.js";
-import { externalDescriptor, readCapabilities, writeCapabilities } from "./external-reader.js";
+import { externalDescriptor, externalCapabilities } from "./external-reader.js";
 import { serverConnections } from "./server-connections.js";
 
 const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -32,12 +32,15 @@ export function serverBindingPolicy(tx: RoomPluginTransaction, binding: StoredRo
   }
   const currentScene = localPolicy(tx, binding.roomId, scene).scene;
   if (descriptor.owner === "external") {
-    const { targets } = serverConnections();
+    const catalog = serverConnections();
+    const { targets } = catalog;
     const availableCatalogRefs = descriptor.catalogRefs.filter(ref => ref.kind === "external-api"
       && targets.some(t => t.catalogId === ref.catalogId && t.targetFingerprint === ref.targetFingerprint
         && t.protocolVersion === ref.protocolVersion && t.methods.includes("GET") && (ref.access === "read" || t.recovery)));
-    const availableCapabilities = availableCatalogRefs.some(ref => ref.access === "write") ? writeCapabilities : readCapabilities;
-    return { descriptor, currentScene, availableCapabilities, availableCatalogRefs, availableResources: [] };
+    const motionChannels = new Set(descriptor.channels.filter(channel => availableCatalogRefs.some(ref =>
+      ref.logicalName === channel.catalogRef && catalog.motionPolicy(ref.catalogId))).map(channel => channel.name));
+    const availableCapabilities = externalCapabilities(availableCatalogRefs.some(ref => ref.access === "write"), motionChannels.size > 0);
+    return { descriptor, currentScene, availableCapabilities, availableCatalogRefs, motionChannels, availableResources: [] };
   }
   return { descriptor, currentScene, availableCapabilities: serverCapabilities, availableCatalogRefs: [],
     availableResources: descriptor.resources, sceneInventory: scene?.inventory };
@@ -93,7 +96,8 @@ export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPo
     if (ref.kind === "public-data") publicInputs().resolve(ref);
     return ref;
   });
-  const capabilities = external ? (descriptor.capabilities.includes("shared.command.send") ? writeCapabilities : readCapabilities)
+  const capabilities = external ? externalCapabilities(descriptor.capabilities.includes("shared.command.send"),
+    availableCatalogRefs.some(ref => !!serverConnections().motionPolicy(ref.catalogId)))
     : descriptor.owner === "room" ? serverCapabilities : localPluginCapabilities(availableCatalogRefs.length > 0).map(capability => ({ capability,
     versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
   return resolvePluginBinding(() => ({ descriptor, availableCapabilities: capabilities, currentScene: policy.scene,

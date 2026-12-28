@@ -178,7 +178,7 @@ export function createConfigurationReader(options: {
               bindingId, generation, packageId, artifactSha256, descriptorSha256, revision, leaseExpiresAtMs: expires,
               identityId, authorityRevision, roomAdministratorAssignmentId: roomAdministratorAssignmentId ?? null, action
             } });
-            const result = await response.json() as { allowed: boolean; leaseExpiresAtMs: number; snapshot?: unknown;
+            const result = await response.json() as { allowed: boolean; leaseExpiresAtMs: number; snapshot?: unknown; motion?: unknown;
               result?: unknown; pending?: unknown; disputed?: unknown };
             if (recoverExternal && result.allowed === false) {
               receive?.({ pending: result.pending, disputed: result.disputed });
@@ -196,7 +196,7 @@ export function createConfigurationReader(options: {
               receive?.({ ...cut, keyDeadline });
             }
             if (performance.now() >= until) return 0;
-            if (!write && !recoverExternal) receive?.(result.snapshot);
+            if (!write && !recoverExternal) receive?.({ snapshot: result.snapshot, motion: result.motion });
             return until;
           };
           return await Promise.race([decision(), new Promise<number>(resolve => {

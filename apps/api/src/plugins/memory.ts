@@ -70,10 +70,10 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         const state: RoomPluginRoomState = { revision: data.revision, deleting: data.deleting,
           deletionId: data.deletionId, cleanupPackageIds: [...data.cleanupPackageIds] };
         const writing = () => { checkAccess(); if (options?.readOnly) throw new Error("plugin_read_only_transaction"); };
-        const validateBinding = (value: StoredRoomPluginBinding) => {
+        const validateBinding = (value: StoredRoomPluginBinding, direction: "read" | "write" = "read") => {
           const pkg = data.packages.get(value.packageId);
           if (!pkg) throw new RoomPluginStorageError("plugin_invalid_binding");
-          return validatePersistedRoomPluginBinding(value, pkg);
+          return validatePersistedRoomPluginBinding(value, pkg, direction);
         };
         let pageChange: RoomMonitorChange | undefined;
         const tx: RoomPluginTransaction = {
@@ -141,7 +141,7 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
             current.uploadSettled = true;
           },
           async listBindings() {
-            return [...data.bindings.values()].map(validateBinding)
+            return [...data.bindings.values()].map(value => validateBinding(value))
               .sort((a, b) => a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0);
           },
           async getBinding(pluginId) {
@@ -150,7 +150,7 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
           },
           async saveBinding(value) {
             writing();
-            const normalized = validateBinding(value);
+            const normalized = validateBinding(value, "write");
             data.bindings.set(normalized.pluginId, structuredClone(normalized));
           },
           async deleteBinding(pluginId) { writing(); if (pluginId === undefined) data.bindings.clear(); else data.bindings.delete(pluginId); }

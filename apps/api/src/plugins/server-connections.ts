@@ -8,7 +8,8 @@ import { isPluginCatalogId } from "./format.js";
 import { exchange, checkConnectionKey, type ConnectionContext } from "./server-https.js";
 
 type Exchange = { request: RoomPluginDataSchema; response: RoomPluginDataSchema };
-type Method = { method: "GET"; response: RoomPluginDataSchema }
+export interface MotionPolicy { metresPerUnit: number; upAxis: "Y" | "Z"; intervalMs: number }
+type Method = { method: "GET"; response: RoomPluginDataSchema; motion?: MotionPolicy }
   | ({ method: "POST"; recovery?: Exchange } & Exchange);
 
 export interface ServerConnection {
@@ -41,9 +42,46 @@ function pin(ip: string) {
   return new SocketAddress({ address: ip, family }).address;
 }
 
+const motionFields = ["seriesId", "referenceTimeMs", "seqBoundary"];
+const hasMotionFields = (schema: Extract<RoomPluginDataSchema, { type: "object" }>) =>
+  motionFields.some(key => Object.hasOwn(schema.properties, key));
+
+function supportsMotion(schema: RoomPluginDataSchema, metresPerUnit: number) {
+  const object = (s: RoomPluginDataSchema, ...keys: string[]): s is Extract<RoomPluginDataSchema, { type: "object" }> =>
+    s?.type === "object" && s.required?.length === keys.length && keys.every(key => s.required?.includes(key));
+  if (!object(schema, ...motionFields)) return false;
+  const { seriesId, referenceTimeMs, seqBoundary, sample } = schema.properties;
+  if (!object(sample, "seriesId", "seq", "sampleTimeMs", "payload")) return false;
+  const { seq, sampleTimeMs, payload } = sample.properties;
+  if (!object(payload, "position", "orientation") || !supportsIdentifier(seriesId, true)
+    || !covers(sample.properties.seriesId, seriesId)) return false;
+  const ordered = (start: RoomPluginDataSchema, end: RoomPluginDataSchema, step: number) =>
+    coversCounter(start, start) && coversCounter(end, end) && start.type === "number" && end.type === "number"
+    && Math.max(0, Math.ceil(start.minimum)) + step <= Math.min(Number.MAX_SAFE_INTEGER, Math.floor(end.maximum));
+  const vector = (s: RoomPluginDataSchema, length: number, scale: number, nonzero: boolean) => {
+    if (s.type !== "array" || s.minItems > length || s.maxItems < length || s.items.type !== "number") return false;
+    const { minimum, maximum, integer } = s.items;
+    const low = integer ? Math.ceil(minimum) : minimum;
+    const high = integer ? Math.floor(maximum) : maximum;
+    return low <= high && (!nonzero || low < 0 || high > 0) && low * scale <= Number.MAX_VALUE && high * scale >= -Number.MAX_VALUE;
+  };
+  return ordered(seqBoundary, seq, 1) && ordered(referenceTimeMs, sampleTimeMs, 0)
+    && vector(payload.properties.position, 3, metresPerUnit, false) && vector(payload.properties.orientation, 4, 1, true);
+}
+
 function parseMethod(raw: Method): Method {
   const response = validateRoomPluginDataSchema(raw.response);
   if (raw.method === "GET" && Object.keys(raw).length === 2) return { method: raw.method, response };
+  if (raw.method === "GET" && raw.motion && Object.keys(raw).length === 3) {
+    const { metresPerUnit, upAxis, intervalMs } = raw.motion;
+    if (Object.keys(raw.motion).length !== 3 || !Number.isFinite(metresPerUnit) || metresPerUnit <= 0
+      || (upAxis !== "Y" && upAxis !== "Z") || !Number.isSafeInteger(intervalMs) || intervalMs < 1
+      || intervalMs > ROOM_PLUGIN_LIMITS.bindingLeaseMs || response.type !== "object"
+      || !response.required?.includes("motion")
+      || hasMotionFields(response)) throw Error();
+    if (!supportsMotion(response.properties.motion, metresPerUnit)) throw Error();
+    return { method: raw.method, response, motion: { metresPerUnit, upAxis, intervalMs } };
+  }
   if (raw.method === "POST" && Object.keys(raw).length === 3) {
     return { method: raw.method, request: validateRoomPluginDataSchema(raw.request), response };
   }
@@ -144,7 +182,8 @@ function maxJsonBytes(schema: RoomPluginDataSchema, fields: Record<string, numbe
 function recoveryGuard({ methods, protocolVersion, maxBytes }: ServerConnection, channel?: ExternalChannel,
   sdkApiVersion?: number): false | ((command: unknown) => boolean) {
   const method = methods.find(m => m.method === "POST");
-  const get = methods.find(m => m.method === "GET")?.response;
+  const reader = methods.find(m => m.method === "GET");
+  const get = reader?.response;
   if (!method?.recovery || get?.type !== "object" || method.request.type !== "object" || method.response.type !== "object") return false;
   const epoch = writableCounter(get.properties.epoch, method.request.properties.epoch, 0);
   const revision = writableCounter(get.properties.revision, method.request.properties.expectedRevision, 1);
@@ -177,6 +216,8 @@ function recoveryGuard({ methods, protocolVersion, maxBytes }: ServerConnection,
     return (key === "referenceTimeMs" || key === "seqBoundary") && coversCounter(field, field);
   };
   const supportsSnapshot = (schema: RoomPluginDataSchema, transport: string[] = []) => schema?.type === "object" && envelope(schema, channel?.publicSnapshot.schemaVersion)
+    // Even optional motion fields would make an accepted snapshot differ from GET at the same revision.
+    && (!reader?.motion || !hasMotionFields(schema))
     && schema.required?.every(key => snapshotField(schema, key, transport))
     && required(schema, "revision") && schema.properties.revision.type === "number"
     && (!channel || covers(schema.properties.payload, channel.publicSnapshot.schema))
@@ -196,7 +237,7 @@ function recoveryGuard({ methods, protocolVersion, maxBytes }: ServerConnection,
   const resultFields = [...wireVersions, "commandId", "status", "response", "reason"];
   // A rejection must echo the GET snapshot unchanged, including the absence of optional metadata.
   const echoesMetadata = (reply: typeof request) =>
-    ["visibility", "seriesId", "referenceTimeMs", "seqBoundary"].every(key => {
+    ["visibility", ...motionFields].every(key => {
       if (required(reply, key) && !required(get, key)) return false;
       const source = get.properties[key];
       if (!source) return true;
@@ -230,8 +271,9 @@ function recoveryGuard({ methods, protocolVersion, maxBytes }: ServerConnection,
     && exact(response, "protocolVersion", "stateVersion", "nonce", "connection", "snapshot", "pending")
     && uuid(nonce) && uuid(connection) && supportsSnapshot(snapshot);
   if (!validControl || pending?.type !== "array" || !uuid(pending.items) || pending.minItems !== 0 || !pending.maxItems) return false;
+  const getTransport = reader?.motion ? [...wireVersions, "motion"] : wireVersions;
   const validDecision = fits(actor, 64) && supportsCommand(command, []) && supportsResult(result)
-    && versions(get) && supportsSnapshot(get, wireVersions) && replay(get, snapshot, wireVersions)
+    && versions(get) && supportsSnapshot(get, getTransport) && replay(get, snapshot, getTransport)
     && versions(method.request) && supportsCommand(method.request, wireVersions)
     && replay(method.request, command, wireVersions, "commandId", "name")
     && supportsResult(method.response) && echoesMetadata(method.response)
@@ -293,6 +335,9 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
       targets: entries.map(({ catalogId, protocolVersion, targetFingerprint, methods, canWrite }) =>
         ({ catalogId, protocolVersion, targetFingerprint, methods: methods.map(m => m.method),
           ...(canWrite ? { recovery: true } : {}) })),
+      motionPolicy(catalogId: string) {
+        return structuredClone(byId.get(catalogId)?.methods.find(m => m.method === "GET")?.motion);
+      },
       supportsChannelRecovery(catalogId: string, channel: ExternalChannel, sdkApiVersion: number) {
         const entry = byId.get(catalogId);
         return !!entry?.canWrite && entry.protocolVersion === channel.protocolVersion

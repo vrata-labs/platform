@@ -969,6 +969,305 @@ function externalWriter(t: TestContext) {
   return { ...f, snapshot };
 }
 
+test("external motion: synchronous rewinds cannot starve another channel on the same socket", async t => {
+  const { api, rooms, advance } = fixture(t);
+  const base = externalBinding(binding);
+  const names = ["count", "other"];
+  api.bindings = [{ ...base, channels: names.map(name => ({ ...base.channels[0], name })),
+    manifest: { ...base.manifest, channels: names.map(name => ({ ...base.manifest.channels![0], name })),
+      capabilities: [{ name: "read", capability: "shared.snapshot.read", required: true, version: 1, access: "read" },
+        ...names.map(name => ({ name, capability: "motion.stream.read", required: true, version: 1, access: "read" as const }))] } }];
+  const actor = rooms.join(session, "viewer")!;
+  await actor.refresh();
+  const origin = Date.now() - 1000;
+  let tick = 1;
+  api.authorize = async ({ pluginRequest: { authorize, readExternal } }) => {
+    if (!readExternal) return;
+    const channel = authorize.action.channel;
+    const rewind = channel === "count";
+    const seriesId = rewind ? `run${tick}` : "steady";
+    return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs,
+      snapshot: { sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel, schemaVersion: 1,
+        epoch: 1, revision: 0, payload: 0 },
+      motion: { seriesId, referenceTimeMs: rewind ? origin + tick * 50 : origin, seqBoundary: 0, intervalMs: 50,
+        measurement: { sdkApiVersion: 2, kind: "measurement", direction: "host->client", name: channel, schemaVersion: 1,
+          seriesId, seq: rewind ? 1 : tick, sampleTimeMs: origin + tick * 50 + 1,
+          payload: { position: [1, 2, 3], orientation: [0, 0, 0, 1] } } } });
+  };
+  const frames: string[] = [];
+  let release: (() => void) | undefined;
+  const dispatch = createPluginMessages({ readyState: WebSocket.OPEN, OPEN: WebSocket.OPEN, bufferedAmount: 0,
+    send(data: string, done: () => void) {
+      const { status, seriesId, measurement } = JSON.parse(data);
+      if (status === "motion_snapshot") {
+        frames.push(seriesId);
+        assert.equal(release, undefined);
+        release = done;
+      } else {
+        if (measurement) frames.push(`${measurement.seriesId}:${measurement.seq}`);
+        done();
+      }
+    } } as unknown as WebSocket);
+  for (const channel of names) {
+    const request = { version: 1, kind: "subscribe", bindingId: binding.bindingId, generation: binding.generation,
+      channel, requestId: channel };
+    dispatch(request, JSON.stringify(request), actor);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(frames, ["run1", "run1:1"]);
+  const finish = () => {
+    const done = release;
+    release = undefined;
+    assert.ok(done);
+    done();
+  };
+  for (tick = 2; tick <= 4; tick++) {
+    advance(50);
+    await new Promise(resolve => setImmediate(resolve));
+    finish();
+  }
+  assert.deepEqual(frames, ["run1", "run1:1", "steady", "steady:2", "steady:3", "run3", "run3:1",
+    "steady:4", "run4", "run4:1"]);
+  finish();
+});
+
+test("external motion shares a cut, coalesces only unsent samples and fences rewind, overflow and disconnect", async t => {
+  const { api, snapshot, rooms, advance, starts } = externalWriter(t);
+  const [writer] = api.bindings;
+  api.bindings = [{ ...writer, manifest: { ...writer.manifest, capabilities: [...writer.manifest.capabilities!,
+    { name: "count", capability: "motion.stream.read", required: true, version: 1, access: "read" }] } }];
+  const first = rooms.join(session, "first")!;
+  const second = rooms.join({ ...session, sessionId: "second" }, "second")!;
+  await first.refresh();
+  const origin = Date.now() - 1500;
+  const intervalMs = 50;
+  const fields = { version: 1, bindingId: binding.bindingId, generation: binding.generation, channel: "count", requestId: "1" };
+  let reads = 0;
+  let offline = false;
+  const frame = (seriesId: string, referenceTimeMs: number, seq: number) => ({
+    seriesId, referenceTimeMs, seqBoundary: 0, intervalMs,
+    measurement: { sdkApiVersion: 2, kind: "measurement", direction: "host->client", name: "count", schemaVersion: 1,
+      seriesId, seq, sampleTimeMs: referenceTimeMs + seq, payload: { position: [1, 2, 3], orientation: [0, 0, 0, 1] } }
+  });
+  type Frame = ReturnType<typeof frame>;
+  let motion: Omit<Frame, "measurement"> & { measurement?: Frame["measurement"] } = frame("a", origin, 1);
+  let holdGrant: Promise<void> | undefined;
+  let holdDecision: Promise<void> | undefined;
+  api.authorize = async ({ pluginRequest: { authorize, readExternal, writeExternal } }) => {
+    if (writeExternal) {
+      const status = holdGrant || holdDecision ? "accepted" : "rejected";
+      if (status === "accepted") snapshot.revision++;
+      await holdDecision;
+      const personal = { ...snapshot, kind: "commandOutcome", name: "add", commandId: writeExternal.command.commandId,
+        status, payload: 77 };
+      return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs,
+        result: { status, personal, snapshot } });
+    }
+    if (!readExternal) {
+      if (authorize.action.kind === "subscribe") await holdGrant;
+      return;
+    }
+    if (offline) throw Error();
+    reads++;
+    return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot, motion });
+  };
+  const tick = async (next: typeof motion) => {
+    motion = next;
+    advance(intervalMs);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  function viewer(actor: typeof first, slow: boolean) {
+    const frames: (WireFrame & { seriesId?: string; measurement?: Frame["measurement"] })[] = [];
+    const held: (() => void)[] = [];
+    const socket = { readyState: WebSocket.OPEN, OPEN: WebSocket.OPEN, bufferedAmount: 0, holdAll: false, terminated: false,
+      terminate() { this.terminated = true; },
+      send(data: string, done: () => void) {
+        const body = JSON.parse(data);
+        frames.push(body);
+        if (socket.holdAll || (slow && body.measurement)) held.push(done);
+        else done();
+      } };
+    const dispatch = createPluginMessages(socket as unknown as WebSocket);
+    const send = (kind: string, input?: ReturnType<typeof add>) => {
+      const request = { ...fields, kind, input };
+      dispatch(request, JSON.stringify(request), actor);
+    };
+    send("subscribe");
+    return { frames, send, socket, release: () => held.shift()!(), drain() { while (held.length) held.shift()!(); },
+      samples: () => frames.flatMap(f => f.measurement ? [`${f.measurement.seriesId}${f.measurement.seq}`] : []) };
+  }
+  const slow = viewer(first, true);
+  const fast = viewer(second, false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(slow.frames.map(f => f.status), ["snapshot", "motion_snapshot", "measurement"]);
+  assert.equal(reads, 1);
+  await tick(frame("a", origin, 2));
+  await tick(frame("a", origin, 3));
+  await tick(frame("a", origin, 2));
+  await tick(frame("a", origin, 3));
+  assert.deepEqual(fast.samples(), ["a1", "a2", "a3"]);
+  assert.deepEqual(slow.samples(), ["a1"]);
+  slow.release();
+  assert.deepEqual(slow.samples(), ["a1", "a3"]);
+  await tick(frame("a", origin, 4));
+  await tick(frame("b", origin + 500, 1));
+  slow.release();
+  assert.deepEqual(slow.samples(), ["a1", "a3", "b1"]);
+  assert.deepEqual(slow.frames.filter(f => f.seriesId).map(f => f.seriesId), ["a", "b"]);
+  slow.socket.bufferedAmount = (ROOM_PLUGIN_LIMITS.requestQueueSize - 1) * ROOM_PLUGIN_LIMITS.messageBytes;
+  await tick(frame("b", origin + 500, 2));
+  slow.release();
+  slow.send("key");
+  assert.equal(slow.frames.at(-1)?.status, "issued");
+  slow.send("command", add(snapshot.epoch, snapshot.revision, 0, slow.frames.at(-1)!.commandId!));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(slow.frames.at(-1)?.status, "rejected");
+  assert.equal(slow.frames.at(-1)?.personal?.payload, 77);
+  slow.socket.bufferedAmount = 0;
+  await tick(frame("b", origin + 500, 3));
+  assert.deepEqual(slow.frames.slice(-2).map(f => f.status), ["motion_snapshot", "measurement"]);
+  assert.deepEqual(slow.samples(), ["a1", "a3", "b1", "b3"]);
+  assert.deepEqual(fast.frames.filter(f => f.snapshot).map(f => f.snapshot!.revision), [0]);
+  assert.equal(reads, 9);
+  await tick(frame("b", origin + 500, 4));
+  slow.send("unsubscribe");
+  slow.release();
+  assert.equal(slow.frames.at(-1)?.status, "unsubscribed");
+  offline = true;
+  await tick(frame("b", origin + 500, 5));
+  assert.equal(fast.frames.at(-1)?.status, "failed");
+  offline = false;
+  fast.send("subscribe");
+  await tick(frame("a", origin, 99));
+  assert.equal(fast.frames.at(-1)?.status, "failed");
+  fast.send("subscribe");
+  await tick(frame("b", origin + 500, 6));
+  assert.deepEqual(fast.frames.slice(-3).map(f => f.status), ["snapshot", "motion_snapshot", "measurement"]);
+  assert.equal(fast.samples().at(-1), "b6");
+  slow.send("subscribe");
+  await new Promise(resolve => setImmediate(resolve));
+  await tick(frame("b", origin + 500, 5));
+  assert.equal(slow.frames.at(-1)?.status, "motion_snapshot");
+  await tick(frame("b", origin + 500, 6));
+  assert.equal(slow.samples().at(-1), "b6");
+  slow.release();
+  await tick(frame("b", origin + 500, 6));
+  for (const viewer of [slow, fast]) assert.equal(viewer.samples().filter(id => id === "b6").length, 1);
+  await tick(frame("b", origin + 500, 10));
+  await tick(frame("b", origin + 500, 11));
+  await tick(frame("b", origin + 500, 9));
+  slow.release();
+  assert.equal(slow.samples().at(-1), "b10");
+  await tick(frame("b", origin + 500, 11));
+  await tick(frame("b", origin + 500, 12));
+  // The new GET invalidates the queued sample even before this reader's grant returns.
+  let resume!: () => void;
+  holdGrant = new Promise(resolve => { resume = resolve; });
+  await tick({ ...motion, measurement: undefined });
+  slow.release();
+  assert.equal(slow.samples().at(-1), "b11");
+  resume();
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Only the first reader sees C before a concurrent POST advances control.
+  holdGrant = new Promise(resolve => { resume = resolve; });
+  await tick(frame("c", origin + 700, 1));
+  assert.equal(fast.samples().at(-1), "c1");
+  assert.equal((await send(starts[0].openQueue(), second.member, snapshot.epoch)).status, "accepted");
+  resume();
+  holdGrant = undefined;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(slow.frames.at(-1)?.snapshot?.revision, 1);
+  assert.equal(slow.samples().at(-1), "b11");
+  await t.test("GET after an accepted command continues motion at the same control revision", async () => {
+    const before = fast.frames.length;
+    await tick(frame("c", origin + 700, 2));
+    await tick(frame("c", origin + 700, 3));
+    assert.equal(snapshot.revision, 1);
+    assert.deepEqual(fast.samples().slice(-2), ["c2", "c3"]);
+    assert.ok(fast.frames.slice(before).every(f => f.status === "measurement" || f.snapshot?.revision === 1));
+  });
+  await tick(frame("b", origin + 900, 1));
+  for (const viewer of [slow, fast]) assert.equal(viewer.frames.at(-1)?.status, "failed");
+  fast.send("subscribe");
+  const invalid = frame("c", origin + 700, 2);
+  invalid.measurement.payload.orientation[3] = 2;
+  await tick(invalid);
+  assert.equal(fast.frames.at(-1)?.status, "failed");
+  for (const sampleTimeMs of [Date.now() + 10000, Date.now() - ROOM_PLUGIN_LIMITS.bindingLeaseMs]) {
+    const badTime = frame("d", sampleTimeMs - 1, 1);
+    const before = fast.frames.length;
+    snapshot.epoch++;
+    fast.send("subscribe");
+    await tick(badTime);
+    assert.deepEqual(fast.frames.slice(before).map(f => f.status), ["failed"]);
+  }
+
+  const queue = starts[0].openQueue();
+  await t.test("a retired epoch cannot replace control or motion after resubscription", async () => {
+    const initial = snapshot.epoch;
+    fast.send("subscribe");
+    await tick(frame("old", origin, 2));
+    await tick(frame("new", origin + 100, 1));
+    assert.deepEqual(fast.samples().slice(-2), ["old2", "new1"]);
+    snapshot.epoch++;
+    fast.send("subscribe");
+    await tick(frame("reset", origin, 1));
+    assert.equal(fast.samples().at(-1), "reset1");
+    snapshot.epoch = initial;
+    const before = fast.frames.length;
+    fast.send("subscribe");
+    await tick(frame("old", origin, 1));
+    snapshot.epoch++;
+    assert.deepEqual(fast.frames.slice(before).map(f => f.status), ["failed"]);
+    assert.equal(queue.currentEpoch("count"), snapshot.epoch);
+  });
+  await t.test("a blocked socket keeps control and personal replies across repeated rewinds", async () => {
+    snapshot.epoch++;
+    fast.send("subscribe");
+    await tick(frame("reset", origin, 2));
+    fast.send("key");
+    const commandId = fast.frames.at(-1)!.commandId!;
+    const before = fast.frames.length;
+    fast.socket.holdAll = true;
+    const count = ROOM_PLUGIN_LIMITS.requestQueueSize;
+    for (let i = 1; i <= count; i++) await tick(frame(`run${i}`, origin + i * 5, 1));
+    holdDecision = new Promise(resolve => { resume = resolve; });
+    fast.send("command", add(snapshot.epoch, snapshot.revision, 0, commandId));
+    await new Promise(resolve => setImmediate(resolve));
+    await tick(motion);
+    resume();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fast.socket.terminated, false);
+    assert.deepEqual(fast.frames.slice(before).map(f => f.status), ["motion_snapshot", "measurement", "snapshot", "accepted"]);
+    assert.equal(fast.frames.at(-1)?.personal?.payload, 77);
+    assert.equal(fast.frames.at(-2)?.snapshot?.revision, snapshot.revision);
+    fast.socket.holdAll = false;
+    fast.drain();
+    await tick(motion);
+    assert.deepEqual(fast.frames.slice(-2).map(f => f.status), ["motion_snapshot", "measurement"]);
+    assert.equal(fast.frames.at(-1)?.measurement?.seriesId, `run${count}`);
+  });
+  await t.test("an expired repeat preserves control and the subscription for the next sample", async t => {
+    const now = Date.now();
+    let clock = now;
+    t.mock.method(Date, "now", () => clock);
+    snapshot.epoch++;
+    fast.send("subscribe");
+    const start = now - ROOM_PLUGIN_LIMITS.bindingLeaseMs;
+    await tick(frame("paused", start, 1));
+    assert.equal(fast.samples().at(-1), "paused1");
+    const before = fast.frames.length;
+    clock++;
+    snapshot.revision++;
+    await tick(frame("paused", start, 1));
+    assert.deepEqual(fast.frames.slice(before).map(f => f.status), ["snapshot"]);
+    assert.equal(fast.frames.at(-1)?.snapshot?.revision, snapshot.revision);
+    await tick(frame("paused", start, 2));
+    assert.deepEqual(fast.samples().slice(-2), ["paused1", "paused2"]);
+  });
+});
+
 for (const active of [true, false]) test(`external command fallback requires SDK selection (active=${active})`, async t => {
   const { api, rooms, starts } = externalWriter(t);
   const [writer] = api.bindings;

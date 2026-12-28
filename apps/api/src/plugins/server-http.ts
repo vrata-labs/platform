@@ -125,9 +125,9 @@ export async function releaseServerPlugins(storage: Storage, session: VerifiedRo
         if (read) {
           if (!target) return denied();
           // HTTPS must never hold the room lock. Recheck the whole grant after I/O.
-          const snapshot = await Promise.race([readExternal(target, cancellation.signal), timeout]);
-          if (!snapshot || !await Promise.race([decide(), timeout]) || response.destroyed || Date.now() >= leaseExpiresAtMs) return denied();
-          return json(response, 200, { allowed: true, leaseExpiresAtMs, snapshot });
+          const frame = await Promise.race([readExternal(target, cancellation.signal), timeout]);
+          if (!frame || !await Promise.race([decide(), timeout]) || response.destroyed || Date.now() >= leaseExpiresAtMs) return denied();
+          return json(response, 200, { allowed: true, leaseExpiresAtMs, ...frame });
         }
         return json(response, 200, { allowed: true, leaseExpiresAtMs });
       } finally {

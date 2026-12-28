@@ -3,6 +3,7 @@ import { ROOM_PLUGIN_LIMITS, validateRoomPluginV2Message, type RoomPluginV2Manif
   type RoomPluginV2CommandMessage, type RoomPluginV2SnapshotMessage } from "@vrata/room-plugin-sdk";
 import type { Host } from "./binding-queue.js";
 import type { Member } from "./room-bindings.js";
+import { parseMotion, type MotionCut, type MotionHistory } from "./external-motion.js";
 
 type Channel = NonNullable<RoomPluginV2Manifest["channels"]>[number];
 export interface RecoveryDispute {
@@ -31,6 +32,7 @@ interface Reader {
   deliver(result: Result): void;
   stop(): void;
   shown?: RoomPluginV2SnapshotMessage;
+  motion?: (cut: MotionCut, revision: number, valid: () => boolean) => void;
 }
 
 /** One non-overlapping GET loop per active binding/channel. Each recipient still needs its own grant. */
@@ -40,7 +42,8 @@ export class ExternalChannel {
   private running = false;
 
   constructor(private host: Host, private channel: Channel, private allowed: (member: Member, roles: string[]) => boolean,
-    private snapshots: Map<string, RoomPluginV2SnapshotMessage>, private history: DecisionHistory) {}
+    private snapshots: Map<string, RoomPluginV2SnapshotMessage>, private history: DecisionHistory,
+    private motion?: MotionHistory) {}
 
   read(member: Member, cancelled?: AbortSignal) {
     return new Promise<Result>(resolve => this.listen(member, cancelled, resolve, true));
@@ -152,7 +155,8 @@ export class ExternalChannel {
     } catch { return; }
   }
 
-  listen(member: Member, cancelled: AbortSignal | undefined, reply: (result: Result) => void, once = false) {
+  listen(member: Member, cancelled: AbortSignal | undefined, reply: (result: Result) => void, once = false,
+    motion?: Reader["motion"]) {
     const { host, channel } = this;
     const access = host.binding.channels.find(c => c.name === channel.name);
     const signal = AbortSignal.any([host.signal, member.socket, member.authority, ...(cancelled ? [cancelled] : [])]);
@@ -161,7 +165,7 @@ export class ExternalChannel {
     }
     if (this.readers.size >= ROOM_PLUGIN_LIMITS.requestQueueSize) return reply({ status: "busy" });
     const reader: Reader = {
-      member, signal,
+      member, signal, motion,
       stop: () => {
         signal.removeEventListener("abort", abort);
         this.readers.delete(reader);
@@ -213,6 +217,7 @@ export class ExternalChannel {
       if (!isDeepStrictEqual(last, parsed)) throw Error();
       return last;
     }
+    if (last && last.epoch !== parsed.epoch) this.motion?.changeEpoch(last.epoch, parsed.epoch);
     if (last) this.history.retainSnapshot(last);
     this.snapshots.set(channel, parsed);
     return parsed;
@@ -228,16 +233,29 @@ export class ExternalChannel {
     }
     this.running = true;
     const { host } = this;
+    const started = performance.now();
     const action = { kind: "subscribe", channel: this.channel.name } as const;
     const live = (reader: Reader) => !reader.signal.aborted && host.current() && host.member(reader.member);
     try {
       if (!live(first)) return first.deliver({ status: "denied" });
-      let value: unknown;
+      let frame: { snapshot?: unknown; motion?: unknown } = {};
       const atStart = this.snapshots.get(action.channel);
-      const grant = await host.authorize(first.member, action, first.signal, snapshot => { value = snapshot; });
+      const grant = await host.authorize(first.member, action, first.signal, value => { frame = value as typeof frame; });
       if (!live(first) || !(performance.now() < grant)) return first.deliver({ status: "denied" });
-      const snapshot = this.accept(this.parseSnapshot(value), atStart);
-      first.deliver({ status: "snapshot", snapshot, until: grant });
+      const parsed = this.parseSnapshot(frame.snapshot);
+      const motion = parseMotion(host.binding.manifest, parsed, frame.motion, this.motion?.cut);
+      const cut = motion?.cut;
+      const snapshot = this.accept(parsed, atStart);
+      const matched = snapshot.revision === parsed.revision;
+      if (matched && cut && this.motion) this.motion.cut = cut;
+      const deliver = (reader: Reader, latest: RoomPluginV2SnapshotMessage, until: number) => {
+        reader.deliver({ status: "snapshot", snapshot: latest, until });
+        if (!matched || !cut || latest !== snapshot || !reader.motion) return;
+        const valid = () => this.readers.has(reader) && live(reader) && performance.now() < until
+          && this.snapshots.get(action.channel) === snapshot && this.motion?.cut === cut;
+        if (valid()) reader.motion(motion.deliverSample ? cut : { ...cut, measurement: undefined }, snapshot.revision, valid);
+      };
+      deliver(first, snapshot, grant);
       if (!others.length) return;
       await Promise.all(others.map(async reader => {
         if (!this.readers.has(reader)) return;
@@ -245,13 +263,15 @@ export class ExternalChannel {
         if (!live(reader) || !(performance.now() < until)) return reader.deliver({ status: "denied" });
         const latest = this.snapshots.get(action.channel);
         if (!latest || latest.epoch !== snapshot.epoch) return reader.deliver({ status: "denied" });
-        reader.deliver({ status: "snapshot", snapshot: latest, until });
+        deliver(reader, latest, until);
       }));
     } catch {
       for (const reader of batch) reader.deliver({ status: "failed" });
     } finally {
       this.running = false;
-      if (this.readers.size) this.timer = setTimeout(() => void this.poll(), ROOM_PLUGIN_LIMITS.timerMinIntervalMs);
+      const interval = this.motion?.cut?.intervalMs;
+      const delay = interval ? Math.max(1, interval - (performance.now() - started)) : ROOM_PLUGIN_LIMITS.timerMinIntervalMs;
+      if (this.readers.size) this.timer = setTimeout(() => void this.poll(), delay);
     }
   }
 }
