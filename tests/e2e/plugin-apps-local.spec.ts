@@ -105,9 +105,9 @@ async function button(page: Page, name: string) {
   await page.locator("#room-plugin-panels").getByRole("button", { name }).click();
 }
 
-test("local trainer: two independent assemblies, reset and restart without application traffic", async ({ browser }) => {
+test("local trainer: two independent assemblies, reset and restart without application traffic", async ({ request, browser }) => {
   test.setTimeout(240_000);
-  const artifact = await buildClientExample("local-trainer");
+  const artifact = await buildClientExample(request, "local-trainer");
   const fixture = await startLightSceneRoomPluginFixture();
   const cleanup: Array<() => Promise<unknown>> = [() => fixture.close()];
   await withCleanup(async () => {

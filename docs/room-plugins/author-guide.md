@@ -2,6 +2,23 @@
 
 A room behavior is an external `.vrata-plugin.json` package built with `@vrata/room-plugin-sdk` (see `packages/room-plugin-sdk/README.md` for the SDK, CLI and examples). The platform never builds, installs or trusts author code: every package runs as data inside an isolated QuickJS sandbox with no page, network, token or media access.
 
+## Choosing and installing an SDK
+
+Read `/assets/plugin-sdk/releases.json` on the target installation. `current`
+selects the recommended SDK; each release has an immutable URL, version and
+SHA-256. Pin a trusted record, reject a download over 1 MiB and check the hash
+before extracting or running anything. SDK 0.1.0–0.3.0 target v1. SDK 0.4.0
+supports v1 and v2. Follow the [standalone build instructions](../../packages/room-plugin-sdk/README.md#build-a-v2-application-outside-the-workspace)
+in that release with Node 22. Each example depends on the matching tarball
+beside its package.json. Upload the CLI output, never the SDK archive.
+
+Check that the server permits v2 writes and the room advertises all required
+capabilities at the requested versions. A compatible reader alone cannot run
+v2. For v2 use `schemaVersion: 2`, `sdkApiVersion: 2`, a client and optionally
+a separate room module. Check each command and snapshot schema independently
+of the state and connection protocol versions. Use only declared optional
+fallbacks. A client cannot request a private projection of a shared snapshot.
+
 ## Who can manage behaviors
 
 - The current room-page owner or an active room administrator can manage behaviors with their room-page session. A Host, personal-room owner or eligible runtime administrator can use the in-meeting authoring path with an identity-v2 session. A platform administrator can also manage behaviors through the API.
@@ -15,16 +32,118 @@ Open **Manage space → Room behaviors**. Eligible authors without room-page man
 1. **Upload package** — choose a `.vrata-plugin.json` file (up to 1 MiB). Uploading stores an immutable version; it does not run anything.
 2. Review the plugin name, ID, exact version, size and SHA-256 prefix, and the **permissions requested by this exact version**. Each permission starts unchecked for a first install and for every permission a newer version adds.
 3. Fill the settings generated from the manifest config schema and tick the permissions you accept for this room.
-4. **Enable version X** binds that exact package hash, settings and permissions. Everyone in the room sees the labelled status line within a few seconds, without reloading.
+4. **Enable version X** binds that exact package hash, settings and permissions. Only admitted readers receive the authorized view.
 
 Later:
 
 - **Switch to version X** updates or rolls back to another stored version. Permissions that version adds need a new explicit confirmation.
 - **Apply settings** changes settings of the enabled version.
+- If the installed or selected version uses shared channels, both actions are unavailable. Choose **Disable**, then **Remove from room** and install the desired version with fresh permissions and state.
 - **Disable** stops the behavior for everyone. People who are already seated keep their seats.
 - In the panel, choose **Disable** before **Remove from room**. Removing unbinds the behavior and stops future execution. **Delete version X** removes a stored version that is not bound. A bound version cannot be deleted.
 
 Writes are paused while the browser is offline and the list is re-read when the connection returns. A conflicting change made elsewhere shows a short message and refreshes the list instead of overwriting it.
+
+## V2 assignments and diagnosis
+
+Select the exact version, map logical names, choose reader roles, then grant
+each command separately and confirm the resulting assignment. Management
+authority, package approval, reading a channel and sending commands are
+independent. Identity v2 supplies the current participant and role. A changed
+assignment requires a fresh review. Access expires or can be revoked while a
+command is queued; a public snapshot never carries a personal reply.
+
+- `local-trainer`: choose pick and position resources for each of `bearing`
+  and `shaft` in a compatible scene. Check reset from two independent clients.
+- `public-chart`: select the approved HTTPS feed for `prices`. The host polls
+  after consent; switch Gold/Silver and check the stale indication if polls stop.
+- `chess`: allow room execution and `board.move` for players. To use the same
+  client with an external owner, remove `room.execute`, omit the room bundle,
+  change `board.owner` to `external`, add `connection: "rules"` and
+  `protocolVersion: 2`, bump the package version and repack. Verify the client
+  hash is unchanged. To change owners, click **Disable**, then **Remove from room**
+  on the existing installation. Select the new version, choose the connection,
+  confirm permissions again and click **Enable version**. The new installation
+  starts with fresh state; the position does not transfer.
+- `machine`: map the two clips, allow room execution and grant `machine.mode`
+  to operators. A late viewer should see the current phase and pause.
+- `vodohod`: map `navigation` to the operator's connection with motion enabled,
+  `hull` to a pose resource and `voyage.mark` to the host. The example's
+  `owner.js` supplies test model logic only; the HTTPS contract is below.
+
+For a failed upload run `vrata-room-plugin validate` on the exact file.
+On success compare `artifactSha256` with the upload. On failure the CLI
+reports `error.code`. For the field path, call `validateAnyRoomPluginArtifact(bytes)`
+from `@vrata/room-plugin-sdk/artifact` and inspect `RoomPluginValidationError.path`
+on the caught validation error. For an empty view check session access,
+binding generation, scene assignments, consent and first snapshot. If a
+control is unavailable, check the operation role, active writer and pending
+outcomes before changing permissions. Compare `epoch` and `revision` with the
+displayed snapshot, not the library revision. Diagnose with counts, ages and
+status codes; keep credentials, source, request bodies and private replies
+out of logs.
+
+## External owner protocol
+
+The operator registers a fixed HTTPS endpoint, pinned addresses, secret
+reference, protocol, size/time budgets and allowed request/response schemas
+in the server catalog. Authors select a logical connection only. A writable
+target must support GET, POST and recovery for the full selected schemas;
+otherwise use a compatible read-only package and grant no commands. Its
+manifest must omit `shared.command.send` or make it optional with an explicit
+supported fallback. External chess and Vodohod both require `shared.command.send`;
+removing all command grants alone fails with `unsupported_capability`. Authenticate
+the server bearer credential before using `X-Vrata-Scope` (base64url JSON).
+Partition by `tenantId`, `roomInstance`, `bindingId`, `generation`, then
+`channel`. Each channel has one owner. Return HTTP 200 JSON for valid results.
+
+1. **GET** returns `protocolVersion`, `stateVersion` and a flat SDK snapshot:
+   `sdkApiVersion`, `kind: "snapshot"`, `direction: "host->client"`, `channel`,
+   `schemaVersion`, `epoch`, `revision`, `payload`. Reset starts a new epoch.
+   For motion add `motion: {seriesId, referenceTimeMs, seqBoundary, sample?}`.
+   Use integer Unix milliseconds for both timestamps. Keep `referenceTimeMs`
+   and `seqBoundary` fixed within a series. A sample carries the same `seriesId`,
+   `seq > seqBoundary`, `sampleTimeMs >= referenceTimeMs` and
+   `payload: {position: [x,y,z], orientation: [i,j,k,w]}` in the catalog units
+   and axes, with a unit quaternion. Increase both `seq` and `sampleTimeMs`
+   for each new sample. Neither timestamp may be in the future on the room
+   clock. New samples must satisfy
+   `0 <= roomNowMs - sampleTimeMs < ROOM_PLUGIN_LIMITS.bindingLeaseMs`.
+   An exact repeat of the last accepted sample can accompany a control update
+   after this window, but the room will skip the stale pose. On seek, use a
+   `seriesId` unused in this epoch and a reference strictly later than the
+   last accepted sample time (or the previous reference if no sample was
+   accepted). Motion never advances the control revision.
+2. **Recovery POST** opens or replaces a writer before commands and after
+   restart or lost replies. Check scope `handler.instanceId`, monotonic
+   `handler.generation`, `actor` and `expiresAtMs`. Compare handler generations
+   as decimal integers encoded as strings. Accept a newer generation or, for
+   the same generation and instance, a strictly increasing `attempt`.
+   Body: `{kind:"recover", protocolVersion, stateVersion, nonce, attempt,
+   commandId?}`. Atomically fence the old writer and return both versions,
+   echoed `nonce`, fresh lowercase `connection` UUID, `snapshot` (SDK fields only)
+   and all unique outstanding command UUIDs for the binding in `pending`.
+   Recovery never executes a command.
+3. **Command POST** carries the SDK `host->room` command plus both versions.
+   Check `connection` and `handler` in `X-Vrata-Scope`, unexpired authority, channel,
+   epoch, schema and `expectedRevision` at commit. Use scope `actor` and
+   `keyExpiresAtMs`. Store the original command, outcome and effect atomically
+   by scoped channel, epoch, actor and `commandId`. Return the stored result
+   for an identical retry; refuse different input under that key. Return the
+   flat versioned snapshot without motion plus `commandId` and `status`:
+   `accepted` advances one revision, `rejected` keeps it, `conflict` returns
+   the newer view. Keep optional `reason` and personal `response` separate
+   from the public payload.
+4. **Reconcile** a requested completed key with `decision: {actor,
+   keyExpiresAtMs, command, result}` in the recovery response. Preserve the
+   original expiry and SDK command without transport versions. For another
+   actor or channel return only `settled: {commandId, digest}` with lowercase
+   SHA-256 of UTF-8 `canonicalPluginDescriptor(command)`. Never return both
+   or list a completed key in `pending`. A refusal before dispatch has no
+   effect. After dispatch a timeout, invalid answer or lost connection can
+   mean `unknown`. A missing key or inconsistent view proves no cancellation.
+   Keep dependent writes closed until reconciliation; never retry with a
+   fresh ID to resolve uncertainty. Reject late writes from the old connection.
 
 ## Limits
 
@@ -51,7 +170,7 @@ plugin boundary. Unknown effect IDs are rejected.
 
 At most 10 stored packages and 10 MiB per room, 2 enabled behaviors at once, 1 MiB per package. A version number cannot be reused with different contents; publish a new version instead.
 
-## API
+## V1 API
 
 The [room-page routes](../room-pages-api.md#плагины-комнаты) use a room-page session. The same operations remain available to eligible runtime or platform administrators through the room-scoped routes with a VR session bearer token or the platform administrator header:
 

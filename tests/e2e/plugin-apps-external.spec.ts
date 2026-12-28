@@ -96,12 +96,12 @@ async function compare(pages: Page[], reference: number) {
   }
 }
 
-test("external: one motion subscription, permission, lost reply, recovery and replacement", async ({ browser }) => {
+test("external: one motion subscription, permission, lost reply, recovery and replacement", async ({ request, browser }) => {
   test.setTimeout(240_000);
-  const artifact = await buildClientExample("vodohod");
+  const artifact = await buildClientExample(request, "vodohod");
   const cleanup: Array<() => Promise<unknown>> = [];
   await withCleanup(async () => {
-    const owner = await startExternalOwner(artifact.bytes, "vodohod/owner.js", cleanup);
+    const owner = await startExternalOwner(artifact.bytes, artifact.ownerRules!, cleanup);
     const fixture = await startLightSceneRoomPluginFixture();
     cleanup.unshift(() => fixture.close());
     await fixture.restartApi(owner.api);

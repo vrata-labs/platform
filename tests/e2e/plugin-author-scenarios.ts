@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { access, cp, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -288,8 +288,17 @@ export async function runFloorOneAuthorDenial(origin: string, admin: Record<stri
   }
 }
 
-export async function downloadPublicSdk(request: APIRequestContext | string, version: "0.1.0" | "0.2.0" = "0.1.0"): Promise<Buffer> {
-  const hash = version === "0.1.0" ? publicSdkSha256 : "22789546969b069aa48b690558609c85ddd17107ed7f25c0359452c466995d89";
+const legacyDigests = {
+  "0.1.0": publicSdkSha256,
+  "0.2.0": "22789546969b069aa48b690558609c85ddd17107ed7f25c0359452c466995d89",
+  "0.3.0": "98c93868d4efd7089a1700d6337633770da9901905707204b3f677ddd85c8f9f"
+};
+
+export async function downloadPublicSdk(request: APIRequestContext | string, version: keyof typeof legacyDigests = "0.1.0") {
+  return (await downloadRelease(request, version)).bytes;
+}
+
+async function downloadRelease(request: APIRequestContext | string, pinned?: keyof typeof legacyDigests) {
   const get = async (path: string) => {
     if (typeof request !== "string") return request.get(path, { maxRedirects: 0 });
     const response = await privateHttp(request, path);
@@ -299,9 +308,23 @@ export async function downloadPublicSdk(request: APIRequestContext | string, ver
   expect(manifestResponse.status()).toBe(200);
   const manifest = await manifestResponse.json();
   expect(manifest.schemaVersion).toBe(1);
-  const release = manifest.releases.find((row: { sha256: string }) => row.sha256 === hash);
-  expect(Boolean(release)).toBe(true);
-  expect(release.package === "@vrata/room-plugin-sdk" && release.version === version).toBe(true);
+  const version: string = pinned ?? manifest.current;
+  expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+  const matches = manifest.releases.filter((row: { version: string }) => row.version === version);
+  expect(matches.length).toBe(1);
+  const [release] = matches;
+  expect(release.package).toBe("@vrata/room-plugin-sdk");
+  const hash: string = release.sha256;
+  expect(hash).toMatch(/^[a-f0-9]{64}$/);
+  if (pinned) {
+    expect(hash).toBe(legacyDigests[pinned]);
+  } else {
+    // The example build and test owner run in Node. Trust the checked-in
+    // release record independently of the server supplying the download.
+    const registry = JSON.parse(await readFile("apps/runtime-web/public/assets/plugin-sdk/releases.json", "utf8"));
+    expect(version).toBe(registry.current);
+    expect(registry.releases).toContainEqual(release);
+  }
   const url = `/assets/plugin-sdk/${version}/${hash}/vrata-room-plugin-sdk-${version}.tgz`;
   expect(release.url === url).toBe(true);
   const response = await get(url);
@@ -310,25 +333,18 @@ export async function downloadPublicSdk(request: APIRequestContext | string, ver
   const bytes = await response.body();
   expect(bytes.byteLength > 0 && bytes.byteLength <= 1024 * 1024).toBe(true);
   expect(sha256(bytes)).toBe(hash);
-  return bytes;
+  return { bytes, version };
 }
 
 type CliSummary = { ok: boolean; command: string; artifactSha256?: string; entrySha256: string; bytes: number };
 export type ExternalArtifact = { bytes: Buffer; artifactSha256: string; entrySha256: string; pluginId: string; version: string; capabilities: string[] };
 
-/** Until the v2 SDK release, exercise exactly the examples shipped by pnpm pack. */
 type ExampleName = "local-trainer" | "public-chart" | "chess" | "machine" | "vodohod";
-export async function buildClientExample(name: ExampleName) {
-  const directory = await mkdtemp(join(tmpdir(), "vrata-client-sdk-"));
-  try {
-    const cwd = resolve("packages/room-plugin-sdk");
-    const { version } = JSON.parse(await readFile(join(cwd, "package.json"), "utf8"));
-    execFileSync("pnpm", ["pack", "--pack-destination", directory], { cwd, stdio: "ignore" });
-    const sdk = await readFile(join(directory, `vrata-room-plugin-sdk-${version}.tgz`));
-    const author = await createExternalAuthorProject(sdk, version);
-    try { return await author.buildExample(name); }
-    finally { await author.close(); }
-  } finally { await rm(directory, { recursive: true, force: true }); }
+export async function buildClientExample(request: APIRequestContext, name: ExampleName) {
+  const { bytes, version } = await downloadRelease(request);
+  const author = await createExternalAuthorProject(bytes, version);
+  try { return await author.buildExample(name); }
+  finally { await author.close(); }
 }
 
 export async function createExternalAuthorProject(sdk: Buffer, sdkVersion = "0.1.0") {
@@ -366,15 +382,19 @@ export async function createExternalAuthorProject(sdk: Buffer, sdkVersion = "0.1
     }
 
     const install = ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/"];
-    await run("npm", install, false);
-    const lock = JSON.parse(await readFile(join(root, "package-lock.json"), "utf8"));
-    expect(Object.entries(lock.packages).every(([name, row]) => {
-      const pkg = row as { resolved?: string; link?: boolean };
-      return name === "" || !pkg.link && (pkg.resolved === "file:sdk.tgz" || pkg.resolved?.startsWith("https://registry.npmjs.org/") === true);
-    })).toBe(true);
-    const installed = JSON.parse(await readFile(join(root, "node_modules/@vrata/room-plugin-sdk/package.json"), "utf8"));
-    expect(installed.name === "@vrata/room-plugin-sdk" && installed.version === sdkVersion).toBe(true);
-    expect(JSON.stringify(installed.dependencies) === JSON.stringify({ acorn: "8.18.0", esbuild: "0.25.12" })).toBe(true);
+    async function installSdk(directory: string, archive: string) {
+      await run("npm", install, false, directory);
+      const lock = JSON.parse(await readFile(join(directory, "package-lock.json"), "utf8"));
+      expect(Object.entries(lock.packages).every(([name, row]) => {
+        const pkg = row as { resolved?: string; link?: boolean };
+        return name === "" || !pkg.link && (pkg.resolved === `file:${archive}` || pkg.resolved?.startsWith("https://registry.npmjs.org/") === true);
+      })).toBe(true);
+      const installed = JSON.parse(await readFile(join(directory, "node_modules/@vrata/room-plugin-sdk/package.json"), "utf8"));
+      expect(installed.name === "@vrata/room-plugin-sdk" && installed.version === sdkVersion).toBe(true);
+      expect(JSON.stringify(installed.dependencies) === JSON.stringify({ acorn: "8.18.0", esbuild: "0.25.12" })).toBe(true);
+      expect(lock.packages["node_modules/@vrata/room-plugin-sdk"].resolved).toBe(`file:${archive}`);
+    }
+    await installSdk(root, "sdk.tgz");
     const cli = join(root, "node_modules/.bin/vrata-room-plugin");
 
     async function build(pluginId: string, version = "1.0.0", capabilities = ["status.set"], body?: string,
@@ -430,8 +450,9 @@ export function dispose() {}`}
       const example = join(root, name);
       await cp(join(root, "node_modules/@vrata/room-plugin-sdk/examples", name), example, { recursive: true });
       // Install the example's own dependency; npm run alone also finds the parent's CLI.
-      await writeFile(join(example, `vrata-room-plugin-sdk-${sdkVersion}.tgz`), sdk);
-      await run("npm", install, false, example);
+      const archive = `vrata-room-plugin-sdk-${sdkVersion}.tgz`;
+      await writeFile(join(example, archive), sdk);
+      await installSdk(example, archive);
       const exampleCli = join(example, "node_modules/.bin/vrata-room-plugin");
       await access(exampleCli);
       await run("npm", ["run", "build"], false, example);
@@ -447,6 +468,8 @@ export function dispose() {}`}
         expect(summary.roomBytes).toBeNull();
       }
       const { id, version } = JSON.parse(await readFile(join(example, "manifest.json"), "utf8"));
+      const ownerRules = name === "chess" || name === "vodohod"
+        ? await readFile(join(example, name === "chess" ? "room.js" : "owner.js")) : undefined;
       if (name === "chess") {
         const { roomSha256, clientSha256, ...manifest } = JSON.parse(bytes.toString()).manifest;
         manifest.version = "2.0.0";
@@ -458,9 +481,9 @@ export function dispose() {}`}
         const packed = JSON.parse(external.toString()).manifest;
         expect(packed.clientSha256).toBe(clientSha256);
         expect(packed.roomSha256).toBeUndefined();
-        return { bytes, pluginId: id, version, external: { bytes: external, pluginId: id, version: manifest.version } };
+        return { bytes, pluginId: id, version, ownerRules, external: { bytes: external, pluginId: id, version: manifest.version } };
       }
-      return { bytes, pluginId: id, version };
+      return { bytes, pluginId: id, version, ownerRules };
     }
     return { build, buildAutoSeat, buildExample, close, assertNotExecuted };
   } catch {

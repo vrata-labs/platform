@@ -11,9 +11,9 @@ import { withCleanup } from "./test-cleanup";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-test("public chart: consent, local selection, reader isolation, stale data and stop", async () => {
+test("public chart: consent, local selection, reader isolation, stale data and stop", async ({ request }) => {
   test.setTimeout(180_000);
-  const artifact = await buildClientExample("public-chart");
+  const artifact = await buildClientExample(request, "public-chart");
   const home = await mkdtemp(join(tmpdir(), "vrata-chart-"));
   const cleanup: Array<() => Promise<unknown>> = [() => rm(home, { recursive: true, force: true })];
   await withCleanup(async () => {
@@ -477,9 +477,9 @@ function pointsForPanelChoice(label: string | null, zoomLabel: string | null, pr
   return zoom ? series.slice(-2) : [...series];
 }
 
-test("public chart: fast changing polls keep clear reserve and rapid choice matches panel", async () => {
+test("public chart: fast changing polls keep clear reserve and rapid choice matches panel", async ({ request }) => {
   test.setTimeout(240_000);
-  const artifact = await buildClientExample("public-chart");
+  const artifact = await buildClientExample(request, "public-chart");
   const home = await mkdtemp(join(tmpdir(), "vrata-chart-fast-"));
   const cleanup: Array<() => Promise<unknown>> = [() => rm(home, { recursive: true, force: true })];
   await withCleanup(async () => {
@@ -615,9 +615,9 @@ test("public chart: fast changing polls keep clear reserve and rapid choice matc
   }, () => cleanup);
 });
 
-test("public chart: one-off fresh prices stay visible across timed Silver and Gold switches", async () => {
+test("public chart: one-off fresh prices stay visible across timed Silver and Gold switches", async ({ request }) => {
   test.setTimeout(180_000);
-  const artifact = await buildClientExample("public-chart");
+  const artifact = await buildClientExample(request, "public-chart");
   const home = await mkdtemp(join(tmpdir(), "vrata-chart-switches-"));
   const cleanup: Array<() => Promise<unknown>> = [() => rm(home, { recursive: true, force: true })];
   await withCleanup(async () => {

@@ -125,9 +125,9 @@ async function compare(a: Page, b: Page, anchor: Anchor) {
   }
 }
 
-test("machine: late viewer, speed change, pause and resume at different frame rates", async ({ browser }) => {
+test("machine: late viewer, speed change, pause and resume at different frame rates", async ({ request, browser }) => {
   test.setTimeout(240_000);
-  const artifact = await buildClientExample("machine");
+  const artifact = await buildClientExample(request, "machine");
   const fixture = await startLightSceneRoomPluginFixture();
   const cleanup: Array<() => Promise<unknown>> = [() => fixture.close()];
   await withCleanup(async () => {

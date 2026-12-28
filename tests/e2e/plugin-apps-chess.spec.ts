@@ -72,13 +72,13 @@ async function play(page: Page, move: string) {
   await panel(page).getByRole("button", { name: move }).click();
 }
 
-test("chess: external owner accepts the same move with the unchanged client", async ({ browser }) => {
+test("chess: external owner accepts the same move with the unchanged client", async ({ request, browser }) => {
   test.setTimeout(180_000);
-  const artifact = await buildClientExample("chess");
+  const artifact = await buildClientExample(request, "chess");
   const external = artifact.external!;
   const cleanup: Array<() => Promise<unknown>> = [];
   await withCleanup(async () => {
-    const owner = await startExternalOwner(external.bytes, "chess/room.js", cleanup);
+    const owner = await startExternalOwner(external.bytes, artifact.ownerRules!, cleanup);
     const fixture = await startLightSceneRoomPluginFixture();
     cleanup.unshift(() => fixture.close());
     await fixture.restartApi(owner.api);
@@ -122,9 +122,9 @@ test("chess: external owner accepts the same move with the unchanged client", as
   }, () => cleanup);
 });
 
-test("chess: one room owns the race, retries, late viewer, reconnect, revocation and reset", async ({ browser, page }) => {
+test("chess: one room owns the race, retries, late viewer, reconnect, revocation and reset", async ({ request, browser, page }) => {
   test.setTimeout(240_000);
-  const artifact = await buildClientExample("chess");
+  const artifact = await buildClientExample(request, "chess");
   const fixture = await startLightSceneRoomPluginFixture();
   const cleanup: Array<() => Promise<unknown>> = [() => fixture.close()];
   await withCleanup(async () => {

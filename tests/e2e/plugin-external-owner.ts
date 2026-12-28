@@ -10,15 +10,17 @@ import { motionReader, ownerConnection } from "../../apps/api/src/plugins/extern
 type Counts = { reads: number; posts: number; actions: number; recovered: number };
 type Read = { generation: number; seq: number; referenceTimeMs: number; receivedAt: number };
 
-export async function startExternalOwner(bytes: Buffer, rules: string, cleanup: Array<() => Promise<unknown>>) {
+export async function startExternalOwner(bytes: Buffer, rules: Buffer, cleanup: Array<() => Promise<unknown>>) {
   const home = await mkdtemp(join(tmpdir(), "plugin-owner-"));
   cleanup.unshift(() => rm(home, { recursive: true, force: true }));
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
     "-subj", "/CN=model.example.test", "-addext", "subjectAltName=DNS:model.example.test", "-keyout", "tls.key", "-out", "cert.pem"],
   { cwd: home, stdio: "ignore" });
   await writeFile(join(home, "model.key"), randomBytes(24).toString("hex"), { mode: 0o600 });
+  const model = join(home, "model.mjs");
+  await writeFile(model, rules);
   const child = fork(resolve("apps/api/dist/plugins/external-owner.test-helper.js"),
-    [pathToFileURL(resolve("packages/room-plugin-sdk/examples", rules)).href], { cwd: home, env: {}, execArgv: [] });
+    [pathToFileURL(model).href], { cwd: home, env: {}, execArgv: [] });
   cleanup.unshift(async () => {
     if (child.exitCode !== null || child.signalCode) return;
     const closed = once(child, "exit");
