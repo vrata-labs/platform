@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import fs, { mkdtemp, rm, stat, truncate } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test, { after, before, describe, type TestContext } from "node:test";
 import { deleteDocumentBytes, readDocumentBytes } from "../document-storage.js";
 import { Client, Pool } from "pg";
@@ -45,7 +45,9 @@ import { createMemoryRoomPlugins } from "./memory.js";
 import { roomPluginLibraryHttpDto } from "./http-dto.js";
 import { createPostgresRoomPluginAdapter } from "./postgres.js";
 import { activateRoomPluginsV2 } from "./activate-v2.js";
-import { pluginHttpFixture, pluginHttpResponse } from "./http-test-helper.js";
+import { pluginHttpFixture, pluginHttpRequest, pluginHttpResponse } from "./http-test-helper.js";
+import { handleRoomPluginHttp } from "./http.js";
+import { pluginReaderDist } from "./rollback-fixture.test-helper.js";
 import { releaseServerPlugins } from "./server-http.js";
 import { createRoomPluginHttpPackageService, RoomPluginHttpOperationPending } from "./package-http-service.js";
 import { RoomPluginBlobIoError } from "./blob-errors.js";
@@ -63,6 +65,7 @@ import {
   RW_MAX_OPERATION,
   createMixedLibraryFixture,
   fixturePolicy as trustedPolicy,
+  seedLibraryRecords,
   seedMixedLibraryFixture
 } from "./rw-storage-fixture.test-helper.js";
 
@@ -2326,6 +2329,175 @@ test("PostgreSQL serializes activation with upload admission and keeps mixed wri
   assert.deepEqual(await save(restarted, 2), ready);
   assert.deepEqual((await restarted.roomPlugins.listPackages(scope)).map(pkg => pkg.manifest.schemaVersion).sort(), [1, 2]);
   assert.equal(f.calls.filter(call => call === "put").length, 2);
+});
+
+test("PostgreSQL v1 -> pinned R -> W -> pinned R -> W preserves the full mixed plugin library", {
+  skip: skipPostgres, timeout: 300_000
+}, async t => {
+  const v1 = pathToFileURL(await pluginReaderDist(t, "v1") + "/");
+  const reader = pathToFileURL(await pluginReaderDist(t, "R") + "/");
+  const legacy: typeof import("../storage.js") = await import(new URL("storage.js", v1).href);
+  const R: typeof import("../storage.js") = await import(new URL("storage.js", reader).href);
+  const postgresR: typeof import("./postgres.js") = await import(new URL("plugins/postgres.js", reader).href);
+  const httpR: typeof import("./http.js") = await import(new URL("plugins/http.js", reader).href);
+  const { pool } = await createIsolatedPostgres(fn => t.after(fn));
+  const old = new legacy.PostgresStorage(pool);
+  await old.init();
+  await old.identityProtocol.raise(2);
+  const { room, identity } = await old.createPersonalOwnedRoom({
+    tenantId: "demo-tenant", templateId: "personal-workspace-basic", displayName: "Owner"
+  });
+  const scope = { tenantId: room.tenantId, roomId: room.roomId };
+  const f = pluginHttpFixture();
+  const fixture = createMixedLibraryFixture(scope, { optionalMotion: true });
+  const chess = fixture.byKey.v2RoomChess;
+  const trainer = fixture.byKey.v2LocalTrainer.record;
+  // A local binding reaches the format check even without the shared-channel Accept profile.
+  const bytes = createRoomPluginArtifact({ schemaVersion: 1, sdkApiVersion: 1, id: trainer.pluginId,
+    version: "1.0.0", displayName: "Legacy trainer", configSchema: {}, requestedCapabilities: [] },
+    "export function init() {}").bytes;
+  const reserved = (await old.roomPlugins.reservePackage(scope, bytes, RW_FIXTURE_BACKEND_FINGERPRINT)).package;
+  f.objects.set(reserved.storageKey, bytes);
+  await old.roomPlugins.confirmPackageUpload(scope, reserved.packageId);
+  const alternative = await old.roomPlugins.publishPackage(scope, reserved.packageId);
+  const input = { packageId: alternative.packageId, version: alternative.version, artifactSha256: alternative.artifactSha256,
+    enabled: false, config: {}, approvedCapabilities: [] };
+  const original = await old.roomPlugins.putBinding(scope, alternative.pluginId, input, 0);
+  assert.equal(await requiredPluginReader(pool), 1);
+  const first = new R.PostgresStorage(pool);
+  await first.init();
+  assert.equal(await first.identityProtocol.roomPluginSchemaVersion(), 1);
+  assert.deepEqual(await first.roomPlugins.readBindings(scope), original);
+  const writer = new PostgresStorage(pool);
+  await writer.init();
+  assert.deepEqual(await writer.roomPlugins.readBindings(scope), original);
+  const activate = await releaseFixture(t, pool);
+  assert.equal((await activate()).raised, true);
+  assert.equal(await requiredPluginReader(pool), 2);
+  const adapter = createPostgresRoomPluginAdapter(pool);
+  // Keep the active library within its package quota while retaining both in-flight upload states.
+  const other = await writer.createRoom({ tenantId: scope.tenantId, templateId: "meeting-room-basic", name: "Pending uploads" });
+  const pendingScope = { tenantId: other.tenantId, roomId: other.roomId };
+  const active = fixture.packages.filter(p => p.record.state !== "reserved");
+  const pending = createMixedLibraryFixture(pendingScope).packages.filter(p => p.record.state === "reserved");
+  await seedLibraryRecords(adapter.repository, { ...fixture, packages: active });
+  await seedLibraryRecords(adapter.repository, { scope: pendingScope, packages: pending, bindings: [], revision: 0 });
+  for (const { record, artifact } of [...active, ...pending]) {
+    if (record.uploadSettled && record.state !== "deleted") f.objects.set(record.storageKey, artifact.bytes);
+  }
+  const actor = { actorType: "room-session" as const, proof: identity, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 };
+  function requests(storage: PostgresStorage, handle: typeof handleRoomPluginHttp) {
+    return async (method: string, route: string, status: number, body?: unknown) => {
+      const result = pluginHttpResponse();
+      const data = body instanceof Uint8Array ? body : body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+      const url = new URL(`https://example.test/api/rooms/${scope.roomId}/plugins/${route}`);
+      assert.ok(await handle(pluginHttpRequest(method, undefined, data), result.response, url,
+        { storage, resolveActor: async () => actor, getBlobs: f.deps.getBlobs }));
+      assert.equal(result.captured.statusCode, status, `${method} ${route}: ${result.captured.statusCode}`);
+      return result;
+    };
+  }
+  const write = requests(writer, handleRoomPluginHttp);
+  const extra = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "rollback-extra",
+    version: "2.0.0", displayName: "Unbound", configSchema: {} }, "export function mount() {}");
+  const upload = (await write("POST", "packages?schemaVersion=2", 201, extra.bytes)).json().package;
+  const expectedObjects = structuredClone(f.objects);
+  const packages = async (repo: RoomPluginRepository) => {
+    const list = (roomScope: RoomPluginScope) =>
+      repo.transaction(roomScope, tx => tx.listPackages(true), { readOnly: true });
+    assert.deepEqual(await list(pendingScope), pending.map(p => p.record));
+    return list(scope);
+  };
+  const expectedPackages = await packages(adapter.repository);
+  assert.equal(expectedPackages.length, active.length + 2);
+  for (const { record } of active) {
+    assert.deepEqual(expectedPackages.find(p => p.packageId === record.packageId), record);
+  }
+  const expectedBindings = await writer.roomPlugins.readBindings(scope);
+  assert.deepEqual(new Set(expectedBindings.bindings), new Set(fixture.bindings));
+  // R sees the package-wide stream grant; W restores the missing channel's fallback.
+  const simId = fixture.byKey.v2ExternalSim.record.packageId;
+  assert.deepEqual(expectedBindings.bindings.find(b => b.packageId === simId)?.descriptor?.fallbackModes, ["static"]);
+  const expectedR = {
+    ...expectedBindings,
+    bindings: expectedBindings.bindings.map(b => b.packageId === simId && b.descriptor
+      ? { ...b, descriptor: { ...b.descriptor, fallbackModes: [] } } : b)
+  };
+  const legacyPackage = fixture.byKey.legacyWelcome.record;
+  async function checkLegacy(call: ReturnType<typeof requests>, revision = fixture.revision) {
+    const library = (await call("GET", "packages", 200)).json();
+    assert.equal(library.revision, revision);
+    assert.deepEqual(library.packages.map((p: { packageId: string }) => p.packageId).sort(),
+      [alternative.packageId, legacyPackage.packageId, fixture.byKey.legacyNullBackend.record.packageId].sort());
+    assert.deepEqual(library.bindings.map((b: { packageId: string }) => b.packageId), [legacyPackage.packageId]);
+    const runtime = (await call("GET", "runtime", 200)).json();
+    assert.equal(runtime.revision, revision);
+    assert.equal(runtime.bindings.length, 1);
+    assert.equal(runtime.bindings[0].packageId, legacyPackage.packageId);
+    const content = await call("GET", `packages/${legacyPackage.packageId}/content`, 200);
+    assert.deepEqual(content.captured.bytes, Buffer.from(fixture.byKey.legacyWelcome.artifact.bytes));
+    await call("GET", `packages/${chess.record.packageId}/content`, 403);
+    const route = `bindings/${alternative.pluginId}`;
+    const cas = { expectedRevision: revision };
+    assert.equal((await call("PUT", route, 400, { ...cas, ...input })).json().error, "plugin_invalid_binding");
+    assert.equal((await call("DELETE", route, 400, cas)).json().error, "plugin_invalid_binding");
+    assert.equal((await call("DELETE", `bindings/${chess.record.pluginId}`, 400, cas)).json().error, "plugin_invalid_binding");
+    await call("DELETE", `packages/${upload.packageId}`, 404);
+  }
+  await checkLegacy(write);
+  const rollback = new R.PostgresStorage(pool);
+  await rollback.init();
+  assert.equal(await rollback.identityProtocol.roomPluginSchemaVersion(), 2);
+  const repoR = postgresR.createPostgresRoomPluginAdapter(pool).repository;
+  assert.deepEqual(await packages(repoR), expectedPackages);
+  assert.deepEqual(await rollback.roomPlugins.readBindings(scope), expectedR);
+  const read = requests(rollback, httpR.handleRoomPluginHttp);
+  await checkLegacy(read);
+  const metadata = (await read("GET", "packages?schemaVersion=2", 200)).json();
+  const expectedMetadata = roomPluginLibraryHttpDto({
+    ...expectedR, packages: expectedPackages.filter(p => p.state !== "deleted")
+  }, 2);
+  assert.deepEqual(metadata.bindings, expectedMetadata.bindings);
+  assert.deepEqual(metadata.packages, expectedMetadata.packages);
+  const snapshot = (await read("GET", "runtime?schemaVersion=2", 200)).json();
+  const hidden = snapshot.bindings.find((b: { packageId: string }) => b.packageId === chess.record.packageId);
+  assert.equal(hidden.available, false);
+  assert.ok(!("contentUrl" in hidden));
+  await read("POST", "packages?schemaVersion=2", 400, extra.bytes);
+  await read("DELETE", `packages/${upload.packageId}?schemaVersion=2`, 400);
+  const unbind = `bindings/${trainer.pluginId}?schemaVersion=2`;
+  await read("DELETE", unbind, 400, { expectedRevision: fixture.revision });
+  assert.deepEqual(await packages(repoR), expectedPackages);
+  assert.deepEqual(await rollback.roomPlugins.readBindings(scope), expectedR);
+  const updated = await read("PUT", `bindings/${legacyPackage.pluginId}`, 200, {
+    expectedRevision: fixture.revision, packageId: legacyPackage.packageId, version: legacyPackage.version,
+    artifactSha256: legacyPackage.artifactSha256, enabled: true, approvedCapabilities: ["status.set"],
+    config: { greeting: "Edited during rollback" }
+  });
+  assert.equal(updated.json().revision, fixture.revision + 1);
+  const afterEdit = await rollback.roomPlugins.readBindings(scope);
+  assert.deepEqual(afterEdit.bindings.filter(b => b.descriptor), expectedR.bindings.filter(b => b.descriptor));
+  const edited = afterEdit.bindings.find(b => b.packageId === legacyPackage.packageId);
+  assert.ok(edited);
+  assert.deepEqual(edited.config, { greeting: "Edited during rollback" });
+  const expectedRestart = {
+    revision: fixture.revision + 1,
+    bindings: expectedBindings.bindings.map(b => b.packageId === legacyPackage.packageId ? edited : b)
+  };
+  const restarted = new PostgresStorage(pool);
+  await restarted.init();
+  assert.equal(await requiredPluginReader(pool), 2);
+  assert.deepEqual(await packages(createPostgresRoomPluginAdapter(pool).repository), expectedPackages);
+  assert.deepEqual(await restarted.roomPlugins.readBindings(scope), expectedRestart);
+  assert.deepEqual(f.objects, expectedObjects);
+  const resume = requests(restarted, handleRoomPluginHttp);
+  await checkLegacy(resume, fixture.revision + 1);
+  assert.equal((await resume("POST", "packages?schemaVersion=2", 201, extra.bytes)).json().package.packageId, upload.packageId);
+  await resume("DELETE", unbind, 200, { expectedRevision: afterEdit.revision });
+  assert.deepEqual(await restarted.roomPlugins.readBindings(scope), {
+    revision: afterEdit.revision + 1,
+    bindings: expectedRestart.bindings.filter(b => b.packageId !== trainer.packageId)
+  });
 });
 
 test("PostgreSQL lock timeout rolls back schema installation and runtime plugin transactions atomically", {

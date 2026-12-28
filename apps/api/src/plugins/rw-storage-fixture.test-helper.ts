@@ -116,7 +116,7 @@ function buildPackageRecord(
  * - v2 ready hybrid client+room+external (owner=mixed, stateVersion=4)
  * - v2 reserved unsettled, v2 reserved settled, v2 cleanup-pending, v2 deleted tombstone
  */
-export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryFixture {
+export function createMixedLibraryFixture(scope: RoomPluginScope, { optionalMotion = false } = {}): MixedLibraryFixture {
   const owned: RoomPluginScope = { tenantId: scope.tenantId, roomId: scope.roomId };
 
   const legacyWelcomeArtifact = createRoomPluginArtifact(
@@ -273,7 +273,12 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
       id: "v2-external-sim",
       version: "2.0.0",
       displayName: "External Motion Sim",
-      capabilities: [required("view.ui"), required("motion.stream.read"), required("motion.bind", "rig.arm"),
+      capabilities: [required("view.ui"),
+        ...(optionalMotion ? [
+          { ...required("motion.stream.read"), name: "sim" },
+          { ...required("motion.stream.read"), name: "missing", required: false, fallback: { mode: "static" } }
+        ] : [required("motion.stream.read")]),
+        { ...required("motion.bind", "rig.arm"), resource: optionalMotion ? "sim" : "rig.arm" },
         required("shared.snapshot.read"), required("shared.command.send")],
       configSchema: {},
       channels: [
@@ -614,6 +619,7 @@ export function createMixedLibraryFixture(scope: RoomPluginScope): MixedLibraryF
     readRoles: ["member", "presenter", "host", "owner"],
     operationRoles: { sim: { impulse: ["presenter", "host", "owner"] } },
     capabilities: ["view.ui", "motion.stream.read", "motion.bind", "shared.snapshot.read", "shared.command.send"],
+    ...(optionalMotion ? { fallbackModes: ["static"] } : {}),
     scene: { version: "lab-rig@3.0.0" },
     resources: [
       { logicalName: "rig.arm", capability: "motion.bind", hostResource: "node:arm_joint", property: "pose", access: "write", protocolVersion: 1 }
@@ -770,6 +776,14 @@ export async function seedMixedLibraryFixture(
   scope: RoomPluginScope
 ): Promise<MixedLibraryFixture> {
   const fixture = createMixedLibraryFixture(scope);
+  await seedLibraryRecords(repository, fixture);
+  return fixture;
+}
+
+export async function seedLibraryRecords(
+  repository: RoomPluginRepository,
+  fixture: Pick<MixedLibraryFixture, "scope" | "packages" | "bindings" | "revision">
+): Promise<void> {
   await repository.transaction(fixture.scope, async tx => {
     for (const { record } of fixture.packages) {
       await tx.insertPackage({ ...record, state: "reserved", uploadSettled: false });
@@ -791,5 +805,4 @@ export async function seedMixedLibraryFixture(
     tx.state.revision = fixture.revision;
     await tx.saveState();
   });
-  return fixture;
 }

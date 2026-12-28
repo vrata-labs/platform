@@ -217,6 +217,20 @@ jobs:
           git -C .room-admin-rollback diff --exit-code HEAD
           pnpm --dir .room-admin-rollback --filter '@vrata/api...' build
 
+      - name: Checkout compatible room plugin reader
+        uses: actions/checkout@v4
+        with:
+          ref: c66bc01658411611c770557f404d2ad7e43d80b6
+          path: .plugin-reader
+
+      - name: Build compatible room plugin reader
+        working-directory: .plugin-reader
+        run: |
+          pnpm install --frozen-lockfile
+          chmod 644 packages/asset-pipeline/bin/vrata.mjs
+          git diff --exit-code HEAD
+          pnpm --filter '@vrata/api...' build
+
       - name: Checkout room pages rollback base
         uses: actions/checkout@v4
         with:
@@ -239,6 +253,7 @@ jobs:
           VRATA_BOUNDARY_ROLLBACK_STORAGE_MODULE: ${{ github.workspace }}/.identity-boundary-rollback/apps/api/dist/storage.js
           VRATA_READER_ROLLBACK_STORAGE_MODULE: ${{ github.workspace }}/.room-record-reader-rollback/apps/api/dist/storage.js
           VRATA_PLUGIN_ROLLBACK_STORAGE_MODULE: ${{ github.workspace }}/.plugin-rollback/apps/api/dist/storage.js
+          VRATA_PLUGIN_READER_API_ENTRY: ${{ github.workspace }}/.plugin-reader/apps/api/dist/index.js
           VRATA_ROOM_ADMIN_LEGACY_ROLLBACK_API_ENTRY: ${{ github.workspace }}/.room-admin-legacy-rollback/apps/api/dist/index.js
           VRATA_ROOM_ADMIN_ROLLBACK_API_ENTRY: ${{ github.workspace }}/.room-admin-rollback/apps/api/dist/index.js
           VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY: ${{ github.workspace }}/.room-pages-rollback/apps/api/dist/index.js
