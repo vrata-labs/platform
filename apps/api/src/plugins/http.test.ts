@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canonicalPluginDescriptor, localPluginDescriptor, ROOM_PLUGIN_SHARED_ACCEPT, ROOM_PLUGIN_RUNTIME_CONFIG_BYTES,
-  ROOM_PLUGIN_V2_LIMITS } from "@vrata/room-plugin-sdk";
+  ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, validateRoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
 import { createRoomPluginV2Artifact, roomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
 import { roomSceneManifestPath } from "@vrata/shared-types";
 import { resourceGlb } from "@vrata/shared-types/testing/scene-resources";
@@ -20,18 +20,18 @@ import { RoomPluginAccessError } from "./access-contracts.js";
 import { httpTestBearer, pluginHttpFixture, pluginHttpRequest, pluginHttpResponse } from "./http-test-helper.js";
 import { handleRoomPluginHttp } from "./http.js";
 import { parsePublicInputs } from "./public-inputs.js";
-import { loadPluginScene } from "./local-binding.js";
+import { loadPluginScene, resolveLocalPlugin } from "./local-binding.js";
 import { serveStatic } from "../http-responses.js";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, fork } from "node:child_process";
 import { once } from "node:events";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import tls from "node:tls";
 import dns from "node:dns/promises";
-import { externalDescriptor } from "./external-reader.js";
+import { externalDescriptor, readExternal } from "./external-reader.js";
 import { parseServerConnections, serverConnections } from "./server-connections.js";
 import { releaseServerPlugins } from "./server-http.js";
 import type { VerifiedRoomRequestV2 } from "../identity/http-authority.js";
@@ -391,7 +391,7 @@ test("external writes are definitively unsent when protocol or room lookup fails
       VRATA_INTERNAL_SERVICE_TOKEN: randomBytes(32).toString("hex") } });
 });
 
-test("external HTTPS owner: read-only registry, protected delivery, replay, revocation and lost reply", { timeout: 15000 }, async t => {
+test("external HTTPS owner: explicit access, protected delivery, replay, fencing and recovery", { timeout: 15000 }, async t => {
   configureServer(t);
   const dir = await mkdtemp(join(tmpdir(), "plugin-owner-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -402,7 +402,7 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
   const child = fork(new URL("./external-owner.test-helper.js", import.meta.url), [], { cwd: dir, env: {} });
   t.after(() => { child.kill(); });
   const [{ port }] = await once(child, "message");
-  const change = async (value: object | false) => {
+  const change = async (value: object | false | "before" | "after" | "delayed" | "resolve") => {
     child.send(value);
     return (await once(child, "message"))[0].reads;
   };
@@ -423,20 +423,28 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
     sdkApiVersion: number, kind: text, direction: text, channel: text, payload: number };
   const { revision: _, ...common } = properties;
   const schema = (properties: object) => ({ type: "object", properties, required: Object.keys(properties) });
+  const { protocolVersion, stateVersion, ...view } = properties;
+  const positive = { type: "number", integer: true, minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
+  const control = { kind: text, protocolVersion, stateVersion, nonce: text, attempt: positive };
+  const { revision: _revision, ...envelope } = view;
+  const input = { ...envelope, payload: { type: "null" }, expectedRevision: number, commandId: text, name: text };
+  const resultSchema = schema({ ...properties, status: text, commandId: text });
+  const cut = { nonce: text, protocolVersion, stateVersion, snapshot: schema(view), connection: text,
+    pending: { type: "array", items: text, minItems: 0, maxItems: 16 } };
+  const recovery = {
+    request: { ...schema(control), properties: { ...control, commandId: text } },
+    response: { ...schema(cut), properties: { ...cut, settled: schema({ commandId: text, digest: text }),
+      decision: schema({ actor: text, keyExpiresAtMs: positive, command: schema(input), result: resultSchema }) } }
+  };
   const settings = JSON.stringify([{ catalogId: "model", protocolVersion: 2, addresses: [pin], secretRef: "model.key",
-    url: `https://model.example.test:${port}/state`, timeoutMs: 500, maxBytes: 1024,
+    url: `https://model.example.test:${port}/state`, timeoutMs: 500, maxBytes: 4096,
     methods: [{ method: "GET", response: schema(properties) }, { method: "POST",
       request: schema({ ...common, payload: { type: "null" }, expectedRevision: number, commandId: text, name: text }),
-      response: schema({ ...properties, status: text, commandId: text }) }] }]);
+      response: resultSchema, recovery }] }]);
   process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = settings;
   // Use only the temporary key directory; retain catalog, pinning and TLS checks.
   const catalog = parseServerConnections(settings, dir);
   let revokeOnResponse = false;
-  t.mock.method(serverConnections(), "call", async (...args: Parameters<typeof catalog.call>) => {
-    const result = await catalog.call(...args);
-    if (revokeOnResponse) role = "member";
-    return result;
-  });
   const f = pluginHttpFixture();
   const room = { tenantId: "tenant", roomId: "room" }, roomInstance = "1".repeat(32);
   const identity = { ...room, identityId: "identity", participantId: "participant", authEpoch: 1 };
@@ -458,12 +466,250 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
   const readRoles = ["host"];
   const choice = { assignments: { source: 0 }, readRoles, channels: [{ name: "count", readRoles, operationRoles: { start: [] } }] };
   const descriptor = externalDescriptor(pkg.artifact.manifest, policy, choice);
+  const commandManifest = { ...pkg.artifact.manifest, capabilities: [...pkg.artifact.manifest.capabilities!,
+    { name: "send", capability: "shared.command.send", version: 1, access: "write" as const, required: true }] };
+  const controlChoice = { ...choice, channels: [{ ...choice.channels[0], operationRoles: { start: readRoles } }] };
+  const approved = resolveLocalPlugin({ ...uploaded, manifest: commandManifest }, policy, undefined, controlChoice);
+  assert.equal(approved.catalogRefs[0].access, "write");
+  const checkRecovery = (config: unknown, writable: boolean, label: string) => {
+    process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify(config);
+    assert.equal(serverConnections().targets[0].recovery, writable ? true : undefined, label);
+    if (writable) {
+      assert.equal(externalDescriptor(commandManifest, policy, controlChoice).catalogRefs[0].access, "write", label);
+    } else {
+      assert.throws(() => externalDescriptor(commandManifest, policy, controlChoice), label);
+      assert.equal(externalDescriptor(pkg.artifact.manifest, policy, choice).catalogRefs[0].access, "read");
+    }
+  };
+  const limited = JSON.parse(settings);
+  for (const field of ["attempt", "keyExpiresAtMs"]) {
+    const config = JSON.parse(settings);
+    const recovery = config[0].methods[1].recovery;
+    const section = field === "attempt" ? recovery.request : recovery.response.properties.decision;
+    section.required = section.required.filter((name: string) => name !== field);
+    delete section.properties[field];
+    checkRecovery(config, false, `missing ${field}`);
+  }
+  limited[0].maxBytes = 512;
+  checkRecovery(limited, false, "initial cut and individual POST fit, but the recovered decision does not");
+  const budget = JSON.parse(settings);
+  const recovered = budget[0].methods[1].recovery.response.properties;
+  recovered.pending.maxItems = 51;
+  checkRecovery(budget, true, "recovery list may exceed the local ticket window");
+  recovered.pending.maxItems = 128;
+  checkRecovery(budget, false, "outstanding UUIDs exceed the response budget");
+  recovered.pending.maxItems = cut.pending.maxItems;
+  const notes = { type: "array", minItems: 0, maxItems: 10, items: text };
+  budget[0].methods[1].response.properties.response = notes;
+  recovered.decision.properties.result.properties.response = notes;
+  checkRecovery(budget, false, "escaped control characters in an optional response exceed the budget");
+  budget[0].maxBytes = 8192;
+  checkRecovery(budget, true, "larger budget covers the same response");
+  for (const [source, field] of [["epoch", "epoch"], ["expectedRevision", "revision"]]) {
+    const config = JSON.parse(settings);
+    const post = config[0].methods[1];
+    const result = post.recovery.response.properties.decision.properties.result;
+    // Both result paths agree, but neither can echo the command's counter.
+    for (const [minimum, maximum] of [[0, 0], [1, 100]]) {
+      post.response.properties[field] = result.properties[field] = { ...number, minimum, maximum };
+      if (field === "revision") config[0].methods[0].response.properties.revision = { ...number, minimum, maximum };
+      checkRecovery(config, false, `POST ${source} outside both ${field} ranges`);
+    }
+    post.response.properties[field] = result.properties[field] = { ...number, integer: true };
+    checkRecovery(config, true, `SDK ${source} is always an integer`);
+  }
+  const conflict = JSON.parse(settings);
+  const conflictPost = conflict[0].methods[1];
+  conflictPost.request.properties.expectedRevision = conflictPost.response.properties.revision = { ...number, maximum: 1 };
+  checkRecovery(conflict, false, "conflict must report the current GET revision");
+  const disjoint = JSON.parse(settings);
+  disjoint[0].methods[0].response.properties.epoch.maximum = 0;
+  disjoint[0].methods[1].request.properties.epoch.minimum = 1;
+  checkRecovery(disjoint, false, "no command epoch can be read back");
+  const reasonConfig = JSON.parse(settings);
+  const reasonPost = reasonConfig[0].methods[1];
+  const results = [reasonPost.response, reasonPost.recovery.response.properties.decision.properties.result];
+  for (const result of results) result.required.push("reason");
+  const limit = ROOM_PLUGIN_LIMITS.identifierBytes;
+  for (const [reason, compatible] of [
+    [number, false], [{ ...text, minBytes: 0, maxBytes: 0 }, false],
+    [{ ...text, minBytes: limit + 1, maxBytes: limit + 1 }, false],
+    [{ type: "enum", values: [" ", "bad\ncode"] }, false],
+    [{ type: "enum", values: ["отказ"] }, true], [{ ...text, minBytes: limit, maxBytes: limit }, true]
+  ] as const) {
+    for (const result of results) result.properties.reason = reason;
+    checkRecovery(reasonConfig, compatible, `SDK reason: ${JSON.stringify(reason)}`);
+  }
+  for (const [field, value, compatible] of [
+    ["extra", text, false], ["visibility", { type: "enum", values: ["personal"] }, false],
+    ["seriesId", { type: "enum", values: ["bad name"] }, false], ["seqBoundary", text, false],
+    ["visibility", text, true], ["seriesId", { type: "enum", values: ["series"] }, true], ["referenceTimeMs", number, true]
+  ] as const) {
+    const config = JSON.parse(settings);
+    const post = config[0].methods[1];
+    const cut = post.recovery.response.properties;
+    for (const section of [config[0].methods[0].response, post.response, cut.decision.properties.result, cut.snapshot]) {
+      section.properties[field] = value;
+      section.required.push(field);
+    }
+    checkRecovery(config, compatible, `SDK snapshot field: ${field}`);
+  }
+  for (const [field, value] of [
+    ["seriesId", { type: "enum", values: ["series"] }], ["visibility", text],
+    ["referenceTimeMs", number], ["seqBoundary", number]
+  ] as const) {
+    const config = JSON.parse(settings);
+    const [get, post] = config[0].methods;
+    const cut = post.recovery.response.properties;
+    for (const result of [post.response, cut.decision.properties.result]) {
+      result.properties[field] = value;
+      result.required.push(field);
+    }
+    cut.snapshot.properties[field] = value;
+    checkRecovery(config, false, `rejected cannot add ${field} forbidden by GET`);
+    get.response.properties[field] = value;
+    checkRecovery(config, false, `rejected cannot require optional GET ${field}`);
+    get.response.required.push(field);
+    checkRecovery(config, true, `rejected can echo required GET ${field}`);
+    if (field === "visibility") continue;
+    get.response.properties[field] = cut.snapshot.properties[field] = field === "seriesId"
+      ? { type: "enum", values: ["series", "other"] } : { ...number, maximum: number.maximum + 1 };
+    checkRecovery(config, false, `rejected must cover all GET values for ${field}`);
+  }
+  for (const [part, field, replacement] of [
+    ["command", "payload", number], ["command", "expectedRevision", { ...number, minimum: 1 }],
+    ["snapshot", "payload", { ...number, integer: true }], ["result", "payload", { ...number, maximum: 9 }],
+    ["result", "revision", { ...number, maximum: 0 }], ["snapshot", "epoch", text]
+  ] as const) {
+    const config = JSON.parse(settings);
+    const fields = config[0].methods[1].recovery.response.properties;
+    const section = part === "snapshot" ? fields.snapshot : fields.decision.properties[part];
+    section.properties[field] = replacement;
+    checkRecovery(config, false, `${part}.${field}`);
+  }
+  const nested = JSON.parse(settings);
+  const postSchema = nested[0].methods[1];
+  const decision = postSchema.recovery.response.properties.decision;
+  const list = { type: "array", minItems: 0, maxItems: 3, items: { type: "enum", values: ["x", "ёж"] } };
+  postSchema.response.properties.response = { ...schema({ list }), required: [], nullable: true };
+  const answer = decision.properties.result.properties.response = {
+    ...schema({ list: { ...list, maxItems: 4, items: { ...text, maxBytes: 4 } } }), required: [] as string[], nullable: true
+  };
+  decision.properties.command.properties.payload = { ...number, nullable: true };
+  checkRecovery(nested, true, "wider nested schema and nullable command");
+  for (const narrowed of [{ nullable: false }, { required: ["list"] },
+    { properties: { list: { ...list, maxItems: 2 } } },
+    { properties: { list: { ...list, items: { ...text, maxBytes: 3 } } } }]) {
+    decision.properties.result.properties.response = { ...answer, ...narrowed };
+    checkRecovery(nested, false, "narrow nested response");
+  }
+  delete decision.properties.result.properties.response;
+  checkRecovery(nested, false, "missing optional response");
+  const extra = JSON.parse(settings);
+  extra[0].methods[1].recovery.request.required.push("extra");
+  extra[0].methods[1].recovery.request.properties.extra = text;
+  checkRecovery(extra, false, "unavailable required field");
+  const stripped = JSON.parse(settings);
+  const recoveredView = stripped[0].methods[1].recovery.response.properties.snapshot;
+  recoveredView.properties.stateVersion = number;
+  recoveredView.required.push("stateVersion");
+  checkRecovery(stripped, false, "snapshot excludes wire versions");
+  const constraints = JSON.parse(settings);
+  const commandFields = constraints[0].methods[1].recovery.response.properties.decision.properties.command.properties;
+  constraints[0].methods[1].request.properties.payload = { ...text, nullable: true };
+  commandFields.payload = { ...text, nullable: true, plainText: true };
+  checkRecovery(constraints, false, "plain text excludes arbitrary strings");
+  commandFields.payload.plainText = false;
+  checkRecovery(constraints, true, "compatible nullable strings");
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = settings;
+  const withOutcome = structuredClone(commandManifest);
+  Object.assign(withOutcome.channels![0].commands[0], { outcomeSchema: number });
+  assert.throws(() => externalDescriptor(withOutcome, policy, controlChoice), "missing personal outcome schema");
+  const mandatory = JSON.parse(settings);
+  const writerSchema = mandatory[0].methods[1];
+  for (const result of [writerSchema.response, writerSchema.recovery.response.properties.decision.properties.result]) {
+    result.properties.response = number;
+    result.required.push("response");
+  }
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify(mandatory);
+  assert.throws(() => externalDescriptor(commandManifest, policy, controlChoice), "SDK forbids a personal payload without a schema");
+  assert.equal(externalDescriptor(withOutcome, policy, controlChoice).catalogRefs[0].access, "write");
+  for (const part of ["result", "request", "response"]) {
+    const config = JSON.parse(settings);
+    const recovery = config[0].methods[1].recovery;
+    const section = part === "result" ? recovery.response.properties.decision.properties.result : recovery[part];
+    const range = section.properties.protocolVersion;
+    for (const [minimum, maximum] of [[0, 1], [3, 100], [2, 2]]) {
+      Object.assign(range, { minimum, maximum });
+      process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify(config);
+      if (minimum === maximum) {
+        assert.equal(externalDescriptor(commandManifest, policy, controlChoice).catalogRefs[0].access, "write");
+      } else {
+        assert.equal(serverConnections().targets[0].recovery, undefined, `${part}.protocolVersion`);
+        assert.throws(() => externalDescriptor(commandManifest, policy, controlChoice));
+        assert.equal(externalDescriptor(pkg.artifact.manifest, policy, choice).catalogRefs[0].access, "read");
+      }
+    }
+  }
+  for (const [part, field] of [["result", "stateVersion"], ["result", "sdkApiVersion"],
+    ["snapshot", "schemaVersion"], ["command", "schemaVersion"], ["command", "name"], ["snapshot", "channel"]]) {
+    const config = JSON.parse(settings);
+    const properties = config[0].methods[1].recovery.response.properties;
+    const section = part === "snapshot" ? properties.snapshot : properties.decision.properties[part];
+    section.properties[field] = field === "name" || field === "channel"
+      ? { type: "enum", values: ["other"] } : { ...number, minimum: 4 };
+    process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify(config);
+    assert.throws(() => externalDescriptor(commandManifest, policy, controlChoice), `${part}.${field}`);
+    assert.equal(externalDescriptor(pkg.artifact.manifest, policy, choice).catalogRefs[0].access, "read");
+  }
+  for (const [part, field] of [["result", "status"], ["result", "stateVersion"], ["result", "revision"],
+    ["command", "expectedRevision"], ["command", "payload"], ["snapshot", "epoch"]]) {
+    const config = JSON.parse(settings);
+    const properties = config[0].methods[1].recovery.response.properties;
+    const section = part === "snapshot" ? properties.snapshot : properties.decision.properties[part];
+    section.required = section.required.filter((key: string) => key !== field);
+    delete section.properties[field];
+    process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify(config);
+    assert.equal(serverConnections().targets[0].recovery, undefined, `${part}.${field}`);
+    assert.throws(() => externalDescriptor(commandManifest, policy, controlChoice));
+    assert.equal(externalDescriptor(pkg.artifact.manifest, policy, choice).catalogRefs[0].access, "read");
+  }
+  const incomplete = JSON.parse(settings);
+  const fields = incomplete[0].methods[1].recovery.response.properties;
+  delete fields.settled;
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify(incomplete);
+  assert.throws(() => externalDescriptor(commandManifest, policy, controlChoice));
+  assert.equal(externalDescriptor(pkg.artifact.manifest, policy, choice).catalogRefs[0].access, "read");
+  fields.settled = recovery.response.properties.settled;
+  delete incomplete[0].methods[1].recovery.response.properties.decision;
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify(incomplete);
+  assert.throws(() => externalDescriptor(commandManifest, policy, controlChoice));
+  delete incomplete[0].methods[1].recovery;
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = JSON.stringify(incomplete);
+  assert.throws(() => externalDescriptor(commandManifest, policy, controlChoice));
+  assert.throws(() => externalDescriptor(commandManifest, policy, choice));
+  assert.equal(externalDescriptor(pkg.artifact.manifest, policy, choice).catalogRefs[0].access, "read");
+  process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = settings;
+  t.mock.method(serverConnections(), "call", async (...args: Parameters<typeof catalog.call>) => {
+    const result = await catalog.call(...args);
+    if (revokeOnResponse) role = "member";
+    return result;
+  });
   const descriptorSha256 = roomPluginSha256(Buffer.from(canonicalPluginDescriptor(descriptor)));
   const put = (start: string[]) => call(f, "PUT", "bindings/external.model", encode({ schemaVersion: 2, expectedRevision: 0,
     packageId: uploaded.packageId, version: uploaded.version, artifactSha256: pkg.artifactSha256, config: {},
     approvedCapabilities: [], enabled: true, choice: { ...choice, channels: [{ ...choice.channels[0], operationRoles: { start } }] },
     bindingApproval: { artifactSha256: pkg.artifactSha256, descriptorSha256 } }), headers);
   assert.equal((await put(["host"])).captured.statusCode, 400);
+  const { clientSha256: _client, ...writerInput } = commandManifest;
+  const writerPackage = createRoomPluginV2Artifact({ ...writerInput, version: "2.0.0" }, "export function init() {}");
+  const stored = (await call(f, "POST", "packages?schemaVersion=2", writerPackage.bytes)).json().package;
+  const installation = await call(f, "PUT", "bindings/external.model", encode({ schemaVersion: 2, expectedRevision: 0,
+    packageId: stored.packageId, version: stored.version, artifactSha256: writerPackage.artifactSha256, config: {},
+    approvedCapabilities: [], enabled: true, choice: controlChoice,
+    bindingApproval: { artifactSha256: writerPackage.artifactSha256, descriptorSha256: bindingDescriptorSha256(approved) } }), headers);
+  assert.equal(installation.captured.statusCode, 400);
+  assert.equal(installation.json().error, "plugin_invalid_binding");
   assert.equal((await put([])).captured.statusCode, 200);
   const runtime = (await call(f, "GET", "runtime?schemaVersion=2&publicInputs=1", undefined, headers)).json();
   // verifyRoomPluginArtifact accepts only room-owned channels for the shared profile.
@@ -493,7 +739,7 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
   assert.equal((await request({ authorize: command })).captured.statusCode, 403);
   assert.equal((await request({ authorize: command, readExternal: true })).captured.statusCode, 400);
   const snapshot = { sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "count",
-    schemaVersion: 1, epoch: 8, revision: 0, payload: 4 };
+    schemaVersion: 1, epoch: 8, revision: 0, payload: 3 };
   const state = { ...snapshot, protocolVersion: 2, stateVersion: 3 };
   assert.equal(await change(state), 0);
   for (const revision of [0, 1]) {
@@ -530,7 +776,7 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
   process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = "[]";
   assert.deepEqual((await request()).json().bindings, []);
 
-  // Supply an approved writer only in this fixture. The installer above still refuses it.
+  // Exercise an approved fallback without replacing the read-only installation.
   role = "host";
   revokeOnResponse = false;
   process.env.ROOM_PLUGIN_SERVER_CONNECTIONS = settings;
@@ -549,7 +795,7 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
   const writer = createRoomPluginAccess({
     transaction(scope, operation, options) {
       if (refusal && --refusal.check === 0) throw refusal.error;
-      assert.deepEqual(options?.access?.handler, handler);
+      if (options?.access?.handler !== null) assert.deepEqual(options?.access?.handler, handler);
       return adapter.repository.transaction(scope, tx => operation({ ...tx,
         state: { ...tx.state, revision: libraryRevision },
         async listBindings() {
@@ -571,6 +817,7 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
     }
   }, Date.now, undefined, () => fixturePolicy(writable));
   t.mock.method(adapter.access, "server", writer.server);
+  assert.deepEqual((await request()).json().bindings, []);
   const [selected] = (await request({ handler })).json().bindings;
   assert.equal(selected.externalCommandEnabled, true);
   assert.deepEqual(selected.channels[0].commands[0].roles, ["host"]);
@@ -588,11 +835,17 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
     sdkApiVersion: 2, kind: "command", direction: "host->room", channel: "count", name: "start",
     schemaVersion: 1, commandId, epoch: 8, expectedRevision, payload: null
   });
-  const post = async (commandId: string, expectedRevision: number) => {
+  let attempt = 0;
+  const recover = async (commandId?: string) => request({ handler, recoverExternal: { commandId, attempt: ++attempt },
+    authorize: { ...authorize, action: { kind: "outcome", senderIdentityId: identity.identityId, channel: "count" },
+      revision: libraryRevision, descriptorSha256: bindingDescriptorSha256(writable), leaseExpiresAtMs: Date.now() + 3000 } });
+  let connection = (await recover()).json().result.connection;
+  attempted = 0;
+  const post = async (commandId: string, expectedRevision: number, writer = connection) => {
     const expiresAtMs = Date.now() + 3000;
     return request({ handler, authorize: { ...command, revision: libraryRevision,
       descriptorSha256: bindingDescriptorSha256(writable), leaseExpiresAtMs: expiresAtMs },
-      writeExternal: { expiresAtMs, command: makeCommand(commandId, expectedRevision) } });
+      writeExternal: { connection: writer, expiresAtMs, keyExpiresAtMs: expiresAtMs, command: makeCommand(commandId, expectedRevision) } });
   };
   const inspect = async () => {
     child.send("inspect");
@@ -610,14 +863,14 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
   assert.equal(libraryRevision, config.revision + 1);
   assert.equal((await inspect()).posts, 1);
   assert.equal(accepted.status, "accepted");
-  assert.deepEqual(accepted.snapshot, { ...snapshot, revision: 1, payload: 5 });
+  assert.deepEqual(accepted.snapshot, { ...snapshot, revision: 1, payload: 4 });
   assert.deepEqual((await post("first", 0)).json().result, accepted);
   // Load a separate adapter instance while sharing the same HTTPS owner and configuration.
   const replica: typeof import("./external-writer.js") = await import(new URL("./external-writer.js?replica", import.meta.url).href);
   const replay = await replica.writeExternal({ ref: writable.catalogRefs[0], manifest: selected.manifest,
     scope: { tenantId: room.tenantId, roomInstance, bindingId, generation, channel: "count" } },
     makeCommand("first", 0), "start", handler, identity.participantId, Date.now() + 3000,
-    new AbortController().signal, async () => true);
+    new AbortController().signal, async () => true, connection);
   assert.equal(canonicalPluginDescriptor(replay), canonicalPluginDescriptor(accepted));
   assert.equal((await inspect()).posts, 3);
   assert.equal((await post("stale", 0)).json().result.status, "conflict");
@@ -637,7 +890,118 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
   revokeOnResponse = false;
   const rejected = (await post("reject", 3)).json().result;
   assert.equal(rejected.status, "rejected");
-  assert.deepEqual(rejected.snapshot, { ...snapshot, revision: 3, payload: 7 });
+  assert.deepEqual(rejected.snapshot, { ...snapshot, revision: 3, payload: 6 });
+  const original = connection;
+  const interrupted = "12345678-1234-1234-1234-123456789abc";
+  await change("before");
+  assert.equal((await post(interrupted, 3)).json().result.status, "unknown");
+  editOnResponse = true;
+  const stale = await recover();
+  editOnResponse = false;
+  assert.equal(stale.captured.statusCode, 200);
+  assert.deepEqual(stale.json(), { allowed: false, pending: [interrupted] });
+  const stopped = (await recover(interrupted)).json().result;
+  assert.deepEqual(stopped.pending, [interrupted]);
+  assert.equal(stopped.result, undefined);
+  assert.equal(stopped.snapshot.revision, 3);
+  await change("delayed");
+  await change("resolve");
+  const settled = (await recover(interrupted)).json().result;
+  assert.equal(settled.result.status, "rejected");
+  assert.deepEqual(settled.pending, []);
+  connection = settled.connection;
+  assert.equal((await post("obsolete", 3, original)).json().result.status, "unknown");
+  assert.equal((await inspect()).snapshot.revision, 3);
+  const applied = "12345678-1234-1234-1234-123456789abd";
+  await change("after");
+  assert.equal((await post(applied, 3)).json().result.status, "unknown");
+  const restarted = await replica.recoverExternal({ ref: writable.catalogRefs[0], manifest: selected.manifest,
+    scope: { tenantId: room.tenantId, roomInstance, bindingId, generation, channel: "count" } },
+    handler, identity.participantId, Date.now() + 3000, new AbortController().signal, async () => true, ++attempt, applied);
+  assert.ok("result" in restarted && restarted.result.status === "accepted");
+  assert.equal(restarted.snapshot.revision, 4);
+  connection = restarted.connection;
+  assert.equal((await post(applied, 3)).json().result.status, "accepted");
+  assert.equal((await inspect()).snapshot.revision, 4);
+  const other = await replica.recoverExternal({ ref: writable.catalogRefs[0], manifest: selected.manifest,
+    scope: { tenantId: room.tenantId, roomInstance, bindingId, generation, channel: "count" } },
+    handler, "other", Date.now() + 3000, new AbortController().signal, async () => true, ++attempt, applied);
+  assert.ok("settled" in other && other.settled.commandId === applied);
+  assert.ok(!("result" in other) && !("command" in other));
+  const target = { ref: writable.catalogRefs[0], manifest: selected.manifest,
+    scope: { tenantId: room.tenantId, roomInstance, bindingId, generation, channel: "count" } };
+  const separate = { ...target, scope: { ...target.scope, roomInstance: randomUUID() } };
+  const signal = new AbortController().signal;
+  const readOwner = async (source: typeof target) => (await Promise.all([readExternal(source, signal), once(child, "message")]))[0];
+  assert.deepEqual({ ...await readOwner(separate) }, snapshot);
+  const resumeSeparate = (sequence: number) => replica.recoverExternal(separate, handler, identity.participantId,
+    Date.now() + 3000, signal, async () => true, sequence, applied);
+  const fresh = await resumeSeparate(1);
+  assert.ok("connection" in fresh);
+  assert.deepEqual({ ...fresh.snapshot }, snapshot);
+  assert.ok(!("result" in fresh));
+  assert.equal((await replica.writeExternal(separate, makeCommand(applied, 0), "start", handler, identity.participantId,
+    Date.now() + 3000, signal, async () => true, fresh.connection)).status, "accepted");
+  const resumed = await resumeSeparate(2);
+  assert.ok("connection" in resumed);
+  assert.deepEqual({ ...resumed.snapshot }, { ...snapshot, revision: 1, payload: 4 });
+  assert.deepEqual(await readOwner(target), restarted.snapshot);
+  assert.deepEqual((await recover(applied)).json().result.snapshot, { ...restarted.snapshot });
+  const raced = randomUUID();
+  connection = (await recover()).json().result.connection;
+  const outstanding = randomUUID();
+  await change("before");
+  assert.equal((await post(outstanding, 4)).json().result.status, "unknown");
+  await change({ ...state, revision: 4, payload: 1 });
+  const disputed = await recover(applied);
+  assert.equal(disputed.captured.statusCode, 200);
+  assert.deepEqual(disputed.json(), { allowed: false, pending: [outstanding], disputed: {
+    commandId: applied, epoch: state.epoch, digest: roomPluginSha256(Buffer.from(canonicalPluginDescriptor(makeCommand(applied, 3)))),
+    revision: 4, snapshotDigest: roomPluginSha256(Buffer.from(canonicalPluginDescriptor({ ...restarted.snapshot, payload: 1 })))
+  } });
+  await change({ ...state, revision: 4, payload: 7 });
+  await change("resolve");
+  connection = (await recover(applied)).json().result.connection;
+  await change({ ...state, epoch: 9 });
+  assert.equal((await post(raced, 4)).json().result.status, "unknown");
+  assert.equal((await post(applied, 3)).json().result.status, "unknown");
+  const refused = (await recover(raced)).json().result;
+  assert.deepEqual(refused.retired, { commandId: raced,
+    digest: roomPluginSha256(Buffer.from(canonicalPluginDescriptor(makeCommand(raced, 4)))) });
+  assert.equal(refused.snapshot.revision, 0);
+  assert.equal((await replica.writeExternal(target, { ...makeCommand(randomUUID(), 0), epoch: 9 }, "start",
+    handler, identity.participantId, Date.now() + 3000, signal, async () => true, refused.connection)).status, "accepted");
+  await change({ ...state, revision: 4, payload: 7 });
+  assert.equal((await recover(applied)).json().result.result.status, "accepted");
+  for (const completion of ["delayed", "resolve"] as const) {
+    connection = (await recover()).json().result.connection;
+    const id = randomUUID();
+    await change("before");
+    assert.equal((await post(id, 4)).json().result.status, "unknown");
+    const reset = { ...state, epoch: state.epoch + 1, revision: completion === "delayed" ? 4 : 0 };
+    await change(reset);
+    await change(completion);
+    assert.deepEqual((await inspect()).snapshot, reset);
+    const cut = (await recover(id)).json().result;
+    assert.deepEqual(cut.pending, []);
+    assert.equal(cut.result, undefined);
+    assert.deepEqual(cut.retired, { commandId: id,
+      digest: roomPluginSha256(Buffer.from(canonicalPluginDescriptor(makeCommand(id, 4)))) });
+    await change({ ...state, revision: 4, payload: 7 });
+  }
+  await change({ ...state, epoch: state.epoch + 1 });
+  const retired = (await recover(applied)).json().result;
+  assert.deepEqual(retired.retired, { commandId: applied,
+    digest: roomPluginSha256(Buffer.from(canonicalPluginDescriptor(makeCommand(applied, 3)))) });
+  assert.equal(retired.result, undefined);
+  await change({ ...state, revision: 4, payload: 7 });
+  revokeOnResponse = true;
+  const hidden = await recover(applied);
+  assert.equal(hidden.captured.statusCode, 403);
+  assert.equal(hidden.json().result, undefined);
+  revokeOnResponse = false;
+  role = "host";
+  connection = (await recover()).json().result.connection;
   const baseline = await inspect();
   for (const check of [1, 2, 3]) {
     refusal = { check, error: new RoomFenceUnavailable(new Error("offline")) };
@@ -647,10 +1011,11 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
       : { error: "plugin_configuration_unavailable", deliveryUnknown: false });
     assert.equal((await inspect()).posts, baseline.posts + Number(check === 3));
   }
-  for (const [error, code, status] of [
+  const refusals = [
     [new PluginHandlerReplaced(), "surface_handler_replaced", 409],
     [new IdentityStorageError("room_blocked"), "room_access_denied", 403]
-  ] as const) {
+  ] as const;
+  for (const [error, code, status] of refusals) {
     const before = await inspect();
     for (const check of [2, 3]) {
       refusal = { check, error };
@@ -659,6 +1024,102 @@ test("external HTTPS owner: read-only registry, protected delivery, replay, revo
       assert.deepEqual(response.json(), { error: code, ...(check === 3 ? { deliveryUnknown: true } : {}) });
       assert.equal((await inspect()).posts, before.posts + Number(check === 3));
     }
+  }
+  for (const [error, code, status] of refusals) {
+    for (const check of [1, 2, 3]) {
+      refusal = { check, error };
+      const response = await recover();
+      assert.equal(response.captured.statusCode, status);
+      assert.deepEqual(response.json(), { error: code });
+    }
+  }
+  const rotate = (registration: typeof handler) => replica.recoverExternal(target, registration,
+    identity.participantId, Date.now() + 3000, new AbortController().signal, async () => true, ++attempt);
+  attempt = 0;
+  const successor = await rotate({ ...handler, generation: "8" });
+  assert.ok("connection" in successor);
+  await assert.rejects(rotate(handler));
+  const revision = successor.snapshot.revision;
+  assert.equal((await post("late", revision)).json().result.status, "unknown");
+  assert.equal((await inspect()).snapshot.revision, revision);
+  const malformed = t.mock.method(serverConnections(), "call", async (...args: Parameters<typeof catalog.call>) => ({
+    ...await catalog.call(...args) as object, pending: [randomUUID(), "bad-id"]
+  }));
+  await assert.rejects(rotate({ ...handler, generation: "8" }));
+  malformed.mock.restore();
+
+  for (const [readMax, resultMax] of [[number.maximum, number.maximum], [number.maximum - 1, number.maximum],
+    [Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER + 1]]) {
+    const config = JSON.parse(settings);
+    const [get, post] = config[0].methods;
+    get.response.properties.epoch.maximum = state.epoch;
+    get.response.properties.revision.maximum = readMax;
+    post.request.properties.expectedRevision.maximum = post.response.properties.revision.maximum = resultMax;
+    const fields = post.recovery.response.properties;
+    for (const section of [get.response, post.response, fields.snapshot, fields.decision.properties.result]) {
+      section.properties.seriesId = { type: "enum", values: ["series"] };
+      section.required.push("seriesId");
+    }
+    fields.snapshot.properties.revision.maximum = resultMax;
+    fields.decision.properties.command.properties.expectedRevision.maximum = resultMax;
+    fields.decision.properties.result.properties.revision.maximum = resultMax;
+    checkRecovery(config, true, "a finite revision range still allows earlier commands");
+    const local = parseServerConnections(JSON.stringify(config), dir);
+    t.mock.method(serverConnections(), "call", local.call);
+    const ref = externalDescriptor(commandManifest, policy, controlChoice).catalogRefs[0];
+    const manifest = structuredClone(selected.manifest);
+    const commands = manifest.channels[0].commands;
+    const values = Array.from({ length: 32 }, (_, i) => `${i}${"a".repeat(240)}`);
+    for (let i = 1; i < ROOM_PLUGIN_V2_LIMITS.messageDefinitions; i++) commands.push({ ...commands[0], name: `op${i}`,
+      ...(i <= 9 ? { payloadSchema: { type: "enum", values } } : {}) });
+    validateRoomPluginV2Manifest(manifest);
+    const boundary = { ...target, ref, manifest };
+    const registration = { ...handler, generation: "8" };
+    const signal = new AbortController().signal;
+    const resume = (id?: string, sequence = ++attempt) => replica.recoverExternal(boundary, registration, identity.participantId,
+      Date.now() + 3000, signal, async () => true, sequence, id);
+    const send = (id: string, expected: number, connection: string) => replica.writeExternal(boundary,
+      makeCommand(id, expected), "start", registration, identity.participantId, Date.now() + 3000, signal, async () => true, connection);
+    const limit = Math.min(readMax, Number.MAX_SAFE_INTEGER);
+    await change({ ...state, seriesId: "series", revision: limit - 2 });
+    const delayedAttempt = ++attempt;
+    const start = await resume();
+    assert.ok("connection" in start);
+    await assert.rejects(resume(undefined, delayedAttempt));
+    const rejectedId = randomUUID();
+    await change("before");
+    assert.equal((await send(rejectedId, limit - 2, start.connection)).status, "unknown");
+    await change("resolve");
+    assert.equal((await send(rejectedId, limit - 2, start.connection)).status, "rejected");
+    await change("delayed");
+    assert.equal((await inspect()).snapshot.revision, limit - 2);
+    const refusal = await resume(rejectedId);
+    assert.ok("result" in refusal && refusal.result.status === "rejected");
+    assert.ok(Number.isSafeInteger(refusal.keyExpiresAtMs));
+    assert.deepEqual(refusal.result.snapshot, start.snapshot);
+    assert.equal(refusal.snapshot.seriesId, "series");
+    const initialPosts = (await inspect()).posts;
+    const unreadable = { ...makeCommand(randomUUID(), limit - 2), epoch: state.epoch + 1 };
+    assert.equal((await replica.writeExternal(boundary, unreadable, "start", registration, identity.participantId,
+      Date.now() + 3000, signal, async () => true, refusal.connection)).status, "denied");
+    assert.equal((await inspect()).posts, initialPosts);
+    assert.equal((await send(randomUUID(), limit - 2, refusal.connection)).status, "accepted");
+    const last = randomUUID();
+    await change("after");
+    assert.equal((await send(last, limit - 1, refusal.connection)).status, "unknown");
+    const restored = await resume(last);
+    assert.ok("result" in restored && restored.result.status === "accepted");
+    assert.equal(restored.snapshot.revision, limit);
+    const [current] = await Promise.all([readExternal(boundary, signal), once(child, "message")]);
+    assert.equal(current.revision, limit);
+    const before = await inspect();
+    assert.equal((await send(randomUUID(), limit, restored.connection)).status, "denied");
+    assert.equal((await inspect()).posts, before.posts);
+    const repeated = await resume(last);
+    assert.ok("connection" in repeated);
+    assert.equal(repeated.snapshot.revision, limit);
+    post.request.properties.expectedRevision.minimum = limit;
+    checkRecovery(config, false, "no readable successor for any allowed command");
   }
 });
 

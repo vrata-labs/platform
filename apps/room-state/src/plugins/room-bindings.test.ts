@@ -7,7 +7,7 @@ import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import test, { type TestContext } from "node:test";
-import { ROOM_PLUGIN_LIMITS, type RoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
+import { canonicalPluginDescriptor, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, type RoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
 import { getRoomPermissions } from "@vrata/shared-types";
 import { createDocumentSurfaceGuard, SurfaceHandlerReplaced } from "../document-surface-guard.js";
 import { latestVerifiedRoomSession, type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
@@ -55,6 +55,7 @@ function fixture(t: TestContext, automatic = false) {
   const advance = (ms: number) => { time += ms; t.mock.timers.tick(ms); };
   const starts: ActiveBinding[] = [];
   const api = { revision: 3, bindings: [binding], source, unavailable: false, replaced: false, corrupt: false,
+    recover: async (_id?: string, _participant?: string): Promise<object> => ({}),
     hidden: [] as string[],
     authorize: async (_body: { sessionToken: string; participantId: string; pluginRequest: {
       sessionId: string; readExternal?: true; writeExternal?: { command: ReturnType<typeof add>; expiresAtMs: number };
@@ -75,6 +76,12 @@ function fixture(t: TestContext, automatic = false) {
     if (api.unavailable) throw new Error("offline");
     const { sessionId, roomInstance, handler, module, authorize } = body.pluginRequest;
     if (authorize) {
+      if (body.pluginRequest.recoverExternal) {
+        assert.equal(authorize.action.kind, "outcome");
+        const result = await api.recover(body.pluginRequest.recoverExternal.commandId, body.participantId);
+        if (result instanceof Response) return result;
+        return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, result });
+      }
       const refusal = await api.authorize(body, init!.signal!);
       return refusal ?? Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs });
     }
@@ -626,6 +633,8 @@ async function wire(t: TestContext) {
   const bindings = [binding, second];
   const checks = { denied: "", hold: "", release: undefined as (() => void) | undefined, verified: 0 };
   const api = createServer((request, response) => {
+    // Keep Undici's idle HTTP timers out of the following tests with mocked clocks.
+    response.setHeader("Connection", "close");
     if (request.url === "/api/internal/document-surface-guard") return void response.writeHead(404).end();
     let data = "";
     request.on("data", chunk => { data += chunk; });
@@ -664,10 +673,17 @@ async function wire(t: TestContext) {
   const server = startRoomStateService(0, { readIdentityPolicy: async () => ({ minimumProtocolVersion: 2, roomRequiresV2: true }) });
   const sockets: WebSocket[] = [];
   t.after(async () => {
-    for (const socket of sockets) socket.terminate();
+    await Promise.all(sockets.map(async socket => {
+      if (socket.readyState === WebSocket.CLOSED) return;
+      const closed = once(socket, "close");
+      socket.terminate();
+      await closed;
+    }));
     await new Promise<void>(resolve => server.close(() => resolve()));
+    const closed = once(api, "close");
+    api.close();
     api.closeAllConnections();
-    await new Promise<void>(resolve => api.close(() => resolve()));
+    await closed;
     for (const [name, value] of Object.entries(env)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
@@ -949,6 +965,7 @@ function externalWriter(t: TestContext) {
   ] } }];
   const snapshot = { sdkApiVersion: 2, kind: "snapshot", direction: "host->client", channel: "count",
     schemaVersion: 1, epoch: 5, revision: 0, payload: 0 };
+  f.api.recover = async () => ({ snapshot, pending: [], connection: randomUUID() });
   return { ...f, snapshot };
 }
 
@@ -1344,6 +1361,764 @@ test("external commands: queued revocation, key binding, definitive refusal and 
   assert.equal((await resumed.command(next.member, lost)).status, "unknown");
   assert.equal((await send(resumed, next.member, 5, 1)).status, "busy");
   assert.equal(writes.length, 3);
+});
+
+for (const pause of ["before reconciliation", "before send"]) {
+  test(`external recovery after restart: GET changes epoch ${pause}`, async t => {
+    const { api, rooms, starts, snapshot } = externalWriter(t);
+    const client = rooms.join(session, "first")!;
+    await client.refresh();
+    const queue = starts[0].openQueue();
+    const command = add(5);
+    snapshot.revision = snapshot.payload = 1;
+    const personal = { ...snapshot, kind: "commandOutcome", name: "add", commandId: command.commandId, status: "accepted" };
+    api.recover = async () => ({ snapshot, command, connection: randomUUID(), pending: [],
+      keyExpiresAtMs: api.issuedAt() + 1000, result: { status: "accepted", snapshot, personal } });
+    api.authorize = async ({ pluginRequest: { authorize, readExternal } }) => {
+      if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs,
+        snapshot: { ...snapshot, epoch: 6, revision: 0, payload: 0 } });
+    };
+    let resume!: () => void;
+    const held = new Promise<void>(resolve => { resume = resolve; });
+    const owner = queue.external("count")!;
+    if (pause === "before reconciliation") {
+      const recover = owner.recover.bind(owner);
+      t.mock.method(owner, "recover", async (...args: Parameters<typeof recover>) => {
+        const cut = await recover(...args);
+        await held;
+        return cut;
+      });
+    }
+    let queuedStatus: string | undefined;
+    const outcome = queue.outcome;
+    t.mock.method(queue, "outcome", async (...args: Parameters<typeof outcome>) => {
+      const result = await outcome(...args);
+      queuedStatus = result.status;
+      if (pause === "before send") await held;
+      return result;
+    });
+    const frames: WireFrame[] = [];
+    const dispatch = createPluginMessages(recordingSocket(frame => frames.push(frame)));
+    const lookup = { version: 1, bindingId: binding.bindingId, generation: 2, channel: "count",
+      kind: "outcome", commandId: command.commandId, requestId: "lookup" };
+    dispatch(lookup, JSON.stringify(lookup), client);
+    await delay(0);
+    assert.equal(key(queue, client.member).epoch, 5);
+    const read = { ...lookup, kind: "read", requestId: "read" };
+    dispatch(read, JSON.stringify(read), client);
+    await delay(0);
+    assert.equal(frames[0]?.snapshot?.epoch, 6);
+    resume();
+    await delay(0);
+    assert.equal(queuedStatus, pause === "before send" ? "accepted" : "denied");
+    assert.equal(frames[1]?.status, "denied");
+    assert.equal(frames[1].personal, undefined);
+    assert.equal((await queue.outcome(client.member, "count", command.commandId)).status, "denied");
+  });
+}
+
+test("external recovery bounds fallback grants across participants on a saturated binding", async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const limit = ROOM_PLUGIN_LIMITS.requestQueueSize;
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, readExternal, writeExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal) { writes++; throw Error("lost reply"); }
+  };
+  await queue.read(client.member, "count");
+  const command = add(5, 0, 1, key(queue, client.member).commandId);
+  assert.equal((await queue.command(client.member, command)).status, "unknown");
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let checks = 0;
+  api.authorize = async () => { checks++; await held; };
+  const lookup = (member: Member) => queue.outcome(member, "count", randomUUID());
+  const full = Array.from({ length: limit }, () => lookup(client.member));
+  const readers = Array.from({ length: 3 * limit }, (_, i) => {
+    const id = `reader-${i}`;
+    return rooms.join({ ...session, identityId: id, participantId: id, sessionId: id }, id)!.member;
+  });
+  const burst = readers.map(lookup);
+  const retry = queue.command(client.member, command);
+  await delay(0);
+  release();
+  const replies = await Promise.all(burst);
+  assert.equal(checks, limit);
+  assert.deepEqual(await retry, { status: "denied" });
+  assert.ok(replies.slice(0, limit).every(r => r.status === "unknown"));
+  for (const result of replies.slice(limit)) assert.deepEqual(result, { status: "busy" });
+  assert.ok((await Promise.all(full)).every(r => r.status === "unknown"));
+  const next = Array.from({ length: limit }, () => lookup(client.member));
+  assert.equal((await lookup(readers.at(-1)!)).status, "unknown");
+  assert.equal(checks, limit + 1);
+  await Promise.all(next);
+  assert.equal((await queue.command(client.member, command)).status, "unknown");
+  assert.equal(writes, 1);
+});
+
+test("external retry keeps the original key through failed, saturated and timed out recovery", async t => {
+  const { api, rooms, starts, snapshot, advance } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  let writes = 0;
+  let revoked = false;
+  const denied = () => Response.json({ error: "plugin_action_denied" }, { status: 403 });
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal) {
+      writes++;
+      throw Error("lost reply");
+    }
+    if (revoked) return denied();
+  };
+  await queue.read(member, "count");
+  const command = add(5, 0, 1, key(queue, member).commandId);
+  const retry = () => queue.command(member, command);
+  assert.equal((await retry()).status, "unknown");
+  api.recover = async () => { throw Error("offline"); };
+  assert.equal((await retry()).status, "unknown");
+  assert.equal((await queue.outcome(member, "count", command.commandId)).status, "unknown");
+  assert.equal((await send(queue, member, 5)).status, "busy");
+  const full = Array.from({ length: ROOM_PLUGIN_LIMITS.requestQueueSize }, () => send(queue, member, 5));
+  assert.equal((await retry()).status, "unknown");
+  assert.ok((await Promise.all(full)).every(r => r.status === "busy"));
+  revoked = true;
+  assert.deepEqual(await retry(), { status: "denied" });
+  revoked = false;
+  api.recover = async () => denied();
+  assert.deepEqual(await retry(), { status: "denied" });
+  api.recover = async () => new Promise(() => {});
+  const joined = Array.from({ length: ROOM_PLUGIN_LIMITS.requestQueueSize + 2 }, retry);
+  await delay(0);
+  advance(2100);
+  await client.refresh();
+  advance(1900);
+  assert.ok((await Promise.all(joined)).every(r => r.status === "unknown"));
+  snapshot.revision = snapshot.payload = 1;
+  const personal = { ...snapshot, kind: "commandOutcome", name: "add", commandId: command.commandId, status: "accepted" };
+  api.recover = async id => ({ snapshot, pending: [], connection: randomUUID(),
+    ...(id === command.commandId ? { command, result: { status: "accepted", snapshot, personal } } : {}) });
+  assert.equal((await retry()).status, "accepted");
+  assert.equal((await queue.outcome(member, "count", command.commandId)).status, "accepted");
+  assert.equal(writes, 1);
+});
+
+const disputedRevisions = ["after restart", "after restart without pending", "after restart with pending", "after restart with concurrent GET",
+  "after a lost POST", "across another GET", "across an undecided recovery"];
+for (const scenario of disputedRevisions) test(`external recovery retains a disputed GET revision ${scenario}`, async t => {
+  const restart = scenario.startsWith("after restart");
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal) {
+      writes++;
+      throw Error("offline");
+    }
+  };
+  await queue.read(member, "count");
+  const command = add(5, 0, 1, restart ? randomUUID() : key(queue, member).commandId);
+  if (!restart) assert.equal((await queue.command(member, command)).status, "unknown");
+  snapshot.revision = snapshot.payload = 1;
+  assert.equal((await queue.read(member, "count")).status, "snapshot");
+  const decision = { ...snapshot, payload: 42 };
+  const personal = { ...snapshot, kind: "commandOutcome", name: "add", commandId: command.commandId, status: "accepted" };
+  const queries: (string | undefined)[] = [];
+  let receiptOnly = false;
+  const firstCut = restart && scenario !== "after restart";
+  let undecided = firstCut || scenario === "across an undecided recovery";
+  const queryCount = undecided ? 3 : 2;
+  api.recover = async id => {
+    queries.push(id);
+    if (firstCut && undecided) {
+      snapshot.revision = snapshot.payload = 2;
+      if (scenario === "after restart with concurrent GET") {
+        assert.equal((await queue.read(member, "count")).status, "snapshot");
+      }
+      return { snapshot, connection: randomUUID(), pending: scenario === "after restart without pending" ? [] : [command.commandId] };
+    }
+    const cut = { snapshot: { ...snapshot, revision: Math.max(2, snapshot.revision), payload: 2 },
+      connection: randomUUID(), pending: [] };
+    if (id !== command.commandId || undecided) return cut;
+    if (receiptOnly) return { ...cut, settled: { commandId: id,
+      digest: createHash("sha256").update(canonicalPluginDescriptor(command)).digest("hex") } };
+    return { ...cut, command, keyExpiresAtMs: api.issuedAt() + 1000, result: { status: "accepted", snapshot: decision, personal } };
+  };
+  if (scenario === "across another GET") {
+    snapshot.revision = snapshot.payload = 2;
+    const next = await queue.read(member, "count");
+    assert.ok(next.status === "snapshot" && next.snapshot.revision === 2);
+  }
+  if (undecided) {
+    assert.equal((await queue.outcome(member, "count", command.commandId)).status, "unknown");
+    undecided = false;
+  }
+  assert.equal((await queue.outcome(member, "count", command.commandId)).status, "unknown");
+  snapshot.revision = snapshot.payload = 2;
+  const read = await queue.read(member, "count");
+  assert.ok(read.status === "snapshot" && read.snapshot.revision === 2);
+  assert.equal((await send(queue, member, 5, 2)).status, "busy");
+  assert.deepEqual(queries, Array(queryCount).fill(command.commandId));
+  receiptOnly = true;
+  assert.equal((await send(queue, member, 5, 2)).status, "busy");
+  assert.equal(writes, restart ? 0 : 1);
+  receiptOnly = false;
+  if (scenario === "across another GET") {
+    // A long wait must neither evict revision 1 nor permanently block its confirmation.
+    for (let i = 0; i < ROOM_PLUGIN_V2_LIMITS.arrayItems; i++) {
+      snapshot.revision++;
+      assert.equal((await queue.read(member, "count")).status, "snapshot");
+    }
+    assert.equal((await queue.outcome(member, "count", command.commandId)).status, "unknown");
+  }
+  decision.payload = 1;
+  assert.equal((await queue.outcome(member, "count", command.commandId)).status, "accepted");
+  await send(queue, member, 5, snapshot.revision);
+  assert.equal(writes, restart ? 1 : 2);
+});
+
+test("external recovery retains both the API dispute and independent pending keys after restart", async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  const command = add(5, 0, 1, randomUUID());
+  const { commandId } = command;
+  const other = randomUUID();
+  const digest = createHash("sha256").update(canonicalPluginDescriptor(command)).digest("hex");
+  snapshot.revision = snapshot.payload = 1;
+  const snapshotDigest = createHash("sha256").update(canonicalPluginDescriptor(snapshot)).digest("hex");
+  let posts = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal) { posts++; throw Error("offline"); }
+  };
+  await queue.read(member, "count");
+  api.recover = async () => Response.json({ allowed: false, pending: [other],
+    disputed: { commandId, epoch: 5, revision: 1, digest, snapshotDigest } });
+  assert.equal((await queue.outcome(member, "count", commandId)).status, "unknown");
+  const cut = { snapshot, connection: randomUUID(), pending: [] };
+  api.recover = async () => cut;
+  assert.equal((await send(queue, member, 5, 1)).status, "busy");
+  api.recover = async () => ({ ...cut, settled: { commandId, digest } });
+  assert.equal((await send(queue, member, 5, 1)).status, "busy");
+  assert.equal(posts, 0);
+  api.recover = async () => ({ ...cut, command, keyExpiresAtMs: api.issuedAt() + 1000,
+    result: { status: "conflict", snapshot } });
+  assert.equal((await queue.outcome(member, "count", commandId)).status, "conflict");
+  let queried: string | undefined;
+  api.recover = async id => { queried = id; return cut; };
+  assert.equal((await send(queue, member, 5, 1)).status, "busy");
+  assert.equal(queried, other);
+  assert.equal(posts, 0);
+  api.recover = async () => ({ ...cut, settled: { commandId: other, digest } });
+  await send(queue, member, 5, 1);
+  assert.equal(posts, 1);
+});
+
+test("external recovery checks the current GET after history fills with and without a dispute", async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const first = rooms.join(session, "first")!;
+  await first.refresh();
+  const queue = starts[0].openQueue();
+  const second = rooms.join({ ...session, identityId: "other", participantId: "other", sessionId: "second" }, "other")!;
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal) {
+      writes++;
+      throw Error("offline");
+    }
+  };
+  await queue.read(first.member, "count");
+  let command = add(5, 0, 1, key(queue, first.member).commandId);
+  assert.equal((await queue.command(first.member, command)).status, "unknown");
+  for (let i = 0; i <= ROOM_PLUGIN_V2_LIMITS.arrayItems; i++) {
+    snapshot.revision++;
+    assert.equal((await queue.read(first.member, "count")).status, "snapshot");
+  }
+  const cut = { snapshot, connection: randomUUID(), pending: [] };
+  const result = { status: "conflict", snapshot: { ...snapshot } };
+  api.recover = async () => ({ ...cut, command, result });
+  // The preceding revision fell outside the retained history.
+  result.snapshot.revision--;
+  assert.equal((await queue.outcome(first.member, "count", command.commandId)).status, "unknown");
+  result.snapshot.revision++;
+  assert.equal((await queue.outcome(first.member, "count", command.commandId)).status, "conflict");
+
+  command = add(5, snapshot.revision, 1, key(queue, first.member).commandId);
+  assert.equal((await queue.command(first.member, command)).status, "unknown");
+  assert.equal(writes, 2);
+  snapshot.revision++;
+  assert.equal((await queue.read(first.member, "count")).status, "snapshot");
+  result.snapshot = { ...snapshot, payload: 42 };
+  assert.equal((await queue.outcome(first.member, "count", command.commandId)).status, "unknown");
+  api.recover = async () => ({ ...cut, settled: { commandId: command.commandId,
+    digest: createHash("sha256").update(canonicalPluginDescriptor(command)).digest("hex") } });
+  assert.equal((await send(queue, second.member, 5, snapshot.revision)).status, "busy");
+  assert.equal(writes, 2);
+  snapshot.revision++;
+  assert.equal((await queue.read(first.member, "count")).status, "snapshot");
+  api.recover = async () => ({ ...cut, command, result });
+  assert.equal((await queue.outcome(first.member, "count", command.commandId)).status, "unknown");
+  result.snapshot = { ...snapshot };
+  assert.equal((await queue.outcome(first.member, "count", command.commandId)).status, "conflict");
+  await send(queue, second.member, 5, snapshot.revision);
+  assert.equal(writes, 3);
+});
+
+for (const cause of ["epoch", "expiry", "concurrent GET", "library edit", "API revision change", "lease expiry"]) test(`external recovery retains pending keys across ${cause} and rejects malformed lists atomically`, async t => {
+  const { api, rooms, starts, snapshot, advance, delayTimers } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal) writes++;
+  };
+  await queue.read(member, "count");
+  const pending = randomUUID();
+  const connection = randomUUID();
+  api.recover = async () => ({ snapshot: { ...snapshot, epoch: 6 }, connection, pending: [randomUUID(), "bad-id"] });
+  assert.equal((await send(queue, member, 5)).status, "busy");
+  assert.equal(key(queue, member).epoch, 5);
+  const staleGrant = cause === "library edit" || cause === "lease expiry" || cause === "API revision change";
+  const epoch = cause === "expiry" || staleGrant ? 5 : 6;
+  const issued = key(queue, member);
+  advance(cause === "lease expiry" ? 2100 : issued.validForMs / 2);
+  if (!staleGrant) await client.refresh();
+  api.recover = async () => {
+    if (cause === "API revision change") return Response.json({ allowed: false, pending: [pending] });
+    if (cause === "expiry") advance(issued.validForMs / 2);
+    if (staleGrant) {
+      if (cause === "library edit") api.revision++;
+      await client.refresh();
+      if (cause === "lease expiry") delayTimers(1900);
+    }
+    const previous = { ...snapshot };
+    if (cause === "concurrent GET") {
+      snapshot.epoch = epoch;
+      await queue.read(member, "count");
+    } else previous.epoch = staleGrant ? 6 : epoch;
+    return { snapshot: previous, connection, pending: [pending] };
+  };
+  assert.equal((await queue.command(member, add(5, 0, 1, issued.commandId))).status, staleGrant ? "busy" : "denied");
+  assert.equal(key(queue, member).epoch, epoch);
+  let queried: string | undefined;
+  api.recover = async id => {
+    queried = id;
+    return { snapshot: { ...snapshot, epoch }, connection, pending: [] };
+  };
+  assert.equal((await send(queue, member, epoch)).status, "busy");
+  assert.equal(queried, pending);
+  assert.equal(writes, 0);
+});
+
+test("external recovery checks a late POST decision after a newer GET", async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  const decision = { ...snapshot, revision: 1, payload: 1 };
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    const grant = { allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs };
+    if (readExternal) return Response.json({ ...grant, snapshot });
+    if (writeExternal) {
+      writes++;
+      snapshot.revision = snapshot.payload = 2;
+      await queue.read(member, "count");
+      return Response.json({ ...grant, result: { status: "conflict", snapshot: decision } });
+    }
+  };
+  await queue.read(member, "count");
+  assert.equal((await send(queue, member, 5)).status, "conflict");
+  const command = add(5);
+  const personal = { ...decision, kind: "commandOutcome", name: "add", commandId: command.commandId, status: "accepted" };
+  const recovered = { ...decision, payload: 42 };
+  api.recover = async () => ({ snapshot, command, connection: randomUUID(), pending: [], keyExpiresAtMs: api.issuedAt() + 1000,
+    result: { status: "accepted", snapshot: recovered, personal } });
+  assert.equal((await queue.outcome(member, "count", command.commandId)).status, "unknown");
+  assert.equal((await send(queue, member, 5, 2)).status, "busy");
+  assert.equal(writes, 1);
+  recovered.payload = 1;
+  assert.equal((await queue.outcome(member, "count", command.commandId)).status, "accepted");
+});
+
+for (const scenario of ["stale at dispatch", "receipt after restart", "different keys"]) {
+  test(`external recovery checks historical decisions: ${scenario}`, async t => {
+    const { api, rooms, starts, snapshot } = externalWriter(t);
+    const client = rooms.join(session, "first")!;
+    await client.refresh();
+    const queue = starts[0].openQueue();
+    const { member } = client;
+    snapshot.revision = snapshot.payload = 2;
+    let writes = 0;
+    api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+      if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+      if (writeExternal) {
+        writes++;
+        if (writes === 1) throw Error("offline");
+        return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+      }
+    };
+    await queue.read(member, "count");
+    const local = scenario === "stale at dispatch";
+    const command = add(5, 0, 1, local ? key(queue, member).commandId : randomUUID());
+    const lookup = (id = command.commandId) => queue.outcome(member, "count", id);
+    const cut = { snapshot, connection: randomUUID(), pending: [], keyExpiresAtMs: api.issuedAt() + 1000 };
+    const decision = { ...snapshot, revision: 1, payload: 1 };
+    const personal = { ...decision, kind: "commandOutcome", name: "add", commandId: command.commandId, status: "accepted" };
+    const accepted = { ...cut, command, result: { status: "accepted", snapshot: decision, personal } };
+    if (scenario === "different keys") {
+      api.recover = async () => accepted;
+      assert.equal((await lookup()).status, "accepted");
+      const other = add(5);
+      api.recover = async () => ({ ...cut, command: other, result: { status: "conflict", snapshot: { ...decision, payload: 42 } } });
+      assert.equal((await lookup(other.commandId)).status, "unknown");
+      assert.equal((await send(queue, member, 5, 2)).status, "busy");
+      assert.equal(writes, 0);
+      api.recover = async () => ({ ...cut, command: other, result: { status: "conflict", snapshot: decision } });
+      assert.equal((await lookup(other.commandId)).status, "conflict");
+      return;
+    }
+    if (local) assert.equal((await queue.command(member, command)).status, "unknown");
+    const second = rooms.join({ ...session, identityId: "other", participantId: "other", sessionId: "second" }, "other")!;
+    api.recover = async () => ({ ...cut, settled: { commandId: command.commandId,
+      digest: createHash("sha256").update(canonicalPluginDescriptor(command)).digest("hex") } });
+    const receipt = api.recover;
+    if (local) assert.equal((await send(queue, second.member, 5, 2)).status, "denied");
+    else assert.equal((await queue.outcome(second.member, "count", command.commandId)).status, "unknown");
+    api.recover = async () => local ? accepted : { ...accepted, command: { ...command, payload: 2 } };
+    assert.equal((await lookup()).status, "unknown");
+    const previousWrites = writes;
+    api.recover = async (id, participant) => {
+      if (!id) return cut;
+      assert.equal(id, command.commandId);
+      return receipt(id, participant);
+    };
+    assert.equal((await send(queue, second.member, 5, 2)).status, "busy");
+    assert.equal(writes, previousWrites);
+    api.recover = async () => local ? { ...cut, command, result: { status: "conflict", snapshot } } : accepted;
+    assert.equal((await lookup()).status, local ? "conflict" : "accepted");
+  });
+}
+
+test("external recovery keeps the entire pending list and fences overflow across cuts", async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal) {
+      writes++;
+      return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+    }
+  };
+  await queue.read(member, "count");
+  const ids = Array.from({ length: 51 }, () => randomUUID());
+  let pending = ids;
+  const confirmed = new Set<string>(ids.slice(0, -1));
+  api.recover = async id => ({ snapshot, connection: randomUUID(), pending,
+    ...(id && confirmed.has(id) ? { settled: { commandId: id, digest: "a".repeat(64) } } : {}) });
+  assert.equal((await send(queue, member, 5)).status, "busy");
+  pending = [];
+  for (const id of confirmed) await queue.outcome(member, "count", id);
+  assert.equal((await send(queue, member, 5)).status, "busy");
+  assert.equal(writes, 0);
+  confirmed.add(ids.at(-1)!);
+  assert.equal((await send(queue, member, 5)).status, "denied");
+  assert.equal(writes, 1);
+  const previous = randomUUID();
+  pending = [previous];
+  await queue.outcome(member, "count", randomUUID());
+  pending = Array.from({ length: ROOM_PLUGIN_V2_LIMITS.arrayItems }, () => randomUUID());
+  await queue.outcome(member, "count", randomUUID());
+  pending = [];
+  confirmed.add(previous);
+  await queue.outcome(member, "count", previous);
+  assert.equal((await send(queue, member, 5)).status, "busy");
+  assert.equal(writes, 1);
+});
+
+for (const status of ["rejected", "accepted"]) test(`queued retry uses the recovered ${status} decision`, async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  let writes = 0;
+  let grants = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal && ++writes === 1) throw Error("offline");
+    if (writeExternal) return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+    if (authorize.action.kind === "outcome") grants++;
+  };
+  await queue.read(member, "count");
+  const command = add(5, 0, 1, key(queue, member).commandId);
+  assert.equal((await queue.command(member, command)).status, "unknown");
+  const before = grants;
+  let queries = 0;
+  snapshot.revision = snapshot.payload = Number(status === "accepted");
+  const personal = { ...snapshot, kind: "commandOutcome", name: "add", commandId: command.commandId, status, payload: 1 };
+  api.recover = async () => {
+    const cut = { snapshot, connection: randomUUID(), pending: [] };
+    if (++queries === 1) return { ...cut, command, result: { status, snapshot, personal } };
+    if (status === "rejected") return cut;
+    return { ...cut, command: { ...command, payload: 2 }, result: { status, snapshot, personal: { ...personal, payload: 42 } } };
+  };
+  const next = send(queue, member, 5);
+  const retry = queue.command(member, command);
+  assert.equal((await next).status, "denied");
+  const result = await retry;
+  assert.equal(result.status, status);
+  assert.ok("personal" in result && result.personal.payload === 1);
+  assert.equal(queries, 1);
+  assert.equal(grants, before + 1);
+});
+
+test("external recovery after memory loss gates control and returns only the sender's decision", async t => {
+  const { api, rooms, starts, snapshot, advance } = externalWriter(t);
+  // The manifest fits 128 KiB, but combining unrelated commands would exceed the 64 KiB message contract.
+  const [writer] = api.bindings;
+  const [channel] = writer.manifest.channels!;
+  const values = Array.from({ length: 32 }, (_, i) => `${i}${"a".repeat(240)}`);
+  const extra = Array.from({ length: 9 }, (_, i) => ({ name: `op${i}`, schemaVersion: 1,
+    payloadSchema: { type: "enum" as const, values } }));
+  api.bindings = [{ ...writer, manifest: { ...writer.manifest,
+    channels: [{ ...channel, commands: [...channel.commands, ...extra] }] } }];
+  const origin = Date.now();
+  api.issuedAt = () => origin;
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const command = add(5);
+  const connection = randomUUID();
+  const personal = { ...snapshot, kind: "commandOutcome", name: "add", commandId: command.commandId,
+    status: "accepted", revision: 1, payload: 1 };
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal) {
+      writes++;
+      return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+    }
+  };
+  await queue.read(client.member, "count");
+  api.recover = async () => { throw Error("offline"); };
+  assert.equal((await queue.outcome(client.member, "count", command.commandId)).status, "unknown");
+  api.recover = async () => ({ snapshot, connection }); // No complete list.
+  assert.equal((await send(queue, client.member, 5)).status, "busy");
+  api.recover = async () => ({ snapshot, connection, pending: [command.commandId] });
+  assert.equal((await queue.outcome(client.member, "count", command.commandId)).status, "unknown");
+  api.recover = async () => ({ snapshot, connection, pending: [] });
+  assert.equal((await send(queue, client.member, 5)).status, "busy");
+  assert.equal(writes, 0);
+  snapshot.revision = snapshot.payload = 1;
+  const expires = api.issuedAt() + 1000;
+  api.recover = async (id, participant) => ({ snapshot, connection, pending: [], keyExpiresAtMs: expires,
+    ...(id === command.commandId && participant === session.participantId
+      ? { command, result: { status: "accepted", personal, snapshot } } : {}) });
+  const other = rooms.join({ ...session, identityId: "other", participantId: "other", sessionId: "second" }, "other")!;
+  assert.equal((await queue.outcome(other.member, "count", command.commandId)).status, "unknown");
+  const recover = api.recover;
+  let queries = 0;
+  api.recover = async (...args) => {
+    if (++queries > 1) throw Error("offline");
+    return recover(...args);
+  };
+  const lookup = () => queue.outcome(client.member, "count", command.commandId);
+  const [known, joined] = await Promise.all([lookup(), lookup()]);
+  assert.equal(known.status, "accepted");
+  assert.ok(known.until <= 1000);
+  assert.deepEqual(known.personal, personal);
+  assert.deepEqual(joined, known);
+  assert.deepEqual(await lookup(), known);
+  assert.equal(queries, 1);
+  assert.equal((await queue.outcome(other.member, "count", command.commandId)).status, "invalid");
+  assert.equal((await queue.command(client.member, command)).status, "invalid");
+  assert.equal((await send(queue, client.member, 5, 1)).status, "denied");
+  assert.equal(writes, 1);
+  api.authorize = async () => Response.json({ error: "plugin_action_denied" }, { status: 403 });
+  assert.equal((await lookup()).status, "denied");
+  advance(1000);
+  assert.equal((await lookup()).status, "invalid");
+});
+
+test("external outcomes expire at issuance deadline even after ticket cleanup; internal settlement still proceeds", async t => {
+  const { api, rooms, starts, snapshot, advance } = externalWriter(t);
+  const origin = Date.now();
+  api.issuedAt = () => origin + performance.now();
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal && ++writes === 1) throw Error("lost reply");
+    if (writeExternal) return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+  };
+  await queue.read(member, "count");
+  const issued = key(queue, member);
+  const command = add(5, 0, 1, issued.commandId);
+  assert.equal((await queue.command(member, command)).status, "unknown");
+  snapshot.revision = snapshot.payload = 1;
+  const personal = { ...snapshot, kind: "commandOutcome", name: "add", commandId: command.commandId, status: "accepted" };
+  api.recover = async () => ({ snapshot, connection: randomUUID(), pending: [], command,
+    keyExpiresAtMs: origin + issued.validForMs, result: { status: "accepted", snapshot, personal } });
+  for (let i = 0; i < 4; i++) {
+    advance(issued.validForMs / 2);
+    await client.refresh();
+    if (i === 1) {
+      assert.deepEqual(await queue.outcome(member, "count", command.commandId), { status: "invalid" });
+      assert.equal((await send(queue, member, 5)).status, "denied");
+      assert.equal(writes, 2);
+    }
+  }
+  assert.deepEqual(await queue.outcome(member, "count", command.commandId), { status: "invalid" });
+});
+
+test("a retired command only releases the next epoch with a matching digest", async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const client = rooms.join(session, "first")!;
+  await client.refresh();
+  const queue = starts[0].openQueue();
+  const { member } = client;
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    if (readExternal) return Response.json({ allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs, snapshot });
+    if (writeExternal && ++writes === 1) throw Error("offline");
+    if (writeExternal) return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+  };
+  await queue.read(member, "count");
+  const command = add(5, 0, 1, key(queue, member).commandId);
+  assert.equal((await queue.command(member, command)).status, "unknown");
+  snapshot.epoch = 6;
+  await queue.read(member, "count");
+  const digest = (payload: number) => createHash("sha256").update(canonicalPluginDescriptor({ ...command, payload })).digest("hex");
+  const retired = { commandId: command.commandId, digest: digest(9) };
+  api.recover = async () => ({ snapshot, connection: randomUUID(), pending: [], retired });
+  assert.equal((await send(queue, member, 6)).status, "busy");
+  assert.equal(writes, 1);
+  retired.digest = digest(1);
+  assert.equal((await send(queue, member, 6)).status, "denied");
+  assert.equal(writes, 2);
+});
+
+for (const mismatch of ["snapshot", "command", "both"])
+test(`another writer may settle a departed sender's key only with a matching receipt: ${mismatch}`, async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const first = rooms.join(session, "first")!;
+  await first.refresh();
+  const queue = starts[0].openQueue();
+  const second = rooms.join({ ...session, identityId: "other", participantId: "other", sessionId: "second" }, "other")!;
+  let writes = 0;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    const grant = { allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs };
+    if (readExternal) return Response.json({ ...grant, snapshot });
+    if (writeExternal && ++writes === 1) throw Error("offline");
+    if (writeExternal) return Response.json({ error: "plugin_action_denied" }, { status: 403 });
+  };
+  await queue.read(first.member, "count");
+  const command = add(5, 0, 1, key(queue, first.member).commandId);
+  assert.equal((await queue.command(first.member, command)).status, "unknown");
+  snapshot.revision = snapshot.payload = 1;
+  assert.equal((await queue.read(first.member, "count")).status, "snapshot");
+  const decision = { ...snapshot };
+  first.close();
+  const receipt = { commandId: command.commandId, digest: "0".repeat(64) };
+  snapshot.revision = snapshot.payload = 2;
+  api.recover = async () => ({ snapshot, connection: randomUUID(), pending: [], settled: receipt });
+  assert.equal((await send(queue, second.member, 5)).status, "busy");
+  assert.equal(writes, 1);
+  receipt.digest = createHash("sha256").update(canonicalPluginDescriptor(command)).digest("hex");
+  assert.equal((await send(queue, second.member, 5)).status, "denied");
+  assert.equal(writes, 2);
+  const returned = rooms.join({ ...session, sessionId: "again" }, "again")!;
+  api.recover = async () => ({ snapshot, connection: randomUUID(), pending: [] });
+  assert.equal((await queue.command(returned.member, command)).status, "unknown");
+  const personal = { ...decision, kind: "commandOutcome", name: "add", commandId: command.commandId, status: "accepted" };
+  if (mismatch !== "command") decision.payload = 42;
+  const reported = { ...command, payload: mismatch === "snapshot" ? command.payload : 2 };
+  api.recover = async id => ({ snapshot, connection: randomUUID(), pending: [],
+    ...(id === command.commandId ? { command: reported, result: { status: "accepted", snapshot: decision, personal } } : {}) });
+  assert.equal((await queue.outcome(returned.member, "count", command.commandId)).status, "unknown");
+  assert.equal((await send(queue, second.member, 5, 2)).status, "busy");
+  const privateDecision = api.recover;
+  api.recover = async () => ({ snapshot, connection: randomUUID(), pending: [], settled: receipt });
+  assert.equal((await send(queue, second.member, 5, 2)).status, "busy");
+  api.recover = privateDecision;
+  reported.payload = command.payload;
+  decision.payload = 1;
+  assert.equal((await queue.outcome(returned.member, "count", command.commandId)).status, "accepted");
+  api.recover = async () => { throw Error("offline"); };
+  assert.equal((await queue.command(returned.member, command)).status, "accepted");
+  assert.equal(writes, 2);
+  api.recover = async () => ({ snapshot, connection: randomUUID(), pending: [] });
+  assert.equal((await send(queue, second.member, 5, 2)).status, "denied");
+  assert.equal(writes, 3);
+});
+
+test("late external reply cannot clear the successor's pending write or reach a departed member", async t => {
+  const { api, rooms, starts, snapshot } = externalWriter(t);
+  const first = rooms.join(session, "first")!;
+  await first.refresh();
+  const queue = starts[0].openQueue();
+  let release!: () => void;
+  const delayReply = new Promise<void>(resolve => { release = resolve; });
+  let writes = 0;
+  let decision: object | undefined;
+  api.authorize = async ({ pluginRequest: { authorize, writeExternal, readExternal } }) => {
+    const grant = { allowed: true, leaseExpiresAtMs: authorize.leaseExpiresAtMs };
+    if (readExternal) return Response.json({ ...grant, snapshot });
+    if (!writeExternal) return;
+    if (++writes > 1) throw Error("lost reply");
+    const { command } = writeExternal;
+    snapshot.revision = snapshot.payload = 1;
+    const personal = { ...snapshot, kind: "commandOutcome", name: "add", commandId: command.commandId, status: "accepted" };
+    const result = { status: "accepted", snapshot, personal };
+    decision = { command, result };
+    await delayReply;
+    return Response.json({ ...grant, result });
+  };
+  await queue.read(first.member, "count");
+  const command = add(5, 0, 1, key(queue, first.member).commandId);
+  const sent = queue.command(first.member, command);
+  await delay(0);
+  assert.equal(writes, 1);
+  first.close();
+  const next = rooms.join({ ...session, sessionId: "next" }, "next")!;
+  await next.refresh();
+  const resumed = starts[1].openQueue();
+  await resumed.read(next.member, "count");
+  assert.equal((await resumed.outcome(next.member, "count", command.commandId)).status, "unknown");
+  assert.equal((await send(resumed, next.member, 5, 1)).status, "busy");
+  api.recover = async id => ({ snapshot, connection: randomUUID(), pending: [], ...(id === command.commandId ? decision : {}) });
+  assert.equal((await resumed.outcome(next.member, "count", command.commandId)).status, "accepted");
+  assert.equal((await resumed.command(next.member, command)).status, "accepted");
+  assert.equal((await send(resumed, next.member, 5, 1)).status, "unknown");
+  release();
+  assert.deepEqual(await sent, { status: "denied" });
+  assert.equal((await send(resumed, next.member, 5, 1)).status, "busy");
+  assert.equal(writes, 2);
 });
 
 test("external channel: one GET per poll, separate grants, no execution, stop on last disconnect", async t => {

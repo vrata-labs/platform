@@ -208,7 +208,8 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
         const descriptor = binding.descriptor;
         if (!descriptor || pkg.manifest.schemaVersion !== 2) return false;
         if (descriptor.owner === "external") {
-          if (!descriptor.capabilities.includes("shared.snapshot.read") || pkg.manifest.roomSha256) return false;
+          if (!descriptor.capabilities.includes("shared.snapshot.read") || pkg.manifest.roomSha256
+            || (!handler && descriptor.capabilities.includes("shared.command.send"))) return false;
         } else if (!descriptor.capabilities.includes("room.execute") || !descriptor.channels.some(c => c.owner === "room")
           || !pkg.manifest.roomSha256) return false;
         const policy = bindingPolicy ?? (() => serverBindingPolicy(tx, binding, scene));
@@ -334,6 +335,12 @@ export function createRoomPluginAccess(repository: RoomPluginRepository, now = D
             const room = shared && generation !== undefined && await tx.supportsRoomExecution?.(generation);
             const result = await metadata(tx, scene, false, room).putBinding(scope, pluginId, owned, expected);
             // Still inside the room transaction: reject the whole change before publication.
+            if (owned.enabled && (!room || generation === null)) {
+              const descriptor = result.bindings.find(binding => binding.pluginId === pluginId)?.descriptor;
+              if (descriptor?.owner === "external" && descriptor.capabilities.includes("shared.command.send")) {
+                throw new RoomPluginStorageError("plugin_invalid_binding");
+              }
+            }
             if (owned.enabled && !bindingPolicy) assertSharedRuntimeFits(scope.roomId, result.bindings);
             await tx.recordPageChange?.(result.revision === expected ? "unchanged" : "updated");
             return result;

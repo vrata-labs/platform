@@ -9,15 +9,15 @@ import type { RoomPluginBlobStorage } from "./blob-storage.js";
 import { loadPluginScene } from "./local-binding.js";
 import { releasePackagePart } from "./package-http-service.js";
 import { readExternal, type ExternalRead } from "./external-reader.js";
-import { writeExternal } from "./external-writer.js";
+import { isExternalUuid as uuid, recoverExternal, writeExternal } from "./external-writer.js";
 
-const uuid = (id: unknown) => typeof id === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 interface ServerRequest {
   handler: PluginHandler;
   roomInstance: string;
   sessionId: string;
   readExternal?: true;
-  writeExternal?: { command: unknown; expiresAtMs: number };
+  writeExternal?: { command: unknown; expiresAtMs: number; keyExpiresAtMs: number; connection: string };
+  recoverExternal?: { attempt: number; commandId?: string };
   authorize?: Omit<ServerPluginAuthorization, "roomInstance"> & {
     identityId: string; authorityRevision: number; roomAdministratorAssignmentId: string | null;
   };
@@ -45,11 +45,16 @@ function validAuthorization(value: NonNullable<ServerRequest["authorize"]>) {
 export async function releaseServerPlugins(storage: Storage, session: VerifiedRoomRequestV2, input: unknown,
   response: ServerResponse, getBlobs: () => RoomPluginBlobStorage) {
   response.setHeader("cache-control", "no-store");
-  const { handler, roomInstance, sessionId, module, authorize, readExternal: read, writeExternal: write } = (input ?? {}) as ServerRequest;
+  const { handler, roomInstance, sessionId, module, authorize, readExternal: read, writeExternal: write,
+    recoverExternal: recovery } = (input ?? {}) as ServerRequest;
   if (!roomInstance || roomInstance !== session.roomInstance || sessionId !== session.sessionId
     || (authorize !== undefined && (module !== undefined || !validAuthorization(authorize)))
     || (read !== undefined && (read !== true || authorize?.action.kind !== "subscribe"))
-    || (write !== undefined && (!handler || authorize?.action.kind !== "command" || !Number.isSafeInteger(write?.expiresAtMs)))
+    || (write !== undefined && (!handler || authorize?.action.kind !== "command" || !Number.isSafeInteger(write?.expiresAtMs)
+      || !Number.isSafeInteger(write.keyExpiresAtMs) || write.keyExpiresAtMs < write.expiresAtMs || !uuid(write?.connection)))
+    || (recovery !== undefined && (!handler || authorize?.action.kind !== "outcome" || !recovery || typeof recovery !== "object"
+      || !Number.isSafeInteger(recovery.attempt) || recovery.attempt < 1
+      || Array.isArray(recovery) || (recovery.commandId !== undefined && !uuid(recovery.commandId))))
     || (handler !== null && (!uuid(handler?.instanceId) || typeof handler.generation !== "string"
       || !/^[1-9]\d{0,18}$/.test(handler.generation)))
     || (module !== undefined && (!uuid(module?.bindingId) || !uuid(module?.packageId)
@@ -73,30 +78,46 @@ export async function releaseServerPlugins(storage: Storage, session: VerifiedRo
       const cancellation = new AbortController();
       const cancel = () => cancellation.abort();
       response.once("close", cancel);
-      const decide = async (capture?: (target: ExternalRead) => void, action = authorize.action) => {
+      const decide = async (capture?: (target: ExternalRead) => void, action = authorize.action,
+        phase?: "external-result") => {
         const scene = await loadPluginScene(storage, roomId);
         if (Date.now() >= leaseExpiresAtMs || response.destroyed || cancellation.signal.aborted) return false;
         return storage.roomPluginAccess.server({ ...actor,
           serverAuthority: { role: session.role, isOwner: session.isOwner, revision: session.authority.revision },
           roomAdministratorAssignmentId: session.roomAdministratorAssignmentId
-        }, handler, scene).authorize({ ...authorize, roomInstance, action }, capture,
-          write && action.kind === "outcome" ? "external-result" : undefined);
+        }, handler, scene).authorize({ ...authorize, roomInstance, action }, capture, phase);
       };
       let timer: NodeJS.Timeout | undefined;
       try {
         const timeout = new Promise<false>(resolve => { timer = setTimeout(() => { cancel(); resolve(false); }, remaining); });
         let target: ExternalRead | undefined;
-        const allowed = await Promise.race([decide(read || write ? value => { target = value; } : undefined), timeout]);
+        const allowed = await Promise.race([decide(read || write || recovery ? value => { target = value; } : undefined), timeout]);
         if (!allowed || Date.now() >= leaseExpiresAtMs || response.destroyed) return denied();
+        if (recovery && handler) {
+          if (!target) return denied();
+          const result = await Promise.race([recoverExternal(target, handler, participantId, leaseExpiresAtMs,
+            cancellation.signal, () => decide(() => {}), recovery.attempt, recovery.commandId), timeout]);
+          if (!result) return denied();
+          const current = await Promise.race([decide(), timeout]);
+          if (!current) {
+            // An unrelated library edit invalidates the cut, but not the binding's outstanding keys.
+            if (!await Promise.race([decide(undefined, authorize.action, "external-result"), timeout])
+              || response.destroyed || Date.now() >= leaseExpiresAtMs) return denied();
+          }
+          if (response.destroyed || Date.now() >= leaseExpiresAtMs) return denied();
+          if ("disputed" in result) return json(response, 200, { allowed: false, ...result });
+          if (!current) return json(response, 200, { allowed: false, pending: result.pending });
+          return json(response, 200, { allowed: true, leaseExpiresAtMs, result });
+        }
         if (write && handler && authorize.action.kind === "command") {
           const expires = Math.min(leaseExpiresAtMs, write.expiresAtMs);
           if (!target || Date.now() >= expires) return denied();
           const result = await writeExternal(target, write.command, authorize.action.operation, handler, participantId,
-            expires, cancellation.signal, () => decide(() => {}));
+            expires, cancellation.signal, () => decide(() => {}), write.connection, write.keyExpiresAtMs);
           if (result.status === "denied") return denied();
           deliveryUnknown = true;
           const outcome = { kind: "outcome" as const, channel: authorize.action.channel, senderIdentityId: identityId };
-          if (!await Promise.race([decide(undefined, outcome), timeout]) || response.destroyed || Date.now() >= expires) {
+          if (!await Promise.race([decide(undefined, outcome, "external-result"), timeout]) || response.destroyed || Date.now() >= expires) {
             return json(response, 503, { error: "plugin_outcome_unavailable" });
           }
           return json(response, 200, { allowed: true, leaseExpiresAtMs, result });

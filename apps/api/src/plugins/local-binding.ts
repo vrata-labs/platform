@@ -11,7 +11,7 @@ import { ROOM_PLUGIN_ACCESS_ROLES, RoomPluginStorageError, type RoomPluginPackag
 import { validateRoomPluginBindingDescriptor } from "./format.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
 import { publicInputs } from "./public-inputs.js";
-import { externalDescriptor, readCapabilities } from "./external-reader.js";
+import { externalDescriptor, readCapabilities, writeCapabilities } from "./external-reader.js";
 import { serverConnections } from "./server-connections.js";
 
 const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -33,10 +33,11 @@ export function serverBindingPolicy(tx: RoomPluginTransaction, binding: StoredRo
   const currentScene = localPolicy(tx, binding.roomId, scene).scene;
   if (descriptor.owner === "external") {
     const { targets } = serverConnections();
-    const availableCatalogRefs = descriptor.catalogRefs.filter(ref => ref.kind === "external-api" && ref.access === "read"
+    const availableCatalogRefs = descriptor.catalogRefs.filter(ref => ref.kind === "external-api"
       && targets.some(t => t.catalogId === ref.catalogId && t.targetFingerprint === ref.targetFingerprint
-        && t.protocolVersion === ref.protocolVersion && t.methods.includes("GET")));
-    return { descriptor, currentScene, availableCapabilities: readCapabilities, availableCatalogRefs, availableResources: [] };
+        && t.protocolVersion === ref.protocolVersion && t.methods.includes("GET") && (ref.access === "read" || t.recovery)));
+    const availableCapabilities = availableCatalogRefs.some(ref => ref.access === "write") ? writeCapabilities : readCapabilities;
+    return { descriptor, currentScene, availableCapabilities, availableCatalogRefs, availableResources: [] };
   }
   return { descriptor, currentScene, availableCapabilities: serverCapabilities, availableCatalogRefs: [],
     availableResources: descriptor.resources, sceneInventory: scene?.inventory };
@@ -92,7 +93,8 @@ export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPo
     if (ref.kind === "public-data") publicInputs().resolve(ref);
     return ref;
   });
-  const capabilities = external ? readCapabilities : descriptor.owner === "room" ? serverCapabilities : localPluginCapabilities(availableCatalogRefs.length > 0).map(capability => ({ capability,
+  const capabilities = external ? (descriptor.capabilities.includes("shared.command.send") ? writeCapabilities : readCapabilities)
+    : descriptor.owner === "room" ? serverCapabilities : localPluginCapabilities(availableCatalogRefs.length > 0).map(capability => ({ capability,
     versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability].supportedVersions }));
   return resolvePluginBinding(() => ({ descriptor, availableCapabilities: capabilities, currentScene: policy.scene,
     sceneInventory: scene?.inventory, availableResources: descriptor.resources, availableCatalogRefs }), pkg);

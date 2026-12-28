@@ -7,6 +7,8 @@ export const readCapabilities = (["input.ui", "view.ui", "shared.snapshot.read"]
   const { supportedVersions: versions, access } = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
   return { capability, versions, access };
 });
+export const writeCapabilities = [...readCapabilities, { capability: "shared.command.send" as const,
+  versions: ROOM_PLUGIN_V2_CAPABILITY_SPECS["shared.command.send"].supportedVersions, access: "write" as const }];
 
 function invalid(): never { throw new RoomPluginStorageError("plugin_invalid_binding"); }
 
@@ -14,23 +16,37 @@ function invalid(): never { throw new RoomPluginStorageError("plugin_invalid_bin
 export function externalDescriptor(manifest: RoomPluginV2Manifest, policy: LocalPluginPolicy, choice: LocalPluginChoice) {
   const { channels, roomSha256 } = manifest;
   if (!policy.roomPolicyFingerprint || roomSha256 || !channels?.length || choice.channels?.length !== channels.length) invalid();
-  const selection = selectRoomPluginV2Capabilities(manifest.capabilities ?? [], readCapabilities);
+  const writes = choice.channels.some(c => Object.values(c.operationRoles).some(roles => roles.length));
+  const selection = selectRoomPluginV2Capabilities(manifest.capabilities ?? [], writes ? writeCapabilities : readCapabilities);
   const capabilities = selection.enabledCapabilities;
+  if (writes !== capabilities.includes("shared.command.send")) invalid();
   if (!capabilities.includes("shared.snapshot.read") || (capabilities.includes("input.ui") && !capabilities.includes("view.ui"))) invalid();
   const readRoles = policy.roles.filter(role => choice.readRoles.includes(role));
   if (!readRoles.length || readRoles.length !== choice.readRoles.length) invalid();
   const refs = new Map<string, RoomPluginBindingCatalogRef>();
+  let writer: string | undefined;
   const resolved = channels.map(channel => {
     const grant = choice.channels!.find(item => item.name === channel.name);
     if (!grant || channel.owner !== "external" || !Object.hasOwn(choice.assignments, channel.connection)) invalid();
     const index = choice.assignments[channel.connection] - policy.targets.length - (policy.publicTargets?.length ?? 0);
-    const target = serverConnections().targets[index];
+    const catalog = serverConnections();
+    const target = catalog.targets[index];
     if (!target?.methods.includes("GET") || channel.protocolVersion !== target.protocolVersion) invalid();
     const readers = readRoles.filter(role => grant.readRoles.includes(role));
     if (!readers.length || readers.length !== grant.readRoles.length || Object.keys(grant.operationRoles).length !== channel.commands.length
-      || channel.commands.some(c => !Object.hasOwn(grant.operationRoles, c.name) || grant.operationRoles[c.name].length)) invalid();
+      || channel.commands.some(c => !Object.hasOwn(grant.operationRoles, c.name)
+        || grant.operationRoles[c.name].some(role => !readers.includes(role)))) invalid();
+    const commands = channel.commands.filter(c => grant.operationRoles[c.name].length);
+    const writable = commands.length > 0;
+    // The owner fences the entire binding and reports outstanding keys across its channels.
+    if (writable) {
+      if (!catalog.supportsChannelRecovery(target.catalogId, { ...channel, commands }, manifest.sdkApiVersion)
+        || (writer && writer !== target.catalogId)) invalid();
+      writer = target.catalogId;
+    }
     const { catalogId, protocolVersion, targetFingerprint } = target;
-    refs.set(channel.connection, { logicalName: channel.connection, kind: "external-api", access: "read",
+    refs.set(channel.connection, { logicalName: channel.connection, kind: "external-api",
+      access: writable ? "write" : refs.get(channel.connection)?.access ?? "read",
       catalogId, protocolVersion, targetFingerprint });
     return { name: channel.name, owner: channel.owner, stateVersion: channel.stateVersion, catalogRef: channel.connection,
       protocolVersion, snapshotSchemaVersion: channel.publicSnapshot.schemaVersion,

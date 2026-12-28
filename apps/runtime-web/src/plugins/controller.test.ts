@@ -808,6 +808,31 @@ test("shared: a delayed command reply settles a concurrent lookup exactly once",
   assert.equal(h.listeners.size, 1);
 });
 
+test("shared: unknown command keeps its key through a failed lookup until confirmation", async t => {
+  const h = sharedHarness(); t.after(() => h.controller.stop());
+  h.reply(await h.connect(), "snapshot", board(0));
+  await delay(0);
+  const sent = h.move(0);
+  h.reply(2, "issued", { epoch: 5, commandId: "pending" });
+  assert.ok((await sent).ok);
+  h.reply(3, "unknown");
+  await h.advance(250);
+  h.reply(4, "failed");
+  await h.move(0);
+  await h.advance(500);
+  assert.deepEqual(h.frames.slice(4).map(f => [f.kind, f.commandId]), [["outcome", "pending"], ["outcome", "pending"]]);
+  h.reply(5, "accepted", { ...board(1), personal: { sdkApiVersion: 2, kind: "commandOutcome", channel: "board",
+    name: "move", direction: "host->client", schemaVersion: 1, epoch: 5, revision: 1,
+    commandId: "pending", status: "accepted", payload: 16 } });
+  await delay(0);
+  assert.equal(h.instances[0].shared.filter(e => e.type === "shared.outcome" && e.status === "accepted").length, 1);
+  assert.equal(h.frames.filter(f => f.kind === "command").length, 1);
+  const next = h.move(1);
+  assert.equal(h.frames[6].kind, "key");
+  h.reply(6, "busy");
+  assert.ok((await next).ok);
+});
+
 test("shared: a lost answer on an open socket is checked before expiry without repeating the command", async t => {
   const h = sharedHarness(); t.after(() => h.controller.stop());
   h.reply(await h.connect(), "snapshot", board(0));

@@ -4,7 +4,8 @@ import type { ActiveBinding, createRoomBindings, Member } from "./room-bindings.
 
 type Session = ReturnType<ReturnType<typeof createRoomBindings>["join"]>;
 type Queue = ReturnType<ActiveBinding["openQueue"]>;
-type Reply = (result: object, until?: number) => boolean;
+type ReplyBody = { status: string; epoch?: number; snapshot?: { epoch: number }; personal?: { epoch?: number } };
+type Reply = (result: ReplyBody, until?: number) => boolean;
 
 const { requestQueueSize, messageBytes, identifierBytes } = ROOM_PLUGIN_LIMITS;
 const byteBudget = requestQueueSize * messageBytes;
@@ -152,14 +153,17 @@ export function createPluginMessages(socket: WebSocket) {
     const { member } = session;
     const lifetime = AbortSignal.any([active.signal, member.socket, member.authority]);
     const current = () => !lifetime.aborted && session.resolve(bindingId, generation) === active;
-    const guardedReply: Reply = (result, until) => send(fields, result,
-      until === undefined ? undefined : () => current() && performance.now() < until);
-    const respond = ({ until, ...body }: { status: string; until?: number }) => {
-      if (until === undefined) return reply(current() ? body : { status: "denied" });
-      return guardedReply(body, until) || reply({ status: "denied" });
-    };
     try {
       const queue = active.openQueue();
+      const guardedReply: Reply = (result, until) => send(fields, result, until === undefined ? undefined : () => {
+        // An independent GET can change the epoch between queue completion and socket delivery.
+        const epoch = result.personal?.epoch ?? result.snapshot?.epoch ?? result.epoch;
+        return current() && performance.now() < until && (epoch === undefined || queue.currentEpoch(channel) === epoch);
+      });
+      const respond = ({ until, ...body }: ReplyBody & { until?: number }) => {
+        if (until === undefined) return reply(current() ? body : { status: "denied" });
+        return guardedReply(body, until) || reply({ status: "denied" });
+      };
       switch (kind) {
         case "read":
           if (!queue.external(channel)) return reply({ status: "unsupported" });

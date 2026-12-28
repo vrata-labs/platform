@@ -1,14 +1,14 @@
-import { randomInt, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  canonicalPluginDescriptor, ROOM_PLUGIN_LIMITS, validateRoomPluginConfig, validateRoomPluginV2Manifest, validateRoomPluginV2Message,
+  canonicalPluginDescriptor, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, validateRoomPluginConfig, validateRoomPluginV2Manifest, validateRoomPluginV2Message,
   type RoomPluginJson, type RoomPluginV2CommandMessage, type RoomPluginV2CommandOutcomeMessage,
   type RoomPluginV2Manifest, type RoomPluginV2SnapshotMessage
 } from "@vrata/room-plugin-sdk";
-import type { PluginAction, ServerBinding } from "./configuration.js";
+import type { ExternalRequest, PluginAction, ServerBinding } from "./configuration.js";
 import type { Member } from "./room-bindings.js";
 import { runTransition, type TransitionHost } from "./transition.js";
-import { ExternalChannel } from "./external-channel.js";
+import { ExternalChannel, isExternalUuid, type RecoveryDispute } from "./external-channel.js";
 
 export interface Host extends Omit<TransitionHost, "manifest" | "actorGeneration"> {
   binding: ServerBinding;
@@ -17,7 +17,7 @@ export interface Host extends Omit<TransitionHost, "manifest" | "actorGeneration
   current(): boolean;
   member(member: Member): boolean;
   authorize(actor: Pick<Member, "session" | "token">, action: PluginAction, signal: AbortSignal,
-    receive?: (value: unknown) => void, write?: { command: RoomPluginV2CommandMessage; deadline: number }): Promise<number>;
+    receive?: (value: unknown) => void, write?: ExternalRequest): Promise<number>;
 }
 
 interface Position {
@@ -37,8 +37,12 @@ type Result = (Outcome & { until: number }) | { status: "busy" | "denied" | "fai
 
 // Reserve a full retry window at issuance, including keys whose command never arrives.
 const retryWindowMs = ROOM_PLUGIN_LIMITS.bindingLeaseMs;
+const commandDigest = (canonical: string) => createHash("sha256").update(canonical).digest("hex");
+const snapshotHash = (snapshot: RoomPluginV2SnapshotMessage) => commandDigest(canonicalPluginDescriptor(snapshot));
 const keyCapacity = Math.max(ROOM_PLUGIN_LIMITS.requestQueueSize,
   Math.ceil(ROOM_PLUGIN_LIMITS.requestsPerSecond * retryWindowMs / 1000));
+
+type RecoveryCut = Extract<Awaited<ReturnType<ExternalChannel["recover"]>>, { connection: string }>;
 
 interface Ticket {
   identityId: string;
@@ -48,20 +52,207 @@ interface Ticket {
   maxExternalRevision?: number;
   deadline: number;
   canonical?: string;
+  settledBefore?: RoomPluginV2SnapshotMessage;
+  recovered?: true;
   outcome?: Outcome;
 }
 
 class CommandKeys {
   private readonly tickets = new Map<string, Ticket>();
+  private readonly receipts = new Map<string, { digest: string; deadline: number }>();
   // Survives socket/queue replacement and ticket expiry. Only a definitive answer clears it.
-  pendingExternal?: string;
+  pendingExternal?: { id: string; ticket: Ticket; before: RoomPluginV2SnapshotMessage };
+  private readonly replaced = new Map<string, RoomPluginV2SnapshotMessage>();
+  private readonly incompleteHistory = new Set<string>();
+  private outstanding = new Set<string>();
+  private readonly disputed = new Map<string, {
+    channel: string; epoch: number; digest: string; revision?: number; snapshotDigest?: string; before?: RoomPluginV2SnapshotMessage
+  }>();
+  private overflow = false;
+
+  get blocked() {
+    return this.overflow || !!this.pendingExternal || this.outstanding.size > 0;
+  }
+
+  nextQuery() {
+    return this.pendingExternal?.id ?? this.outstanding.values().next().value;
+  }
+
+  beforeDispatch(id: string | undefined, channel: string) {
+    if (!id) return;
+    const before = this.pendingExternal?.id === id ? this.pendingExternal.before
+      : this.tickets.get(id)?.settledBefore ?? this.disputed.get(id)?.before;
+    return before?.channel === channel ? before : undefined;
+  }
+
+  matchesKnownCommand(command: RoomPluginV2CommandMessage) {
+    const id = command.commandId;
+    const ticket = this.pendingExternal?.id === id ? this.pendingExternal.ticket : this.tickets.get(id);
+    const original = ticket?.canonical;
+    const digest = this.disputed.get(id)?.digest ?? this.receipts.get(id)?.digest;
+    if (!original && !digest) return true;
+    const canonical = canonicalPluginDescriptor(command);
+    if ((!original || original === canonical) && (!digest || commandDigest(canonical) === digest)) return true;
+    // A conflicting private reply reopens even a publicly settled key. Discard its snapshot.
+    if (ticket?.settledBefore && original) this.disputeDispatch(command, ticket.settledBefore);
+    else if (this.rememberPending([id]) && digest && !this.disputed.has(id)) {
+      this.disputed.set(id, { channel: command.channel, epoch: command.epoch!, digest });
+    }
+    return false;
+  }
+
+  disputeDispatch(command: RoomPluginV2CommandMessage, before: RoomPluginV2SnapshotMessage) {
+    const id = command.commandId;
+    const ticket = this.pendingExternal?.id === id ? this.pendingExternal.ticket : this.tickets.get(id);
+    if (ticket?.canonical && !this.disputed.has(id) && this.rememberPending([id])) {
+      this.disputed.set(id, { channel: before.channel, epoch: before.epoch, before, digest: commandDigest(ticket.canonical) });
+    }
+  }
+
+  disputeRecovery(id: string, dispute: RecoveryDispute, current?: RoomPluginV2SnapshotMessage) {
+    if (!this.rememberPending([id])) return;
+    const { channel, epoch, revision, digest, snapshotDigest } = dispute;
+    const previous = this.disputed.get(id);
+    if (previous?.snapshotDigest) return;
+    const ticket = this.pendingExternal?.id === id ? this.pendingExternal.ticket : this.tickets.get(id);
+    const original = previous?.digest ?? this.receipts.get(id)?.digest
+      ?? (ticket?.canonical && commandDigest(ticket.canonical));
+    const before = previous?.before ?? this.beforeDispatch(id, channel);
+    const retained = this.replaced.get(this.snapshotKey(dispute));
+    const reference = retained ?? [before, current].find(view => view?.epoch === epoch && view.revision === revision);
+    // A substituted command cannot establish a reference view for the original one.
+    this.disputed.set(id, { channel: previous?.channel ?? channel, epoch: previous?.epoch ?? before?.epoch ?? epoch,
+      before, digest: original ?? digest, ...(!original || original === digest
+        ? { revision, snapshotDigest: reference ? snapshotHash(reference) : snapshotDigest } : {}) });
+  }
+
+  private snapshotKey({ channel, epoch, revision }: Pick<RoomPluginV2SnapshotMessage, "channel" | "epoch" | "revision">) {
+    return JSON.stringify([channel, epoch, revision]);
+  }
+
+  retainSnapshot(snapshot: RoomPluginV2SnapshotMessage, awaitingCut: boolean) {
+    if (this.overflow) return;
+    const key = this.snapshotKey(snapshot);
+    if (this.replaced.has(key)) return;
+    // Neither an empty pending list nor a public receipt rules out a later private lookup.
+    // Keep recent views between attempts, pinning the existing evidence during recovery.
+    if (this.replaced.size >= ROOM_PLUGIN_V2_LIMITS.arrayItems) {
+      if (awaitingCut || this.blocked) {
+        this.incompleteHistory.add(snapshot.channel);
+        return;
+      }
+      const [oldest, view] = this.replaced.entries().next().value!;
+      this.incompleteHistory.add(view.channel);
+      this.replaced.delete(oldest);
+    }
+    this.replaced.set(key, snapshot);
+  }
+
+  finishAttempt() {
+    this.pendingExternal = undefined;
+  }
+
+  agreesWithHistory(command: RoomPluginV2CommandMessage, snapshot: RoomPluginV2SnapshotMessage,
+    current: RoomPluginV2SnapshotMessage | undefined, known: (RoomPluginV2SnapshotMessage | undefined)[],
+    boundary?: RoomPluginV2SnapshotMessage) {
+    const id = command.commandId;
+    const dispute = this.disputed.get(id);
+    const sameRevision = dispute?.channel === snapshot.channel && dispute.epoch === snapshot.epoch
+      && dispute.revision === snapshot.revision;
+    if (sameRevision && dispute.snapshotDigest !== snapshotHash(snapshot)) return false;
+    const retained = this.replaced.get(this.snapshotKey(snapshot));
+    const prior = [retained, current, ...known, boundary].find(view => view?.epoch === snapshot.epoch && view.revision === snapshot.revision
+      && !isDeepStrictEqual(view, snapshot));
+    // A full history limits confirmation, but must never hide an observed contradiction.
+    if (!prior) {
+      // Only older revisions may have been lost. The recovery boundary alone cannot prove one.
+      return !this.incompleteHistory.has(snapshot.channel) || current?.epoch !== snapshot.epoch
+        || snapshot.revision >= current.revision || !!retained || sameRevision
+        || known.some(view => isDeepStrictEqual(snapshot, view));
+    }
+    // Keep the first known view even if polling advances or the queue is replaced.
+    this.disputeRecovery(id, { channel: prior.channel, epoch: prior.epoch, revision: prior.revision,
+      digest: commandDigest(canonicalPluginDescriptor(command)), snapshotDigest: snapshotHash(prior) });
+    return false;
+  }
+
+  rememberPending(ids: string[], confirmed?: string) {
+    // A later omission is not proof of settlement. Keep every observed key until a keyed confirmation.
+    // The catalog bounds an entire array, independently of local ticket issuance.
+    // If successive lists exceed that bound, a smaller list cannot repair the lost history.
+    if (this.overflow) return false;
+    const outstanding = new Set([...this.outstanding, ...ids]);
+    if (confirmed) outstanding.delete(confirmed);
+    if (outstanding.size > ROOM_PLUGIN_V2_LIMITS.arrayItems) {
+      this.overflow = true;
+      return false;
+    }
+    this.outstanding = outstanding;
+    return true;
+  }
+
+  reconcile(query: string | undefined, cut: RecoveryCut, identityId: string, participantId: string) {
+    const pending = this.pendingExternal?.id === query ? this.pendingExternal : undefined;
+    const ticket = pending?.ticket ?? (query ? this.tickets.get(query) : undefined);
+    const hasDecision = query && (cut.outcome || cut.digest);
+    const dispute = query && this.disputed.get(query);
+    // A receipt identifies the command, but cannot resolve a disputed view in the active epoch.
+    const unresolved = dispute && cut.digest && (cut.snapshot.channel !== dispute.channel
+      || cut.snapshot.epoch === dispute.epoch);
+    const decisionDigest = cut.digest ?? (cut.command && commandDigest(canonicalPluginDescriptor(cut.command)));
+    const matches = !unresolved && (!dispute || decisionDigest === dispute.digest)
+      && (!ticket || ((pending || ticket.settledBefore) && this.matches(ticket.canonical, cut)));
+    if (query && cut.digest && !ticket && matches) {
+      // A receipt carries no sender or expiry. Cover the full remaining retry window without granting access.
+      const now = performance.now();
+      this.prune(now);
+      const receipt = this.receipts.get(query);
+      if (receipt ? receipt.digest !== cut.digest : this.receipts.size >= ROOM_PLUGIN_V2_LIMITS.arrayItems) {
+        this.rememberPending([...cut.pending, query]);
+        return false;
+      }
+      this.receipts.set(query, { digest: cut.digest, deadline: now + retryWindowMs });
+    }
+    if (!this.rememberPending(cut.pending, hasDecision && matches ? query : undefined)) return false;
+    if (!query || !hasDecision) return true;
+    if (!matches) return false;
+    this.disputed.delete(query);
+    if (cut.outcome) this.retainSnapshot(cut.decisionSnapshot, true);
+    // A public receipt releases the writer, but the sender may fetch the private decision later.
+    if (ticket) {
+      ticket.settledBefore = cut.digest ? pending?.before ?? ticket.settledBefore : undefined;
+      ticket.outcome = cut.outcome;
+    } else if (cut.outcome && typeof cut.keyDeadline === "number" && performance.now() < cut.keyDeadline) {
+      // A lookup or a dependent command can be the first to confirm a pre-restart decision.
+      this.prune(performance.now());
+      if (this.tickets.size >= keyCapacity) return false;
+      this.tickets.set(query, { identityId, participantId, channel: cut.command.channel, epoch: cut.command.epoch!,
+        deadline: cut.keyDeadline, outcome: cut.outcome, recovered: true });
+      this.receipts.delete(query);
+    }
+    if (pending) this.pendingExternal = undefined;
+    return true;
+  }
+
+  private matches(canonical: string | undefined, cut: RecoveryCut) {
+    if (!canonical) return false;
+    return cut.digest ? commandDigest(canonical) === cut.digest
+      : !!cut.command && canonical === canonicalPluginDescriptor(cut.command);
+  }
+
+  private prune(now: number) {
+    for (const [id, receipt] of this.receipts) {
+      if (receipt.deadline <= now) this.receipts.delete(id);
+    }
+    // Recovered keys can expire before keys issued earlier by this process.
+    for (const [id, ticket] of this.tickets) {
+      if (ticket.deadline <= now) this.tickets.delete(id);
+    }
+  }
 
   issue(member: Member, channel: string, epoch: number, maxExternalRevision?: number) {
     const now = performance.now();
-    for (const [id, ticket] of this.tickets) {
-      if (ticket.deadline > now) break;
-      this.tickets.delete(id);
-    }
+    this.prune(now);
     if (this.tickets.size >= keyCapacity) return { status: "busy" } as const;
     const commandId = randomUUID();
     const { identityId, participantId } = member.session;
@@ -75,6 +266,10 @@ class CommandKeys {
     const { identityId, participantId } = member.session;
     if (ticket && ticket.identityId === identityId && ticket.participantId === participantId
       && ticket.channel === channel && performance.now() < ticket.deadline) return ticket;
+  }
+
+  has(id: string) {
+    return this.tickets.has(id);
   }
 }
 
@@ -153,10 +348,22 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
   const inFlight = new Map<Ticket, Promise<Result>>();
   const listeners = new Set<Notify>();
   const external = new Map<string, ExternalChannel>();
+  let connection: string | undefined;
+  const history = {
+    disputeRecovery: keys.disputeRecovery.bind(keys),
+    retainSnapshot: (snapshot: RoomPluginV2SnapshotMessage) =>
+      host.binding.externalCommandEnabled && keys.retainSnapshot(snapshot, !connection),
+    agreesWithHistory: keys.agreesWithHistory.bind(keys),
+    disputeDispatch: keys.disputeDispatch.bind(keys),
+    matchesKnownCommand: keys.matchesKnownCommand.bind(keys)
+  };
   for (const channel of manifest.channels ?? []) {
-    if (channel.owner === "external") external.set(channel.name, new ExternalChannel(host, channel, allowed, externalSnapshots));
+    if (channel.owner === "external") external.set(channel.name, new ExternalChannel(host, channel, allowed, externalSnapshots, history));
   }
   let readingOutcomes = 0;
+  let checkingFallbacks = 0;
+  const fallbackGrants = new WeakMap<Member, Map<string, Promise<number>>>();
+  const currentEpoch = (channel: string) => (externalSnapshots.get(channel) ?? positions.get(channel)?.snapshot)?.epoch;
 
   async function drain() {
     if (running) return;
@@ -225,11 +432,14 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
     const signal = AbortSignal.any([host.signal, socket, authority, ...(cancelled ? [cancelled] : [])]);
     const actor = { session, token: member.token };
     const id = request.kind === "outcome" ? request.commandId : command?.commandId;
-    const ticket = id ? keys.lookup(member, channel, id) : undefined;
-    if (request.kind !== "read" && (!ticket || (command && command.epoch !== ticket.epoch))) return { status: "invalid" };
+    let ticket = id ? keys.lookup(member, channel, id) : undefined;
+    const lookup = definition.owner === "external" && request.kind === "outcome"
+      && !keys.has(request.commandId) && isExternalUuid(request.commandId);
+    if (request.kind !== "read" && !lookup && (!ticket || (command && command.epoch !== ticket.epoch))) return { status: "invalid" };
     const current = () => live() && (!ticket || (performance.now() < ticket.deadline
-      && (externalSnapshots.get(channel) ?? positions.get(channel)?.snapshot)?.epoch === ticket.epoch));
+      && currentEpoch(channel) === ticket.epoch));
     if (ticket && command) {
+      if (ticket.recovered) return { status: "invalid" };
       // The displayed revision may lag behind a poll, but cannot come from a future decision.
       if (ticket.maxExternalRevision !== undefined && command.expectedRevision > ticket.maxExternalRevision) return { status: "invalid" };
       const canonical = canonicalPluginDescriptor(command);
@@ -237,16 +447,44 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
       if (ticket.canonical !== canonical) return { status: "invalid" };
     }
     const first = ticket && inFlight.get(ticket);
-    if (ticket && (!command || first || ticket.outcome || keys.pendingExternal === id)) {
+    const reconcile = !first && ((lookup && !ticket) || (ticket && (ticket.settledBefore || keys.pendingExternal?.id === id)));
+    // Busy/failed releases the client's command key. Only an unsent attempt can use that shortcut.
+    // A failed recovery grants no access. Share only concurrent checks for the same reader and channel.
+    const readStoredOutcome = async (): Promise<Result> => {
+      if (!current()) return { status: "denied" };
+      const grants = fallbackGrants.get(member) ?? new Map<string, Promise<number>>();
+      fallbackGrants.set(member, grants);
+      let grant = grants.get(channel);
+      if (!grant) {
+        // A busy lookup is retryable. A busy command would release a possibly applied key.
+        if (checkingFallbacks >= ROOM_PLUGIN_LIMITS.requestQueueSize) {
+          return { status: command ? "denied" : "busy" };
+        }
+        checkingFallbacks++;
+        grant = host.authorize(actor, { kind: "outcome", channel, senderIdentityId: identityId }, signal)
+          .catch(() => 0).finally(() => {
+            checkingFallbacks--;
+            grants.delete(channel);
+          });
+        grants.set(channel, grant);
+      }
+      const until = Math.min(await grant, ticket?.deadline ?? Infinity);
+      if (!current() || !(performance.now() < until)) return { status: "denied" };
+      return ticket?.outcome ? { ...structuredClone(ticket.outcome), until } : { status: "unknown", until };
+    };
+    const unavailable = (status: "busy" | "failed"): Result | Promise<Result> =>
+      definition.owner === "external" && (reconcile || first || ticket?.outcome || keys.pendingExternal?.id === id)
+        ? readStoredOutcome() : { status };
+    if (ticket && !reconcile && (!command || first || ticket.outcome || keys.pendingExternal?.id === id)) {
       // Join without taking another execution slot. Each reader needs its own fresh grant.
-      if (readingOutcomes >= ROOM_PLUGIN_LIMITS.requestQueueSize) return { status: "busy" };
+      if (readingOutcomes >= ROOM_PLUGIN_LIMITS.requestQueueSize) return unavailable("busy");
       readingOutcomes++;
       try {
         const completed = first && await first;
         if (!current()) return { status: "denied" };
         // Pin a retry to its attempt. A separate lookup reads the latest outcome after authorization.
         const attempt = command ? ticket.outcome ?? completed : undefined;
-        const pendingAttempt = command && keys.pendingExternal === id;
+        const pendingAttempt = command && keys.pendingExternal?.id === id;
         const grant = await host.authorize(actor, { kind: "outcome", channel, senderIdentityId: ticket.identityId }, signal);
         const until = Math.min(grant, ticket.deadline);
         if (!current() || !(performance.now() < until)) return { status: "denied" };
@@ -260,29 +498,68 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
       finally { readingOutcomes--; }
     }
 
-    if (waiting.size + Number(running) >= ROOM_PLUGIN_LIMITS.requestQueueSize) return { status: "busy" };
+    if (waiting.size + Number(running) >= ROOM_PLUGIN_LIMITS.requestQueueSize) return unavailable("busy");
     const execute = async (): Promise<Result> => {
       if (!current()) return { status: "denied" };
-      if (command && keys.pendingExternal) return { status: "busy" };
+      if (command && keys.blocked && definition.owner !== "external") return { status: "busy" };
       if (definition.owner === "external") {
-        if (!command || !ticket) return { status: "invalid" };
+        // A preceding command may have recovered this ticket while the retry was queued.
+        if (lookup && id && keys.has(id)) {
+          ticket = keys.lookup(member, channel, id);
+          if (!ticket) return { status: "invalid" };
+        }
+        if (ticket?.outcome) return readStoredOutcome();
+        const owner = external.get(channel)!;
+        const pending = keys.pendingExternal;
+        if (reconcile || keys.blocked || !connection) {
+          // A recovery request rotates the writer even if its response is lost.
+          connection = undefined;
+          const query = reconcile ? id : keys.nextQuery();
+          const before = keys.beforeDispatch(query, channel);
+          const recovery = await owner.recover(member, signal, query, before).catch(() => undefined);
+          if (recovery === "denied") return { status: "denied" };
+          const cut = recovery && "connection" in recovery && keys.pendingExternal === pending ? recovery : undefined;
+          if (recovery && !cut) keys.rememberPending(recovery.pending);
+          const reconciled = cut && keys.reconcile(query, cut, identityId, participantId);
+          if (lookup && id && reconciled && cut?.outcome) {
+            ticket = keys.lookup(member, channel, id);
+            if (!ticket) return { status: "invalid" };
+          }
+          if (!current()) return { status: "denied" };
+          if (!cut || !reconciled) return unavailable("busy");
+          if (!keys.blocked) connection = cut.connection;
+          if (reconcile) {
+            if (!cut.outcome) return { status: "unknown", until: Math.min(cut.until, ticket?.deadline ?? Infinity) };
+            if (!ticket?.outcome) return { status: "invalid" };
+            return { ...ticket.outcome, until: Math.min(cut.until, ticket.deadline) };
+          }
+          if (!connection) return { status: "busy" };
+        }
+        if (!command || !ticket || ticket.outcome) return { status: "invalid" };
         const before = externalSnapshots.get(channel)!;
-        keys.pendingExternal = command.commandId;
+        const attempt = keys.pendingExternal = { id: command.commandId, ticket, before };
         let value: unknown;
         let grant = await host.authorize(actor, { kind: "command", channel, operation: command.name }, signal,
-          result => { value = result; }, { command, deadline: ticket.deadline }).catch(() => 0);
+          result => { value = result; }, { command, deadline: ticket.deadline, connection }).catch(() => 0);
+        if (keys.pendingExternal !== attempt) return { status: "denied" };
         if (value && typeof value === "object" && "status" in value && value.status === "denied") {
-          keys.pendingExternal = undefined;
+          keys.finishAttempt();
           return { status: "denied" };
         }
+        if (host.signal.aborted) return { status: "denied" };
         // The owner's decision survives loss of the sender's read grant.
         const last = externalSnapshots.get(channel)!;
-        const outcome = external.get(channel)!.parseOutcome(command, value, before);
-        if (outcome) keys.pendingExternal = undefined;
+        const decision = owner.parseOutcome(command, value, before);
+        if (decision) {
+          keys.finishAttempt();
+          history.retainSnapshot(decision.decisionSnapshot);
+        }
+        const outcome = decision?.outcome;
         // A definitive reply settles the old POST, but cannot update or report into a new epoch.
         if (last.epoch !== ticket.epoch) return { status: "denied" };
         if (outcome) {
           if (outcome.snapshot && outcome.snapshot.revision > last.revision) {
+            history.retainSnapshot(last);
             externalSnapshots.set(channel, outcome.snapshot);
           }
           ticket.outcome = outcome;
@@ -359,7 +636,7 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
       const start = async () => {
         signal.removeEventListener("abort", cancel);
         try { resolve(await execute()); }
-        catch { resolve({ status: live() ? "failed" : "denied" }); }
+        catch { resolve(live() ? await unavailable("failed") : { status: "denied" }); }
         finally { if (ticket) inFlight.delete(ticket); }
       };
       waiting.add(start);
@@ -373,6 +650,7 @@ function createQueue(host: Host, manifest: RoomPluginV2Manifest, actorGeneration
 
   return {
     issueKey,
+    currentEpoch,
     external: (channel: string) => external.get(channel),
     watch(notify: Notify) {
       listeners.add(notify);

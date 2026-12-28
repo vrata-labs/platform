@@ -14,6 +14,11 @@ export type PluginAction =
   | { kind: "subscribe"; channel: string }
   | { kind: "outcome"; channel: string; senderIdentityId: string };
 
+// Allocate before crossing the API boundary, across queues, renewals and API replicas.
+let recoveryAttempt = 0;
+export type ExternalRequest = { command: RoomPluginV2CommandMessage; deadline: number; connection: string }
+  | { recover: true; commandId?: string };
+
 export interface ServerBinding {
   manifest: RoomPluginV2Manifest;
   externalCommandEnabled?: true;
@@ -89,7 +94,8 @@ export function createConfigurationReader(options: {
       token?: string;
       authorize?: object;
       readExternal?: true;
-      writeExternal?: { command: RoomPluginV2CommandMessage; expiresAtMs: number };
+      writeExternal?: { command: RoomPluginV2CommandMessage; expiresAtMs: number; keyExpiresAtMs: number; connection: string };
+      recoverExternal?: { attempt: number; commandId?: string };
     } = {}) {
       const { actor = session, token = sessionToken, module, authorize } = optionsForRequest;
       requestSignal.throwIfAborted();
@@ -98,7 +104,8 @@ export function createConfigurationReader(options: {
         headers: { "content-type": "application/json", "x-vrata-internal-token": internalToken! },
         body: JSON.stringify({ roomId, participantId: actor.participantId, sessionToken: token,
           pluginRequest: { roomInstance, sessionId: actor.sessionId, handler, module, authorize,
-            readExternal: optionsForRequest.readExternal, writeExternal: optionsForRequest.writeExternal } })
+            readExternal: optionsForRequest.readExternal, writeExternal: optionsForRequest.writeExternal,
+            recoverExternal: optionsForRequest.recoverExternal } })
       });
       if (response.status === 410 || response.status === 423) {
         void response.body?.cancel().catch(() => undefined);
@@ -140,7 +147,10 @@ export function createConfigurationReader(options: {
       snapshot, deadline, sessionDeadline,
       async authorize(binding: ServerBinding, actor: VerifiedRoomSessionV2, token: string, action: PluginAction,
         cancelled: AbortSignal, receive?: (value: unknown) => void,
-        write?: { command: RoomPluginV2CommandMessage; deadline: number }) {
+        external?: ExternalRequest) {
+        const write = external && "command" in external ? external : undefined;
+        const recoverExternal = external && "recover" in external
+          ? { attempt: ++recoveryAttempt, commandId: external.commandId } : undefined;
         const { bindingId, generation, packageId, artifactSha256, descriptorSha256 } = binding;
         const { identityId, authorityRevision, roomAdministratorAssignmentId } = actor;
         const expires = Math.min(leaseExpiresAtMs, actor.expiresAtSeconds * 1000);
@@ -160,16 +170,33 @@ export function createConfigurationReader(options: {
         try {
           const decision = async () => {
             // Translate a local key deadline back to API time without adding the configuration round trip.
-            const writeExternal = write && { command: write.command, expiresAtMs: snapshot.issuedAtMs + Math.floor(until - received) };
-            const response = await request(signal, { actor, token, writeExternal, readExternal: receive && !write ? true : undefined, authorize: {
+            const writeExternal = write && { command: write.command, connection: write.connection,
+              keyExpiresAtMs: snapshot.issuedAtMs + Math.floor(write.deadline - received),
+              expiresAtMs: snapshot.issuedAtMs + Math.floor(until - received) };
+            const response = await request(signal, { actor, token, writeExternal, recoverExternal,
+              readExternal: receive && !external ? true : undefined, authorize: {
               bindingId, generation, packageId, artifactSha256, descriptorSha256, revision, leaseExpiresAtMs: expires,
               identityId, authorityRevision, roomAdministratorAssignmentId: roomAdministratorAssignmentId ?? null, action
             } });
-            const result = await response.json() as { allowed: boolean; leaseExpiresAtMs: number; snapshot?: unknown; result?: unknown };
+            const result = await response.json() as { allowed: boolean; leaseExpiresAtMs: number; snapshot?: unknown;
+              result?: unknown; pending?: unknown; disputed?: unknown };
+            if (recoverExternal && result.allowed === false) {
+              receive?.({ pending: result.pending, disputed: result.disputed });
+              return 0;
+            }
             if (result.allowed !== true || result.leaseExpiresAtMs !== expires || signal.aborted) return 0;
             if (write) receive?.(result.result);
+            // Recovery may still fence writes after the grant lapses. Only a live grant permits disclosure.
+            if (recoverExternal) {
+              const cut = result.result as { keyExpiresAtMs?: number } | undefined;
+              // Charge the configuration round trip against the original key, just like the lease.
+              const expiry = cut?.keyExpiresAtMs;
+              const keyDeadline = expiry !== undefined && Number.isSafeInteger(expiry)
+                ? started + (expiry - snapshot.issuedAtMs) : undefined;
+              receive?.({ ...cut, keyDeadline });
+            }
             if (performance.now() >= until) return 0;
-            if (!write) receive?.(result.snapshot);
+            if (!write && !recoverExternal) receive?.(result.snapshot);
             return until;
           };
           return await Promise.race([decision(), new Promise<number>(resolve => {
