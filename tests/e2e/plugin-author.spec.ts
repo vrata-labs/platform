@@ -7,14 +7,14 @@ import { withCleanup } from "./test-cleanup";
 import { randomUUID } from "node:crypto";
 import { test, expect } from "playwright/test";
 import type { AuthorHttpPackage, AuthorHttpSession } from "../../apps/api/src/plugins/author-http.test-helper.js";
-import { assertDenied, assertPublicDto, bearer, browserContent, createExternalAuthorProject, downloadPublicSdk,
+import { assertDenied, assertPublicDto, assertReadOnlyPlugins, bearer, browserContent, buildClientExample, createExternalAuthorProject, downloadPublicSdk,
   inviteTokenFromLink, nativeMarker, pluginPath, privateHttp, sha256, startIsolatedAuthorApi, type ExternalArtifact } from "./plugin-author-scenarios";
 
 // Override CI's retained-on-failure trace too: private invitations, RS2, source and
 // arbitrary flat config may only live in memory/the cleaned external author project.
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-test("T05 isolated v2 API author installs external CLI artifacts; admitted browsers receive only exact bound bytes", async ({ page, request }) => {
+test("T05 isolated v2 API author installs external CLI artifacts; admitted browsers receive only exact bound bytes", { tag: "@plugin-v1" }, async ({ page, request }) => {
   test.setTimeout(240_000);
   const api = await startIsolatedAuthorApi();
   let author: Awaited<ReturnType<typeof createExternalAuthorProject>> | undefined;
@@ -45,6 +45,8 @@ test("T05 isolated v2 API author installs external CLI artifacts; admitted brows
       return { ...admitted.json<AuthorHttpSession>(), inviteToken };
     }
     const host = await session("host");
+    const trainer = await buildClientExample(request, "local-trainer");
+    await assertReadOnlyPlugins(api.base, roomId, host.token, trainer.bytes);
     const member = await session("member");
     const guest = await session("guest");
     for (const [session, role] of [[host, "host"], [member, "member"], [guest, "guest"]] as const) {
@@ -184,7 +186,7 @@ test("T05 isolated v2 API author installs external CLI artifacts; admitted brows
   }
 });
 
-test("local v2 installation in the room and /admin: consent, stale revision, viewer and v1 coexistence", async ({ browser, page, request }) => {
+test("local v2 installation in the room and /admin: consent, stale revision, viewer and v1 coexistence", { tag: "@plugin-coexistence" }, async ({ browser, page, request }) => {
   test.setTimeout(240_000);
   const fixture = await startLightSceneRoomPluginFixture();
   const sdk: typeof import("../../packages/room-plugin-sdk/dist/artifact.js") =
@@ -199,6 +201,8 @@ test("local v2 installation in the room and /admin: consent, stale revision, vie
   }
   const cleanup: Array<() => Promise<unknown>> = [() => fixture.close()];
   await withCleanup(async () => {
+    const floor = async () => (await privateHttp(fixture.origin, "/health")).json<{ features: { roomPluginSchemaVersion: number } }>().features.roomPluginSchemaVersion;
+    expect(await floor()).toBe(1);
     expect(fixture.schema).toMatch(/^template_e2e_[0-9a-f]{32}$/);
     const { Pool } = createRequire(resolve("apps/api/package.json"))("pg");
     const pool = new Pool({ connectionString: process.env.VRATA_TEST_POSTGRES_URL, options: `-c search_path=${fixture.schema},public` });
@@ -207,6 +211,7 @@ test("local v2 installation in the room and /admin: consent, stale revision, vie
       expect(owner.rows).toEqual([{ schema: fixture.schema, owner: fixture.schema }]);
       expect((await pool.query("update room_identity_protocol_policy set room_plugin_schema_version=2 where singleton and minimum_protocol=2")).rowCount).toBe(1);
     } finally { await pool.end(); }
+    expect(await floor()).toBe(2);
     const author = await createExternalAuthorProject(await downloadPublicSdk(request));
     cleanup.unshift(() => author.close());
     const legacy = await author.build("external.legacy");

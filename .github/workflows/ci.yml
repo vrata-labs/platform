@@ -325,7 +325,9 @@ jobs:
         run: |
           mapfile -t specs < <(node tools/e2e-shard.mjs "${{ matrix.shard }}" "${{ strategy.job-total }}")
           test "${#specs[@]}" -gt 0
+          test ! -e "test-results/$PLAYWRIGHT_REPORT_NAME.json"
           pnpm test:e2e -- "${specs[@]}"
+          node tools/check-plugin-coverage.mjs "test-results/$PLAYWRIGHT_REPORT_NAME.json" "${{ matrix.shard }}" "${{ strategy.job-total }}"
 
       - name: Upload Playwright artifacts
         if: always()

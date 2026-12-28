@@ -1,8 +1,12 @@
 import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { expect } from "playwright/test";
+import { expect, test } from "playwright/test";
+import { roomSceneManifestPath } from "../../packages/shared-types/src/room-scene-library";
+import { ROOM_PLUGIN_EXTERNAL_ACCEPT } from "../../packages/room-plugin-sdk/src/local-binding";
 import { createStoredZip } from "../../apps/api/src/stored-zip";
-import { bearer, inviteTokenFromLink, privateHttp, sha256 } from "./plugin-author-scenarios";
+import { bearer, inviteTokenFromLink, pluginPath, privateHttp, sha256 } from "./plugin-author-scenarios";
+import { cleanupAll } from "./test-cleanup";
 import type { RoomPluginOrigin } from "./room-plugin-fixture";
 
 type FixtureModel = "assembly" | "machine" | "motion";
@@ -69,9 +73,85 @@ async function assemblyArchive(mode: FixtureModel) {
     { name: "scene.glb", content: Buffer.from(await new NodeIO().writeBinary(doc)) }]);
 }
 
-export async function bindAssemblyScene({ origin, adminToken }: RoomPluginOrigin, roomId: string, mode: FixtureModel = "assembly") {
+type Scenario = FixtureModel | "profile-plain" | "profile-anchor" | "profile-external";
+
+// The reference catalog permits no new rooms with an editable scene. Use
+// only our disabled Wave 2 fixtures, seeded before catalog activation.
+export async function prepareAssemblyRoom({ origin, adminToken }: RoomPluginOrigin, scenario: Scenario,
+  cleanup: Array<() => Promise<unknown>>) {
+  const roomId = `qa-legacy-plugin-${scenario}-${test.info().retry}`;
   const admin = { "x-vrata-admin-token": adminToken };
   const room = `/api/rooms/${roomId}`;
+  const existing = await privateHttp(origin, room, "GET", admin);
+  expect(existing.status, `Seed ${roomId} before catalog activation`).toBe(200);
+  const metadata = existing.json();
+  expect(metadata).toMatchObject({ roomId, name: `Legacy QA plugin-${scenario}`, tenantId: "demo-tenant",
+    templateId: "meeting-room-basic", templateVersion: "0.1.0", roomType: "standard", status: "disabled" });
+  const mode = scenario === "profile-external" ? "motion" :
+    scenario === "profile-anchor" || scenario === "profile-plain" ? "machine" : scenario;
+  const archive = await assemblyArchive(mode);
+  if (metadata.currentOwnerParticipantId) {
+    expect(metadata.sceneBundleUrl).toBe(roomSceneManifestPath(roomId, sha256(archive)));
+  }
+  const call = (path: string, method = "GET", body?: unknown) =>
+    privateHttp(origin, pluginPath(roomId, method === "PUT" ? path : `${path}?schemaVersion=2`), method,
+      { ...admin, accept: ROOM_PLUGIN_EXTERNAL_ACCEPT }, body);
+  async function library() {
+    const result = await call("packages");
+    expect(result.status).toBe(200);
+    return result.json<{ revision: number; bindings: { pluginId: string; enabled: boolean; packageId: string;
+      version: string; artifactSha256: string; config: unknown }[] }>();
+  }
+  async function clearPlugins() {
+    const { bindings, revision } = await library();
+    expect(bindings.length).toBeLessThanOrEqual(1);
+    for (const { pluginId, enabled, packageId, version, artifactSha256, config } of bindings) {
+      const path = `bindings/${pluginId}`;
+      let expectedRevision = revision;
+      if (enabled) {
+        const disabled = await call(path, "PUT", { expectedRevision, schemaVersion: 2, packageId, version,
+          artifactSha256, config, enabled: false, approvedCapabilities: [] });
+        expect(disabled.status).toBe(200);
+        expectedRevision = disabled.json<{ revision: number }>().revision;
+      }
+      expect((await call(path, "DELETE", { expectedRevision })).status).toBe(200);
+    }
+    // Deleting an immutable version prevents reinstall. Retain the inert
+    // artifact; the next upload verifies the same version and digest.
+    expect((await library()).bindings).toHaveLength(0);
+  }
+  async function revokeInvites() {
+    const response = await privateHttp(origin, `${room}/invites`, "GET", admin);
+    expect(response.status).toBe(200);
+    for (const item of response.json<{ items: { inviteId: string; revokedAt?: string }[] }>().items) {
+      if (!item.revokedAt) expect((await privateHttp(origin, `${room}/invites/${item.inviteId}/revoke`, "POST", admin)).status).toBe(200);
+    }
+  }
+  const name = `${metadata.name} ${randomUUID()}`;
+  const claim = await privateHttp(origin, room, "PATCH", admin, {
+    name, expectedRoom: { name: metadata.name, status: "disabled" },
+    visibility: "private", guestAllowed: true, status: "active", disabledAt: null, disabledBy: null
+  });
+  expect(claim.status).toBe(200);
+  expect(claim.json()).toMatchObject({ name, status: "active" });
+  async function assertOwner() {
+    const current = await privateHttp(origin, room, "GET", admin);
+    expect(current.status).toBe(200);
+    expect(current.json()).toMatchObject({ name, status: "active" });
+  }
+  cleanup.unshift(() => cleanupAll([
+    async () => { await assertOwner(); await clearPlugins(); },
+    async () => { await assertOwner(); await revokeInvites(); },
+    async () => {
+      await assertOwner();
+      expect((await privateHttp(origin, `${room}/disable`, "POST", admin)).status).toBe(200);
+      expect((await privateHttp(origin, room, "PATCH", admin, {
+        expectedRoom: { name, status: "disabled" }, name: metadata.name
+      })).status).toBe(200);
+    }
+  ]));
+  await clearPlugins();
+  if (metadata.currentOwnerParticipantId) return roomId;
   const page = `/api/v1/rooms/${roomId}`;
   const invite = await privateHttp(origin, `${room}/invites`, "POST", admin, { role: "member" });
   expect(invite.status).toBe(201);
@@ -85,15 +165,15 @@ export async function bindAssemblyScene({ origin, adminToken }: RoomPluginOrigin
   const session = await privateHttp(origin, `${page}/page-session`, "POST", {}, { identityCredential });
   expect(session.status).toBe(201);
   const owner = bearer(session.json<{ token: string }>().token);
-  const archive = await assemblyArchive(mode);
-  const library = `${page}/admin/scene-versions`;
-  const uploaded = await privateHttp(origin, `${library}?version=v1`, "POST", { ...owner, "content-type": "application/zip" }, archive);
+  const versions = `${page}/admin/scene-versions`;
+  const uploaded = await privateHttp(origin, `${versions}?version=v1`, "POST", { ...owner, "content-type": "application/zip" }, archive);
   expect(uploaded.status).toBe(201);
-  const current = await privateHttp(origin, library, "GET", owner);
+  const current = await privateHttp(origin, versions, "GET", owner);
   expect(current.status).toBe(200);
   const { binding } = current.json<{ binding: { revision: string; active: unknown } }>();
   const result = await privateHttp(origin, `${page}/admin/scene-binding`, "PATCH", owner, {
     expectedRevision: binding.revision, expectedActive: binding.active, target: { source: "library", archiveSha256: sha256(archive) }
   });
   expect(result.status).toBe(200);
+  return roomId;
 }

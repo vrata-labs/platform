@@ -101,6 +101,13 @@ export async function enterPluginRoom(browser: Browser, value: RoomPluginOrigin,
     });
     await expect.poll(() => page.evaluate(() => (window as any).__VRATA_DEBUG__?.sceneBundleState), { timeout: 90_000 }).toBe("loaded");
     await expect.poll(() => page.evaluate(() => (window as any).__VRATA_DEBUG__?.roomStateConnected), { timeout: 30_000 }).toBe(true);
+    if (roomId.startsWith("qa-legacy-plugin-") && role === "host" && session.role === "member") {
+      await expect.poll(async () => (await privateHttp(value.origin, `/api/rooms/${roomId}/host/transfer`, "POST",
+        { "x-vrata-admin-token": value.adminToken }, { participantId: session.participantId })).status,
+        { timeout: 20_000 }).toBe(200);
+      await expect.poll(() => page.evaluate(() => (window as any).__VRATA_DEBUG__?.access?.role),
+        { timeout: 20_000 }).toBe("host");
+    }
     return { page, context, requests, session, roomId };
   } catch (error) {
     await cleanupAll([() => context.close()], { error });

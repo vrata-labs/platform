@@ -13,8 +13,8 @@ import { createDocumentSurfaceGuard, SurfaceHandlerReplaced } from "../document-
 import { latestVerifiedRoomSession, type VerifiedRoomSessionV2 } from "../identity-v2-session.js";
 import { createConfigurationReader, type PluginAction, type ServerBinding } from "./configuration.js";
 import { createRoomBindings, type ActiveBinding, type Member } from "./room-bindings.js";
-import { createPluginMessages, pluginQueueObservers } from "./messages.js";
-import { startRoomStateService } from "../index.js";
+import { createPluginMessages, motionFrameMinBytes, observeProfileQueue, pluginQueueObservers, profileWriteRate, sendRoomFrame } from "./messages.js";
+import { applyAvatarReliableState, applyParticipantUpdate, connectParticipant, createRoomStateServer, relayAvatarPoseFrame, startRoomStateService } from "../index.js";
 
 const session: VerifiedRoomSessionV2 = {
   roomId: "room", tenantId: "tenant", roomInstance: "a".repeat(32), participantId: "member", identityId: "id",
@@ -625,7 +625,7 @@ interface WireFrame {
   room?: { participants: { participantId: string; seq: number }[] };
 }
 
-async function wire(t: TestContext) {
+async function wire(t: TestContext, profileRate = 0) {
   const assignment = { roomAdministratorRevision: 1, roomAdministratorAssignmentId: randomUUID() };
   let admitAdmin!: () => void;
   const admission = new Promise<void>(resolve => { admitAdmin = resolve; });
@@ -668,7 +668,9 @@ async function wire(t: TestContext) {
   });
   api.listen(0, "127.0.0.1");
   await once(api, "listening");
-  const env = { API_INTERNAL_URL: process.env.API_INTERNAL_URL, VRATA_INTERNAL_SERVICE_TOKEN: process.env.VRATA_INTERNAL_SERVICE_TOKEN };
+  const env = { API_INTERNAL_URL: process.env.API_INTERNAL_URL, VRATA_INTERNAL_SERVICE_TOKEN: process.env.VRATA_INTERNAL_SERVICE_TOKEN,
+    ROOM_PLUGIN_PROFILE_BYTES_PER_SECOND: process.env.ROOM_PLUGIN_PROFILE_BYTES_PER_SECOND };
+  process.env.ROOM_PLUGIN_PROFILE_BYTES_PER_SECOND = String(profileRate);
   process.env.API_INTERNAL_URL = `http://127.0.0.1:${(api.address() as { port: number }).port}`;
   process.env.VRATA_INTERNAL_SERVICE_TOKEN = "wire-fixture";
   const server = startRoomStateService(0, { readIdentityPolicy: async () => ({ minimumProtocolVersion: 2, roomRequiresV2: true }) });
@@ -698,11 +700,11 @@ async function wire(t: TestContext) {
     }
     assert.fail("plugin socket timeout");
   };
-  const connect = async (participantId: string, roomId = "room") => {
+  const connect = async (participantId: string, roomId = "room", slow = false) => {
     let transport!: Duplex;
     server.once("upgrade", (_, socket) => { transport = socket; });
     const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}?roomId=${roomId}&participantId=${participantId}`;
-    const socket = new WebSocket(`${url}&accessToken=rs2.fixture`);
+    const socket = new WebSocket(`${url}&accessToken=rs2.fixture`, { headers: slow ? { "x-vrata-slow-viewer": "1" } : {} });
     sockets.push(socket);
     const frames: WireFrame[] = [];
     socket.on("message", data => frames.push(JSON.parse(String(data))));
@@ -749,6 +751,126 @@ async function wire(t: TestContext) {
   };
   return { connect, checks, second, wait };
 }
+
+test("profile limits single and batched TCP writes through completion only for the selected viewer", async t => {
+  assert.equal(profileWriteRate(), 0);
+  assert.throws(() => profileWriteRate("-1"));
+  const { connect, wait } = await wire(t, 8192);
+  const fast = await connect("fast");
+  const slow = await connect("slow", "room", true);
+  assert.ok(slow.frames.some(f => f.type === "profile_write_rate"));
+  assert.ok(!fast.frames.some(f => f.type === "profile_write_rate"));
+  // Two real text frames of 2048 bytes each, the second split across corked writes.
+  const frame = Buffer.concat([Buffer.from([0x81, 126, 7, 252]), Buffer.from('{"type":"probe"}'.padEnd(2044))]);
+  const start = performance.now();
+  const finished: number[] = [];
+  const record = () => { finished.push(performance.now() - start); };
+  slow.transport.write(frame, record);
+  slow.transport.cork();
+  slow.transport.write(frame.subarray(0, 4));
+  slow.transport.write(frame.subarray(4), record);
+  slow.transport.uncork();
+  fast.transport.write(frame);
+  const count = (viewer: typeof slow) => viewer.frames.filter(f => f.type === "probe").length;
+  await wait(() => count(fast) === 1);
+  assert.equal(count(slow), 0);
+  assert.deepEqual(finished, []);
+  await wait(() => count(slow) === 2 && finished.length === 2);
+  assert.ok(finished[0] >= 250 && finished[1] >= 500);
+  slow.socket.send(JSON.stringify({ type: "profile_queue" }));
+  await wait(() => slow.frames.some(f => f.type === "profile_queue"));
+});
+
+test("70 seconds at 8 KiB/s: presence and pose bursts cannot displace reliable responses", t => {
+  const member = fixture(t).rooms.join(session, "first")!;
+  const room = createRoomStateServer();
+  const writes: Array<{ remaining: number; finish(): void }> = [];
+  let replies = 0, reliable = 0, moving = false, revision = 0, echoes = 0;
+  const transport = {
+    OPEN: WebSocket.OPEN, readyState: WebSocket.OPEN, bufferedAmount: 0,
+    terminate() { assert.fail("profile queue overflow"); },
+    send(data: string, done: () => void) {
+      const size = Buffer.byteLength(data) + 4;
+      this.bufferedAmount += size;
+      writes.push({ remaining: size, finish() {
+        const frame = JSON.parse(data);
+        if (frame.status === "ready") replies++;
+        if (frame.status === "snapshot") revision = frame.snapshot.revision;
+        if (frame.reliableState?.avatarId === "profile") reliable++;
+        done();
+      } });
+    }
+  };
+  const socket = transport as unknown as WebSocket;
+  const metrics = observeProfileQueue(socket);
+  const dispatch = createPluginMessages(socket);
+  const actors = [randomUUID(), randomUUID(), randomUUID()];
+  const peer = (id: string) => ({ OPEN: WebSocket.OPEN, readyState: WebSocket.OPEN, bufferedAmount: 1,
+    send(data: string) {
+      if (JSON.parse(data).reliableState?.participantId === id) echoes++;
+    } }) as unknown as WebSocket;
+  for (const id of actors) connectParticipant(room, "room", id, peer(id));
+  connectParticipant(room, "room", "slow", socket);
+  const hand = { x: 0, y: 1, z: 2, gesture: 0 };
+  function transmit(budget: number) {
+    while (writes.length && budget > 0) {
+      const bytes = Math.min(writes[0].remaining, budget);
+      transport.bufferedAmount -= bytes;
+      budget -= bytes;
+      writes[0].remaining -= bytes;
+      if (!writes[0].remaining) writes.shift()!.finish();
+    }
+  }
+  for (let tick = 0; tick < 2800; tick++) {
+    if (tick === 1600) {
+      const late = randomUUID();
+      actors.push(late);
+      connectParticipant(room, "room", late, peer(late));
+    }
+    const state = { avatarId: "desktop-standard", recipeVersion: 1, inputMode: "desktop",
+      seated: false, muted: true, audioActive: false, updatedAt: new Date(tick * 25).toISOString() };
+    for (const participantId of actors) {
+      if (tick % 5 === 0) {
+        const transform = { x: 0, y: 0, z: 4, yaw: 0 };
+        applyParticipantUpdate(room, "room", { participantId, seq: tick + 1, clientTimeMs: tick * 25,
+          displayName: "Observer", mode: "desktop", rootTransform: transform, bodyTransform: { ...transform, y: .92 },
+          headTransform: { ...transform, y: 1.6, pitch: 0 }, audioJoined: false, muted: true, speaking: false,
+          activeMedia: { audio: false, screenShare: false }, updatedAt: state.updatedAt });
+        applyAvatarReliableState(room, "room", participantId, { ...state, participantId });
+      }
+      if (tick % 2 === 0) relayAvatarPoseFrame(room, "room", participantId, { seq: tick, sentAtMs: tick * 25, flags: 0,
+        root: { ...hand, yaw: 0, vx: 0, vz: 0 }, head: hand, leftHand: hand, rightHand: hand,
+        locomotion: { mode: 0, speed: 0, angularVelocity: 0 } });
+    }
+    if (!moving && tick % 2 === 0) {
+      moving = true;
+      sendRoomFrame(socket, '{"status":"measurement"}'.padEnd(1024), () => { moving = false; });
+    }
+    if (tick % 20 === 0) {
+      applyAvatarReliableState(room, "room", actors[0], { ...state, participantId: actors[0], avatarId: "profile", muted: tick % 40 === 0 });
+    }
+    if (tick % 40 === 2) {
+      sendRoomFrame(socket, JSON.stringify({ type: "room_plugin", status: "snapshot",
+        snapshot: { epoch: 1, revision: Math.floor(tick / 40) + 1 } }).padEnd(512));
+      const frame = { version: 1, kind: "hello", requestId: String(tick) };
+      dispatch(frame, JSON.stringify(frame), member);
+    }
+    transmit(8192 / 40);
+  }
+  assert.equal(echoes, (70 * 3 + 30) * 8 + 140);
+  assert.equal(revision, 70);
+  assert.equal(replies, 70);
+  // The final ordinary echo has only half a second before the measurement ends.
+  transmit(8192);
+  assert.equal(reliable, 140);
+  t.diagnostic(JSON.stringify(metrics()));
+  assert.ok(metrics().maxBytes < ROOM_PLUGIN_LIMITS.messageBytes * ROOM_PLUGIN_LIMITS.requestQueueSize);
+});
+
+test("a viewer cannot activate the profile on a default server", async t => {
+  const viewer = await (await wire(t)).connect("slow", "room", true);
+  assert.ok(!viewer.frames.some(f => f.type === "profile_write_rate"));
+});
 
 test("plugin sockets: reject malformed bytes and JSON without logging the body", async t => {
   const { connect } = await wire(t);
@@ -1113,30 +1235,37 @@ test("external motion shares a cut, coalesces only unsent samples and fences rew
     advance(intervalMs);
     await new Promise(resolve => setImmediate(resolve));
   };
+  assert.equal(motionFrameMinBytes(), 0);
+  for (const invalid of ["-1", "1.5", "NaN", "999999"]) assert.throws(() => motionFrameMinBytes(invalid));
   function viewer(actor: typeof first, slow: boolean) {
+    const sizes: number[] = [];
     const frames: (WireFrame & { seriesId?: string; measurement?: Frame["measurement"] })[] = [];
     const held: (() => void)[] = [];
     const socket = { readyState: WebSocket.OPEN, OPEN: WebSocket.OPEN, bufferedAmount: 0, holdAll: false, terminated: false,
       terminate() { this.terminated = true; },
       send(data: string, done: () => void) {
         const body = JSON.parse(data);
+        if (body.measurement) sizes.push(Buffer.byteLength(data));
         frames.push(body);
         if (socket.holdAll || (slow && body.measurement)) held.push(done);
         else done();
       } };
-    const dispatch = createPluginMessages(socket as unknown as WebSocket);
+    const dispatch = createPluginMessages(socket as unknown as WebSocket, slow ? motionFrameMinBytes("1024") : 0);
     const send = (kind: string, input?: ReturnType<typeof add>) => {
       const request = { ...fields, kind, input };
       dispatch(request, JSON.stringify(request), actor);
     };
     send("subscribe");
-    return { frames, send, socket, release: () => held.shift()!(), drain() { while (held.length) held.shift()!(); },
+    return { frames, sizes, send, socket, release: () => held.shift()!(), drain() { while (held.length) held.shift()!(); },
       samples: () => frames.flatMap(f => f.measurement ? [`${f.measurement.seriesId}${f.measurement.seq}`] : []) };
   }
   const slow = viewer(first, true);
   const fast = viewer(second, false);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(slow.frames.map(f => f.status), ["snapshot", "motion_snapshot", "measurement"]);
+  assert.deepEqual(slow.sizes, [1024]);
+  assert.equal(fast.sizes[0], Buffer.byteLength(JSON.stringify(fast.frames.at(-1))));
+  assert.ok(fast.sizes[0] < 1024);
   assert.equal(reads, 1);
   await tick(frame("a", origin, 2));
   await tick(frame("a", origin, 3));

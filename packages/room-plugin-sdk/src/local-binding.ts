@@ -158,12 +158,13 @@ export function channelRequirements(manifest: RoomPluginV2Manifest, moving?: Rea
     ? { ...req, resource: req.resource ?? req.name } : req);
 }
 
-const offers = (["input.ui", "view.ui", "shared.snapshot.read", "motion.stream.read", "motion.bind", "shared.command.send"] as const).map(capability => {
+const offers = (["input.ui", "view.ui", "view.scene", "shared.snapshot.read", "motion.stream.read", "motion.bind", "shared.command.send"] as const).map(capability => {
   const { supportedVersions: versions, access } = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
   return { capability, versions, access };
 });
 export function externalCapabilities(writes: boolean, motion: boolean) {
-  return offers.filter(c => (writes || c.capability !== "shared.command.send") && (motion || (c.capability !== "motion.stream.read" && c.capability !== "motion.bind")));
+  return offers.filter(c => (writes || c.capability !== "shared.command.send") &&
+    (motion ? c.capability !== "view.scene" : c.capability !== "motion.stream.read" && c.capability !== "motion.bind"));
 }
 
 function invalid(): never { fail("invalid_data"); }
@@ -187,13 +188,16 @@ function externalDescriptor(manifest: RoomPluginV2Manifest, policy: LocalPluginP
   const bound = new Set<string>();
   for (const ref of resources) {
     const active = selection.byName[ref.logicalName];
+    if (active?.capability !== ref.capability || active.status !== "enabled") invalid();
+    // Snapshot-driven clients may animate clips, never write stream poses.
+    if (ref.capability === "view.scene" && ref.property === "clip" && !moving.size) continue;
     // A fallback has no stream assignment of its own.
-    if (ref.capability !== "motion.bind" || active?.capability !== ref.capability || active.status !== "enabled") invalid();
+    if (ref.capability !== "motion.bind") invalid();
     const stream = manifest.capabilities?.find(req => req.name === ref.logicalName)?.resource;
     if (!stream || !moving.has(stream) || bound.has(stream) || ref.property !== "pose") invalid();
     bound.add(stream);
   }
-  if (resources.length && (bound.size !== moving.size || new Set(resources.map(ref => ref.hostResource)).size !== bound.size)) invalid();
+  if (resources.length && (bound.size !== moving.size || new Set(resources.map(ref => ref.hostResource)).size !== resources.length)) invalid();
   const capabilities = selection.enabledCapabilities;
   const streams = selection.capabilities.filter(c => c.capability === "motion.stream.read");
   // The reader and room require an explicit stream contract for each moving channel.

@@ -2092,7 +2092,8 @@ test("PostgreSQL bootstrap requires its original installation even after restore
   const { stagingTemplateRooms } = await import(new URL("../../../../tools/seed-staging-template-fixtures.mjs", import.meta.url).href);
   const fixtures = await stagingTemplateRooms();
   await assert.rejects(storage.bootstrapPluginDatabase(database, async client => {
-    assert.equal((await client.query("select 1 from rooms where room_id like 'qa-legacy-%'")).rowCount, 30);
+    assert.deepEqual((await client.query("select room_id from rooms where room_id like 'qa-legacy-%'")).rows
+      .map(row => row.room_id).sort(), fixtures.map((room: { roomId: string }) => room.roomId).sort());
     throw new Error("abort activation");
   }, fixtures), /abort activation/);
   assert.equal((await pool.query("select to_regclass('rooms') as rooms")).rows[0].rooms, null);
@@ -2261,7 +2262,7 @@ test("PostgreSQL bootstrap requires its original installation even after restore
         if (options.method === "POST") throw new Error("missing bootstrap room");
         return fetch(url, options);
       });
-    process.exit(rooms.length === 30 ? 0 : 1);
+    process.exit(rooms.length === ${fixtures.length} ? 0 : 1);
   `], { cwd: new URL("../../../../", import.meta.url), stdio: "ignore", timeout: 15000,
     env: { NODE_ENV: "test", POSTGRES_URL: connectionHref, STATE_TOKEN_SECRET: randomUUID(), CONTROL_PLANE_ADMIN_TOKEN: randomUUID() } });
   await storage.init();

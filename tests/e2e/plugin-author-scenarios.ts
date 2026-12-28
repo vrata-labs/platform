@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { access, cp, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { join, relative, resolve } from "node:path";
 import type { TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -13,6 +14,22 @@ export const nativeMarker = "__T05_NATIVE_AUTHOR_EXECUTED__";
 export const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 export const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
 export const pluginPath = (roomId: string, suffix: string) => `/api/rooms/${encodeURIComponent(roomId)}/plugins/${suffix}`;
+
+/** A valid v2 upload must be refused without leaving a package or executable binding. */
+export async function assertReadOnlyPlugins(origin: string, roomId: string, token: string, artifact: Buffer) {
+  const call = (path: string, bytes?: Buffer) => privateHttp(origin, pluginPath(roomId, path),
+    bytes ? "POST" : "GET", bearer(token), bytes);
+  assertDenied(await call("packages?schemaVersion=2", artifact), 409, "plugin_invalid_transition");
+  for (const path of ["packages?schemaVersion=2", "runtime?schemaVersion=2&publicInputs=1"]) {
+    const response = await call(path);
+    expect(response.status).toBe(200);
+    const view = response.json<{ schemaVersion: number; bindings: unknown[]; packages?: unknown[]; local?: unknown }>();
+    expect(view.schemaVersion).toBe(2);
+    expect(view.local).toBeUndefined();
+    expect(view.bindings.length).toBe(0);
+    if (path.startsWith("packages")) expect(view.packages?.length).toBe(0);
+  }
+}
 
 /** Public author acceptance on an activated floor, through HTTP only: genuine v2 invitations, an
  * external CLI artifact and owned cleanup. Storage and quota internals stay in isolated tests. */
@@ -470,17 +487,35 @@ export function dispose() {}`}
       const { id, version } = JSON.parse(await readFile(join(example, "manifest.json"), "utf8"));
       const ownerRules = name === "chess" || name === "vodohod"
         ? await readFile(join(example, name === "chess" ? "room.js" : "owner.js")) : undefined;
-      if (name === "chess") {
+      if (name === "chess" || name === "machine") {
         const { roomSha256, clientSha256, ...manifest } = JSON.parse(bytes.toString()).manifest;
         manifest.version = "2.0.0";
         manifest.capabilities = manifest.capabilities.filter((req: { capability: string }) => req.capability !== "room.execute");
-        Object.assign(manifest.channels[0], { owner: "external", connection: "rules", protocolVersion: 2 });
+        const connection = name === "machine" ? "drive" : "rules";
+        Object.assign(manifest.channels[0], { owner: "external", connection, protocolVersion: 2 });
         await writeFile(join(example, "external.json"), JSON.stringify(manifest));
         await run(exampleCli, ["pack", "--manifest", "external.json", "--client", "client.bundle.mjs", "--out", "external.vrata-plugin.json"], true, example);
         const external = await readFile(join(example, "external.vrata-plugin.json"));
         const packed = JSON.parse(external.toString()).manifest;
         expect(packed.clientSha256).toBe(clientSha256);
         expect(packed.roomSha256).toBeUndefined();
+        expect(packed.channels[0]).toMatchObject({ owner: "external", connection, protocolVersion: 2 });
+        if (name === "machine") {
+          const { localPluginDescriptor } = createRequire(join(example, "package.json"))("@vrata/room-plugin-sdk");
+          const readRoles = ["host", "member", "guest"];
+          const digest = sha256(external);
+          const policy = { roles: readRoles, policyFingerprint: digest, roomPolicyFingerprint: digest,
+            scene: { version: digest, contentHash: digest },
+            targets: ["shaft", "bearing"].map(id => ({ capability: "view.scene", hostResource: `node:${id}`, property: "clip" })),
+            serverTargets: [{ catalogId: "anchor", protocolVersion: 2, targetFingerprint: digest, methods: ["GET", "POST"], recovery: true }] };
+          const choice = { readRoles, assignments: { shaft: 0, bearing: 1, drive: 2 },
+            channels: [{ name: "machine", readRoles, operationRoles: { mode: ["host", "member"] } }] };
+          const descriptor = localPluginDescriptor(packed, policy, choice);
+          expect(descriptor.resources).toMatchObject(policy.targets);
+          expect(() => localPluginDescriptor(packed, policy, { ...choice, assignments: { ...choice.assignments, bearing: 0 } })).toThrow();
+          policy.targets[0].property = "pose";
+          expect(() => localPluginDescriptor(packed, policy, choice)).toThrow();
+        }
         return { bytes, pluginId: id, version, ownerRules, external: { bytes: external, pluginId: id, version: manifest.version } };
       }
       return { bytes, pluginId: id, version, ownerRules };

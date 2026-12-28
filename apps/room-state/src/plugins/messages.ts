@@ -1,5 +1,6 @@
 import { parseRoomPluginJson, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SOCKET_VERSION as version, type RoomPluginV2CommandMessage } from "@vrata/room-plugin-sdk";
 import type { WebSocket } from "ws";
+import type { Duplex } from "node:stream";
 import type { ActiveBinding, createRoomBindings, Member } from "./room-bindings.js";
 import { fresh, type MotionCut } from "./external-motion.js";
 
@@ -12,6 +13,67 @@ const { requestQueueSize, messageBytes, identifierBytes } = ROOM_PLUGIN_LIMITS;
 const byteBudget = requestQueueSize * messageBytes;
 // Report only frames not yet passed to send(). The transport owns all unfinished writes.
 export const pluginQueueObservers = new WeakMap<WebSocket, (depth: number, bytes: number, replaced: boolean) => void>();
+type QueueProfile = {
+  writing: number; waiting: number; presence: number; maxBytes: number; replacements: number; writes: number;
+};
+const profiles = new WeakMap<WebSocket, QueueProfile>();
+
+function record(socket: WebSocket, profile: QueueProfile) {
+  profile.maxBytes = Math.max(profile.maxBytes,
+    Math.max(profile.writing, socket.bufferedAmount) + profile.waiting + profile.presence);
+}
+
+export function observeProfileQueue(socket: WebSocket) {
+  const profile = { writing: 0, waiting: 0, presence: 0, maxBytes: 0, replacements: 0, writes: 0 };
+  profiles.set(socket, profile);
+  pluginQueueObservers.set(socket, (_, bytes, replaced) => {
+    profile.waiting = bytes;
+    profile.replacements += Number(replaced);
+    record(socket, profile);
+  });
+  return () => ({ type: "profile_queue", maxBytes: profile.maxBytes, replacements: profile.replacements, writes: profile.writes });
+}
+
+export function sendRoomFrame(socket: WebSocket, data: string, done?: (error?: Error) => void) {
+  const profile = profiles.get(socket);
+  if (!profile) return socket.send(data, done);
+  const size = Buffer.byteLength(data);
+  profile.writing += size;
+  profile.writes++;
+  socket.send(data, error => {
+    profile.writing -= size;
+    done?.(error);
+  });
+  record(socket, profile);
+}
+
+// Only participant updates supersede each other. A command or membership
+// change publishes immediately and invalidates any older deferred snapshot.
+const presenceWrites = new WeakMap<WebSocket, { latest?: string }>();
+export function sendRoomSnapshot(socket: WebSocket, data: string, presenceOnly: boolean) {
+  const current = presenceWrites.get(socket);
+  const profile = profiles.get(socket);
+  if (presenceOnly && current && socket.bufferedAmount > 0) {
+    current.latest = data;
+    if (profile) {
+      profile.presence = Buffer.byteLength(data);
+      record(socket, profile);
+    }
+    return;
+  }
+  if (profile) profile.presence = 0;
+  if (!presenceOnly) {
+    presenceWrites.delete(socket);
+    return sendRoomFrame(socket, data);
+  }
+  const pending: { latest?: string } = {};
+  presenceWrites.set(socket, pending);
+  sendRoomFrame(socket, data, error => {
+    if (presenceWrites.get(socket) !== pending) return;
+    presenceWrites.delete(socket);
+    if (!error && pending.latest && socket.readyState === socket.OPEN) sendRoomSnapshot(socket, pending.latest, true);
+  });
+}
 const identifier = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= identifierBytes;
 
@@ -104,7 +166,43 @@ function subscribe(queue: Queue, member: Member, channel: string, lifetime: Abor
 
 type MotionSink = (cut: MotionCut, revision: number, valid: () => boolean) => void;
 
-export function createPluginMessages(socket: WebSocket) {
+export function motionFrameMinBytes(value: string = "0") {
+  const bytes = Number(value);
+  if (!/^(0|[1-9]\d*)$/.test(value) || bytes > messageBytes) throw Error("invalid_motion_frame_min_bytes");
+  return bytes;
+}
+
+export function profileWriteRate(value = "0") {
+  const rate = Number(value);
+  if (!/^(0|[1-9]\d*)$/.test(value) || !Number.isSafeInteger(rate)) throw Error("invalid_profile_write_rate");
+  return rate;
+}
+
+// Only the explicitly selected test connection. Writable serializes these calls,
+// so a corked batch cannot overtake an unfinished frame or hide in TCP buffers.
+export function limitProfileWrites(stream: Duplex, rate: number) {
+  const write = stream._write;
+  const writev = stream._writev;
+  function schedule(bytes: number, send: () => void, done: (error?: Error | null) => void) {
+    const deadline = performance.now() + bytes * 1000 / rate;
+    function flush() {
+      if (stream.destroyed) return done(Error("profile_stream_closed"));
+      const remaining = deadline - performance.now();
+      if (remaining > 0) setTimeout(flush, Math.ceil(remaining));
+      else send();
+    }
+    flush();
+  }
+  stream._write = (chunk, encoding, done) => {
+    schedule(Buffer.byteLength(chunk, encoding), () => write.call(stream, chunk, encoding, done), done);
+  };
+  if (writev) stream._writev = (chunks, done) => {
+    const bytes = chunks.reduce((sum, { chunk, encoding }) => sum + Buffer.byteLength(chunk, encoding), 0);
+    schedule(bytes, () => writev.call(stream, chunks, done), done);
+  };
+}
+
+export function createPluginMessages(socket: WebSocket, minBytes = 0) {
   const subscriptions = new Map<string, () => void>();
   let pending = 0, bytes = 0;
   // At most one unfinished boundary and one sample per socket. A control
@@ -171,7 +269,7 @@ export function createPluginMessages(socket: WebSocket) {
     pending++;
     bytes += size;
     try {
-      socket.send(data, error => {
+      sendRoomFrame(socket, data, error => {
         pending--;
         bytes -= size;
         if (kind === "sample") writing = false;
@@ -207,8 +305,11 @@ export function createPluginMessages(socket: WebSocket) {
         } };
       }
       if (measurement && measurement !== written) {
-        const data = JSON.stringify({ type: "room_plugin", version, ...fields, status: "measurement", epoch, measurement });
-        const size = Buffer.byteLength(data);
+        // Optional transport padding must count towards queue admission and pending writes.
+        const json = JSON.stringify({ type: "room_plugin", version, ...fields, status: "measurement", epoch, measurement });
+        const length = Buffer.byteLength(json);
+        const size = Math.max(length, minBytes);
+        const data = size === length ? json : json + " ".repeat(size - length);
         sample = { size, seriesId, epoch, seq: measurement.seq, flush() {
           if (!fits(size, true)) { pause(); return false; }
           if (socket.readyState !== socket.OPEN || signal.aborted || !valid() || !fresh(measurement.sampleTimeMs)

@@ -2526,6 +2526,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       timestamp: new Date().toISOString(),
       features: {
         ...(identityProtocolVersion ? { identityProtocolVersion } : {}),
+        roomPluginSchemaVersion: await storage.identityProtocol.roomPluginSchemaVersion(),
         ...(mediaIdentityCodec ? { mediaIdentityCodec } : {}),
         xrEnabled: isXrFeatureEnabled(),
         voiceEnabled: process.env.FEATURE_VOICE !== "false",
@@ -3683,7 +3684,11 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     const roomId = decodeURIComponent(roomItemMatch[1]);
     const actor = await requireControlPlanePermission(request, response, { permission: "room.update", action: "room.update", objectType: "room", objectId: roomId });
     if (!actor) return;
-    const rawPayload = (await parseBody<RoomPayloadInput>(request)) ?? {};
+    const { expectedRoom, ...rawPayload } = (await parseBody<RoomPayloadInput & {
+      expectedRoom?: { status: "active" | "disabled"; name: string }
+    }>(request)) ?? {};
+    if (expectedRoom !== undefined && (!expectedRoom || typeof expectedRoom.name !== "string"
+      || !["active", "disabled"].includes(expectedRoom.status))) return json(response, 400, { error: "invalid_room_precondition" });
     const existingRoom = await storage.getRoom(roomId);
     if (!existingRoom) return json(response, 404, { error: "room_not_found" });
     if (existingRoom.managed) return writeManagedResourceDenied(request, response, "room", roomId);
@@ -3723,10 +3728,12 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     let updated: RoomRecord | null;
     try {
       updated = await storage.updateRoom(roomId, payload, {
+        expectedRoom,
         templateId: existingRoom.templateId,
         templateVersion: existingRoom.templateVersion
       });
     } catch (error) {
+      if (error instanceof Error && error.message === "room_precondition_failed") return json(response, 409, { error: error.message });
       const templateFailure = templateInputError(error);
       if (templateFailure) return json(response, templateFailure.status, { error: templateFailure.code });
       if (error instanceof Error && error.message === "room_remote_browser_url_policy_not_supported") {

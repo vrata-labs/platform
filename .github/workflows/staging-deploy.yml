@@ -123,6 +123,11 @@ jobs:
           # Keep it outside the helper archive sent to the host.
           install -d -m 700 "$RUNNER_TEMP/vrata-private-scene-release"
           cp tools/private-scene-release.py infra/docker/staging-scene-catalog.json "$RUNNER_TEMP/vrata-private-scene-release/"
+          # A reader deployed before W needs W's editable rooms while Wave 2
+          # is still current. Keep the runner fixture list across target checkout.
+          mkdir -p "$RUNNER_TEMP/vrata-fixtures/"{tools,tests/e2e}
+          cp tools/seed-staging-template-fixtures.mjs "$RUNNER_TEMP/vrata-fixtures/tools/"
+          cp tests/e2e/staging-legacy-fixtures.json "$RUNNER_TEMP/vrata-fixtures/tests/e2e/"
           echo "REMOTE_HELPERS=${STAGING_APP_DIR}-stage-state/helpers/$GITHUB_SHA" >> "$GITHUB_ENV"
 
       - name: Wait for CI on exact SHA
@@ -286,6 +291,10 @@ jobs:
           if (data.items.some(row => row.templateId === 'meeting-room-basic' && row.currentVersion === '0.1.0')) {
             const {seedStagingTemplateFixtures} = await import('./tools/seed-staging-template-fixtures.mjs');
             await seedStagingTemplateFixtures(process.env.BASE_URL, process.env.STAGING_ADMIN_TOKEN);
+            if (process.env.GITHUB_SHA !== process.env.STAGING_SCENE_BUNDLE_VERSION) {
+              const runner = await import(`${process.env.RUNNER_TEMP}/vrata-fixtures/tools/seed-staging-template-fixtures.mjs`);
+              await runner.seedStagingTemplateFixtures(process.env.BASE_URL, process.env.STAGING_ADMIN_TOKEN);
+            }
           }
           NODE
       - name: Patch canonical staging scene bundles
@@ -370,12 +379,16 @@ jobs:
         env:
           FORCE_FAIL: ${{ inputs.force_fail_gate || false }}
           PLAYWRIGHT_REPORT_NAME: staging-gate
+          STAGING_ACTIVATE_ROOM_PLUGINS_V2: ${{ github.event_name == 'workflow_dispatch' && inputs.activate_room_plugins_v2 || false }}
           VRATA_REFERENCE_CATALOG_ACTIVE: ${{ steps.catalog.outputs.reference_active }}
           STAGING_ACCOUNT_ADMIN_EXPECTED_SHA: ${{ steps.deploy.outputs.deploy_sha }}
         run: |
           curl --fail --silent "$BASE_URL/rooms/demo-room" >/dev/null
           curl --fail --silent "$BASE_URL/control-plane" >/dev/null
           if [ "$FORCE_FAIL" = true ]; then echo forced_gate_failure >&2; exit 1; fi
+          if [ "$STAGING_ACTIVATE_ROOM_PLUGINS_V2" = true ]; then
+            curl --fail --silent --max-time 30 "$BASE_URL/health" | node -e 'const features = JSON.parse(require("node:fs").readFileSync(0)).features; if (features?.roomPluginSchemaVersion !== 2 || features.identityProtocolVersion !== 2) throw Error("plugin_activation_not_visible")'
+          fi
           # Verify private plugin policy only for targets that implement plugin storage.
           if [ -f apps/api/src/plugins/verify-private-storage.ts ]; then
             ssh "$STAGING_SSH_USER@$STAGING_SSH_HOST" "sudo docker compose --env-file '$STAGING_APP_DIR/infra/docker/.env.staging' -f '$STAGING_APP_DIR/infra/docker/compose.staging.yml' exec -T -w /app api node apps/api/dist/plugins/verify-private-storage.js"

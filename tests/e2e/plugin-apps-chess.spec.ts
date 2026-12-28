@@ -1,78 +1,18 @@
-import { expect, test, type BrowserContext, type Page } from "playwright/test";
+import { expect, test, type Page } from "playwright/test";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { openMeetingPanel } from "./meeting-tools-acceptance";
-import { bearer, buildClientExample, pluginPath, privateHttp } from "./plugin-author-scenarios";
+import { buildClientExample, privateHttp } from "./plugin-author-scenarios";
 import { act, chooseVersion, uploadThroughUi } from "./plugin-author-ui";
 import { startExternalOwner } from "./plugin-external-owner";
 import { createOwnedPluginRoom, deleteOwnedPluginRoom, enableLocalPlugins, enterPluginRoom } from "./room-plugin-fixture";
 import { startLightSceneRoomPluginFixture } from "./room-plugin-no-anchor-fixture";
 import { withCleanup } from "./test-cleanup";
 
+import { runChess, latest, panel, observe, play, shows } from "./plugin-apps-chess";
+
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-// Hold only the first legal move, after both real clients have obtained their own
-// keys. A transport retry changes requestId but preserves the entire SDK command.
-async function observe(context: BrowserContext, page: Page, holdMove = true) {
-  await context.addInitScript(hold => {
-    const send = WebSocket.prototype.send;
-    const probe = (window as any).game = {
-      replies: [] as string[], snapshots: [] as { epoch: number; revision: number }[],
-      release: null as null | (() => void), socket: null as WebSocket | null
-    };
-    WebSocket.prototype.send = function(data) {
-      if (typeof data === "string" && data.startsWith("{")) {
-        const frame = JSON.parse(data);
-        if (frame.type === "room_plugin") {
-          if (probe.socket !== this) {
-            probe.socket = this;
-            this.addEventListener("message", ({ data }) => {
-              if (typeof data !== "string" || !data.startsWith("{")) return;
-              const result = JSON.parse(data);
-              if (result.type !== "room_plugin") return;
-              probe.replies.push(result.status);
-              if (result.status === "snapshot") {
-                const { epoch, revision } = result.snapshot;
-                probe.snapshots.push({ epoch, revision });
-              }
-            });
-          }
-          if (hold && frame.kind === "command" && frame.input.payload === "g2g4") {
-            probe.release = () => {
-              send.call(this, data);
-              send.call(this, JSON.stringify({ ...frame, requestId: crypto.randomUUID() }));
-              probe.release = null;
-            };
-            return;
-          }
-        }
-      }
-      send.call(this, data);
-    };
-  }, holdMove);
-}
-
-const panel = (page: Page) => page.locator("#room-plugin-panels");
-async function shows(page: Page, text: string) {
-  try { await expect(panel(page)).toContainText(text, { timeout: 30_000 }); }
-  catch (error) {
-    console.warn("Chess transport", await page.evaluate(() => {
-      const { game, __VRATA_DEBUG__: debug } = window as any;
-      return { connected: debug?.roomStateConnected, running: debug?.plugins?.running,
-        replies: game.replies.slice(-12), revisions: game.snapshots.map((s: { revision: number }) => s.revision) };
-    }));
-    throw error;
-  }
-}
-const latest = (page: Page) => page.evaluate(() => (window as any).game.snapshots.at(-1));
-const replies = (page: Page, status: string) => page.evaluate(value =>
-  (window as any).game.replies.filter((s: string) => s === value).length, status);
-async function play(page: Page, move: string) {
-  await openMeetingPanel(page, "room");
-  await panel(page).getByRole("button", { name: move }).click();
-}
-
-test("chess: external owner accepts the same move with the unchanged client", async ({ request, browser }) => {
+test("chess: external owner accepts the same move with the unchanged client", { tag: "@plugin-owner-switch" }, async ({ request, browser }) => {
   test.setTimeout(180_000);
   const artifact = await buildClientExample(request, "chess");
   const external = artifact.external!;
@@ -122,80 +62,14 @@ test("chess: external owner accepts the same move with the unchanged client", as
   }, () => cleanup);
 });
 
-test("chess: one room owns the race, retries, late viewer, reconnect, revocation and reset", async ({ request, browser, page }) => {
+test("chess: one room owns the race, retries, late viewer, reconnect, revocation and reset", { tag: "@plugin-chess" }, async ({ request, browser, page }) => {
   test.setTimeout(240_000);
   const artifact = await buildClientExample(request, "chess");
   const fixture = await startLightSceneRoomPluginFixture();
   const cleanup: Array<() => Promise<unknown>> = [() => fixture.close()];
   await withCleanup(async () => {
     await enableLocalPlugins(fixture.schema);
-    const roomId = await createOwnedPluginRoom(fixture);
-    cleanup.unshift(() => deleteOwnedPluginRoom(fixture, roomId));
-    const join = async (role: "host" | "member" | "guest") => {
-      const user = await enterPluginRoom(browser, fixture, roomId, role, `Chess ${role}`, observe);
-      cleanup.unshift(() => user.context.close());
-      return user;
-    };
-    const host = await join("host"), a = host.page;
-    await uploadThroughUi(a, artifact);
-    const entry = a.locator(`.room-plugin-author-entry[data-plugin-id="${artifact.pluginId}"]`);
-    for (const role of ["host", "member", "guest"]) await entry.locator(`[data-read-role="${role}"]`).check();
-    for (const role of ["host", "member"]) await entry.locator(`[data-command="move"][data-command-role="${role}"]`).check();
-    await entry.locator('[data-role="approval"]').check();
-    await act(a, entry, "enable", "Behavior enabled");
-    await shows(a, "White to move");
-    const member = await join("member"), b = member.page;
-    await shows(b, "White to move");
-    const { epoch } = await latest(a);
-    expect(await latest(b)).toEqual({ epoch, revision: 0 });
-    await play(a, "g2g5");
-    await shows(a, "illegal");
-    expect(await latest(a)).toEqual({ epoch, revision: 0 });
-
-    await Promise.all([a, b].map(async page => {
-      await play(page, "g2g4");
-      await expect.poll(() => page.evaluate(() => !!(window as any).game.release)).toBe(true);
-    }));
-    await Promise.all([a, b].map(page => page.evaluate(() => (window as any).game.release())));
-    for (const page of [a, b]) await shows(page, "2. g4 · Black to move");
-    await expect.poll(async () => (await replies(a, "accepted")) + (await replies(b, "accepted"))).toBe(2);
-    const [white, black] = (await replies(a, "accepted")) ? [a, b] : [b, a];
-    await expect.poll(() => replies(white, "accepted")).toBe(2);
-    await expect.poll(() => replies(black, "conflict")).toBe(2);
-    for (const page of [a, b]) await expect.poll(() => latest(page)).toEqual({ epoch, revision: 1 });
-    await play(white, "d8h4");
-    await shows(white, "wrongSide");
-
-    const viewer = (await join("guest")).page;
-    await shows(viewer, "2. g4 · Black to move");
-    expect(await latest(viewer)).toEqual({ epoch, revision: 1 });
-    await expect(panel(viewer).locator("button")).toHaveCount(0);
-    // Reconnect the player whose access will be revoked. The other clients
-    // need their remaining starts for the authority change and process loss.
-    const count = await b.evaluate(() => {
-      const game = (window as any).game;
-      game.socket.close();
-      return game.snapshots.length;
-    });
-    await expect.poll(() => b.evaluate(() => (window as any).game.snapshots.length), { timeout: 30_000 }).toBeGreaterThan(count);
-    await shows(b, "2. g4 · Black to move");
-    expect(await latest(b)).toEqual({ epoch, revision: 1 });
-    await play(black, "d8h4");
-    for (const page of [a, b, viewer]) {
-      await shows(page, "Qh4# · Black wins");
-      // The mover can render the accepted reply before the snapshot broadcast arrives.
-      await expect.poll(() => latest(page)).toEqual({ epoch, revision: 2 });
-    }
-
-    const base = `/api/rooms/${roomId}`;
-    const control = await privateHttp(fixture.origin, `${base}/session-control`, "GET", { "x-vrata-admin-token": fixture.adminToken });
-    const removed = await privateHttp(fixture.origin, `${base}/participants/${member.session.participantId}/remove`,
-      "POST", bearer(host.session.token), { expectedRevision: control.json<{ authorityRevision: number }>().authorityRevision });
-    expect(removed.status).toBe(200);
-    await expect.poll(() => b.evaluate(() => (window as any).game.socket.readyState)).toBe(WebSocket.CLOSED);
-    const denied = await privateHttp(fixture.origin, pluginPath(roomId, "runtime?schemaVersion=2&publicInputs=1"), "GET", bearer(member.session.token));
-    expect(denied.status).toBe(409);
-    expect(denied.json<{ reason: string }>().reason).toBe("identity_recovery_required");
+    const { a, viewer, base, roomId, host, epoch } = await runChess(browser, fixture, artifact, cleanup);
     await fixture.restartRoomState();
     for (const page of [a, viewer]) {
       await shows(page, "White to move");

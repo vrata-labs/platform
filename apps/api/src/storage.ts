@@ -838,6 +838,8 @@ export class MemoryStorage implements Storage {
     if (!existing) {
       return null;
     }
+    const expected = expectedTemplateBinding?.expectedRoom;
+    if (expected && (existing.status !== expected.status || existing.name !== expected.name)) throw new Error("room_precondition_failed");
     assertRoomTemplatePatch(existing, input);
     if (
       expectedTemplateBinding
@@ -2455,6 +2457,8 @@ export class PostgresStorage implements Storage {
       // update cannot restore old lifecycle settings or participant access.
       const existing = await new PostgresStorage(this.pool, this.identityNow, client).getRoom(roomId);
       if (!existing) return null;
+      const expected = expectedTemplateBinding?.expectedRoom;
+      if (expected && (existing.status !== expected.status || existing.name !== expected.name)) throw new Error("room_precondition_failed");
       if (existing.templateId !== snapshot.templateId || existing.templateVersion !== snapshot.templateVersion
         || existing.roomType !== snapshot.roomType || existing.tenantId !== snapshot.tenantId) {
         throw new Error("room_template_binding_changed");

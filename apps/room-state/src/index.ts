@@ -37,7 +37,8 @@ import { createRoomSessionV2Verifier, latestVerifiedRoomSession, latestVerifiedP
   type VerifiedParticipantAuthority, type VerifiedRoomSessionV2 } from "./identity-v2-session.js";
 import { createConfigurationReader } from "./plugins/configuration.js";
 import { createRoomBindings } from "./plugins/room-bindings.js";
-import { createPluginMessages } from "./plugins/messages.js";
+import { createPluginMessages, limitProfileWrites, motionFrameMinBytes, observeProfileQueue, profileWriteRate,
+  sendRoomFrame, sendRoomSnapshot } from "./plugins/messages.js";
 import { ROOM_PLUGIN_EXECUTION_PATH, ROOM_PLUGIN_SOCKET_VERSION } from "@vrata/room-plugin-sdk";
 import { createDocumentSurfaceGuard, guardedSelectAssignment, guardedStopBinding, SurfaceGuardUnavailable, SurfaceHandlerReplaced,
   SurfaceAdministratorDenied, SurfaceSelectionChanged, surfaceGuardInternalPath, type DelegatedSurfaceEffect } from "./document-surface-guard.js";
@@ -519,12 +520,12 @@ function ensureRoom(server: RoomStateServer, roomId: string): RoomState {
   return room;
 }
 
-function broadcastRoom(server: RoomStateServer, roomId: string): void {
+function broadcastRoom(server: RoomStateServer, roomId: string, presenceOnly = false): void {
   const room = server.rooms.get(roomId);
   const payload = JSON.stringify({ type: "room_state", serverTimeMs: Date.now(), capabilities: { surfaceStopRevision: 1, seatCommandCorrelation: 1, whiteboardResume: 1 }, room: room ? serializeRoomState(room) : null });
   for (const client of server.clients.get(roomId) ?? []) {
     if (client.readyState === client.OPEN) {
-      client.send(payload);
+      sendRoomSnapshot(client, payload, presenceOnly);
     }
   }
 }
@@ -541,13 +542,7 @@ function getRoomReliableStates(server: RoomStateServer, roomId: string): Map<str
 
 function sendToSocket(socket: WebSocket, payload: unknown): void {
   if (socket.readyState === socket.OPEN) {
-    socket.send(JSON.stringify(payload));
-  }
-}
-
-function broadcastToRoom(server: RoomStateServer, roomId: string, payload: unknown): void {
-  for (const client of server.clients.get(roomId) ?? []) {
-    sendToSocket(client, payload);
+    sendRoomFrame(socket, JSON.stringify(payload));
   }
 }
 
@@ -658,7 +653,7 @@ export function applyParticipantUpdate(server: RoomStateServer, roomId: string, 
     ...nextState,
     serverTimeMs: Date.now()
   }));
-  broadcastRoom(server, roomId);
+  broadcastRoom(server, roomId, true);
 }
 
 export function applyPrivilegedRoomCommand(server: RoomStateServer, roomId: string, participantId: string, permission: RoomPermission): PrivilegedRoomCommandResultPayload {
@@ -906,11 +901,19 @@ export function applyAvatarReliableState(server: RoomStateServer, roomId: string
     ...reliableState,
     participantId
   };
-  getRoomReliableStates(server, roomId).set(participantId, sanitizedState);
-  broadcastToRoom(server, roomId, {
-    type: "avatar_reliable_state",
-    reliableState: sanitizedState
-  });
+  const states = getRoomReliableStates(server, roomId);
+  const previous = states.get(participantId);
+  states.set(participantId, sanitizedState);
+  // Presence renews updatedAt even when nothing visible changed. Always echo
+  // to the sender and deliver every transition, including a return to a prior state.
+  const repeated = previous && previous.avatarId === sanitizedState.avatarId &&
+    previous.recipeVersion === sanitizedState.recipeVersion && previous.inputMode === sanitizedState.inputMode &&
+    previous.seated === sanitizedState.seated && previous.seatId === sanitizedState.seatId &&
+    previous.muted === sanitizedState.muted && previous.audioActive === sanitizedState.audioActive;
+  for (const client of server.clients.get(roomId) ?? []) {
+    if (repeated && client.bufferedAmount && server.socketParticipants.get(client)?.participantId !== participantId) continue;
+    sendToSocket(client, { type: "avatar_reliable_state", reliableState: sanitizedState });
+  }
 }
 
 export function applySeatClaim(server: RoomStateServer, roomId: string, participantId: string, seatId: string): SeatClaimResultPayload {
@@ -972,11 +975,9 @@ export function relayAvatarPoseFrame(server: RoomStateServer, roomId: string, pa
   if (!isCompactPoseFramePayload(poseFrame)) {
     throw new Error("invalid_avatar_pose_preview");
   }
-  broadcastToRoom(server, roomId, {
-    type: "avatar_pose_preview",
-    participantId,
-    poseFrame
-  });
+  for (const client of server.clients.get(roomId) ?? []) {
+    if (!client.bufferedAmount) sendToSocket(client, { type: "avatar_pose_preview", participantId, poseFrame });
+  }
 }
 
 function getRemoteBrowserInternalUrl(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -1212,6 +1213,8 @@ function stopRemoteBrowserSession(server: RoomStateServer, object: MediaObjectIn
 }
 
 export function startRoomStateService(port = Number.parseInt(process.env.ROOM_STATE_PORT ?? "2567", 10), dependencies: { readIdentityPolicy?: ReadIdentityProtocolPolicy } = {}) {
+  const minMotionBytes = motionFrameMinBytes(process.env.ROOM_PLUGIN_MOTION_FRAME_MIN_BYTES);
+  const profileRate = profileWriteRate(process.env.ROOM_PLUGIN_PROFILE_BYTES_PER_SECOND);
   getStateTokenSecret();
   const configuredApiUrl = process.env.API_INTERNAL_URL?.trim();
   const internalToken = getInternalServiceToken();
@@ -1443,7 +1446,8 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
       apply();
     };
     let pluginSession: ReturnType<typeof plugins.join>;
-    const pluginMessages = createPluginMessages(socket);
+    const pluginMessages = createPluginMessages(socket, minMotionBytes);
+    const queueProfile = profileRate && v2 ? observeProfileQueue(socket) : undefined;
     const closeSocket = (code: number, reason: string) => {
       pluginSession?.close();
       socket.close(code, reason);
@@ -1477,6 +1481,10 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
           effectId?: unknown;
           versionId?: unknown;
         };
+        if (payload.type === "profile_queue" && queueProfile) {
+          sendToSocket(socket, queueProfile());
+          return;
+        }
         if (payload.type === "room_clock") {
           const probeId = Number.isSafeInteger(payload.probeId) ? payload.probeId : undefined;
           sendToSocket(socket, { type: "room_clock", probeId, receivedAtMs, serverTimeMs: Date.now() });
@@ -1724,6 +1732,10 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
     };
     const admit = async (admittedAccess: ParticipantAccessState) => {
       const admission = assignmentAdmissionEffect(lastVerified);
+      if (profileRate && v2 && request.headers["x-vrata-slow-viewer"] === "1") {
+        limitProfileWrites(request.socket, profileRate);
+        sendToSocket(socket, { type: "profile_write_rate", bytesPerSecond: profileRate });
+      }
       try {
         await guardedMutation(roomId, previous => {
           const room = participantTemplateRoom(roomOrDefault(previous, roomId), roomId, admittedAccess);
