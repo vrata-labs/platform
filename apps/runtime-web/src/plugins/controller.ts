@@ -5,6 +5,7 @@ import { createRoomPluginHttp, RoomPluginHttpError, ROOM_PLUGIN_SNAPSHOT_TIMEOUT
 import { verifyRoomPluginArtifact, type VerifiedRoomPluginArtifact } from "./artifact-verify.js";
 import type { SandboxEvent, PublicEvent, LocalAccess, ScenePick, UiAction, SharedEvent } from "./ui-protocol.js";
 import { sharedClient, type SharedMemory } from "./shared-client.js";
+import { MotionPlayback } from "./motion-playback.js";
 import type { PluginSocket } from "../room-state-client.js";
 import { publicFeed } from "./public-feed.js";
 import type { PluginSceneAdapter } from "./scene-adapter.js";
@@ -48,6 +49,7 @@ interface Entry {
   sharedMemory?: SharedMemory;
   admittedToken?: string;
   discardPendingScene?: () => void;
+  motionAges?: RoomPluginStatusRow["motionAges"];
   binding: RoomPluginRuntimeBinding; key: string; generation: number; ordinal: number;
   state: RoomPluginStatusRow["state"]; name: string | null; text: string;
   abort: AbortController; instance?: RoomPluginInstance; starting: boolean; starts: number[];
@@ -317,7 +319,9 @@ export class RoomPluginController {
           entry.binding = binding;
           if (binding.client && entry.admittedToken !== proof.token) {
             // Renewal can finish between two frames, without draw observing the gap.
-            entry.discardPendingScene?.();
+            if (entry.admittedToken !== undefined && binding.client.shared?.some(ref => ref.motion))
+              this.suspendClient(entry, "availability-changed");
+            else entry.discardPendingScene?.();
             entry.admittedToken = proof.token;
           }
           if (!this.available()) continue;
@@ -441,6 +445,7 @@ export class RoomPluginController {
       // Any guest event can register onSnapshot and replay a cached version.
       // Block input before the first ui.set or scene.set reaches the host.
       let possibleReplays = 0;
+      const motion = new Map<string, MotionPlayback>();
       const inputPaused = () => possibleReplays > 0 || scene?.awaitingReplay();
       let uiActive = false;
       const activateUi = () => {
@@ -465,6 +470,11 @@ export class RoomPluginController {
         // is also waiting for the same scene frame.
         const gesture = panel || event.type === "scene.pick";
         if (gesture && shared && (!shared.admitInput() || inputPaused())) return false;
+        if ((event.type === "ui.action" || event.type === "scene.pick") && motion.size) {
+          if (!streamLive?.()) return false;
+          const refs = Array.from(motion.values()).flatMap(stream => stream.displayed ?? []);
+          if (refs.length) event = { ...event, motion: refs };
+        }
         const releaseInput = gesture || event.type === "data.public" ? shared?.reserveInput() : undefined;
         // Direct snapshots already have a per-channel draw fence in sharedClient.
         const mayReplay = shared && event.type !== "shared.snapshot";
@@ -503,18 +513,27 @@ export class RoomPluginController {
         }
       };
       let shared: ReturnType<typeof sharedClient> | undefined;
+      let streamLive: (() => boolean) | undefined;
       const grants = binding.client?.shared;
       if (grants) {
         const socket = this.input.pluginSocket?.();
         if (!("client" in artifact) || !artifact.manifest.channels) throw new RoomPluginRuntimeError("unsupported-version");
         if (!socket) throw new RoomPluginRuntimeError("lease-expired");
         const live = () => localLive() && this.input.pluginSocket?.() === socket && !!this.lease.authorize(binding, "shared.snapshot.read");
+        for (const ref of grants) {
+          if (!ref.motion) continue;
+          const version = selection?.byName[ref.name]?.version;
+          if (!version) throw new RoomPluginRuntimeError("unsupported-version");
+          motion.set(ref.motion, new MotionPlayback(ref.name, version));
+          // Changed grants abort this launch. Avoid serializing the binding on every frame.
+          streamLive = () => localLive() && this.input.pluginSocket?.() === socket && !!this.lease.permit(binding);
+        }
         shared = sharedClient(socket, binding, artifact.manifest.channels, entry.sharedMemory ??= new Map(), signal,
           this.clock, this.timers, live, (event, window) => send(event, live, window), unsupported => {
             if (!current()) return;
             if (unsupported) this.failEntry(entry, "unsupported-version", "shared-event-failed");
             else { this.suspendClient(entry, "availability-changed"); this.render(); }
-          });
+          }, motion);
         if (!await shared.negotiate() || !live()) throw new RoomPluginRuntimeError("lease-expired");
       }
       const inputs = binding.client?.publicInputs;
@@ -526,10 +545,14 @@ export class RoomPluginController {
         throw new RoomPluginRuntimeError("unsupported-version");
       const grant = binding.client?.scene;
       const scene = grant && this.input.scene?.()?.bind(grant, signal,
-        () => localLive() && !!this.lease.permit(binding), send,
+        streamLive ?? (() => localLive() && !!this.lease.permit(binding)), send,
         // A discarded write may precede the Worker acknowledgement. Obtain a
         // fresh full snapshot even if no further revision is published.
-        shared ? () => this.suspendClient(entry, "availability-changed") : undefined);
+        shared ? () => this.suspendClient(entry, "availability-changed") : undefined, motion, () => {
+          entry.motionAges = Array.from(motion.values()).flatMap(({ channel, staleSeconds }) =>
+            staleSeconds === undefined ? [] : [{ channel, seconds: staleSeconds }]);
+          this.render();
+        });
       if (grant && !scene) throw new RoomPluginRuntimeError("unsupported-version");
       entry.discardPendingScene = scene?.discardPending;
       if (scene) signal.addEventListener("abort", () => { entry.discardPendingScene = undefined; }, { once: true });
@@ -752,7 +775,8 @@ export class RoomPluginController {
     try {
       const rows: RoomPluginStatusRow[] = [...this.entries.values()].map(entry => ({ name: entry.name,
         unsupported: this.failedEntries.get(entry.binding.bindingId)?.code === "unsupported-version",
-        state: entry.state === "loading" && entry.text ? "running" as const : entry.state, text: entry.text,
+        state: entry.state === "loading" && entry.text ? "running" as const : entry.state,
+        text: entry.text, motionAges: entry.motionAges,
         seatingUnavailable: seatingCapable(entry.binding) && !this.seatingSupported(),
         seatingOffered: seatingCapable(entry.binding) && this.seatingSupported() && (entry.state === "running" || entry.state === "loading") }));
       for (const name of this.unavailable) rows.push({ name, state: "failed", text: "", unsupported: true });

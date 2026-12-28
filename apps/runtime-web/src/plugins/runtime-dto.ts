@@ -6,6 +6,7 @@ import { isSceneEffectId, type SceneBundleIntegrity, type SceneResource } from "
 
 type SceneAssignment = { logicalName: string; hostResource: string; protocolVersion: number } & (
   | { capability: "input.scene"; access: "read" }
+  | { capability: "motion.bind"; access: "write"; property: "pose" }
   | { capability: "view.scene"; access: "write"; property: keyof SceneResource["properties"] }
 );
 export interface SceneGrant extends SceneBundleIntegrity { resources: readonly SceneAssignment[] }
@@ -15,17 +16,18 @@ export interface RoomPluginRuntimeBinding extends RoomPluginBinding {
   packageId: string; contentUrl: string;
   client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant; publicInputs?: readonly PublicInput[]; shared?: readonly SharedGrant[] }>;
 }
-export interface SharedGrant { name: string; commands: readonly string[] }
+export interface SharedGrant { name: string; commands: readonly string[]; motion?: string }
 
 function parseShared(raw: unknown): readonly SharedGrant[] {
   if (!Array.isArray(raw) || !raw.length || raw.length > ROOM_PLUGIN_V2_LIMITS.channels) invalid();
   const grants = raw.map(item => {
     const ref = record(item);
-    fields(ref, ["name", "commands"]);
+    const motion = Object.hasOwn(ref, "motion") ? validateRoomPluginLogicalName(ref.motion) : undefined;
+    fields(ref, motion ? ["name", "commands", "motion"] : ["name", "commands"]);
     if (!Array.isArray(ref.commands) || ref.commands.length > ROOM_PLUGIN_V2_LIMITS.messageDefinitions) invalid();
     const commands = ref.commands.map(name => validateRoomPluginLogicalName(name)).sort();
     if (new Set(commands).size !== commands.length) invalid();
-    return Object.freeze({ name: validateRoomPluginLogicalName(ref.name), commands: Object.freeze(commands) });
+    return Object.freeze({ name: validateRoomPluginLogicalName(ref.name), commands: Object.freeze(commands), ...(motion ? { motion } : {}) });
   });
   if (new Set(grants.map(ref => ref.name)).size !== grants.length) invalid();
   return Object.freeze(grants.sort((a, b) => a.name < b.name ? -1 : 1));
@@ -54,7 +56,7 @@ export function localOfferings(binding: RoomPluginRuntimeBinding) {
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
     return { capability, versions: spec.supportedVersions, access: spec.access };
   });
-  for (const capability of ["view.scene", "input.scene"] as const) {
+  for (const capability of ["view.scene", "input.scene", "motion.bind"] as const) {
     const resources = binding.client?.scene?.resources.filter(item => item.capability === capability);
     if (!resources?.length) continue;
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
@@ -69,7 +71,8 @@ export function localOfferings(binding: RoomPluginRuntimeBinding) {
   }
   if (binding.client?.shared) {
     // The host supports commands even when this participant can only read.
-    for (const capability of ["shared.snapshot.read", "shared.command.send", "room.execute"] as const) {
+    const source = binding.client.scene?.resources.some(ref => ref.capability === "motion.bind") ? "motion.stream.read" : "room.execute";
+    for (const capability of ["shared.snapshot.read", "shared.command.send", source] as const) {
       const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
       offerings.push({ capability, versions: spec.supportedVersions, access: spec.access });
     }
@@ -84,13 +87,14 @@ function parseScene(raw: unknown): SceneGrant {
   const names = new Set<string>();
   const resources = scene.resources.map(item => {
     const ref = record(item);
-    const write = ref.capability === "view.scene";
+    const write = ref.capability === "view.scene" || ref.capability === "motion.bind";
     fields(ref, ["logicalName", "hostResource", "protocolVersion", "access", "capability", ...(write ? ["property"] : [])]);
     const name = validateRoomPluginLogicalName(ref.logicalName);
     if (names.has(name) || typeof ref.hostResource !== "string" || !ref.hostResource.startsWith("node:")
       || !isSceneEffectId(ref.hostResource.slice(5))) invalid();
     names.add(name);
-    if (ref.capability !== "view.scene" && ref.capability !== "input.scene") invalid();
+    if (ref.capability !== "view.scene" && ref.capability !== "input.scene" && ref.capability !== "motion.bind") invalid();
+    if (ref.capability === "motion.bind" && ref.property !== "pose") invalid();
     const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[ref.capability];
     if (ref.access !== spec.access || !spec.supportedVersions.includes(counter(ref.protocolVersion))
       || (write && typeof ref.property !== "string")) invalid();

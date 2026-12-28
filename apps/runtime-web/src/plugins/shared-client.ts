@@ -5,6 +5,7 @@ import type { SessionControlPollerTimers } from "../session-control-poller.js";
 import type { RoomPluginRuntimeBinding } from "./runtime-dto.js";
 import type { SharedEvent, SharedRequest, SharedVersion } from "./ui-protocol.js";
 import { snapshotCapacity, type SnapshotWindow } from "./kernel-protocol.js";
+import type { MotionPlayback } from "./motion-playback.js";
 
 type Frame = Record<string, unknown>;
 type Pending = { name: string; version: SharedVersion; commandId: string; deadline: number };
@@ -17,7 +18,8 @@ const same = (a: SharedVersion | undefined, b: SharedVersion) =>
 export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBinding,
   definitions: readonly RoomPluginV2Channel[], memory: SharedMemory, signal: AbortSignal,
   clock: () => number, scheduler: SessionControlPollerTimers, live: () => boolean,
-  deliver: (event: SharedEvent, window?: SnapshotWindow) => Promise<boolean>, stop: (unsupported: boolean) => void) {
+  deliver: (event: SharedEvent, window?: SnapshotWindow) => Promise<boolean>, stop: (unsupported: boolean) => void,
+  motion?: ReadonlyMap<string, MotionPlayback>) {
   const { bindingId, generation } = binding;
   const receivers = new Map<string, (frame: Frame) => void>();
   const subscriptions = new Set<string>();
@@ -216,7 +218,7 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
     return () => { receivers.delete(requestId); cancelTimer(timer); };
   }
 
-  function open(definition: RoomPluginV2Channel, commands: readonly string[]) {
+  function open(definition: RoomPluginV2Channel, commands: readonly string[], playback?: MotionPlayback) {
     const channel = definition.name;
     const state = memory.get(channel) ?? {};
     memory.set(channel, state);
@@ -387,13 +389,20 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
           const remaining = deadline - clock();
           if (remaining <= 0) return fail();
           request("subscribe", channel, {}, frame => {
+            if (frame.status === "motion_snapshot" || frame.status === "measurement") {
+              if (!latest || !playback) return fail();
+              playback.receive(frame, latest);
+              return;
+            }
             if (!latest && frame.status === "unavailable") {
               receivers.delete(frame.requestId as string);
               schedule(ROOM_PLUGIN_LIMITS.timerMinIntervalMs, attempt);
               return;
             }
             if (frame.status !== "snapshot") return fail();
-            publish(snapshot(frame.snapshot));
+            const next = snapshot(frame.snapshot);
+            if (playback && latest && next.epoch !== latest.epoch) return fail();
+            publish(next);
           }, () => fail(), remaining);
         };
         attempt();
@@ -467,7 +476,7 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
     };
   }
   const channels = new Map(binding.client!.shared!.map(ref =>
-    [ref.name, open(definitions.find(item => item.name === ref.name)!, ref.commands)]));
+    [ref.name, open(definitions.find(item => item.name === ref.name)!, ref.commands, ref.motion ? motion?.get(ref.motion) : undefined)]));
   return {
     reserveInput,
     deferOutcomePanel(channel: string) { channels.get(channel)?.deferOutcomePanel(); },

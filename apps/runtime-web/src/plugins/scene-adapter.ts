@@ -8,6 +8,7 @@ import type { SceneTarget } from "../interaction/interaction-targets.js";
 import { isVisibleHit } from "../interaction/visible-hit.js";
 import { resolvePlaybackSeconds, type PlaybackAnchor } from "../media/video-playback-clock.js";
 import type { RoomClock } from "../room-state-client.js";
+import type { MotionPlayback } from "./motion-playback.js";
 
 interface PickListener { current(): boolean; confirm(): void }
 
@@ -75,7 +76,7 @@ function bindClip(node: Object3D, clip: AnimationClip) {
 }
 
 function writer(node: Object3D, property: SceneUpdate["property"], clip: AnimationClip | undefined,
-  changed: () => void) {
+  changed: () => void, motion?: MotionPlayback) {
   const position = node.position.clone(), rotation = node.quaternion.clone(), visible = node.visible;
   const animation = property === "clip" ? bindClip(node, clip ?? deny()) : undefined;
   type Frame = (() => void) | PlaybackAnchor;
@@ -91,7 +92,7 @@ function writer(node: Object3D, property: SceneUpdate["property"], clip: Animati
   return {
     prepareClip,
     set(update: SceneUpdate) {
-      if (property !== update.property) return false;
+      if (motion || property !== update.property) return false;
       switch (update.property) {
         case "visibility": pending = () => { node.visible = update.value; }; break;
         case "clip": {
@@ -111,10 +112,11 @@ function writer(node: Object3D, property: SceneUpdate["property"], clip: Animati
       return true;
     },
     discardPending() { pending = undefined; },
-    playing() { return typeof displayed === "object"; },
+    playing() { return !!motion || typeof displayed === "object"; },
     prepare(roomNowMs?: number | null) {
       prepared = undefined;
       staticSample = false;
+      if (motion) return roomNowMs === null ? "unavailable" : true;
       const frame = pending ?? displayed;
       if (!frame) return true;
       if (typeof frame === "function") {
@@ -130,7 +132,15 @@ function writer(node: Object3D, property: SceneUpdate["property"], clip: Animati
       prepared = animation.sample(seconds);
       return !!prepared;
     },
-    draw() {
+    draw(time?: number | null) {
+      if (motion) {
+        const age = motion.staleSeconds;
+        if (motion.draw(time, node.position, node.quaternion)) {
+          applied = true;
+          changed();
+        } else if (!motion.displayed && applied) this.restore();
+        return age !== motion.staleSeconds;
+      }
       if (!prepared) return;
       // Paused and finished clips can replay without a clock after grant renewal.
       displayed = staticSample ? prepared : pending ?? displayed;
@@ -213,7 +223,7 @@ export class PluginSceneAdapter {
   }
 
   bind(grant: SceneGrant, signal: AbortSignal, live: () => boolean, send: (event: ScenePick, current: () => boolean) => void,
-    onDiscard?: () => void) {
+    onDiscard?: () => void, motion?: ReadonlyMap<string, MotionPlayback>, agesChanged?: () => void) {
     if (this.closed || signal.aborted || grant.manifestSha256 !== this.integrity.manifestSha256
       || grant.assetSha256 !== this.integrity.assetSha256) deny();
     const keys = new Set<string>(), writers = new Map<string, ReturnType<typeof writer>>();
@@ -238,6 +248,7 @@ export class PluginSceneAdapter {
     const current = () => this.sessions.has(session) && active && !signal.aborted && live();
     const canPick = () => !replay && current();
     for (const ref of grant.resources) {
+      if (ref.capability === "motion.bind" && !motion?.has(ref.logicalName)) continue;
       const { resource, node, clip } = this.nodes.get(ref.hostResource) ?? deny();
       if (ref.capability === "input.scene") {
         if (!resource.actions.includes("pick")) deny();
@@ -251,10 +262,11 @@ export class PluginSceneAdapter {
         if (!Object.hasOwn(resource.properties, ref.property) || this.owners.has(key) || keys.has(key)) deny();
         if (ref.property !== "visibility" && this.externalJoints.has(node)) deny();
         keys.add(key);
+        const playback = ref.capability === "motion.bind" ? motion?.get(ref.logicalName) ?? deny() : undefined;
         writers.set(ref.logicalName, writer(node, ref.property, clip, () => {
           this.dirtyNodes.add(node);
           this.skins.get(node)?.forEach(mesh => this.dirtySkins.add(mesh));
-        }));
+        }, playback));
       }
     }
     let subscribed: RoomClock | undefined;
@@ -278,6 +290,10 @@ export class PluginSceneAdapter {
           useClock();
           if (active) {
             for (const item of writers.values()) if (item.restore(true)) replay = true;
+            if (motion?.size) {
+              onDiscard?.();
+              return;
+            }
             discardPending();
           }
           return;
@@ -303,11 +319,12 @@ export class PluginSceneAdapter {
             return;
           }
         }
-        let playing = false;
+        let playing = false, ageChanged = false;
         for (const item of writers.values()) {
-          item.draw();
+          if (item.draw(time)) ageChanged = true;
           playing ||= item.playing();
         }
+        if (ageChanged) agesChanged?.();
         useClock(playing ? clock : undefined);
         replay = false;
         if (pending || waiters.size) settle(true);
@@ -319,6 +336,14 @@ export class PluginSceneAdapter {
         signal.removeEventListener("abort", session.release);
         for (const key of keys) this.owners.delete(key);
         for (const item of writers.values()) item.restore();
+        if (motion?.size) {
+          let stale = false;
+          for (const stream of motion.values()) {
+            stale ||= stream.staleSeconds !== undefined;
+            stream.clear();
+          }
+          if (stale) agesChanged?.();
+        }
         this.refreshGeometry();
         for (const [node, callbacks] of picks) {
           const listeners = this.listeners.get(node);

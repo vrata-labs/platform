@@ -15,11 +15,15 @@ export type UiRequest = { sdkApiVersion: 2; requestId: string } & (
   | { operation: "ui.set"; payload: { panel: string; controls: UiControl[] } }
   | { operation: "ui.focus"; payload: { panel: string; name: string; token: string } }
 );
+export interface MotionReference {
+  channel: string; epoch: number; seriesId: string; seq: number; nextSeq: number; timeMs: number;
+}
 export interface UiAction {
+  motion?: MotionReference[];
   sdkApiVersion: 2; type: "ui.action"; panel: string; name: string; input: string;
   value: string | number | null; token: string;
 }
-export interface ScenePick { sdkApiVersion: 2; type: "scene.pick"; input: string }
+export interface ScenePick { sdkApiVersion: 2; type: "scene.pick"; input: string; motion?: MotionReference[] }
 export interface LocalAccess {
   shared?: readonly import("./runtime-dto.js").SharedGrant[];
   pick: boolean; write: boolean; series?: boolean;
@@ -61,6 +65,8 @@ export type SandboxEvent = RoomPluginEvent | UiAction | ScenePick | PublicEvent 
 
 export function allowsLocalEvent(event: SandboxEvent, ui: boolean, access?: LocalAccess) {
   if (event.sdkApiVersion === 1) return true;
+  if ((event.type === "ui.action" || event.type === "scene.pick")
+    && event.motion?.some(item => !access?.shared?.some(ref => ref.motion && ref.name === item.channel))) return false;
   switch (event.type) {
     case "ui.action": return ui;
     case "scene.pick": return access?.pick;
@@ -229,12 +235,25 @@ export function validateSandboxEvent(raw: unknown): SandboxEvent {
     check(typeof event.stale === "boolean" && (!event.stale || event.value === null));
     return event;
   }
+  const extra = Object.hasOwn(event, "motion") ? ["motion"] : [];
+  if (extra.length) {
+    const refs = event.motion;
+    check(Array.isArray(refs) && refs.length > 0 && refs.length <= ROOM_PLUGIN_V2_LIMITS.channels);
+    for (const ref of refs) {
+      exact(ref, ["channel", "epoch", "seriesId", "seq", "nextSeq", "timeMs"]);
+      validateRoomPluginLogicalName(ref.channel);
+      validateRoomPluginLogicalName(ref.seriesId);
+      check([ref.epoch, ref.seq, ref.nextSeq].every(n => Number.isSafeInteger(n) && n >= 0)
+        && ref.nextSeq >= ref.seq && Number.isFinite(ref.timeMs) && ref.timeMs >= 0);
+    }
+    check(new Set(refs.map(ref => ref.channel)).size === refs.length);
+  }
   if (event.type === "scene.pick") {
-    exact(event, ["sdkApiVersion", "type", "input"]);
+    exact(event, ["sdkApiVersion", "type", "input", ...extra]);
     validateRoomPluginLogicalName(event.input);
     return event;
   }
-  exact(event, ["sdkApiVersion", "type", "panel", "name", "input", "value", "token"]);
+  exact(event, ["sdkApiVersion", "type", "panel", "name", "input", "value", "token", ...extra]);
   check(event.sdkApiVersion === 2 && event.type === "ui.action");
   for (const name of [event.panel, event.name, event.input]) validateRoomPluginLogicalName(name);
   token(event.token);

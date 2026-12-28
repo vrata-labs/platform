@@ -20,6 +20,9 @@ import { PluginKernelClient, type KernelWorker } from "./kernel-client.js";
 import type { KernelReply, SnapshotWindow } from "./kernel-protocol.js";
 import { AnimationClip, BoxGeometry, Group, Mesh, Ray, Vector3, VectorKeyframeTrack } from "three";
 import { PluginSceneAdapter } from "./scene-adapter.js";
+import { motionProfile } from "./motion-playback.js";
+import { roomPluginStatusText } from "./status-view.js";
+import { allowsLocalEvent, validateSandboxEvent } from "./ui-protocol.js";
 import { createPluginUiView } from "./ui-view.js";
 import { RoomPluginSeatAdapter, type RoomPluginSeatWorld } from "./seat-adapter.js";
 
@@ -140,6 +143,7 @@ const pricesInput = { ...pricesTarget, logicalName: "prices",
   targetFingerprint: createHash("sha256").update(canonicalPluginDescriptor(pricesTarget)).digest("hex") };
 
 function sharedHarness(scene?: PluginSceneAdapter, withPrices = false, property = "visibility", payloadSchema?: RoomPluginDataSchema) {
+  const moving = property === "pose";
   const number = { type: "number", minimum: 0, maximum: 64 } as const;
   const built = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: "external.board", version: "1.0.0",
     displayName: "Board", configSchema: artifact.artifact.manifest.configSchema, capabilities: [
@@ -147,23 +151,30 @@ function sharedHarness(scene?: PluginSceneAdapter, withPrices = false, property 
       { name: "edit", capability: "input.ui", required: true, version: 1, access: "read" },
       { name: "read", capability: "shared.snapshot.read", required: true, version: 1, access: "read" },
       { name: "write", capability: "shared.command.send", required: true, version: 1, access: "write" },
-      { name: "execute", capability: "room.execute", required: true, version: 1, access: "write" },
+      moving ? { name: "board", capability: "motion.stream.read", required: true, version: 1, access: "read" }
+        : { name: "execute", capability: "room.execute", required: true, version: 1, access: "write" },
+      ...(moving ? [
+        { name: "score", capability: "motion.stream.read", required: true, version: 1, access: "read" },
+        { name: "marker", capability: "motion.bind", required: true, version: 1, access: "write" }
+      ] as const : []),
       ...(withPrices ? [{ name: "prices", capability: "data.public.read", version: 1, access: "read", required: true } as const] : []),
       ...(scene ? [
-        { name: "show", capability: "view.scene", version: 1, access: "write", required: true },
+        { name: "show", capability: moving ? "motion.bind" : "view.scene", version: 1, access: "write", required: true },
         { name: "choose", capability: "input.scene", version: 1, access: "read", required: true }
       ] as const : [])
-    ], channels: ["board", "score"].map(name => ({ name, owner: "room" as const, stateVersion: 1, publicSnapshot: { schemaVersion: 1, schema: number },
+    ], channels: ["board", "score"].map(name => ({ name, ...(moving ? { owner: "external" as const, connection: "source" }
+      : { owner: "room" as const }), stateVersion: 1, publicSnapshot: { schemaVersion: 1, schema: number },
       commands: [{ name: "move", schemaVersion: 1, payloadSchema: payloadSchema ?? number, outcomeSchema: number }] }))
-  }, "export function init() {} // board", "export function decide() {}");
+  }, "export function init() {} // board", moving ? undefined : "export function decide() {}");
   const client = extractRoomPluginV2ClientArtifact(built);
   const binding = { schemaVersion: 2, bindingId, packageId, pluginId: built.artifact.manifest.id, version: "1.0.0",
     generation: 1, bindingRevision: 1, artifactSha256: built.artifactSha256, available: true, config: { greeting: "board" },
     approvedCapabilities: [], clientSha256: client.clientSha256, clientPartSha256: client.clientPartSha256,
     ...(withPrices ? { publicInputs: [pricesInput] } : {}),
     ...(scene ? { scene: { ...scenePin, resources: [{ logicalName: "choose", capability: "input.scene", protocolVersion: 1,
-      access: "read", hostResource: "node:part" }, { logicalName: "show", capability: "view.scene", protocolVersion: 1,
-      access: "write", hostResource: "node:part", property }] } } : {}),
+      access: "read", hostResource: "node:part" }, { logicalName: "show", capability: moving ? "motion.bind" : "view.scene", protocolVersion: 1,
+      access: "write", hostResource: "node:part", property }, ...(moving ? [{ logicalName: "marker", capability: "motion.bind",
+        protocolVersion: 1, access: "write", hostResource: "node:marker", property }] : [])] } } : {}),
     ui: ["view.ui", "input.ui"], shared: [{ name: "board", commands: ["move"] }], contentUrl: roomPluginClientPath("room", packageId, bindingId, 1) };
   const frames: Array<Record<string, unknown>> = [];
   const listeners = new Set<(frame: Record<string, unknown>) => void>();
@@ -173,8 +184,10 @@ function sharedHarness(scene?: PluginSceneAdapter, withPrices = false, property 
   };
   let currentSocket = socket;
   const h = harness(undefined, undefined, scene, () => currentSocket);
-  const permissions = (commands: string[], names = ["board"]) => parseRoomPluginRuntimeSnapshot(JSON.stringify({ schemaVersion: 2, sdkApiVersion: 2, revision: 1,
-    leaseExpiresAtMs: Date.now() + 60_000, bindings: [{ ...binding, shared: names.map(name => ({ name, commands })) }] }), "room");
+  const permissions = (commands: string[], names = ["board"], target?: string) => parseRoomPluginRuntimeSnapshot(JSON.stringify({ schemaVersion: 2, sdkApiVersion: 2, revision: 1,
+    leaseExpiresAtMs: Date.now() + 60_000, bindings: [{ ...binding, shared: names.map(name => ({
+      name, commands, ...(moving ? { motion: target ?? (name === "board" ? "show" : "marker") } : {})
+    })) }] }), "room");
   const config = permissions(["move"]);
   h.config(config);
   h.bytes(client.bytes);
@@ -199,6 +212,324 @@ function sharedHarness(scene?: PluginSceneAdapter, withPrices = false, property 
 }
 const board = (revision: number, epoch = 5) => ({ snapshot: { sdkApiVersion: 2, kind: "snapshot", channel: "board",
   direction: "host->client", schemaVersion: 1, epoch, revision, payload: 12 } });
+
+async function motionHarness(withScore = false) {
+  const node = new Group();
+  node.name = "Part";
+  node.add(new Mesh(new BoxGeometry()));
+  const marker = new Group();
+  marker.name = "Marker";
+  const scene = new PluginSceneAdapter(new Group().add(node, marker), [
+    { id: "part", node: node.name, actions: ["pick"], properties: { pose: "m+quaternion" } },
+    { id: "marker", node: marker.name, actions: [], properties: { pose: "m+quaternion" } }
+  ], [], scenePin);
+  const h = sharedHarness(scene, false, "pose");
+  if (withScore) h.config(h.permissions([], ["board", "score"]));
+  const sub = await h.connect();
+  h.reply(sub, "snapshot", board(1));
+  if (withScore) h.reply(sub + 1, "snapshot", { snapshot: { ...board(1).snapshot, channel: "score" } });
+  await delay(0);
+  let time = 0, clocks = 0;
+  const clock = { now: () => time, acquire() { clocks++; return () => { clocks--; }; } };
+  const draw = (target: number) => { time = target + motionProfile.delayMs; scene.draw(clock); };
+  const stream = (index: number) => ({
+    cut: (seriesId: string, referenceTimeMs: number, seqBoundary = 0) =>
+      h.reply(index, "motion_snapshot", { epoch: 5, revision: 1, seriesId, referenceTimeMs, seqBoundary }),
+    sample: (seriesId: string, seq: number, sampleTimeMs: number, x: number, orientation = [0, 0, 0, 1]) =>
+      h.reply(index, "measurement", { epoch: 5, measurement: { sdkApiVersion: 2, kind: "measurement", direction: "host->client",
+        name: h.frames[index].channel, schemaVersion: 1, seriesId, seq, sampleTimeMs, payload: { position: [x, 0, 0], orientation } } })
+  });
+  const status = () => roomPluginStatusText(h.renderings.at(-1)![0]) ?? "";
+  return { ...h, node, marker, scene, draw, stream, ...stream(sub), sub, clocks: () => clocks, status };
+}
+
+test("motion: a partial renewal cannot redirect a channel or reuse a hidden channel's node", async t => {
+  for (const full of [true, false]) {
+    const h = await motionHarness(full); t.after(() => h.controller.stop());
+    h.config(full ? h.permissions([], ["board"], "marker") : h.permissions([], ["score"], "show"));
+    h.controller.kick();
+    await until(() => !h.controller.diagnostics().fetchPending);
+    assert.equal(h.controller.diagnostics().lastFailure, "invalid-runtime-config");
+    assert.equal(h.instances[0].disposed, 1);
+    assert.equal(h.counters.contents, 1);
+  }
+});
+
+test("motion: token renewal discards buffered and in-flight samples with or without an intervening draw", async t => {
+  for (const intervening of [false, true]) {
+    const h = await motionHarness(); t.after(() => h.controller.stop());
+    h.cut("run", 1000);
+    h.sample("run", 1, 1000, 1);
+    h.sample("run", 2, 1100, 7);
+    h.draw(1000);
+    assert.equal(h.node.position.x, 1);
+    h.proof.token += "-renewed";
+    if (intervening) h.draw(1050);
+    h.controller.kick();
+    await until(() => h.frames.at(-1)?.kind === "hello");
+    const next = h.frames.length;
+    h.reply(next - 1, "ready");
+    await until(() => h.frames[next]?.kind === "subscribe");
+    h.reply(next, "snapshot", board(1));
+    await delay(0);
+    h.sample("run", 3, 1200, 9);
+    h.draw(1100);
+    assert.equal(h.node.position.x, 0);
+    h.draw(1200);
+    assert.equal(h.node.position.x, 0);
+    h.stream(next).cut("fresh", 1300);
+    h.stream(next).sample("fresh", 1, 1300, 4);
+    h.draw(1300);
+    assert.equal(h.node.position.x, 4);
+  }
+});
+
+test("motion: each stopped channel shows its own age until it resumes", async t => {
+  const h = await motionHarness(true); t.after(() => h.controller.stop());
+  const score = h.stream(h.sub + 1);
+  h.cut("run", 1000);
+  h.sample("run", 1, 1000, 1);
+  h.draw(1000);
+  score.cut("other", 1500);
+  score.sample("other", 1, 1500, 2);
+  h.draw(1500);
+  assert.match(h.status(), /board: движение остановлено\. Возраст данных: 0\.6 с/);
+  assert.doesNotMatch(h.status(), /score:/);
+  h.draw(2000);
+  assert.match(h.status(), /board: движение остановлено\. Возраст данных: 1\.1 с/);
+  assert.match(h.status(), /score: движение остановлено\. Возраст данных: 0\.6 с/);
+  h.sample("run", 2, 2050, 3);
+  h.draw(2050);
+  assert.doesNotMatch(h.status(), /board:/);
+  assert.match(h.status(), /score:/);
+});
+
+test("motion: revoking one stream keeps the other usable and restoring access requires fresh samples", async t => {
+  const h = await motionHarness(true); t.after(() => h.controller.stop());
+  async function renew(names: string[]) {
+    const start = h.frames.length;
+    h.config(h.permissions([], names));
+    h.controller.kick();
+    await until(() => h.frames.length > start && h.frames.at(-1)?.kind === "hello");
+    const first = h.frames.length;
+    h.reply(first - 1, "ready");
+    await until(() => h.frames.length >= first + names.length);
+    assert.deepEqual(h.frames.slice(first).map(frame => frame.channel), names);
+    for (const [i, channel] of names.entries()) {
+      h.reply(first + i, "snapshot", { snapshot: { ...board(1).snapshot, channel } });
+    }
+    await delay(0);
+    return names.map((_, i) => h.stream(first + i));
+  }
+  const score = h.stream(h.sub + 1);
+  score.cut("run", 1000);
+  score.sample("run", 1, 1000, 9);
+  h.draw(1000);
+  assert.equal(h.marker.position.x, 9);
+  const [remaining] = await renew(["board"]);
+  score.sample("run", 2, 1100, 12);
+  remaining.cut("run", 1100);
+  remaining.sample("run", 1, 1100, 3);
+  h.draw(1100);
+  assert.equal(h.marker.position.x, 0);
+  assert.equal(h.node.position.x, 3);
+  assert.ok(await h.action());
+  const [, restored] = await renew(["board", "score"]);
+  h.draw(1200);
+  assert.equal(h.marker.position.x, 0);
+  restored.cut("new", 1300);
+  restored.sample("new", 1, 1300, 6);
+  h.draw(1300);
+  assert.equal(h.marker.position.x, 6);
+});
+
+test("motion: dropped sequence, fractional room time and action refer to the displayed pose without VM turns", async t => {
+  const h = await motionHarness(); t.after(() => h.controller.stop());
+  const calls = t.mock.method(h.instances[0], "event");
+  h.cut("run", 1000, 4);
+  h.sample("run", 4, 1000, 99);
+  h.sample("run", 5, 1000, 1);
+  h.sample("run", 7, 1100, 5, [0, 1, 0, 0]);
+  h.sample("run", 6, 1120, 99);
+  h.draw(999);
+  assert.equal(h.node.position.x, 0);
+  for (let i = 0; i <= 105; i++) h.draw(1000 + i / 2);
+  assert.equal(h.clocks(), 1);
+  assert.ok(Math.abs(h.node.position.x - 3.1) < 1e-10);
+  assert.ok(Math.abs(h.node.quaternion.y - Math.sin(Math.PI * 0.525 / 2)) < 1e-10);
+  assert.equal(calls.mock.callCount(), 0);
+  h.sample("run", 8, 1150, 6);
+  assert.ok(await h.action());
+  const hit = h.scene.pick(new Ray(new Vector3(3.1, 0, 2), new Vector3(0, 0, -1)), 4);
+  assert.ok(hit);
+  hit.actions[0]();
+  assert.equal(calls.mock.callCount(), 2);
+  for (const call of calls.mock.calls) {
+    const event = validateSandboxEvent(call.arguments[0]);
+    assert.ok(event.type === "ui.action" || event.type === "scene.pick");
+    assert.deepEqual(event.motion?.map(ref => ({ ...ref })), [
+      { channel: "board", epoch: 5, seriesId: "run", seq: 5, nextSeq: 7, timeMs: 1052.5 }
+    ]);
+    assert.ok(allowsLocalEvent(event, true, { pick: true, write: false, shared: h.permissions([]).bindings[0].client!.shared }));
+    assert.equal(allowsLocalEvent(event, true, { pick: true, write: false }), false);
+  }
+  assert.equal(h.instances[0].shared.length, 1);
+});
+
+test("motion: clock jumps freeze with age, rewind clears the series and revocation restores the node", async t => {
+  const h = await motionHarness(); t.after(() => h.controller.stop());
+  h.cut("first", 1000);
+  h.sample("first", 1, 1000, 2);
+  h.sample("first", 2, 1100, 4);
+  h.draw(1050);
+  h.draw(1000);
+  assert.equal(h.node.position.x, 3);
+  h.draw(3000);
+  assert.equal(h.node.position.x, 3);
+  assert.match(h.status(), /Возраст данных: 2 с/);
+  h.sample("first", 3, 1200, 9);
+  h.draw(3100);
+  assert.equal(h.node.position.x, 3);
+  assert.match(h.status(), /Возраст данных: 2\.1 с/);
+  h.sample("first", 4, 3150, 6);
+  h.draw(3125);
+  assert.equal(h.node.position.x, 3);
+  h.draw(3150);
+  assert.equal(h.node.position.x, 6);
+  assert.equal(h.status(), "");
+  const calls = t.mock.method(h.instances[0], "event");
+  h.cut("second", 3200);
+  assert.ok(await h.action());
+  const event = validateSandboxEvent(calls.mock.calls[0].arguments[0]);
+  assert.ok(event.type === "ui.action");
+  assert.equal(event.motion?.[0].seriesId, "first");
+  assert.equal(event.motion?.[0].seq, 4);
+  h.sample("first", 5, 3250, 99);
+  h.draw(3175);
+  assert.equal(h.node.position.x, 0);
+  assert.equal(h.status(), "");
+  h.sample("second", 1, 3200, 7);
+  h.draw(3200);
+  assert.equal(h.node.position.x, 7);
+  h.reply(h.sub, "revoked");
+  assert.equal(h.node.position.x, 0);
+  assert.equal(h.clocks(), 0);
+  h.sample("second", 2, 3300, 8);
+  h.draw(3300);
+  assert.equal(h.node.position.x, 0);
+});
+
+test("motion: continuous 2 ms samples with 10 ms delivery retain the delayed playback window", async t => {
+  const h = await motionHarness(); t.after(() => h.controller.stop());
+  h.cut("run", 1000);
+  let shown = 0;
+  for (let i = 0; i <= 1000; i++) {
+    const time = 1000 + i * 2;
+    h.sample("run", i + 1, time, time);
+    const target = time + 10 - motionProfile.delayMs;
+    h.draw(target);
+    if (target >= 1000) {
+      assert.equal(h.node.position.x, target);
+      shown++;
+    }
+  }
+  assert.ok(shown > 0);
+});
+
+test("motion: a late sample cannot move a displayed pose even when the frame at the stale threshold is skipped", async t => {
+  const threshold = 1000 + motionProfile.staleMs;
+  for (const drawAtThreshold of [true, false]) {
+    const h = await motionHarness(); t.after(() => h.controller.stop());
+    h.cut("run", 1000);
+    h.sample("run", 1, 1000, 1);
+    h.draw(1000);
+    assert.equal(h.node.position.x, 1);
+    if (drawAtThreshold) h.draw(threshold - motionProfile.delayMs);
+    h.sample("run", 2, 1001, 9);
+    h.draw(threshold + 15 - motionProfile.delayMs);
+    assert.equal(h.node.position.x, 1);
+    assert.match(h.status(), /Возраст данных: 0\.5 с/);
+  }
+});
+
+test("motion: interpolation keeps the pose matrix finite at the Float32 limit", async t => {
+  const h = await motionHarness(); t.after(() => h.controller.stop());
+  const start = 1798433100000;
+  const x = 3.4028235677973362e38;
+  h.cut("run", start);
+  h.sample("run", 1, start, x);
+  h.sample("run", 2, start + 50, x);
+  h.draw(start + 0.6);
+  h.node.updateMatrix();
+  assert.ok(new Float32Array(h.node.matrix.elements).every(Number.isFinite));
+  assert.equal(h.node.position.x, x);
+});
+
+test("motion: coordinates overflowing Float32 terminate the subscription before drawing", async t => {
+  for (const x of [1e39, Number.MAX_VALUE]) {
+    const h = await motionHarness(); t.after(() => h.controller.stop());
+    h.cut("run", 1000);
+    h.sample("run", 1, 1000, x);
+    assert.equal(h.frames.at(-1)?.kind, "unsubscribe");
+    h.draw(1000);
+    assert.equal(h.node.position.x, 0);
+  }
+});
+
+test("motion: a stale first sample cannot start playback with or without a frame at the stale threshold", async t => {
+  const threshold = 1000 + motionProfile.staleMs;
+  for (const drawAtThreshold of [true, false]) {
+    const h = await motionHarness(); t.after(() => h.controller.stop());
+    h.cut("run", 1000);
+    if (drawAtThreshold) h.draw(threshold - motionProfile.delayMs);
+    h.sample("run", 1, 1001, 9);
+    h.draw(threshold + 15 - motionProfile.delayMs);
+    assert.equal(h.node.position.x, 0);
+    assert.match(h.status(), /Возраст данных: 0\.5 с/);
+    h.sample("run", 2, threshold + 20, 7);
+    h.draw(threshold + 20);
+    assert.equal(h.node.position.x, 7);
+    assert.equal(h.status(), "");
+  }
+});
+
+test("motion: a cut without measurements shows age from the boundary until playback starts", async t => {
+  const h = await motionHarness(); t.after(() => h.controller.stop());
+  h.cut("first", 1000);
+  h.sample("first", 1, 1000, 5);
+  h.draw(1000);
+  h.cut("second", 1600);
+  h.draw(1600 + motionProfile.staleMs - motionProfile.delayMs - 1);
+  assert.equal(h.node.position.x, 0);
+  assert.equal(h.status(), "");
+  h.draw(6000 - motionProfile.delayMs);
+  assert.match(h.status(), /Возраст данных: 4\.4 с/);
+  h.sample("second", 1, 1700, 12);
+  h.draw(6100 - motionProfile.delayMs);
+  assert.equal(h.node.position.x, 0);
+  assert.match(h.status(), /Возраст данных: 4\.5 с/);
+  h.sample("second", 2, 6100, 7);
+  h.draw(6100);
+  assert.equal(h.node.position.x, 7);
+  assert.equal(h.status(), "");
+});
+
+test("motion: bounded backlog, stale boundaries and invalid orientation cannot replace an authorised pose", async t => {
+  const h = await motionHarness(); t.after(() => h.controller.stop());
+  h.cut("run", 1000);
+  for (let seq = 1; seq <= motionProfile.capacity + 1; seq++) h.sample("run", seq, 1000 + seq, seq);
+  h.draw(1001.5);
+  assert.equal(h.node.position.x, 1.5);
+  h.draw(1002);
+  assert.equal(h.node.position.x, 2);
+  h.cut("old", 1001);
+  h.sample("old", 99, 1100, 99);
+  h.draw(1000 + motionProfile.capacity + 1);
+  assert.equal(h.node.position.x, motionProfile.capacity + 1);
+  h.sample("run", motionProfile.capacity + 2, 1200, 99, [0, 0, 0, 0]);
+  assert.equal(h.frames.at(-1)?.kind, "unsubscribe");
+  assert.equal(h.node.position.x, 0);
+});
 
 test("shared: a starting room can finish loading without spending another client start", async t => {
   const h = sharedHarness(); t.after(() => h.controller.stop());

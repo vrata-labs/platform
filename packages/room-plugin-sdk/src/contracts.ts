@@ -68,6 +68,8 @@ export const ROOM_PLUGIN_V2_LIMITS = Object.freeze({
   capabilities: 32,
   messageDefinitions: 64,
   channels: 16,
+  motionPlaybackDelayMs: 100,
+  motionStaleMs: 500,
   manifestBytes: 128 * 1024,
   clientEnvelopeMetadataBytes: V2_CLIENT_ENVELOPE_METADATA_BYTES,
   clientEnvelopeBytes: ROOM_PLUGIN_LIMITS.artifactBytes + V2_CLIENT_ENVELOPE_METADATA_BYTES,

@@ -27,7 +27,7 @@ export class RoomPluginBindingLease {
   private leaseGeneration = 0;
   private lastRequestStartedAtMs = -Infinity;
   private bindings = new Map<string, Identity>();
-  private contents = new Map<string, { identity: RoomPluginRuntimeBinding; key: string }>();
+  private contents = new Map<string, { identity: RoomPluginRuntimeBinding; key: string; motion: Map<string, string> }>();
   private readonly withdrawn = new Map<string, number>();
   private readonly requests = new WeakSet<RoomPluginLeaseRequest>();
   private readonly permits = new WeakMap<RoomPluginEffectPermit, Identity>();
@@ -60,9 +60,21 @@ export class RoomPluginBindingLease {
       || request.startedAtMs < 0 || !Number.isFinite(request.tokenDeadlineMs) || now < request.startedAtMs || now >= deadline
       || snapshot.revision < this.revision || snapshot.revision === this.revision && request.startedAtMs < this.lastRequestStartedAtMs) return false;
     const changedGrants = new Set<string>();
-    const contents = new Map(bindings.map(binding => [binding.bindingId, { identity: binding, key: contentKey(binding) }]));
+    const contents = new Map(bindings.map(binding => [binding.bindingId,
+      { identity: binding, key: contentKey(binding), motion: new Map<string, string>() }]));
     for (const [id, value] of contents) {
       const previous = this.contents.get(id);
+      // Remember both sides of assignments even while a channel is hidden by a role change.
+      if (previous?.identity.generation === value.identity.generation) value.motion = new Map(previous.motion);
+      for (const ref of value.identity.client?.shared ?? []) {
+        const target = value.motion.get(ref.name);
+        if (target === ref.motion) continue;
+        if (target !== undefined || !ref.motion || [...value.motion.values()].includes(ref.motion)
+          || !value.identity.client?.scene?.resources.some(item => item.capability === "motion.bind" && item.logicalName === ref.motion)) {
+          this.invalidate(); return false;
+        }
+        value.motion.set(ref.name, ref.motion);
+      }
       if (!previous) continue;
       const changed = !same(previous.identity, value.identity);
       if (!changed && JSON.stringify(previous.identity.client?.shared) !== JSON.stringify(value.identity.client?.shared))

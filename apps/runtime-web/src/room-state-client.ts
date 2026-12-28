@@ -5,7 +5,8 @@ import type { AvatarReliableState, CompactPoseFrame } from "./avatar/avatar-type
 import { parseCompactPoseFrame } from "./avatar/avatar-pose-frame.js";
 import { parseAvatarReliableState } from "./avatar/avatar-reliable-state.js";
 import { identityRequirementFromClose, type IdentityRequirementReason } from "@vrata/shared-types";
-import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SOCKET_VERSION as PLUGIN_SOCKET_VERSION } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SOCKET_VERSION as PLUGIN_SOCKET_VERSION, validateRoomPluginLogicalName,
+  validateRoomPluginV2Message } from "@vrata/room-plugin-sdk";
 
 export interface RoomStateSnapshot {
   serverTimeMs: number;
@@ -39,6 +40,28 @@ export interface RoomClock {
 export interface PluginSocket {
   send(frame: object): boolean;
   listen(receive: (frame: Record<string, unknown>) => void, signal: AbortSignal): void;
+}
+
+const vector = (length: number) => ({ type: "array", minItems: length, maxItems: length,
+  items: { type: "number", minimum: -Number.MAX_VALUE, maximum: Number.MAX_VALUE } } as const);
+const poseSchema = { type: "object", properties: { position: vector(3), orientation: vector(4) },
+  required: ["position", "orientation"] } as const;
+
+/** Called only after matching the subscription, generation and control snapshot. */
+export function parsePluginMotion(frame: Record<string, unknown>, name: string, schemaVersion: number) {
+  if (frame.status === "motion_snapshot") {
+    const { referenceTimeMs, seqBoundary } = frame;
+    if (typeof referenceTimeMs !== "number" || !Number.isSafeInteger(referenceTimeMs) || referenceTimeMs < 0
+      || typeof seqBoundary !== "number" || !Number.isSafeInteger(seqBoundary) || seqBoundary < 0) throw Error("invalid_boundary");
+    return { kind: "boundary" as const, seriesId: validateRoomPluginLogicalName(frame.seriesId), referenceTimeMs, seqBoundary };
+  }
+  const sample = validateRoomPluginV2Message({ sdkApiVersion: 2, measurements: [{ name, schemaVersion, schema: poseSchema }] },
+    frame.measurement, { expectedDirection: "host->client" });
+  if (sample.kind !== "measurement" || frame.status !== "measurement") throw Error("invalid_measurement");
+  const { position, orientation } = sample.payload as { position: number[]; orientation: number[] };
+  if (!position.every(value => Number.isFinite(Math.fround(value)))) throw Error("invalid_position");
+  if (Math.abs(Math.hypot(...orientation) - 1) > Number.EPSILON * orientation.length) throw Error("invalid_orientation");
+  return { kind: sample.kind, seriesId: sample.seriesId, seq: sample.seq, sampleTimeMs: sample.sampleTimeMs, position, orientation };
 }
 
 // Independent of the package schema and the version of the guest SDK.

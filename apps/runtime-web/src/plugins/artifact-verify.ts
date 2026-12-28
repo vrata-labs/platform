@@ -30,11 +30,27 @@ export async function verifyRoomPluginArtifact(bytes: Uint8Array, binding: RoomP
       if (manifest.id !== binding.pluginId || manifest.version !== binding.version || binding.approvedCapabilities.length)
         throw new RoomPluginRuntimeError("invalid-artifact");
       const shared = binding.client.shared;
-      if (!!manifest.channels?.length !== !!shared || manifest.channels?.some(channel => channel.owner !== "room"))
+      const moving = shared?.filter(ref => ref.motion) ?? [];
+      const targets = binding.client.scene?.resources.filter(ref => ref.capability === "motion.bind") ?? [];
+      const external = targets.length > 0;
+      if (!!manifest.channels?.length !== !!shared || manifest.channels?.some(channel => channel.owner !== (external ? "external" : "room")))
         throw new RoomPluginRuntimeError("unsupported-version");
-      const selection = selectRoomPluginV2Capabilities(manifest.capabilities ?? [], localOfferings(binding));
+      // Only a required stream with its own granted channel can drive a pose.
+      // Optional streams without a resource keep their negotiated static fallback.
+      const requirements = (manifest.capabilities ?? []).map(req => req.capability === "motion.stream.read" && !req.required
+        ? { ...req, resource: req.resource ?? req.name } : req);
+      const selection = selectRoomPluginV2Capabilities(requirements, localOfferings(binding));
+      const streams = selection.capabilities.filter(item => item.capability === "motion.stream.read");
+      // Scene assignments belong to the installation. A participant may see only a subset.
+      if (streams.length !== targets.length || streams.some(stream =>
+        !manifest.channels?.some(channel => channel.name === stream.name)
+        || !requirements.some(req => req.name === stream.name && req.required && req.capability === "motion.stream.read"))
+        || new Set(moving.map(ref => ref.motion)).size !== moving.length
+        || moving.some(ref => !targets.some(target => target.logicalName === ref.motion))
+        || shared?.some(ref => !!ref.motion !== streams.some(stream => stream.name === ref.name)))
+        throw new RoomPluginRuntimeError("invalid-artifact");
       if (shared && (!selection.enabledCapabilities.includes("shared.snapshot.read")
-        || !selection.enabledCapabilities.includes("room.execute") || shared.some(ref => {
+        || (!external && !selection.enabledCapabilities.includes("room.execute")) || shared.some(ref => {
           const channel = manifest.channels?.find(item => item.name === ref.name);
           return !channel || ref.commands.some(name => !selection.enabledCapabilities.includes("shared.command.send")
             || !channel.commands.some(command => command.name === name));
