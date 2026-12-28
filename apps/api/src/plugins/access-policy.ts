@@ -22,11 +22,14 @@ export class SceneResourceInventory {
     }
   }
 
-  targets(): LocalPluginTarget[] {
+  targets(external = true): LocalPluginTarget[] {
     const targets: LocalPluginTarget[] = [];
     for (const [hostResource, node] of this.#nodes) {
       if (node.actions.includes("pick")) targets.push({ capability: "input.scene", hostResource });
-      for (const property of Object.keys(node.properties)) targets.push({ capability: "view.scene", hostResource, property });
+      for (const property of Object.keys(node.properties)) {
+        targets.push({ capability: "view.scene", hostResource, property });
+        if (external && property === "pose") targets.push({ capability: "motion.bind", hostResource, property });
+      }
     }
     return targets;
   }

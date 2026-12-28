@@ -478,7 +478,7 @@ export class RoomPluginController {
         const releaseInput = gesture || event.type === "data.public" ? shared?.reserveInput() : undefined;
         // Direct snapshots already have a per-channel draw fence in sharedClient.
         const mayReplay = shared && event.type !== "shared.snapshot";
-        if (mayReplay) possibleReplays++;
+        if (mayReplay && ++possibleReplays === 1) ui?.view.setButtonsPaused(true);
         try {
           const result = await entry.instance.event(event, () => attached() && entry.state === "running" && localLive()
             && token === entry.admittedToken && this.lease.isCurrent(permit), window);
@@ -508,7 +508,7 @@ export class RoomPluginController {
               : event.type === "scene.pick" ? "scene-event-failed" : "shared-event-failed");
           return false;
         } finally {
-          if (mayReplay) possibleReplays--;
+          if (mayReplay && --possibleReplays === 0) ui?.view.setButtonsPaused(false);
           releaseInput?.();
         }
       };

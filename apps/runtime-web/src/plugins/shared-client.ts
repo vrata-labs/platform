@@ -31,6 +31,9 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
   // Leave room for a local refusal and a delayed command outcome.
   const writable = binding.client?.shared?.some(ref => ref.commands.length);
   const fullReserve = Math.min(ROOM_PLUGIN_LIMITS.requestsPerSecond, clips + (binding.client?.ui?.includes("view.ui") ? 1 : 0));
+  // Motion panels share the bridge with local commands and remote updates.
+  // Keep the latest revision here until a panel slot is free, even without clips.
+  const paceSnapshots = clips > 0 || (fullReserve > 0 && binding.client?.shared?.some(ref => ref.motion));
   const capacity = snapshotCapacity(!!writable, fullReserve);
   const requestTimes: number[] = [];
   let firstArrival = 0;
@@ -53,7 +56,7 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
   // A queued event can still issue SDK calls. Compute the next window only
   // once the broker has seen every batch, including delayed notifications.
   function reserveInput() {
-    if (!clips) return;
+    if (!paceSnapshots) return;
     pendingEvents++;
     return () => {
       pendingEvents--;
@@ -222,6 +225,8 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
     const channel = definition.name;
     const state = memory.get(channel) ?? {};
     memory.set(channel, state);
+    // Only a command inherited from the previous VM needs a lock on first draw.
+    let recoveringCommand = state.pending;
     let cached: SharedVersion | undefined, shown: SharedVersion | undefined;
     let cancelCommand: (() => void) | void, cancelLookup: (() => void) | void;
     let latest: RoomPluginV2SnapshotMessage | undefined;
@@ -257,7 +262,7 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
     }
     function enqueue() {
       drawing = true;
-      if (!clips) return void draw().catch(() => fail());
+      if (!paceSnapshots) return void draw().catch(() => fail());
       waiting.push({ channel, draw, received: () => received, replay: () => !!latest && same(state.last, latest) && deferredPanel });
       if (!drawingClips && !pendingEvents) drain(received, true);
     }
@@ -269,7 +274,10 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
       // VM needs it again if no callback completed in the previous one.
       if (state.last && state.last.epoch !== epoch) state.resetPending = true;
       const reset = !cached && !!state.resetPending;
-      if (!await deliver({ sdkApiVersion: 2, type: "shared.snapshot", channel, version, view: payload, reset }, window)
+      const recovering = recoveringCommand && state.pending === recoveringCommand && commands.includes(recoveringCommand.name);
+      recoveringCommand = undefined;
+      if (!await deliver({ sdkApiVersion: 2, type: "shared.snapshot", channel, version, view: payload, reset,
+        ...(recovering ? { recovering: true as const } : {}) }, window)
         || !active()) return fail();
       if (window && activeWindow !== window) return;
       state.last = version;
@@ -320,6 +328,7 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
       }
       // The command and its lookup can finish in either order. Fence the other
       // reply before awaiting delivery to the guest, while pending still blocks writes.
+      recoveringCommand = undefined;
       cancelCommand?.();
       cancelLookup?.();
       if (status === "conflict") {
@@ -348,7 +357,7 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
     }
     return {
       deferOutcomePanel() {
-        if (!clips || !latest || channels.size !== 1) return;
+        if (!paceSnapshots || !latest || channels.size !== 1) return;
         // A draw awaiting scene acknowledgement may have already rendered
         // its panel. A newer queued revision supersedes the replay in drain.
         deferredPanel = true;
@@ -481,14 +490,14 @@ export function sharedClient(socket: PluginSocket, binding: RoomPluginRuntimeBin
     reserveInput,
     deferOutcomePanel(channel: string) { channels.get(channel)?.deferOutcomePanel(); },
     requestDispatched() {
-      if (!clips) return;
+      if (!paceSnapshots) return;
       const now = clock();
       trim(now);
       requestTimes.push(now);
       if (drawingClips || replayingPanel) dispatched++;
     },
     snapshotProcessed(requestCount: number, batchCount = 1, panelDeferred = false, window?: SnapshotWindow) {
-      if (!clips || (window && activeWindow !== window)) return;
+      if (!paceSnapshots || (window && activeWindow !== window)) return;
       deferredPanel = panelDeferred;
       if (!requestCount) {
         splitBatch = panelDeferred;

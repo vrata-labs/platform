@@ -79,7 +79,7 @@ export const authorUploadPolicy: RoomPluginUploadPolicy = {
 };
 
 export function createRoomPluginStorage(repository: RoomPluginRepository, options: {
-  local?: { scene?: PluginScene; removeV2?: boolean; room?: boolean };
+  local?: { scene?: PluginScene; removeV2?: boolean; room?: boolean; external?: boolean };
   resumeSettledUploads?: boolean; uploadPolicy?: RoomPluginUploadPolicy; bindingPolicy?: RoomPluginBindingPolicy
 } = {}): RoomPluginStorage {
   const uploads = options.uploadPolicy ?? legacyUploadPolicy;
@@ -198,7 +198,8 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
             descriptor = previous.descriptor;
           } else {
             descriptor = options.bindingPolicy ? resolvePluginBinding(options.bindingPolicy, value)
-              : resolveLocalPlugin(value, localPolicy(tx, value.roomId, options.local?.scene, options.local?.room), options.local?.scene, input.choice);
+              : resolveLocalPlugin(value, localPolicy(tx, value.roomId, options.local?.scene, options.local?.room,
+                options.local?.external), options.local?.scene, input.choice);
             if (!approval || Object.keys(approval).some(key => !["artifactSha256", "descriptorSha256"].includes(key))
               || approval.artifactSha256 !== value.artifactSha256 || approval.descriptorSha256 !== bindingDescriptorSha256(descriptor)) {
               throw new RoomPluginStorageError("plugin_capability_approval_required");

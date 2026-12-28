@@ -5,19 +5,34 @@ import { createStoredZip } from "../../apps/api/src/stored-zip";
 import { bearer, inviteTokenFromLink, privateHttp, sha256 } from "./plugin-author-scenarios";
 import type { RoomPluginOrigin } from "./room-plugin-fixture";
 
-// A small GLB test fixture. Both resources share the same local origin at the jig.
-async function assemblyArchive(machine: boolean) {
+type FixtureModel = "assembly" | "machine" | "motion";
+
+async function assemblyArchive(mode: FixtureModel) {
+  const machine = mode === "machine", moving = mode === "motion";
   const { Document, NodeIO } = createRequire(resolve("packages/asset-pipeline/package.json"))("@gltf-transform/core");
-  const { TorusGeometry, CylinderGeometry } = createRequire(resolve("apps/runtime-web/package.json"))("three");
+  const { TorusGeometry, CylinderGeometry, BoxGeometry } = createRequire(resolve("apps/runtime-web/package.json"))("three");
   const doc = new Document();
   const buffer = doc.createBuffer();
   const jig = doc.createNode("Jig").setTranslation([0, 1.6, 0]);
   doc.createScene().addChild(jig);
-  const parts = [
+  const parts = moving ? [
+    { id: "model", node: "Model", x: -1, geometry: new BoxGeometry(1.2, .24, .45), color: [.1, .5, .9, 1] }
+  ] : [
     { id: "bearing", node: "Bearing", x: -1.4, geometry: new TorusGeometry(.4, .14, 16, 48), color: [.25, .6, .95, 1] },
     { id: "shaft", node: "Shaft", x: 1.4, geometry: new CylinderGeometry(.25, .25, 1, 32).rotateX(Math.PI / 2), color: [.95, .6, .2, 1] }
   ];
   for (const { node, x, geometry, color } of parts) {
+    if (moving) {
+      // Narrow the keel and taper the bow so a change of heading is visible.
+      const points = geometry.attributes.position;
+      for (let i = 0; i < points.count; i++) {
+        const keel = points.getY(i) < 0;
+        const bow = points.getX(i) > 0;
+        points.setZ(i, points.getZ(i) * (keel ? .65 : 1) * (bow ? .15 : 1));
+        if (keel && bow) points.setX(i, points.getX(i) - .2);
+      }
+      geometry.computeVertexNormals();
+    }
     const primitive = doc.createPrimitive().setMaterial(doc.createMaterial().setBaseColorFactor(color).setMetallicFactor(0));
     for (const key of ["position", "normal"]) {
       primitive.setAttribute(key.toUpperCase(), doc.createAccessor().setBuffer(buffer).setType("VEC3").setArray(geometry.attributes[key].array));
@@ -46,7 +61,7 @@ async function assemblyArchive(machine: boolean) {
   const manifest = {
     schemaVersion: 1, sceneId: "assembly", label: "Assembly jig", source: "fixture", glbPath: "scene.glb",
     spawnPoints: [{ id: "entry", position: { x: 0, y: 0, z: 4 }, yaw: 0 }],
-    sceneResources: parts.map(({ id, node }) => machine
+    sceneResources: parts.map(({ id, node }) => moving ? { id, node, actions: [], properties: { pose: "m+quaternion" } } : machine
       ? { id, node, actions: [], properties: { clip: "s" }, clip: `${node}Turn` }
       : { id, node, actions: ["pick"], properties: { position: "m" } })
   };
@@ -54,7 +69,7 @@ async function assemblyArchive(machine: boolean) {
     { name: "scene.glb", content: Buffer.from(await new NodeIO().writeBinary(doc)) }]);
 }
 
-export async function bindAssemblyScene({ origin, adminToken }: RoomPluginOrigin, roomId: string, mode: "assembly" | "machine" = "assembly") {
+export async function bindAssemblyScene({ origin, adminToken }: RoomPluginOrigin, roomId: string, mode: FixtureModel = "assembly") {
   const admin = { "x-vrata-admin-token": adminToken };
   const room = `/api/rooms/${roomId}`;
   const page = `/api/v1/rooms/${roomId}`;
@@ -70,7 +85,7 @@ export async function bindAssemblyScene({ origin, adminToken }: RoomPluginOrigin
   const session = await privateHttp(origin, `${page}/page-session`, "POST", {}, { identityCredential });
   expect(session.status).toBe(201);
   const owner = bearer(session.json<{ token: string }>().token);
-  const archive = await assemblyArchive(mode === "machine");
+  const archive = await assemblyArchive(mode);
   const library = `${page}/admin/scene-versions`;
   const uploaded = await privateHttp(origin, `${library}?version=v1`, "POST", { ...owner, "content-type": "application/zip" }, archive);
   expect(uploaded.status).toBe(201);

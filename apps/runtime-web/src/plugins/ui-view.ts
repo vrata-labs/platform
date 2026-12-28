@@ -26,6 +26,14 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
   const sources: HTMLElement[] = [];
   const panels = new Map<string, { node: HTMLFieldSetElement; rows: Map<string, Row> }>();
   let active = false;
+  let buttonsPaused = false;
+  // Preserve focus for ui.focus while the controller waits for the Worker.
+  function updateButton(field: Field) {
+    if (buttonsPaused) field.setAttribute("aria-disabled", "true");
+    else field.removeAttribute("aria-disabled");
+    field.style.cursor = buttonsPaused ? "wait" : "";
+    field.style.opacity = buttonsPaused ? "0.6" : "";
+  }
   let beginEdit: (() => () => boolean) | undefined;
   let gesture: { token: string; panel: string; source: Field; time: number } | undefined;
   signal.addEventListener("abort", () => {
@@ -47,6 +55,7 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
     if (spec.kind === "button") {
       const button = document.createElement("button");
       button.type = "button"; button.textContent = spec.label;
+      if (buttonsPaused) updateButton(button);
       field = button; node.append(button);
     } else {
       const label = document.createElement("label");
@@ -98,12 +107,21 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
       }
       if (admitEdit && !admitEdit()) return restore();
       const token = crypto.randomUUID();
+      const action: UiAction = { sdkApiVersion: 2, type: "ui.action", panel, name: spec.name, input: spec.input, value, token };
+      // The controller reports stale snapshots before rejecting paused input.
+      // Keep the original gesture and its focus permission intact.
+      if (spec.kind === "button" && buttonsPaused) {
+        await send(action);
+        return;
+      }
       gesture = { token, panel, source: field, time: event.timeStamp };
       row.pendingToken = token;
-      const delivered = await send({ sdkApiVersion: 2, type: "ui.action", panel, name: spec.name, input: spec.input, value, token });
-      if (row.pendingToken !== token) return;
-      row.pendingToken = undefined;
-      if (!delivered) restore();
+      try {
+        const delivered = await send(action);
+        if (!delivered && row.pendingToken === token) restore();
+      } finally {
+        if (row.pendingToken === token) row.pendingToken = undefined;
+      }
     });
     field.addEventListener("blur", () => {
       // Returning to the last committed number can blur without another change.
@@ -116,6 +134,14 @@ export function createPluginUiView(root: HTMLElement, title: string, signal: Abo
   }
 
   return {
+    setButtonsPaused(paused: boolean) {
+      buttonsPaused = paused;
+      for (const panel of panels.values()) {
+        for (const row of panel.rows.values()) {
+          if (row.spec.kind === "button" && row.field) updateButton(row.field);
+        }
+      }
+    },
     publicSource(name: string, url: string) {
       const label = document.createElement("label"), box = document.createElement("input");
       const status = document.createElement("span");

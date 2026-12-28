@@ -36,6 +36,40 @@ test("room approval requires a supported owner and explicit channel grants for k
   assert.deepEqual(approved.operationRoles, { board: { move: ["member"] } });
 });
 
+test("external approval pins the stream, node and server connection independently of command roles", () => {
+  const example = JSON.parse(readFileSync(new URL("../../examples/vodohod/manifest.json", import.meta.url), "utf8"));
+  const manifest = validateRoomPluginV2Manifest({ ...example, clientSha256: "1".repeat(64) });
+  const target = { catalogId: "source", protocolVersion: 2, targetFingerprint: "a".repeat(64),
+    methods: ["GET", "POST"], recovery: true, motion: true };
+  const policy = { roles: ["guest", "host"], policyFingerprint: "b".repeat(64), roomPolicyFingerprint: "c".repeat(64),
+    scene: { version: "v1", contentHash: "d".repeat(64) }, serverTargets: [target],
+    targets: [{ capability: "motion.bind" as const, hostResource: "node:model", property: "pose" }] };
+  const readRoles = policy.roles;
+  const choice = { readRoles, assignments: { hull: 0, navigation: 1 },
+    channels: [{ name: "voyage", readRoles, operationRoles: { mark: ["host"] } }] };
+  const approved = localPluginDescriptor(manifest, policy, choice);
+  assert.equal(approved.descriptorVersion satisfies 2, 2);
+  assert.equal(approved.owner satisfies "client" | "room" | "external", "external");
+  assert.equal(approved.resources[0].hostResource, "node:model");
+  assert.equal(approved.catalogRefs[0].targetFingerprint, target.targetFingerprint);
+  assert.deepEqual(approved.operationRoles, { voyage: { mark: ["host"] } });
+  const mark = ["host", "guest"];
+  const existing = localPluginDescriptor(manifest, policy, { ...choice,
+    channels: [{ ...choice.channels[0], operationRoles: { mark } }] });
+  assert.deepEqual(existing.channels[0].permissions.operationRoles.mark, mark);
+  for (const patch of [{ motion: false }, { recovery: false }, { protocolVersion: 1 }, { methods: ["GET"] }]) {
+    assert.throws(() => localPluginDescriptor(manifest, { ...policy, serverTargets: [{ ...target, ...patch }] }, choice));
+  }
+  assert.throws(() => localPluginDescriptor({ ...manifest, capabilities: manifest.capabilities!.map(req =>
+    req.name === "hull" ? { ...req, resource: "other" } : req) }, policy, choice));
+  for (const [capability, version] of [["view.scene", 1], ["motion.bind", 2]] as const) {
+    const alternate = { ...manifest, capabilities: manifest.capabilities!.map(req => req.name === "hull"
+      ? { ...req, capability, version, required: false,
+        fallback: { mode: "moving", capability: "motion.bind", capabilityVersion: 1 } } : req) };
+    error(() => localPluginDescriptor(alternate, policy, choice), "invalid_data");
+  }
+});
+
 function error(action: () => unknown, code: RoomPluginValidationErrorCode, path?: string): void {
   assert.throws(action, (cause: unknown) =>
     cause instanceof RoomPluginValidationError

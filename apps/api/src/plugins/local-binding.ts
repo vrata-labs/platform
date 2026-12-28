@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readRoomSceneFile } from "@vrata/asset-pipeline";
-import { LOCAL_PLUGIN_CAPABILITIES, localPluginCapabilities, ROOM_PLUGIN_V2_CAPABILITY_SPECS, localPluginDescriptor, ROOM_PLUGIN_EXECUTION_CAPABILITIES,
+import { externalCapabilities, LOCAL_PLUGIN_CAPABILITIES, localPluginCapabilities, ROOM_PLUGIN_V2_CAPABILITY_SPECS, localPluginDescriptor, ROOM_PLUGIN_EXECUTION_CAPABILITIES,
   type LocalPluginChoice, type LocalPluginPolicy } from "@vrata/room-plugin-sdk";
 import { roomSceneHashFromManifestPath, type SceneBundleIntegrity } from "@vrata/shared-types";
 import { activeRoomSceneHash, readVerifiedSceneArchive } from "../room-scene-files.js";
@@ -11,7 +11,7 @@ import { ROOM_PLUGIN_ACCESS_ROLES, RoomPluginStorageError, type RoomPluginPackag
 import { validateRoomPluginBindingDescriptor } from "./format.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
 import { publicInputs } from "./public-inputs.js";
-import { externalDescriptor, externalCapabilities } from "./external-reader.js";
+import { externalDescriptor } from "./external-reader.js";
 import { serverConnections } from "./server-connections.js";
 
 const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -40,7 +40,7 @@ export function serverBindingPolicy(tx: RoomPluginTransaction, binding: StoredRo
     const motionChannels = new Set(descriptor.channels.filter(channel => availableCatalogRefs.some(ref =>
       ref.logicalName === channel.catalogRef && catalog.motionPolicy(ref.catalogId))).map(channel => channel.name));
     const availableCapabilities = externalCapabilities(availableCatalogRefs.some(ref => ref.access === "write"), motionChannels.size > 0);
-    return { descriptor, currentScene, availableCapabilities, availableCatalogRefs, motionChannels, availableResources: [] };
+    return { descriptor, currentScene, availableCapabilities, availableCatalogRefs, motionChannels, availableResources: descriptor.resources, sceneInventory: scene?.inventory };
   }
   return { descriptor, currentScene, availableCapabilities: serverCapabilities, availableCatalogRefs: [],
     availableResources: descriptor.resources, sceneInventory: scene?.inventory };
@@ -78,10 +78,10 @@ export async function loadPluginScene(storage: Storage, roomId: string): Promise
   } catch { return undefined; } // Loss of the scene must not block revocation or v1.
 }
 
-export function localPolicy(tx: RoomPluginTransaction, roomId: string, scene?: PluginScene, room = false): LocalPluginPolicy {
+export function localPolicy(tx: RoomPluginTransaction, roomId: string, scene?: PluginScene, room = false, external = true): LocalPluginPolicy {
   const active = scene && roomSceneHashFromManifestPath(roomId, tx.sceneBundleUrl) === scene.hash ? scene : undefined;
   const { targets } = publicInputs();
-  return { roles: ROOM_PLUGIN_ACCESS_ROLES, policyFingerprint, targets: active?.inventory.targets() ?? [],
+  return { roles: ROOM_PLUGIN_ACCESS_ROLES, policyFingerprint, targets: active?.inventory.targets(external) ?? [],
     ...(room ? { roomPolicyFingerprint: serverPolicyFingerprint } : {}),
     ...(targets.length ? { publicTargets: structuredClone(targets) } : {}),
     scene: active ? { version: active.hash, contentHash: active.hash } : null };
@@ -106,8 +106,7 @@ export function resolveLocalPlugin(pkg: RoomPluginPackage, policy: LocalPluginPo
 
 export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoomPluginBinding, pkg: RoomPluginPackage, scene?: PluginScene | null) {
   const descriptor = binding.descriptor;
-  // The shared browser profile only verifies channels backed by a room module.
-  if (tx.pluginSchemaVersion !== 2 || !descriptor || !["client", "room"].includes(descriptor.owner)
+  if (tx.pluginSchemaVersion !== 2 || !descriptor || !["client", "room", "external"].includes(descriptor.owner)
     || !tx.sessionRoles?.some(role => descriptor.readRoles.includes(role))) return false;
   // The locked room still points at the approved archive, but the lookup failed or raced a scene change.
   if (scene !== undefined && descriptor.scene?.contentHash && descriptor.scene.contentHash !== scene?.hash
@@ -115,16 +114,23 @@ export function admitsLocalPlugin(tx: RoomPluginTransaction, binding: StoredRoom
     throw new RoomPluginStorageError("plugin_package_not_ready");
   }
   try {
-    const policy = localPolicy(tx, pkg.roomId, scene ?? undefined, descriptor.owner === "room");
+    const policy = localPolicy(tx, pkg.roomId, scene ?? undefined, descriptor.channels.length > 0);
     const assignments = Object.fromEntries(descriptor.resources.map(ref => [ref.logicalName, policy.targets.findIndex(target =>
       target.capability === ref.capability && target.hostResource === ref.hostResource && target.property === ref.property)]));
     for (const ref of descriptor.catalogRefs) {
+      if (ref.kind === "external-api") {
+        const index = serverConnections().targets.findIndex(target => target.catalogId === ref.catalogId);
+        if (index < 0) return false;
+        assignments[ref.logicalName] = policy.targets.length + (policy.publicTargets?.length ?? 0) + index;
+        continue;
+      }
       const index = policy.publicTargets?.findIndex(target => target.catalogId === ref.catalogId);
       if (index === undefined || index < 0) return false;
       assignments[ref.logicalName] = policy.targets.length + index;
     }
     const current = resolveLocalPlugin(pkg, policy, scene ?? undefined, { readRoles: descriptor.readRoles, assignments,
-      ...(descriptor.owner === "room" ? { channels: descriptor.channels.map(({ name, permissions }) => ({ name, ...permissions })) } : {}) });
+      ...(descriptor.channels.length ? { channels: descriptor.channels.map(({ name, permissions }) => ({ name, ...permissions })) } : {}) });
+    if (current.capabilities.includes("motion.stream.read") && !current.resources.some(ref => ref.capability === "motion.bind")) return false;
     return bindingDescriptorSha256(current) === bindingDescriptorSha256(descriptor);
   } catch { return false; }
 }

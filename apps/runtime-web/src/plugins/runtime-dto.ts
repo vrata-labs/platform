@@ -14,7 +14,8 @@ export interface SceneGrant extends SceneBundleIntegrity { resources: readonly S
 export { ROOM_PLUGIN_RUNTIME_CONFIG_BYTES };
 export interface RoomPluginRuntimeBinding extends RoomPluginBinding {
   packageId: string; contentUrl: string;
-  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant; publicInputs?: readonly PublicInput[]; shared?: readonly SharedGrant[] }>;
+  client?: Readonly<{ clientSha256: string; clientPartSha256: string; ui?: readonly UiCapability[]; scene?: SceneGrant;
+    publicInputs?: readonly PublicInput[]; shared?: readonly SharedGrant[]; externalReadOnly?: true }>;
 }
 export interface SharedGrant { name: string; commands: readonly string[]; motion?: string }
 
@@ -35,11 +36,12 @@ function parseShared(raw: unknown): readonly SharedGrant[] {
 type UiCapability = "view.ui" | "input.ui" | "view.series";
 export type PublicInput = ReturnType<typeof parsePublicInput>;
 
-export function publicTarget(raw: unknown) {
+export function publicTarget(raw: unknown, server = false) {
   const { catalogId, protocolVersion, targetFingerprint } = record(raw);
   if (typeof catalogId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(catalogId)
     || /^(?:https?|wss?|ftp|file|data):/i.test(catalogId) || typeof protocolVersion !== "number"
-    || !ROOM_PLUGIN_V2_CAPABILITY_SPECS["data.public.read"].supportedVersions.includes(protocolVersion)) invalid();
+    || (server ? !Number.isSafeInteger(protocolVersion) || protocolVersion < 1
+      : !ROOM_PLUGIN_V2_CAPABILITY_SPECS["data.public.read"].supportedVersions.includes(protocolVersion))) invalid();
   return { catalogId, protocolVersion, targetFingerprint: validateRoomPluginSha256(targetFingerprint) };
 }
 function parsePublicInput(raw: unknown) {
@@ -70,9 +72,10 @@ export function localOfferings(binding: RoomPluginRuntimeBinding) {
       resources: inputs.map(({ logicalName: name, protocolVersion }) => ({ name, protocolVersion, access: spec.access })) });
   }
   if (binding.client?.shared) {
-    // The host supports commands even when this participant can only read.
+    // A viewer can have no commands on a writable installation.
     const source = binding.client.scene?.resources.some(ref => ref.capability === "motion.bind") ? "motion.stream.read" : "room.execute";
     for (const capability of ["shared.snapshot.read", "shared.command.send", source] as const) {
+      if (capability === "shared.command.send" && binding.client.externalReadOnly) continue;
       const spec = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
       offerings.push({ capability, versions: spec.supportedVersions, access: spec.access });
     }
@@ -180,6 +183,10 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
       const scene = format === 2 && Object.hasOwn(value, "scene") ? parseScene(value.scene) : undefined;
       const shared = format === 2 && Object.hasOwn(value, "shared") ? parseShared(value.shared) : undefined;
       if (shared) delivery.push("shared");
+      if (shared && Object.hasOwn(value, "externalReadOnly")) {
+        if (value.externalReadOnly !== true || shared.some(ref => ref.commands.length)) invalid();
+        delivery.push("externalReadOnly");
+      }
       let publicInputs: readonly PublicInput[] | undefined;
       if (format === 2 && Object.hasOwn(value, "publicInputs")) {
         delivery.push("publicInputs");
@@ -202,6 +209,7 @@ export function parseRoomPluginRuntimeSnapshot(bytes: string | Uint8Array, roomI
         version: value.version, artifactSha256, enabled: true, generation, bindingRevision, config: config as RoomPluginConfig,
         approvedCapabilities, contentUrl, ...(format === 2 ? { client: Object.freeze({
           clientSha256: validateRoomPluginSha256(value.clientSha256), clientPartSha256: validateRoomPluginSha256(value.clientPartSha256),
+          ...(value.externalReadOnly === true ? { externalReadOnly: true as const } : {}),
           ...(publicInputs ? { publicInputs } : {}), ...(ui ? { ui } : {}), ...(scene ? { scene } : {}), ...(shared ? { shared } : {})
         }) } : {}) }));
     }

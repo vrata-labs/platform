@@ -1,4 +1,4 @@
-import { canonicalPluginDescriptor, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, RoomPluginValidationError, parseRoomPluginArtifactEnvelope,
+import { canonicalPluginDescriptor, channelRequirements, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_V2_LIMITS, RoomPluginValidationError, parseRoomPluginArtifactEnvelope,
   parseRoomPluginV2ClientArtifactEnvelope, selectRoomPluginV2Capabilities, validateRoomPluginConfig,
   type RoomPluginArtifact, type RoomPluginV2ClientArtifact, type RoomPluginConfig } from "@vrata/room-plugin-sdk";
 import { localOfferings, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
@@ -32,21 +32,25 @@ export async function verifyRoomPluginArtifact(bytes: Uint8Array, binding: RoomP
       const shared = binding.client.shared;
       const moving = shared?.filter(ref => ref.motion) ?? [];
       const targets = binding.client.scene?.resources.filter(ref => ref.capability === "motion.bind") ?? [];
-      const external = targets.length > 0;
-      if (!!manifest.channels?.length !== !!shared || manifest.channels?.some(channel => channel.owner !== (external ? "external" : "room")))
+      const external = manifest.channels?.some(channel => channel.owner === "external");
+      if ((binding.client.externalReadOnly && !external) || !!manifest.channels?.length !== !!shared
+        || manifest.channels?.some(channel => channel.owner !== (external ? "external" : "room")))
         throw new RoomPluginRuntimeError("unsupported-version");
       // Only a required stream with its own granted channel can drive a pose.
       // Optional streams without a resource keep their negotiated static fallback.
-      const requirements = (manifest.capabilities ?? []).map(req => req.capability === "motion.stream.read" && !req.required
-        ? { ...req, resource: req.resource ?? req.name } : req);
-      const selection = selectRoomPluginV2Capabilities(requirements, localOfferings(binding));
+      const requirements = channelRequirements(manifest);
+      const selection = selectRoomPluginV2Capabilities(requirements, localOfferings(binding).filter(offer => !external || offer.capability !== "room.execute"));
       const streams = selection.capabilities.filter(item => item.capability === "motion.stream.read");
       // Scene assignments belong to the installation. A participant may see only a subset.
-      if (streams.length !== targets.length || streams.some(stream =>
+      if (targets.some(target => selection.byName[target.logicalName]?.status !== "enabled")
+        || streams.length !== targets.length || streams.some(stream =>
         !manifest.channels?.some(channel => channel.name === stream.name)
         || !requirements.some(req => req.name === stream.name && req.required && req.capability === "motion.stream.read"))
         || new Set(moving.map(ref => ref.motion)).size !== moving.length
-        || moving.some(ref => !targets.some(target => target.logicalName === ref.motion))
+        || moving.some(ref => {
+          const stream = requirements.find(req => req.name === ref.motion)?.resource;
+          return (stream !== undefined && stream !== ref.name) || !targets.some(target => target.logicalName === ref.motion);
+        })
         || shared?.some(ref => !!ref.motion !== streams.some(stream => stream.name === ref.name)))
         throw new RoomPluginRuntimeError("invalid-artifact");
       if (shared && (!selection.enabledCapabilities.includes("shared.snapshot.read")

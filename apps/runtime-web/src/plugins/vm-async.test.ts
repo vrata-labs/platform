@@ -43,7 +43,8 @@ function timeline(h: { timers: Map<() => void, number>; advance(ms: number): voi
 }
 
 async function clipChannels(count: number, memory: SharedMemory, vm?: PluginVm,
-  { costs, machineSource, workerDelay, brokerDelay, viewer, outcomeDelay, twoClips, asyncPanel, clipReplyMs = 20, innerDelay, panelReplyMs = 20 }: {
+  { costs, machineSource, workerDelay, brokerDelay, viewer, outcomeDelay, twoClips, motionOnly, asyncPanel, clipReplyMs = 20, innerDelay, panelReplyMs = 20 }: {
+    motionOnly?: boolean;
     panelReplyMs?: number;
     innerDelay?: number;
     clipReplyMs?: number;
@@ -54,8 +55,9 @@ async function clipChannels(count: number, memory: SharedMemory, vm?: PluginVm,
     costs?: number[][]; machineSource?: string; workerDelay?: (channel: string, revision: number) => number;
   } = {}) {
   const { channels } = JSON.parse(await readFile(new URL("manifest.json", machine), "utf8"));
-  const shared = Array.from({ length: count }, (_, i) => ({ name: machineSource ? "machine" : `drive${i}`, commands: viewer ? [] : ["mode"] }));
-  const tracks = machineSource ? ["shaft", "bearing"] : twoClips ? ["drive0a", "drive0b"] : ["drive0a", "drive0b", "drive1a", "drive1b"];
+  const shared = Array.from({ length: count }, (_, i) => ({ name: machineSource ? "machine" : `drive${i}`,
+    commands: viewer ? [] : ["mode"], ...(motionOnly ? { motion: "shaft" } : {}) }));
+  const tracks = motionOnly ? [] : machineSource ? ["shaft", "bearing"] : twoClips ? ["drive0a", "drive0b"] : ["drive0a", "drive0b", "drive1a", "drive1b"];
   const resources = tracks.map(name => ({ logicalName: name, hostResource: `node:${name}`,
     capability: "view.scene", access: "write", property: "clip", protocolVersion: 1 } as const));
   const binding: RoomPluginRuntimeBinding = {
@@ -273,6 +275,38 @@ async function clipChannels(count: number, memory: SharedMemory, vm?: PluginVm,
       for (const [fn, time] of timers) if (time <= now) { timers.delete(fn); fn(); }
     } };
 }
+
+test("motion without clips replays a deferred rejection without another snapshot", async () => {
+  const clock = { now: 60 };
+  const vm = new PluginVm(module, { approvedCapabilities: [], clock: () => clock.now });
+  const h = await clipChannels(1, new Map(), vm, { motionOnly: true, costs: [[1]], machineSource: `
+    let label = "ready";
+    export function init({sdk}) {
+      sdk.shared.onSnapshot("machine", () => sdk.ui.set("panel", [{kind:"text", name:"status", label}]));
+    }
+    export function onEvent(event, {sdk}) {
+      if (event.type === "shared.outcome" && sdk.shared.deferPanel()) label = event.status;
+    }` });
+  const at = timeline(h, clock);
+  try {
+    h.publish(0, 0);
+    await flush();
+    await at(100);
+    assert.deepEqual(h.panelLabels, ["ready"]);
+    const version = { epoch: 1, revision: 0 };
+    const sending = h.client.send({ channel: "machine", name: "mode", version, value: "run" }, () => true, 5000);
+    h.receive({ ...h.sent.at(-1), version: PLUGIN_SOCKET_VERSION, status: "issued", epoch: 1, commandId: "run", validForMs: 5000 });
+    assert.ok(await sending);
+    h.receive({ ...h.sent.at(-1), version: PLUGIN_SOCKET_VERSION, status: "rejected",
+      personal: { sdkApiVersion: 2, kind: "commandOutcome", direction: "host->client", schemaVersion: 1,
+        channel: "machine", name: "mode", commandId: "run", ...version, status: "rejected", reason: "rateLimited" } });
+    await flush();
+    await at(1600);
+    assert.equal(h.stopped(), false);
+    assert.deepEqual(h.panelLabels, ["ready", "rejected"]);
+    assert.equal(h.sent.filter(frame => frame.kind === "command").length, 1);
+  } finally { h.abort.abort(); vm.close(); module.assertNoMemoryAllocated(); }
+});
 
 test("a snapshot with unchanged clips can defer its only panel request", async () => {
   const clock = { now: 60 };
@@ -1673,6 +1707,257 @@ test("machine: warn on Pause during a deferred Fast snapshot and coalesce the bu
       if (commands.length) assert.match(visiblePanel, race ? /Command conflict/ : /Command not sent/);
       assert.equal(stopped, false);
     } finally { abort.abort(); vm.close(); module.assertNoMemoryAllocated(); }
+  }
+});
+
+async function voyagePanel() {
+  const source = await readFile(new URL("../vodohod/client.js", machine), "utf8");
+  const state = { now: 0, revision: 0, labels: [] as string[] };
+  const vm = new PluginVm(module, { approvedCapabilities: [], clock: () => state.now });
+  vm.init(source, {}, 2, performance.timeOrigin + 5000, true,
+    { pick: false, write: false, shared: [{ name: "voyage", motion: "hull", commands: ["mark"] }] });
+  const emit = (event: object) => {
+    const turn = vm.event(JSON.stringify({ sdkApiVersion: 2, ...event }));
+    let batch = turn;
+    let operation;
+    while (batch.requests.length) {
+      const [request] = batch.requests;
+      operation = request.operation;
+      if (request.operation === "ui.set") state.labels = request.payload.controls.map(control => control.label);
+      batch = vm.respond(answer(request.requestId));
+    }
+    assert.equal(batch.lifecycle, "fulfilled");
+    return operation;
+  };
+  const frame = () => ({ channel: "voyage", version: { epoch: 1, revision: state.revision } });
+  const snapshot = () => emit({ ...frame(), type: "shared.snapshot", reset: false, view: { speed: 1, depth: 12, marks: state.revision } });
+  const click = () => emit({ type: "ui.action", panel: "instruments", name: "mark", input: "controls",
+    token: "1", value: null, motion: [{ channel: "voyage", epoch: 1, seriesId: "outbound", seq: 1, nextSeq: 2, timeMs: state.now }] });
+  const outcome = (status: string) => emit({ ...frame(), type: "shared.outcome", name: "mark", status, reason: null, value: null });
+  return { vm, state, snapshot, click, outcome, conflict: () => emit({ ...frame(), type: "shared.conflict" }) };
+}
+
+test("vodohod: competing snapshots preserve both owner and local refusals until the next mark", async () => {
+  const { vm, state, snapshot, click, outcome, conflict } = await voyagePanel();
+  try {
+    snapshot();
+    assert.equal(click(), "shared.send");
+    assert.equal(outcome("conflict"), "ui.set");
+    state.revision++;
+    snapshot();
+    assert.deepEqual(state.labels.slice(2, 4), ["Отметок: 1", "Команда отклонена"]);
+    assert.equal(conflict(), "ui.set");
+    assert.equal(conflict(), undefined);
+    state.revision++;
+    snapshot();
+    assert.deepEqual(state.labels.slice(2, 4), ["Отметок: 2", "Команда не отправлена"]);
+    state.now += 1000;
+    assert.equal(click(), "shared.send");
+    outcome("unknown");
+    assert.deepEqual(state.labels.slice(3), ["Исход команды неизвестен. Управление заблокировано"]);
+    assert.equal(outcome("busy"), undefined);
+    assert.equal(click(), undefined);
+    outcome("accepted");
+    state.revision++;
+    snapshot();
+    assert.deepEqual(state.labels.slice(2), ["Отметок: 3", "Отметить позицию"]);
+  } finally { vm.close(); module.assertNoMemoryAllocated(); }
+});
+
+test("vodohod: rapid marks reserve snapshot and outcome calls and resume after the window", async () => {
+  const { vm, state, snapshot, click, outcome, conflict } = await voyagePanel();
+  try {
+    assert.equal(snapshot(), "ui.set");
+    for (let i = 0; i < 5; i++) {
+      state.now = 10 + 230 * i;
+      const request = click();
+      if (request === "shared.send") {
+        state.revision++;
+        assert.equal(snapshot(), "ui.set");
+        assert.equal(outcome("accepted"), undefined);
+      } else {
+        assert.equal(state.labels[3], "Команда не отправлена: слишком частые нажатия");
+      }
+    }
+    assert.ok(state.revision > 0 && state.revision < 5);
+    state.now += 2000;
+    assert.equal(click(), "shared.send");
+    assert.deepEqual(state.labels.slice(3), ["Ожидается результат команды"]);
+    state.revision++;
+    snapshot();
+    assert.deepEqual(state.labels.slice(3), ["Ожидается результат команды"]);
+    outcome("accepted");
+    assert.equal(conflict(), "ui.set");
+    assert.equal(state.labels[3], "Команда не отправлена");
+    assert.equal(click(), "shared.send");
+    outcome("accepted");
+    assert.deepEqual(state.labels.slice(3), ["Отметить позицию"]);
+  } finally { vm.close(); module.assertNoMemoryAllocated(); }
+});
+
+test("vodohod: repeated clicks while the third mark awaits confirmation show one notice", async () => {
+  const { vm, state, snapshot, click, outcome } = await voyagePanel();
+  try {
+    snapshot();
+    for (state.now of [10, 240, 470]) {
+      assert.equal(click(), "shared.send");
+      state.revision++;
+      snapshot();
+      if (state.revision < 3) outcome("accepted");
+    }
+    state.now = 700;
+    assert.equal(click(), "ui.set");
+    assert.deepEqual(state.labels.slice(2), ["Отметок: 3", "Ожидается результат команды"]);
+    state.now = 930;
+    assert.equal(click(), undefined);
+    state.now += 1000;
+    state.revision++;
+    snapshot();
+    assert.deepEqual(state.labels.slice(2), ["Отметок: 4", "Ожидается результат команды"]);
+    assert.equal(outcome("accepted"), "ui.set");
+    assert.deepEqual(state.labels.slice(3), ["Отметить позицию"]);
+    assert.equal(click(), "shared.send");
+  } finally { vm.close(); module.assertNoMemoryAllocated(); }
+});
+
+test("vodohod: panels resume after a shared burst and lock on unresolved key expiry", async () => {
+  const source = await readFile(new URL("../vodohod/client.js", machine), "utf8");
+  const { channels } = JSON.parse(await readFile(new URL("../vodohod/manifest.json", machine), "utf8"));
+  const shared = [{ name: "voyage", motion: "hull", commands: ["mark"] }];
+  const binding: RoomPluginRuntimeBinding = {
+    bindingId: "bridge", generation: 1, bindingRevision: 1, pluginId: "vodohod.bridge", packageId: "example",
+    version: "1.0.0", enabled: true, config: {}, approvedCapabilities: [], artifactSha256: "", contentUrl: "",
+    client: { shared, ui: ["view.ui"], clientSha256: "", clientPartSha256: "" }
+  };
+  let now = 0, revision = 0;
+  const sessions: Array<{ abort: AbortController; vm: PluginVm }> = [];
+  const timers = new Map<() => void, number>();
+  const frame = () => ({ sdkApiVersion: 2, channel: "voyage", direction: "host->client", schemaVersion: 1, epoch: 1, revision });
+  const snapshot = () => ({ ...frame(), kind: "snapshot", payload: { speed: 1, depth: 12, marks: revision } });
+  function operator(memory: SharedMemory = new Map()) {
+    const abort = new AbortController();
+    const vm = new PluginVm(module, { approvedCapabilities: [], clock: () => now });
+    sessions.push({ abort, vm });
+    vm.init(source, {}, 2, performance.timeOrigin + now + 5000, true, { pick: false, write: false, shared });
+    const sent: object[] = [], panels: string[] = [];
+    let labels: string[] = [];
+    let receive!: (frame: Record<string, unknown>) => void, stopped = false;
+    const client = sharedClient({
+      listen(fn) { receive = fn; }, send(message) { sent.push(message); return true; }
+    }, binding, channels, memory, abort.signal, () => now, {
+      schedule(fn, delay) { timers.set(fn, now + delay); return fn; },
+      cancel(handle) { timers.delete(handle as () => void); }
+    }, () => true, async (event, window) => {
+      const turn = vm.event(JSON.stringify(event), !!window);
+      if (!turn.requests.length) return turn.lifecycle === "fulfilled";
+      const [panel] = turn.requests;
+      assert.ok(panel.operation === "ui.set");
+      client.requestDispatched();
+      const done = vm.respond(answer(panel.requestId));
+      assert.equal(done.lifecycle, "fulfilled");
+      labels = panel.payload.controls.map(control => control.label);
+      if (event.type !== "shared.snapshot") return true;
+      client.snapshotProcessed(1, 1, false, window);
+      client.acknowledge(event, done.deliveredSnapshots ?? 0);
+      panels.push(panel.payload.controls[2].label);
+      return true;
+    }, () => { stopped = true; });
+    client.subscribe();
+    const publish = () => receive({ ...sent[0], version: PLUGIN_SOCKET_VERSION, status: "snapshot", snapshot: snapshot() });
+    async function mark(loseReply = false) {
+      assert.ok(client.admitInput());
+      const release = client.reserveInput();
+      const [command] = vm.event(JSON.stringify({ sdkApiVersion: 2, type: "ui.action", panel: "instruments",
+        name: "mark", input: "controls", token: "1", value: null,
+        motion: [{ channel: "voyage", epoch: 1, seriesId: "outbound", seq: 1, nextSeq: 2, timeMs: now }] })).requests;
+      assert.ok(command.operation === "shared.send");
+      assert.equal(command.payload.version.revision, revision);
+      client.requestDispatched();
+      const sending = client.send(command.payload, () => true, 5000);
+      const commandId = crypto.randomUUID();
+      receive({ ...sent.at(-1), version: PLUGIN_SOCKET_VERSION, status: "issued", epoch: 1, commandId, validForMs: 5000 });
+      assert.ok(await sending);
+      assert.equal(vm.respond(answer(command.requestId)).lifecycle, "fulfilled");
+      release?.();
+      if (loseReply) return;
+      revision++;
+      receive({ ...sent.at(-1), version: PLUGIN_SOCKET_VERSION, status: "accepted", snapshot: snapshot(),
+        personal: { ...frame(), kind: "commandOutcome", name: "mark", commandId, status: "accepted" } });
+      await flush();
+    }
+    function lookup(status: "unknown" | "rejected") {
+      const request = sent.at(-1) as { kind: string; commandId: string };
+      assert.equal(request.kind, "outcome");
+      const pending = memory.get("voyage")!.pending!;
+      assert.equal(request.commandId, pending.commandId);
+      receive({ ...request, version: PLUGIN_SOCKET_VERSION, status,
+        personal: { ...frame(), ...pending.version, kind: "commandOutcome", name: "mark", commandId: request.commandId, status } });
+    }
+    return { abort, memory, mark, publish, panels, lookup, labels: () => labels, stopped: () => stopped };
+  }
+  const first = operator(), second = operator();
+  try {
+    first.publish();
+    await flush();
+    for (now of [1000, 1120, 1240, 1360]) await first.mark();
+    second.publish();
+    await flush();
+    for (now of [1500, 1700, 1880]) {
+      await second.mark();
+      first.publish();
+      await flush();
+    }
+    assert.equal(first.stopped() || second.stopped(), false);
+    assert.equal(first.panels.at(-1), "Отметок: 4");
+    now = 2000;
+    for (const [fn, time] of timers) if (time <= now) { timers.delete(fn); fn(); }
+    await flush();
+    assert.deepEqual(first.panels.slice(4), ["Отметок: 4", "Отметок: 7"]);
+    assert.equal(second.panels.at(-1), "Отметок: 7");
+    assert.equal(first.stopped() || second.stopped(), false);
+    now = 3000;
+    await first.mark(true);
+    const expiry = now + 5000;
+    while (now < expiry) {
+      const next = Math.min(...timers.values());
+      assert.ok(next > now && next <= expiry);
+      now = next;
+      for (const [fn, time] of timers) if (time <= now) { timers.delete(fn); fn(); }
+      if (now < expiry) first.lookup("unknown");
+      await flush();
+    }
+    assert.equal(timers.size, 0);
+    const locked = "Исход команды неизвестен. Управление заблокировано";
+    assert.deepEqual(first.labels().slice(3), [locked]);
+    revision++;
+    first.publish();
+    await flush();
+    assert.deepEqual(first.labels().slice(2), ["Отметок: 8", locked]);
+    assert.equal(first.stopped(), false);
+    first.abort.abort();
+    const reconnected = operator(first.memory);
+    reconnected.publish();
+    await flush();
+    assert.deepEqual(reconnected.labels().slice(3), [locked]);
+    reconnected.lookup("unknown");
+    await flush();
+    revision++;
+    reconnected.publish();
+    await flush();
+    assert.deepEqual(reconnected.labels().slice(2), ["Отметок: 9", locked]);
+    assert.equal(reconnected.stopped(), false);
+    reconnected.abort.abort();
+    const resolved = operator(first.memory);
+    resolved.publish();
+    await flush();
+    assert.deepEqual(resolved.labels().slice(3), [locked]);
+    resolved.lookup("rejected");
+    await flush();
+    assert.deepEqual(resolved.labels().slice(3), ["Команда отклонена", "Отметить позицию"]);
+    assert.equal(resolved.stopped(), false);
+  } finally {
+    for (const { abort, vm } of sessions) { abort.abort(); vm.close(); }
+    module.assertNoMemoryAllocated();
   }
 });
 

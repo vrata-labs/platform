@@ -1,4 +1,4 @@
-import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SHARED_ACCEPT, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_EXTERNAL_ACCEPT, parseRoomPluginJson, validateRoomPluginCapabilities, validateRoomPluginData,
   validateAnyRoomPluginManifest, canonicalPluginDescriptor, ROOM_PLUGIN_V2_LIMITS, validateRoomPluginLogicalName,
   validateRoomPluginSha256, type RoomPluginCapability, type RoomPluginConfig, type AnyRoomPluginManifest,
   type LocalPluginChoice, type LocalPluginPolicy, type LocalPluginTarget, type localPluginDescriptor } from "@vrata/room-plugin-sdk";
@@ -72,18 +72,26 @@ function roles(raw: unknown): string[] {
 }
 function target(raw: unknown): LocalPluginTarget {
   const ref = record(raw);
-  if (ref.capability !== "input.scene" && ref.capability !== "view.scene") invalid();
+  if (ref.capability !== "input.scene" && ref.capability !== "view.scene" && ref.capability !== "motion.bind") invalid();
   const hostResource = identifier(ref.hostResource, /^node:/, ROOM_PLUGIN_LIMITS.identifierBytes);
   if (!isSceneEffectId(hostResource.slice(5))) invalid();
   return { capability: ref.capability, hostResource,
-    ...(ref.capability === "view.scene" ? { property: validateRoomPluginLogicalName(ref.property) } : {}) };
+    ...(ref.capability !== "input.scene" ? { property: validateRoomPluginLogicalName(ref.property) } : {}) };
 }
 function policy(raw: unknown): LocalPluginPolicy {
   const value = record(raw), scene = value.scene === null ? null : record(value.scene);
   if (!Array.isArray(value.targets) || (!scene && value.targets.length)) invalid();
   if (value.publicTargets !== undefined && (!Array.isArray(value.publicTargets)
     || value.publicTargets.length > ROOM_PLUGIN_V2_LIMITS.capabilities)) invalid();
-  return { ...(value.publicTargets ? { publicTargets: value.publicTargets.map(publicTarget) } : {}),
+  if (value.serverTargets !== undefined && (!Array.isArray(value.serverTargets)
+    || value.serverTargets.length > ROOM_PLUGIN_V2_LIMITS.capabilities)) invalid();
+  const serverTargets = value.serverTargets?.map((item: unknown) => {
+    const ref = record(item);
+    if (!Array.isArray(ref.methods) || ref.methods.some(method => method !== "GET" && method !== "POST")) invalid();
+    return { ...publicTarget(ref, true), methods: ref.methods, recovery: ref.recovery === true, motion: ref.motion === true };
+  });
+  return { ...(serverTargets ? { serverTargets } : {}),
+    ...(value.publicTargets ? { publicTargets: value.publicTargets.map(item => publicTarget(item)) } : {}),
     ...(value.roomPolicyFingerprint !== undefined ? { roomPolicyFingerprint: validateRoomPluginSha256(value.roomPolicyFingerprint) } : {}),
     roles: roles(value.roles), targets: value.targets.map(target), policyFingerprint: validateRoomPluginSha256(value.policyFingerprint),
     scene: scene && { version: validateRoomPluginSha256(scene.version), contentHash: validateRoomPluginSha256(scene.contentHash) } };
@@ -91,8 +99,8 @@ function policy(raw: unknown): LocalPluginPolicy {
 function assignment(raw: unknown) {
   const value = record(raw);
   if (!Array.isArray(value.resources)) invalid();
-  const catalogRefs = Array.isArray(value.catalogRefs) ? value.catalogRefs.filter(ref => ref.kind === "public-data")
-    .map(ref => ({ ...publicTarget(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName) })) : [];
+  const catalogRefs = Array.isArray(value.catalogRefs) ? value.catalogRefs.filter(ref => ref.kind === "public-data" || ref.kind === "external-api")
+    .map(ref => ({ ...publicTarget(ref, ref.kind === "external-api"), logicalName: validateRoomPluginLogicalName(ref.logicalName) })) : [];
   const channels = Array.isArray(value.channels) ? value.channels.map(item => {
     const channel = record(item), permissions = record(channel.permissions);
     return { name: validateRoomPluginLogicalName(channel.name), readRoles: roles(permissions.readRoles),
@@ -101,7 +109,7 @@ function assignment(raw: unknown) {
   }) : [];
   return { ...(channels.length ? { channels } : {}), ...(catalogRefs.length ? { catalogRefs } : {}), readRoles: roles(value.readRoles), resources: value.resources.flatMap(item => {
     const ref = record(item);
-    if (ref.capability !== "input.scene" && ref.capability !== "view.scene") return [];
+    if (ref.capability !== "input.scene" && ref.capability !== "view.scene" && ref.capability !== "motion.bind") return [];
     return [{ ...target(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName) }];
   }) };
 }
@@ -174,7 +182,7 @@ export function createRoomPluginAuthorHttp(input: {
     const abort = new AbortController(), timer = setTimeout(() => abort.abort(), timeoutMs);
     try {
       const binary = body instanceof Uint8Array;
-      const headers: Record<string, string> = { accept: ROOM_PLUGIN_SHARED_ACCEPT };
+      const headers: Record<string, string> = { accept: ROOM_PLUGIN_EXTERNAL_ACCEPT };
       if (body !== undefined) headers["content-type"] = binary ? "application/octet-stream" : "application/json";
       const init = { method, headers, signal: abort.signal, body: binary ? body : JSON.stringify(body) };
       let response: Response;

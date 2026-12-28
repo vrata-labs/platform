@@ -55,7 +55,7 @@ export interface SharedRequest {
   payload: { channel: string; name: string; value: RoomPluginJson; version: SharedVersion };
 }
 export type SharedEvent = { sdkApiVersion: 2; channel: string; version: SharedVersion } & (
-  | { type: "shared.snapshot"; view: RoomPluginJson; reset: boolean }
+  | { type: "shared.snapshot"; view: RoomPluginJson; reset: boolean; recovering?: true }
   | { type: "shared.conflict" }
   | { type: "shared.outcome"; name: string; status: "accepted" | "rejected" | "conflict" | "unknown" | "busy" | "failed";
       reason: string | null; value: RoomPluginJson }
@@ -219,6 +219,10 @@ export function validateSandboxEvent(raw: unknown): SandboxEvent {
     sharedVersion(event.version);
     if (event.type === "shared.conflict") exact(event, keys);
     else if (event.type === "shared.snapshot") {
+      if (Object.hasOwn(event, "recovering")) {
+        check(event.recovering === true);
+        keys.push("recovering");
+      }
       exact(event, [...keys, "view", "reset"]);
       check(typeof event.reset === "boolean");
     } else {

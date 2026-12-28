@@ -1,71 +1,22 @@
-import { ROOM_PLUGIN_V2_CAPABILITY_SPECS, selectRoomPluginV2Capabilities, validateRoomPluginLogicalName, validateRoomPluginV2Message,
+import { localPluginDescriptor, validateRoomPluginLogicalName, validateRoomPluginV2Message,
   type LocalPluginChoice, type LocalPluginPolicy, type RoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
 import { RoomPluginStorageError, type RoomPluginBindingCatalogRef } from "./contracts.js";
 import { serverConnections, type MotionPolicy } from "./server-connections.js";
-import { channelRequirements } from "./format.js";
-
-const offers = (["input.ui", "view.ui", "shared.snapshot.read", "motion.stream.read", "shared.command.send"] as const).map(capability => {
-  const { supportedVersions: versions, access } = ROOM_PLUGIN_V2_CAPABILITY_SPECS[capability];
-  return { capability, versions, access };
-});
-export function externalCapabilities(writes: boolean, motion: boolean) {
-  return offers.filter(c => (writes || c.capability !== "shared.command.send") && (motion || c.capability !== "motion.stream.read"));
-}
 
 function invalid(): never { throw new RoomPluginStorageError("plugin_invalid_binding"); }
 
-// Server assignments follow scene and public targets in the installer inventory.
-export function externalDescriptor(manifest: RoomPluginV2Manifest, policy: LocalPluginPolicy, choice: LocalPluginChoice) {
-  const { channels, roomSha256 } = manifest;
-  if (!policy.roomPolicyFingerprint || roomSha256 || !channels?.length || choice.channels?.length !== channels.length) invalid();
-  const writes = choice.channels.some(c => Object.values(c.operationRoles).some(roles => roles.length));
+export function externalDescriptor(manifest: RoomPluginV2Manifest, policy: LocalPluginPolicy, choice: LocalPluginChoice): ReturnType<typeof localPluginDescriptor> {
   const catalog = serverConnections();
-  const targetFor = (connection: string) => catalog.targets[choice.assignments[connection] - policy.targets.length
-    - (policy.publicTargets?.length ?? 0)];
-  const moving = new Set(channels.filter(c => c.owner === "external" && catalog.motionPolicy(targetFor(c.connection)?.catalogId))
-    .map(c => c.name));
-  const selection = selectRoomPluginV2Capabilities(channelRequirements(manifest, moving), externalCapabilities(writes, moving.size > 0));
-  const capabilities = selection.enabledCapabilities;
-  const streams = selection.capabilities.filter(c => c.capability === "motion.stream.read");
-  // The reader and room require an explicit stream contract for each moving channel.
-  if (streams.some(c => !moving.has(c.name) || c.status !== "enabled")) invalid();
-  if (writes !== capabilities.includes("shared.command.send")) invalid();
-  if (!capabilities.includes("shared.snapshot.read") || (capabilities.includes("input.ui") && !capabilities.includes("view.ui"))) invalid();
-  const readRoles = policy.roles.filter(role => choice.readRoles.includes(role));
-  if (!readRoles.length || readRoles.length !== choice.readRoles.length) invalid();
-  const refs = new Map<string, RoomPluginBindingCatalogRef>();
-  let writer: string | undefined;
-  const resolved = channels.map(channel => {
-    const grant = choice.channels!.find(item => item.name === channel.name);
-    if (!grant || channel.owner !== "external" || !Object.hasOwn(choice.assignments, channel.connection)) invalid();
-    const target = targetFor(channel.connection);
-    if (!target?.methods.includes("GET") || channel.protocolVersion !== target.protocolVersion) invalid();
-    const readers = readRoles.filter(role => grant.readRoles.includes(role));
-    if (!readers.length || readers.length !== grant.readRoles.length || Object.keys(grant.operationRoles).length !== channel.commands.length
-      || channel.commands.some(c => !Object.hasOwn(grant.operationRoles, c.name)
-        || grant.operationRoles[c.name].some(role => !readers.includes(role)))) invalid();
-    const commands = channel.commands.filter(c => grant.operationRoles[c.name].length);
-    const writable = commands.length > 0;
-    // The owner fences the entire binding and reports outstanding keys across its channels.
-    if (writable) {
-      if (!catalog.supportsChannelRecovery(target.catalogId, { ...channel, commands }, manifest.sdkApiVersion)
-        || (writer && writer !== target.catalogId)) invalid();
-      writer = target.catalogId;
-    }
-    const { catalogId, protocolVersion, targetFingerprint } = target;
-    refs.set(channel.connection, { logicalName: channel.connection, kind: "external-api",
-      access: writable ? "write" : refs.get(channel.connection)?.access ?? "read",
-      catalogId, protocolVersion, targetFingerprint });
-    return { name: channel.name, owner: channel.owner, stateVersion: channel.stateVersion, catalogRef: channel.connection,
-      protocolVersion, snapshotSchemaVersion: channel.publicSnapshot.schemaVersion,
-      permissions: { readRoles: readers, operationRoles: grant.operationRoles } };
-  });
-  if (refs.size !== Object.keys(choice.assignments).length || readRoles.some(role =>
-    !resolved.some(c => c.permissions.readRoles.includes(role)))) invalid();
-  return { descriptorVersion: 2, readRoles, operationRoles: Object.fromEntries(resolved.map(c => [c.name, c.permissions.operationRoles])),
-    capabilities, fallbackModes: selection.activeFallbackModes, owner: "external", channels: resolved,
-    stateVersion: Math.max(...resolved.map(c => c.stateVersion)), scene: null, resources: [],
-    catalogRefs: [...refs.values()], policyFingerprint: policy.roomPolicyFingerprint };
+  const descriptor = localPluginDescriptor(manifest, { ...policy, serverTargets: catalog.targets }, choice);
+  for (const channel of manifest.channels ?? []) {
+    if (channel.owner !== "external") invalid();
+    const roles = descriptor.operationRoles[channel.name];
+    const commands = channel.commands.filter(c => roles[c.name].length);
+    const target = descriptor.catalogRefs.find(ref => ref.logicalName === channel.connection);
+    if (!target || (commands.length && !catalog.supportsChannelRecovery(target.catalogId,
+      { ...channel, commands }, manifest.sdkApiVersion))) invalid();
+  }
+  return descriptor;
 }
 
 export interface ExternalRead {

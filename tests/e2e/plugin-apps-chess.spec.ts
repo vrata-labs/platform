@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { openMeetingPanel } from "./meeting-tools-acceptance";
 import { bearer, buildClientExample, pluginPath, privateHttp } from "./plugin-author-scenarios";
 import { act, chooseVersion, uploadThroughUi } from "./plugin-author-ui";
+import { startExternalOwner } from "./plugin-external-owner";
 import { createOwnedPluginRoom, deleteOwnedPluginRoom, enableLocalPlugins, enterPluginRoom } from "./room-plugin-fixture";
 import { startLightSceneRoomPluginFixture } from "./room-plugin-no-anchor-fixture";
 import { withCleanup } from "./test-cleanup";
@@ -12,8 +13,8 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 
 // Hold only the first legal move, after both real clients have obtained their own
 // keys. A transport retry changes requestId but preserves the entire SDK command.
-async function observe(context: BrowserContext, page: Page) {
-  await context.addInitScript(() => {
+async function observe(context: BrowserContext, page: Page, holdMove = true) {
+  await context.addInitScript(hold => {
     const send = WebSocket.prototype.send;
     const probe = (window as any).game = {
       replies: [] as string[], snapshots: [] as { epoch: number; revision: number }[],
@@ -36,7 +37,7 @@ async function observe(context: BrowserContext, page: Page) {
               }
             });
           }
-          if (frame.kind === "command" && frame.input.payload === "g2g4") {
+          if (hold && frame.kind === "command" && frame.input.payload === "g2g4") {
             probe.release = () => {
               send.call(this, data);
               send.call(this, JSON.stringify({ ...frame, requestId: crypto.randomUUID() }));
@@ -48,7 +49,7 @@ async function observe(context: BrowserContext, page: Page) {
       }
       send.call(this, data);
     };
-  });
+  }, holdMove);
 }
 
 const panel = (page: Page) => page.locator("#room-plugin-panels");
@@ -70,6 +71,56 @@ async function play(page: Page, move: string) {
   await openMeetingPanel(page, "room");
   await panel(page).getByRole("button", { name: move }).click();
 }
+
+test("chess: external owner accepts the same move with the unchanged client", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const artifact = await buildClientExample("chess");
+  const external = artifact.external!;
+  const cleanup: Array<() => Promise<unknown>> = [];
+  await withCleanup(async () => {
+    const owner = await startExternalOwner(external.bytes, "chess/room.js", cleanup);
+    const fixture = await startLightSceneRoomPluginFixture();
+    cleanup.unshift(() => fixture.close());
+    await fixture.restartApi(owner.api);
+    await enableLocalPlugins(fixture.schema);
+    const roomId = await createOwnedPluginRoom(fixture);
+    cleanup.unshift(() => deleteOwnedPluginRoom(fixture, roomId));
+    const { page, context } = await enterPluginRoom(browser, fixture, roomId, "host", "Player",
+      (context, page) => observe(context, page, false));
+    cleanup.unshift(() => context.close());
+    const entry = page.locator(`.room-plugin-author-entry[data-plugin-id="${artifact.pluginId}"]`);
+    const results = [];
+    for (const pkg of [artifact, external]) {
+      await uploadThroughUi(page, pkg);
+      if (pkg === external) {
+        await chooseVersion(entry, external.version);
+        await entry.locator('[data-connection="rules"]').selectOption({ index: 1 });
+      }
+      await entry.locator('[data-read-role="host"]').check();
+      await entry.locator('[data-command="move"][data-command-role="host"]').check();
+      await entry.locator('[data-role="approval"]').check();
+      await act(page, entry, "enable", "Behavior enabled");
+      await expect(panel(page)).toContainText("White to move", { timeout: 30_000 });
+      await expect(panel(page)).not.toContainText("illegal");
+      if (pkg === external) await owner.loseReply();
+      await play(page, "g2g5");
+      await expect(panel(page)).toContainText("illegal", { timeout: 30_000 });
+      await play(page, "g2g4");
+      await expect(panel(page)).toContainText("2. g4 · Black to move", { timeout: 30_000 });
+      results.push(await panel(page).textContent());
+      if (pkg === external) {
+        await play(page, "d8h4");
+        await expect(panel(page)).toContainText("wrongSide", { timeout: 30_000 });
+      }
+      await act(page, entry, "disable", "Behavior disabled");
+      await expect(panel(page)).toBeEmpty({ timeout: 15_000 });
+      await act(page, entry, "unbind", "Behavior removed");
+      await expect(entry.locator(".room-plugin-author-state")).toContainText("Not enabled in this room");
+    }
+    expect(results[1]).toEqual(results[0]);
+    expect(await owner.inspect()).toMatchObject({ posts: 3, actions: 1, recovered: 1 });
+  }, () => cleanup);
+});
 
 test("chess: one room owns the race, retries, late viewer, reconnect, revocation and reset", async ({ browser, page }) => {
   test.setTimeout(240_000);
@@ -111,7 +162,7 @@ test("chess: one room owns the race, retries, late viewer, reconnect, revocation
     const [white, black] = (await replies(a, "accepted")) ? [a, b] : [b, a];
     await expect.poll(() => replies(white, "accepted")).toBe(2);
     await expect.poll(() => replies(black, "conflict")).toBe(2);
-    for (const page of [a, b]) expect(await latest(page)).toEqual({ epoch, revision: 1 });
+    for (const page of [a, b]) await expect.poll(() => latest(page)).toEqual({ epoch, revision: 1 });
     await play(white, "d8h4");
     await shows(white, "wrongSide");
 
@@ -132,7 +183,8 @@ test("chess: one room owns the race, retries, late viewer, reconnect, revocation
     await play(black, "d8h4");
     for (const page of [a, b, viewer]) {
       await shows(page, "Qh4# · Black wins");
-      expect(await latest(page)).toEqual({ epoch, revision: 2 });
+      // The mover can render the accepted reply before the snapshot broadcast arrives.
+      await expect.poll(() => latest(page)).toEqual({ epoch, revision: 2 });
     }
 
     const base = `/api/rooms/${roomId}`;

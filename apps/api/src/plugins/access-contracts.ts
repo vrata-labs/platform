@@ -53,7 +53,7 @@ export interface RoomPluginContentTicket {
 }
 export interface RoomPluginAuthorLibrary extends RoomPluginBindings { local?: LocalPluginPolicy; packages: RoomPluginPackage[] }
 export interface RoomPluginRuntimeSnapshot extends RoomPluginBindings {
-  local?: Map<string, { clientSha256: string; shared?: { name: string; commands: string[] }[];
+  local?: Map<string, { clientSha256: string; shared?: { name: string; commands: string[]; motion?: string }[];
     scene?: { manifestSha256: string; assetSha256: string } }>;
   /** Computed at fenced release, bounded by the original session deadline. */
   leaseExpiresAtMs: number;
@@ -81,7 +81,7 @@ export interface RoomPluginRuntimeAccess extends RoomPluginContentAccess<Uint8Ar
   /** Point-in-time decision only; never a transferable grant. */
   allowsChannel(pluginId: string, bindingId: string, generation: number,
     action: import("./access-policy.js").PluginChannelAction): Promise<boolean>;
-  releaseSnapshot(send: (snapshot: RoomPluginRuntimeSnapshot) => undefined, withShared?: boolean): Promise<void>;
+  releaseSnapshot(send: (snapshot: RoomPluginRuntimeSnapshot) => undefined, withShared?: boolean, withExternal?: boolean): Promise<void>;
 }
 /** Continuations can settle/clean an admitted operation; they cannot publish or bind. */
 export interface RoomPluginContinuation {
@@ -124,7 +124,7 @@ export interface RoomPluginAccessFactory {
       RoomPluginContentAccess<{ bytes: Uint8Array; roomSha256: string }>;
   };
   readonly uploadPolicy?: import("./storage.js").RoomPluginUploadPolicy;
-  author(actor: RoomPluginAuthorActor, client?: { shared: boolean }): RoomPluginAuthorAccess;
+  author(actor: RoomPluginAuthorActor, client?: { shared: boolean; external: boolean }): RoomPluginAuthorAccess;
   /** undefined skips scene lookup (v1); null means v2 could not obtain an inventory. */
   runtime(actor: RoomPluginSessionActor, scene?: PluginScene | null): RoomPluginRuntimeAccess;
   readonly continuation: RoomPluginContinuation;

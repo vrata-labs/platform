@@ -334,6 +334,7 @@ export function parseServerConnections(text: string, directory = "/run/vrata-plu
     return {
       targets: entries.map(({ catalogId, protocolVersion, targetFingerprint, methods, canWrite }) =>
         ({ catalogId, protocolVersion, targetFingerprint, methods: methods.map(m => m.method),
+          ...(methods.some(m => m.method === "GET" && m.motion) ? { motion: true } : {}),
           ...(canWrite ? { recovery: true } : {}) })),
       motionPolicy(catalogId: string) {
         return structuredClone(byId.get(catalogId)?.methods.find(m => m.method === "GET")?.motion);

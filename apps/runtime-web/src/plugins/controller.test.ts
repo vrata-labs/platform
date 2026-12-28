@@ -72,6 +72,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
   let pendingContent: (() => Promise<Uint8Array>) | null = null;
   let pendingStart: (() => Promise<Instance>) | null = null;
   let sendUi!: (event: UiAction) => Promise<boolean>;
+  let uiRoot: HTMLElement | undefined;
   let beginEdit: (() => () => boolean) | undefined;
   let consent!: (enabled: boolean) => void;
   const charts: number[][] = [], sources: string[] = [];
@@ -79,7 +80,8 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
     scene: () => scene, pluginSocket,
     createUi: (_title, _signal, send) => {
       sendUi = send;
-      return { activate(capture) { beginEdit = capture; }, set() {}, focus: () => false,
+      if (uiRoot) return createPluginUiView(uiRoot, _title, _signal, send);
+      return { activate(capture) { beginEdit = capture; }, set() {}, setButtonsPaused() {}, focus: () => false,
         series(_name, points) { charts.push(points); },
         publicSource(_name, url) { sources.push(url); return { onConsent(change) { consent = change; }, update() {} }; } };
     },
@@ -103,6 +105,7 @@ function harness(seating?: RoomPluginSeatingHost, clock?: () => number, scene?: 
   });
   return { controller, counters, context, instances, dispatches, signals, renderings, identityReasons, proof, charts, sources,
     consent: (enabled: boolean) => consent(enabled),
+    mount(root: HTMLElement) { uiRoot = root; },
     beginEdit: () => beginEdit!(),
     action: (name = "go") => sendUi({ sdkApiVersion: 2, type: "ui.action", name, panel: "tools", input: "edit", value: null, token: "1" }),
     config(value: RoomPluginRuntimeSnapshot) { current = value; }, bytes(value: Uint8Array) { content = value; }, failStart(error: Error) { startsError = error; },
@@ -734,9 +737,22 @@ test("shared: token rotation during input resubscribes a queued clip and restore
   }
 });
 
+function mountButton(h: ReturnType<typeof sharedHarness>) {
+  const handlers = new Map<string, (event: object) => Promise<void>>();
+  const button = { style: {}, disabled: false, isConnected: true, getClientRects: () => [1],
+    addEventListener: handlers.set.bind(handlers),
+    setAttribute(name: string, value: string) { if (name === "aria-disabled") this.disabled = value === "true"; },
+    removeAttribute(name: string) { if (name === "aria-disabled") this.disabled = false; } };
+  const node = { append() {}, remove() {}, insertBefore() {}, contains: () => true, children: { item: () => null } };
+  h.mount({ ...node, ownerDocument: { activeElement: null, createElement: (tag: string) => tag === "button" ? button : node } } as unknown as HTMLElement);
+  return { button, click: () => handlers.get("click")!({ isTrusted: true, target: button }),
+    mounted: () => handlers.has("click") };
+}
+
 test("shared: Pause reports a conflict while the accepted Run awaits its first scene frame", async t => {
   const { scene, part } = partScene();
   const h = sharedHarness(scene); t.after(() => h.controller.stop());
+  const pause = mountButton(h);
   const sub = await h.connect();
   h.reply(sub, "snapshot", board(1));
   await delay(0);
@@ -749,6 +765,10 @@ test("shared: Pause reports a conflict while the accepted Run awaits its first s
       await h.move(event.name === "run" ? 1 : 2);
     }
     if (event.type === "shared.snapshot") {
+      const panel = await h.dispatches[0]({ sdkApiVersion: 2, operation: "ui.set", requestId: "3",
+        payload: { panel: "tools", controls: [{ kind: "button", name: "pause", label: "Pause", input: "edit" }] } },
+        new AbortController().signal);
+      assert.ok(panel.ok);
       const result = await h.dispatches[0]({ sdkApiVersion: 2, operation: "scene.set", requestId: "2",
         payload: { name: "show", property: "visibility", value: false } }, new AbortController().signal);
       assert.ok(result.ok);
@@ -763,10 +783,12 @@ test("shared: Pause reports a conflict while the accepted Run awaits its first s
     commandId: "run", status: "accepted", payload: 16 } });
   await delay(0);
   assert.ok(part.visible);
-  for (let i = 0; i <= SANDBOX_LIMITS.requestQueueSize; i++) assert.equal(await h.action("pause"), false);
+  assert.equal(pause.button.disabled, true);
+  for (let i = 0; i <= SANDBOX_LIMITS.requestQueueSize; i++) await pause.click();
   assert.equal(instance.shared.filter(event => event.type === "shared.conflict").length, 1);
   assert.equal(instance.shared.at(-1)?.type, "shared.conflict");
   scene.draw(); await delay(0);
+  assert.equal(pause.button.disabled, false);
   assert.equal(part.visible, false);
   assert.deepEqual(actions, ["run"]);
   assert.deepEqual(h.frames.map(f => f.kind), ["hello", "subscribe", "key", "command"]);
@@ -1141,6 +1163,7 @@ test("shared: a delayed command reply settles a concurrent lookup exactly once",
 
 test("shared: unknown command keeps its key through a failed lookup until confirmation", async t => {
   const h = sharedHarness(); t.after(() => h.controller.stop());
+  const { button, mounted, click } = mountButton(h);
   h.reply(await h.connect(), "snapshot", board(0));
   await delay(0);
   const sent = h.move(0);
@@ -1152,16 +1175,36 @@ test("shared: unknown command keeps its key through a failed lookup until confir
   await h.move(0);
   await h.advance(500);
   assert.deepEqual(h.frames.slice(4).map(f => [f.kind, f.commandId]), [["outcome", "pending"], ["outcome", "pending"]]);
+  // The Worker restores the button via ui.set before acknowledging shared.outcome.
+  const original = h.instances[0].event.bind(h.instances[0]);
+  let acknowledge!: () => void;
+  const pending = new Promise<void>(resolve => { acknowledge = resolve; });
+  h.instances[0].event = async (event, valid) => {
+    if (event.type === "shared.outcome" && event.status === "accepted") {
+      const reply = await h.dispatches[0]({ sdkApiVersion: 2, operation: "ui.set", requestId: "2",
+        payload: { panel: "tools", controls: [{ kind: "button", name: "go", label: "Go", input: "edit" }] } },
+        new AbortController().signal);
+      assert.ok(reply.ok);
+      await pending;
+    }
+    if (event.type === "ui.action") assert.ok((await h.move(1)).ok);
+    return original(event, valid);
+  };
   h.reply(5, "accepted", { ...board(1), personal: { sdkApiVersion: 2, kind: "commandOutcome", channel: "board",
     name: "move", direction: "host->client", schemaVersion: 1, epoch: 5, revision: 1,
     commandId: "pending", status: "accepted", payload: 16 } });
+  await until(mounted);
+  assert.equal(button.disabled, true);
+  acknowledge();
   await delay(0);
+  assert.equal(button.disabled, false);
   assert.equal(h.instances[0].shared.filter(e => e.type === "shared.outcome" && e.status === "accepted").length, 1);
   assert.equal(h.frames.filter(f => f.kind === "command").length, 1);
-  const next = h.move(1);
+  const next = click();
   assert.equal(h.frames[6].kind, "key");
   h.reply(6, "busy");
-  assert.ok((await next).ok);
+  await next;
+  assert.equal(h.instances[0].state, "ready");
 });
 
 test("shared: a lost answer on an open socket is checked before expiry without repeating the command", async t => {

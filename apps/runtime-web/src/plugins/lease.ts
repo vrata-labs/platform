@@ -13,6 +13,7 @@ const same = (left: Identity, right: Identity) => left.bindingId === right.bindi
   && left.bindingRevision === right.bindingRevision && left.artifactSha256 === right.artifactSha256;
 const contentKey = (binding: RoomPluginRuntimeBinding) => JSON.stringify([binding.packageId, binding.pluginId, binding.version,
   binding.client?.clientPartSha256, binding.client?.clientSha256, binding.client?.ui, binding.client?.scene, binding.client?.publicInputs,
+  binding.client?.externalReadOnly,
   [...binding.approvedCapabilities].sort(), Object.keys(binding.config).sort().map(key => [key, binding.config[key]])]);
 
 /** Native authority fence. Inputs are already parsed/authenticated DTOs, never VM

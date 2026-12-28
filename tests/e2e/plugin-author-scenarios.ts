@@ -317,7 +317,7 @@ type CliSummary = { ok: boolean; command: string; artifactSha256?: string; entry
 export type ExternalArtifact = { bytes: Buffer; artifactSha256: string; entrySha256: string; pluginId: string; version: string; capabilities: string[] };
 
 /** Until the v2 SDK release, exercise exactly the examples shipped by pnpm pack. */
-type ExampleName = "local-trainer" | "public-chart" | "chess" | "machine";
+type ExampleName = "local-trainer" | "public-chart" | "chess" | "machine" | "vodohod";
 export async function buildClientExample(name: ExampleName) {
   const directory = await mkdtemp(join(tmpdir(), "vrata-client-sdk-"));
   try {
@@ -447,6 +447,19 @@ export function dispose() {}`}
         expect(summary.roomBytes).toBeNull();
       }
       const { id, version } = JSON.parse(await readFile(join(example, "manifest.json"), "utf8"));
+      if (name === "chess") {
+        const { roomSha256, clientSha256, ...manifest } = JSON.parse(bytes.toString()).manifest;
+        manifest.version = "2.0.0";
+        manifest.capabilities = manifest.capabilities.filter((req: { capability: string }) => req.capability !== "room.execute");
+        Object.assign(manifest.channels[0], { owner: "external", connection: "rules", protocolVersion: 2 });
+        await writeFile(join(example, "external.json"), JSON.stringify(manifest));
+        await run(exampleCli, ["pack", "--manifest", "external.json", "--client", "client.bundle.mjs", "--out", "external.vrata-plugin.json"], true, example);
+        const external = await readFile(join(example, "external.vrata-plugin.json"));
+        const packed = JSON.parse(external.toString()).manifest;
+        expect(packed.clientSha256).toBe(clientSha256);
+        expect(packed.roomSha256).toBeUndefined();
+        return { bytes, pluginId: id, version, external: { bytes: external, pluginId: id, version: manifest.version } };
+      }
       return { bytes, pluginId: id, version };
     }
     return { build, buildAutoSeat, buildExample, close, assertNotExecuted };

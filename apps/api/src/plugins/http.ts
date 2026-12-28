@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SHARED_ACCEPT } from "@vrata/room-plugin-sdk";
+import { ROOM_PLUGIN_EXTERNAL_ACCEPT, ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SHARED_ACCEPT } from "@vrata/room-plugin-sdk";
 import type { Storage } from "../storage-contracts.js";
 import { isRoomStateRealtimeEnabled } from "../feature-flags.js";
 import { json } from "../http-responses.js";
@@ -111,7 +111,9 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
       ? /^\?schemaVersion=2&bindingId=([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})&generation=([1-9][0-9]*)$/.exec(url.search) : null;
     // Older v2 hosts reject unknown snapshot fields, including inputs for a different plugin.
     const withPublicInputs = request.method === "GET" && route === "runtime" && url.search === "?schemaVersion=2&publicInputs=1";
-    const withShared = (!runtimeRoute || withPublicInputs) && request.headers.accept === ROOM_PLUGIN_SHARED_ACCEPT;
+    const profile = (!runtimeRoute || withPublicInputs) && request.headers.accept;
+    const withExternal = profile === ROOM_PLUGIN_EXTERNAL_ACCEPT;
+    const withShared = withExternal || profile === ROOM_PLUGIN_SHARED_ACCEPT;
     const requestedFormat = (): 1 | 2 => {
       if (!url.search) return 1;
       if (withPublicInputs || clientQuery && Number.isSafeInteger(Number(clientQuery[2]))) return 2;
@@ -150,9 +152,9 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
             }
             if (missing.length) return;
           }
-          body = roomPluginRuntimeHttpDto(roomId, snapshot, format, clientHashes, withPublicInputs, withShared);
+          body = roomPluginRuntimeHttpDto(roomId, snapshot, format, clientHashes, withPublicInputs, withShared, withExternal);
           release();
-        }, withShared), () => send(200, body));
+        }, withShared, withExternal), () => send(200, body));
         await snapshotResponse(true);
         if (missing.length) {
           await Promise.allSettled(missing.map(read => read()));
@@ -177,7 +179,7 @@ export async function handleRoomPluginHttp(request: IncomingMessage, response: S
       }
       return true;
     }
-    const author = access.author(actor, { shared: withShared });
+    const author = access.author(actor, { shared: withShared, external: withExternal });
     const actorId = await author.authorize(); // Guests fail before body validation, Acorn parsing or config/secret reads.
     const auditAction = (action: string) => {
       if (pageRoute && actorId) audit = { roomId, actorId, action };

@@ -1,4 +1,5 @@
 import {
+  channelRequirements,
   ROOM_PLUGIN_LIMITS,
   ROOM_PLUGIN_V2_CAPABILITIES,
   ROOM_PLUGIN_V2_CAPABILITY_ACCESS,
@@ -304,21 +305,8 @@ function capabilityResources(resources: BindingAvailability["availableResources"
   ];
 }
 
-// A moving channel must declare a required stream. Every optional stream
-// needs its own resource, even when no channel has that name.
-export function channelRequirements(manifest: RoomPluginV2Manifest, moving?: ReadonlySet<string>) {
-  const requirements = manifest.capabilities ?? [];
-  if (moving) {
-    const declared = requirements.filter(req => req.capability === "motion.stream.read" && req.required);
-    if (declared.length !== moving.size || declared.some(req => !moving.has(req.name))) invalidBinding();
-  }
-  return requirements.map(req => req.capability === "motion.stream.read" && !req.required
-    ? { ...req, resource: req.resource ?? req.name } : req);
-}
-
 function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: RoomPluginBindingDescriptorV2,
   availability?: BindingAvailability, storage?: "read" | "write"): RoomPluginBindingDescriptorV2 {
-  const requirements = channelRequirements(manifest, availability?.motionChannels);
   const bound = capabilityResources(descriptor.resources, descriptor.catalogRefs);
   // On read, replay only the recorded grants. Admission instead uses the independent
   // host inventory, including primary modes that the proposed descriptor omitted.
@@ -329,6 +317,7 @@ function checkCapabilitySelection(manifest: RoomPluginV2Manifest, descriptor: Ro
   }));
   let selection, aggregate;
   try {
+    const requirements = channelRequirements(manifest, availability?.motionChannels);
     // SDK resource names are logical aliases. Physical node/property and catalog
     // identities are checked separately against the exact trusted records.
     const host = offers.map(({ capability, versions }) => ({

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRoomPluginArtifact, createRoomPluginV2Artifact, extractRoomPluginV2ClientArtifact, roomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
 import { verifyRoomPluginArtifact } from "./artifact-verify.js";
-import { roomPluginContentPath, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
+import { parseRoomPluginRuntimeSnapshot, roomPluginClientPath, roomPluginContentPath, type RoomPluginRuntimeBinding } from "./runtime-dto.js";
 
 const built = createRoomPluginArtifact({ schemaVersion: 1, sdkApiVersion: 1, id: "external.status", version: "1.0.0", displayName: "External status",
   requestedCapabilities: ["status.set"], configSchema: { greeting: { type: "string", required: true, minLength: 1, maxLength: 32 } } },
@@ -35,4 +35,31 @@ test("v2 independently checks the delivery bytes, source package, decoded client
     { name: "panel", capability: "view.ui", version: 1, access: "write", required: true }
   ] }, source));
   await assert.rejects(verifyRoomPluginArtifact(required.bytes, required.grant), { code: "unsupported-version" });
+});
+
+test("external command fallback follows installation access even when the viewer has no commands", async () => {
+  const { bindingId, packageId, pluginId, version } = binding();
+  const pkg = createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: pluginId, version,
+    displayName: "Counter", configSchema: {}, capabilities: [
+      { name: "read", capability: "shared.snapshot.read", required: true, version: 1, access: "read" },
+      { name: "send", capability: "shared.command.send", required: false, version: 1, access: "write",
+        fallback: { mode: "display", capability: "view.ui", capabilityVersion: 1 } }
+    ], channels: [{ name: "count", owner: "external", connection: "source", protocolVersion: 2, stateVersion: 1,
+      commands: [{ name: "start", schemaVersion: 1, payloadSchema: { type: "null" } }],
+      publicSnapshot: { schemaVersion: 1, schema: { type: "boolean" } } }] }, "export function init() {}");
+  const { bytes, clientSha256, clientPartSha256 } = extractRoomPluginV2ClientArtifact(pkg);
+  const viewer = (readOnly: boolean, commands: string[] = []) => parseRoomPluginRuntimeSnapshot(JSON.stringify({
+    schemaVersion: 2, sdkApiVersion: 2, revision: 1, leaseExpiresAtMs: 1000, bindings: [{
+      schemaVersion: 2, bindingId, packageId, pluginId, version, generation: 1, bindingRevision: 1,
+      available: true, config: {}, approvedCapabilities: [], artifactSha256: pkg.artifactSha256, clientSha256, clientPartSha256,
+      contentUrl: roomPluginClientPath("room", packageId, bindingId, 1), shared: [{ name: "count", commands }],
+      ...(readOnly ? { externalReadOnly: true, ui: ["view.ui"] } : { ui: [] })
+    }]
+  }), "room").bindings[0];
+  const read = await verifyRoomPluginArtifact(bytes, viewer(true));
+  assert.equal(read.selection?.byName.send.capability, "view.ui");
+  assert.deepEqual(read.selection?.activeFallbackModes, ["display"]);
+  const write = await verifyRoomPluginArtifact(bytes, viewer(false));
+  assert.equal(write.selection?.byName.send.capability, "shared.command.send");
+  assert.throws(() => viewer(true, ["start"]), { code: "invalid-runtime-config" });
 });

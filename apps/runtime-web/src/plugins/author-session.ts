@@ -83,7 +83,7 @@ export class RoomPluginAuthorSession {
     }
     if (sameRevision && !this.lastReadFailed && !this.refreshAfterWrite) {
       if (library.local?.roomPolicyFingerprint ||
-        !library.packages.some(({ manifest }) => manifest.schemaVersion === 2 && manifest.roomSha256)) return;
+        !library.packages.some(({ manifest }) => manifest.schemaVersion === 2 && (manifest.roomSha256 || manifest.channels?.length))) return;
     }
     if ((sameRevision || this.lastReadFailed || !this.library) && this.now() - this.lastReadStartedAtMs < LIBRARY_RETRY_MS) return;
     void this.reload();

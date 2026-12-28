@@ -4,8 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { canonicalPluginDescriptor } from "@vrata/room-plugin-sdk";
 
-type State = { channel: string; revision: number; epoch: number; payload: number; protocolVersion: number; stateVersion: number };
-type ChannelState = { snapshot?: State; previous: Map<number, State> };
+// The standalone fixture can also host the trusted example rules in browser tests.
+const model = process.argv[2] ? await import(process.argv[2]) : undefined;
+type State = { channel: string; revision: number; epoch: number; payload: unknown; protocolVersion: number; stateVersion: number };
+type ChannelState = { snapshot?: State; previous: Map<number, State>; state?: unknown };
 const channels = new Map<string, ChannelState>();
 let seed: State | undefined;
 let inspected: ChannelState | undefined;
@@ -17,6 +19,8 @@ let delayed: (() => void) | undefined;
 let fault: string | undefined;
 let reads = 0;
 let posts = 0;
+let actions = 0;
+let recovered = 0;
 const server = createServer({ key: readFileSync("tls.key"), cert: readFileSync("cert.pem") }, async (req, res) => {
   const scope = JSON.parse(Buffer.from(String(req.headers["x-vrata-scope"]), "base64url").toString());
   if (req.url !== "/state" || req.headers.authorization !== `Bearer ${readFileSync("model.key", "utf8")}`) {
@@ -27,7 +31,9 @@ const server = createServer({ key: readFileSync("tls.key"), cert: readFileSync("
   const address = JSON.stringify([id, scope.channel]);
   let channel = channels.get(address);
   if (!channel) {
-    channel = { snapshot: seed, previous: new Map() };
+    const initial = model?.init();
+    channel = { snapshot: initial ? { ...seed!, payload: initial.publicView } : seed,
+      state: initial?.state, previous: new Map() };
     channels.set(address, channel);
   }
   inspected = channel;
@@ -57,6 +63,7 @@ const server = createServer({ key: readFileSync("tls.key"), cert: readFileSync("
       const matches = [...current.outcomes.values()].filter(item => item.result.commandId === command.commandId);
       const known = matches.length === 1 ? matches[0] : undefined;
       const decision = known?.actor === scope.actor && known?.result.channel === scope.channel ? known : undefined;
+      if (decision) recovered++;
       const settled = known && !decision ? { commandId: command.commandId,
         digest: createHash("sha256").update(canonicalPluginDescriptor(known.command)).digest("hex") } : undefined;
       return reply({ nonce: command.nonce, protocolVersion, stateVersion, connection: current.connection,
@@ -87,11 +94,17 @@ const server = createServer({ key: readFileSync("tls.key"), cert: readFileSync("
       if (!current) throw Error();
       const retired = current.epoch !== command.epoch;
       const before = retired ? admitted : current;
-      const status = command.expectedRevision !== before.revision ? "conflict"
+      let status = command.expectedRevision !== before.revision ? "conflict"
         : retired || reject || command.commandId === "reject" ? "rejected" : "accepted";
-      const after = status === "accepted" ? { ...before, revision: before.revision + 1, payload: before.payload + 1 } : before;
-      if (status === "accepted") channel.snapshot = after;
-      const result = { ...after, commandId: command.commandId, status };
+      const step = status === "accepted" && model ? model.decide(channel.state, input, { actor: scope.actor }) : undefined;
+      if (step) status = step.status;
+      if (status === "accepted") {
+        channel.state = step?.state;
+        channel.snapshot = { ...before, revision: before.revision + 1, payload: step ? step.publicView : Number(before.payload) + 1 };
+        actions++;
+      }
+      const result = { ...(status === "accepted" ? channel.snapshot! : before), commandId: command.commandId, status,
+        ...(step?.reason ? { reason: step.reason } : {}) };
       binding.outcomes.set(key, { actor: scope.actor, keyExpiresAtMs: scope.keyExpiresAtMs, command: input, result });
       binding.pending.delete(command.commandId);
       return result;
@@ -110,13 +123,14 @@ const server = createServer({ key: readFileSync("tls.key"), cert: readFileSync("
     return reply(result);
   }
   if (req.method !== "GET") return res.writeHead(405).end();
-  process.send!({ reads: ++reads, scope });
+  const motion = model?.motion?.();
+  process.send!({ reads: ++reads, scope, seq: motion?.sample?.seq, referenceTimeMs: motion?.referenceTimeMs });
   const snapshot = channel.snapshot;
   if (!snapshot) {
     res.once("close", () => process.send!({ closed: true }));
     return;
   }
-  res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(snapshot));
+  res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(motion ? { ...snapshot, motion } : snapshot));
 });
 process.on("message", value => {
   if (value === "before" || value === "after") fault = value;
@@ -132,7 +146,7 @@ process.on("message", value => {
       inspected.snapshot = next;
     }
   }
-  process.send!({ reads, posts, snapshot: inspected ? inspected.snapshot : seed });
+  process.send!({ reads, posts, actions, recovered, snapshot: inspected ? inspected.snapshot : seed });
 });
 process.on("disconnect", () => { server.closeAllConnections(); server.close(); });
 server.listen(0, "127.0.0.1", () => process.send!(server.address()));
