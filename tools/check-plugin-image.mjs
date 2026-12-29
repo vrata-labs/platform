@@ -56,8 +56,11 @@ console.log("room-state: modified WASM rejected");
 const name = `vrata-plugin-check-${randomUUID()}`;
 const image = `vrata-room-state:${name}`;
 let active;
-function interrupt(signal) {
+function recordSignal(signal) {
   process.exitCode ??= signal === "SIGINT" ? 130 : 143;
+}
+function interrupt(signal) {
+  recordSignal(signal);
   const child = active;
   if (!child) return;
   child.kill(signal);
@@ -78,6 +81,8 @@ async function docker(args, input) {
   child.stdin.end(input);
   try {
     const [code, signal] = await once(child, "close");
+    // A group signal can reach Docker before Node runs its own handler.
+    if (signal === "SIGTERM" || signal === "SIGINT") recordSignal(signal);
     if (process.exitCode) return;
     if (code !== 0) throw new Error(`docker ${args[0]} failed: ${signal ?? code}`);
     if (inputError) throw inputError;

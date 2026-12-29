@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 for (const [signal, status, scenario] of [
+  ["TERM", 143, "child-only"], ["TERM", 143, "parent-only"],
   ["TERM", 143, "normal"], ["INT", 130, "conflict"], ["TERM", null, "slow"],
   ["INT", 130, "late"], ["INT", 130, "late-tagged"]
 ]) {
@@ -21,7 +22,11 @@ echo "$*" >> "$LOG"
 case "$1 $2" in
   run*)
     /bin/cat >/dev/null
-    kill -${signal} ${signal === "TERM" ? "0" : '"$PPID"'}
+    case "$SCENARIO" in
+      child-only) kill -${signal} "$$" ;;
+      parent-only) kill -${signal} "$PPID" ;;
+      *) kill -${signal} ${signal === "TERM" ? "0" : '"$PPID"'} ;;
+    esac
     exec /bin/sleep 10 ;;
   ps*)
     if [ "${scenario.startsWith("late")}" = true ] && [ ! -f "$LOG.created" ]; then
