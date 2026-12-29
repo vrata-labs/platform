@@ -12,6 +12,7 @@ export async function observe(context: BrowserContext, page: Page, holdMove = tr
     const send = WebSocket.prototype.send;
     const probe = (window as any).game = {
       replies: [] as string[], snapshots: [] as { epoch: number; revision: number }[],
+      moveReplies: new Map<string, string[]>(),
       release: null as null | (() => void), socket: null as WebSocket | null
     };
     WebSocket.prototype.send = function(data) {
@@ -25,6 +26,7 @@ export async function observe(context: BrowserContext, page: Page, holdMove = tr
               const result = JSON.parse(data);
               if (result.type !== "room_plugin") return;
               probe.replies.push(result.status);
+              probe.moveReplies.get(result.requestId)?.push(result.status);
               if (result.status === "snapshot") {
                 const { epoch, revision } = result.snapshot;
                 probe.snapshots.push({ epoch, revision });
@@ -33,8 +35,11 @@ export async function observe(context: BrowserContext, page: Page, holdMove = tr
           }
           if (hold && frame.kind === "command" && frame.input.payload === "g2g4") {
             probe.release = () => {
+              const retryId = crypto.randomUUID();
+              probe.moveReplies.set(frame.requestId, []);
+              probe.moveReplies.set(retryId, []);
               send.call(this, data);
-              send.call(this, JSON.stringify({ ...frame, requestId: crypto.randomUUID() }));
+              send.call(this, JSON.stringify({ ...frame, requestId: retryId }));
               probe.release = null;
             };
             return;
@@ -59,8 +64,9 @@ export async function shows(page: Page, text: string) {
   }
 }
 export const latest = (page: Page) => page.evaluate(() => (window as any).game.snapshots.at(-1));
-const replies = (page: Page, status: string) => page.evaluate(value =>
-  (window as any).game.replies.filter((s: string) => s === value).length, status);
+// A delayed command can also trigger an outcome lookup with its own requestId.
+const moveReplies = (page: Page): Promise<string[][]> => page.evaluate(() =>
+  [...(window as any).game.moveReplies.values()]);
 export async function play(page: Page, move: string) {
   await openMeetingPanel(page, "room");
   await panel(page).getByRole("button", { name: move }).click();
@@ -106,10 +112,14 @@ export async function runChess(browser: Browser, fixture: RoomPluginOrigin,
   }));
   await Promise.all(players.map(page => page.evaluate(() => (window as any).game.release())));
   for (const page of [a, b]) await shows(page, "2. g4 · Black to move");
-  await expect.poll(async () => (await replies(a, "accepted")) + (await replies(b, "accepted"))).toBe(2);
-  const [white, black] = (await replies(a, "accepted")) ? [a, b] : [b, a];
-  await expect.poll(() => replies(white, "accepted")).toBe(2);
-  await expect.poll(() => replies(black, "conflict")).toBe(2);
+  const [first, second] = await Promise.all(players.map(async page => {
+    await expect.poll(() => moveReplies(page)).toEqual([[expect.any(String)], [expect.any(String)]]);
+    return moveReplies(page);
+  }));
+  const aWon = first[0][0] === "accepted";
+  const [white, black] = aWon ? [a, b] : [b, a];
+  expect(aWon ? first : second).toEqual([["accepted"], ["accepted"]]);
+  expect(aWon ? second : first).toEqual([["conflict"], ["conflict"]]);
   for (const page of [a, b]) await expect.poll(() => latest(page)).toEqual({ epoch, revision: 1 });
   await play(white, "d8h4");
   await shows(white, "wrongSide");
