@@ -91,11 +91,20 @@ export async function runChess(browser: Browser, fixture: RoomPluginOrigin,
   await shows(a, "illegal");
   expect(await latest(a)).toEqual({ epoch, revision: 0 });
 
-  await Promise.all([a, b].map(async page => {
-    await play(page, "g2g4");
+  // Opening the other player's panel can outlast the first command key.
+  // Finish navigation and scrolling on both pages before either requests a key.
+  const players = [a, b];
+  const moves = await Promise.all(players.map(async page => {
+    await openMeetingPanel(page, "room");
+    const move = panel(page).getByRole("button", { name: "g2g4" });
+    await move.click({ trial: true });
+    return move;
+  }));
+  await Promise.all(moves.map(move => move.click()));
+  await Promise.all(players.map(async page => {
     await expect.poll(() => page.evaluate(() => !!(window as any).game.release)).toBe(true);
   }));
-  await Promise.all([a, b].map(page => page.evaluate(() => (window as any).game.release())));
+  await Promise.all(players.map(page => page.evaluate(() => (window as any).game.release())));
   for (const page of [a, b]) await shows(page, "2. g4 · Black to move");
   await expect.poll(async () => (await replies(a, "accepted")) + (await replies(b, "accepted"))).toBe(2);
   const [white, black] = (await replies(a, "accepted")) ? [a, b] : [b, a];
