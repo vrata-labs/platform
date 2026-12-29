@@ -159,6 +159,29 @@ function timing(values: number[]) {
   return { n: values.length, p95: sorted[Math.ceil(values.length * .95) - 1], p99: sorted[Math.ceil(values.length * .99) - 1] };
 }
 
+async function clickControl(page: Page, name: string, deadline: number) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw Error("profile_input_missed_slot");
+  const button = page.locator("#room-plugin-panels").getByRole("button", { name, exact: true });
+  // Check the actual hit target in the renderer, then send a trusted pointer
+  // event. The lookup, layout checks and click share the same command slot.
+  const point = await button.evaluate(async element => {
+    element.scrollIntoView({ block: "nearest", behavior: "instant" });
+    const before = element.getBoundingClientRect();
+    await new Promise<number>(requestAnimationFrame);
+    const rect = element.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (!element.isConnected || element.matches(":disabled") || element.closest('[aria-disabled="true"]')
+      || !rect.width || !rect.height || rect.x !== before.x || rect.y !== before.y
+      || rect.width !== before.width || rect.height !== before.height
+      || !element.contains(document.elementFromPoint(x, y))) throw Error("profile_control_not_actionable");
+    return { x, y };
+  }, undefined, { timeout: remaining });
+  if (Date.now() >= deadline) throw Error("profile_input_missed_slot");
+  await page.mouse.click(point.x, point.y);
+  if (Date.now() >= deadline) throw Error("profile_input_missed_slot");
+}
+
 async function measure(browser: Browser, request: APIRequestContext, target: RoomPluginOrigin, mode: Mode, cleanup: Cleanup) {
   const roomId = await prepareAssemblyRoom(target, `profile-${mode}`, cleanup);
   const leader = await enterPluginRoom(browser, target, roomId, "host", "Leader", observe);
@@ -191,12 +214,11 @@ async function measure(browser: Browser, request: APIRequestContext, target: Roo
   // Playwright's side, independent of the ordinary room command timer.
   const controls = async () => {
     if (mode === "plain") return;
-    const panel = host.locator("#room-plugin-panels");
     for (let i = -10; i < 60; i++) {
       const at = start + i * 1000;
       await delay(Math.max(0, at - Date.now()));
       const name = mode === "external" ? "Отметить позицию" : i % 2 === 0 ? "Run" : "Fast";
-      await panel.getByRole("button", { name, exact: true }).click({ timeout: 1000 });
+      await clickControl(host, name, at + 1000);
     }
   };
   const actions = host.evaluate(async ({ start, warmup, end, participantId, expectedWarmup }) => {
@@ -319,10 +341,13 @@ async function measure(browser: Browser, request: APIRequestContext, target: Roo
 }
 
 export async function runProfile(browser: Browser, request: APIRequestContext, target: RoomPluginOrigin) {
+  // The functional suite's 100 ms pause starves the 50 ms display sampler.
+  // Use the same frame budget for the baseline and both plugin modes.
+  const profileTarget = { ...target, frameIntervalMs: 16 };
   let baseline = 0;
   for (const mode of ["plain", "anchor", "external"] as const) {
     const cleanup: Cleanup = [];
-    const p95 = await withCleanup(() => measure(browser, request, target, mode, cleanup), () => cleanup);
+    const p95 = await withCleanup(() => measure(browser, request, profileTarget, mode, cleanup), () => cleanup);
     if (mode === "plain") baseline = p95;
     else expect(p95 - baseline).toBeLessThanOrEqual(50);
   }
