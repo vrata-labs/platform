@@ -16,14 +16,19 @@ export function allowsPrivateRoomGuest(
   return purpose === "invite" ? mode === "invite" || mode === "public" : purpose === "visit" && mode === "public";
 }
 
-export function privateRoomGuestAccessApproved(room: RoomRecord): boolean {
+type GuestRoom = Pick<RoomRecord, "tenantId" | "roomId" | "roomType"> & {
+  managed?: Pick<NonNullable<RoomRecord["managed"]>, "kind" | "publishedVersionId" | "ownerSubject" | "guestAccess">;
+};
+
+export function privateRoomGuestAccessApproved(room: GuestRoom): boolean {
   if (room.roomType !== "personal" || room.managed?.kind !== "custom" || !room.managed.publishedVersionId) return false;
   const approval = privateSceneApproval();
   return approval?.guestAccessRoomId === room.roomId && room.tenantId === approval.tenantId &&
     room.managed.ownerSubject === approval.ownerSubject;
 }
 
-export function privateRoomGuestGrantActive(room: RoomRecord, grant: ManagedRoomGrantRecord | null): boolean {
+export function privateRoomGuestGrantActive(room: GuestRoom,
+  grant: Pick<ManagedRoomGrantRecord, "role" | "revokedAt" | "tenantId" | "roomId" | "purpose"> | null): boolean {
   return grant?.role === "guest" && !grant.revokedAt && grant.tenantId === room.tenantId &&
     grant.roomId === room.roomId && privateRoomGuestAccessApproved(room) &&
     allowsPrivateRoomGuest(room.managed?.guestAccess, grant.purpose);

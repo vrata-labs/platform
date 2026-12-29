@@ -21,7 +21,13 @@ Owns voice, screen share, track lifecycle, and media transport.
 Owns room state, participant presence, transforms, and room logic.
 
 - App: `apps/room-state`
-- Provider: `Colyseus`
+- Transport: [WebSocket](room-state-service.md) (`ws`)
+
+### Room plugins
+
+The [author guide](room-plugins/author-guide.md) describes the current SDK.
+The [room plugin architecture proposal](room-plugins/architecture.md) describes
+client execution, optional room logic and integration with external services.
 
 ### Control plane
 

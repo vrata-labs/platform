@@ -153,7 +153,8 @@ export async function installManagedRoomReadKeyGuard(client: PoolClient): Promis
 }
 
 // Keep the SQL text and execution order compatible with existing installations.
-export async function ensurePostgresStorageSchema(client: PoolClient, installRoomExtensions: (client: PoolClient) => Promise<void>): Promise<void> {
+export async function ensurePostgresStorageSchema(client: PoolClient, installRoomExtensions: (client: PoolClient) => Promise<void>,
+  requireNewRooms = false): Promise<void> {
   await client.query(`
       create table if not exists tenants (tenant_id text primary key, name text not null);
       create table if not exists templates (
@@ -172,7 +173,7 @@ export async function ensurePostgresStorageSchema(client: PoolClient, installRoo
         constraint template_versions_pkey primary key (template_id, version),
         constraint template_versions_template_id_fkey foreign key (template_id) references templates(template_id)
       );
-      create table if not exists rooms (
+      create table ${requireNewRooms ? "" : "if not exists "}rooms (
         room_id text primary key,
         tenant_id text not null references tenants(tenant_id),
         template_id text not null references templates(template_id),

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 function docker(args, env = process.env) {
   try {
@@ -20,10 +21,146 @@ export const OWNERLESS_REFERENCE_PERSONAL_SQL = "select exists(select 1 from roo
   + " where r.room_type = 'personal' and r.owner_participant_id is null"
   + " and (s.snapshot is null or jsonb_typeof(s.snapshot) <> 'object' or s.snapshot ?| array['defaults', 'scene', 'assetLock']))";
 
+// One snapshot, including unbound packages and tombstones. Only an absent
+// policy column means legacy v1; nulls and unknown formats dominate the max.
+export const ROOM_PLUGIN_READER_SQL = `select greatest(
+  case
+    when not (to_jsonb(p) ? 'room_plugin_schema_version') then 1
+    when to_jsonb(p)->'room_plugin_schema_version' = '1'::jsonb then 1
+    when to_jsonb(p)->'room_plugin_schema_version' = '2'::jsonb and minimum_protocol >= 2 then 2
+    else 3 end,
+  (select max(case manifest->'schemaVersion'
+    when '1'::jsonb then 1 when '2'::jsonb then 2 else 3 end)
+   from room_plugin_packages)
+) as required_reader from room_identity_protocol_policy p where singleton=true`;
+
+function checkPluginReader(run, image, service, required) {
+  const raw = run(["image", "inspect", "--format", "{{json .Config.Labels}}", image]);
+  let labels;
+  try { labels = JSON.parse(raw); } catch { throw new Error("room_plugin_rollout_invalid_labels"); }
+  if (!labels || typeof labels !== "object" || Array.isArray(labels)) throw new Error("room_plugin_rollout_invalid_labels");
+  const key = "io.vrata.room-plugin-formats";
+  const formats = Object.hasOwn(labels, key) ? labels[key] : "1";
+  if (formats !== "1,2" && !(formats === "1" && required === "1")) {
+    throw new Error(`room_plugin_rollback_incompatible:${service}`);
+  }
+}
+
+const databaseMismatch = "identity_rollout_requires_matching_bundled_database";
+
+function dataVolume(model) {
+  const service = model.services?.postgres;
+  // Default PGDATA of the bundled postgres:16 image; an explicit override
+  // must also agree with the running server and its mount.
+  const directory = service?.environment?.PGDATA ?? "/var/lib/postgresql/data";
+  if (typeof directory !== "string" || !directory.startsWith("/") || !Array.isArray(service?.volumes)) {
+    throw new Error(databaseMismatch);
+  }
+  if (service.volumes.some(m => typeof m?.target !== "string")) throw new Error(databaseMismatch);
+  const mounts = service.volumes.filter(({ target }) =>
+    target === directory || target.startsWith(`${directory}/`) || directory.startsWith(`${target}/`));
+  const mount = mounts[0];
+  if (mounts.length !== 1 || mount.type !== "volume" || mount.target !== directory ||
+      !mount.source || mount.volume?.subpath || mount.read_only) throw new Error(databaseMismatch);
+  const name = model.volumes?.[mount.source]?.name;
+  if (typeof name !== "string" || !name.trim()) throw new Error(databaseMismatch);
+  return { name, directory };
+}
+
+function checkRunningVolume(run, id, { name, directory }) {
+  // The effective mount does not distinguish clusters in different subpaths.
+  // Docker may omit HostConfig.Mounts when Compose uses only Binds.
+  const format = '[{{json .Mounts}},{{json (index .HostConfig "Mounts")}},{{json (index .HostConfig "Binds")}}]';
+  let inspection;
+  try { inspection = JSON.parse(run(["container", "inspect", "--format", format, id])); }
+  catch { throw new Error(databaseMismatch); }
+  if (!Array.isArray(inspection) || inspection.length !== 3) throw new Error(databaseMismatch);
+  const [mounts, specs, binds] = inspection;
+  if (!Array.isArray(mounts) || !Array.isArray(specs ?? []) || !Array.isArray(binds ?? [])) {
+    throw new Error(databaseMismatch);
+  }
+  function overlaps(target) {
+    if (typeof target !== "string" || !target.startsWith("/")) throw new Error(databaseMismatch);
+    const path = posix.resolve(target);
+    return path === "/" || path === directory || path.startsWith(`${directory}/`) || directory.startsWith(`${path}/`);
+  }
+  const data = mounts.filter(m => overlaps(m?.Destination));
+  if (data.length !== 1 || data[0].Destination !== directory ||
+      data[0].Type !== "volume" || data[0].Name !== name || data[0].RW !== true) throw new Error(databaseMismatch);
+
+  const declarations = (specs ?? []).filter(m => overlaps(m?.Target));
+  for (const bind of binds ?? []) {
+    if (typeof bind !== "string") throw new Error(databaseMismatch);
+    const parts = bind.split(":");
+    const [source, target, mode] = parts;
+    if (parts.length > 3 || !source) throw new Error(databaseMismatch);
+    if (!overlaps(target)) continue;
+    if (mode !== undefined && !mode.split(",").every(option => ["rw", "nocopy", "z", "Z"].includes(option))) {
+      throw new Error(databaseMismatch);
+    }
+    declarations.push({ Type: "volume", Source: source, Target: target });
+  }
+  const [mount] = declarations;
+  if (declarations.length !== 1 || mount.Type !== "volume" || mount.Source !== name ||
+      mount.Target !== directory || mount.ReadOnly) throw new Error(databaseMismatch);
+  const options = mount.VolumeOptions;
+  if (options != null && (typeof options !== "object" || Array.isArray(options) ||
+      (Object.hasOwn(options, "Subpath") && options.Subpath !== ""))) throw new Error(databaseMismatch);
+}
+
+function rollbackDatabase(run, compose, current) {
+  const volume = dataVolume(current);
+  const { POSTGRES_USER: role, POSTGRES_DB: database } = current.services.postgres.environment;
+  const containerId = () => run([...compose, "ps", "--status", "running", "--no-trunc", "-q", "postgres"]).trim();
+  const id = containerId();
+  // psql accepts connection strings as -d; only a literal database name is valid here.
+  if (!/^[a-f0-9]{64}$/.test(id) || !role || !database || database.includes("=") ||
+      /^postgres(ql)?:\/\//i.test(database)) throw new Error(databaseMismatch);
+  checkRunningVolume(run, id, volume);
+
+  // Pin exec to the inspected container. Check the connection in the same
+  // statement as each scalar, including the legacy table-existence probes.
+  function sql(text) {
+    const query = `select json_build_array(current_database(), current_user, current_setting('data_directory'), (${text})::text)`;
+    let row;
+    try {
+      row = JSON.parse(run(["exec", id, "sh", "-ec",
+        'test "$POSTGRES_USER" = "$1" && test "$POSTGRES_DB" = "$2" && test "$PGDATA" = "$3" || exit 1; ' +
+        'unset PGOPTIONS PGSERVICE PGSERVICEFILE PGHOSTADDR; ' +
+        'exec psql -XAt -v ON_ERROR_STOP=1 -h /var/run/postgresql -p 5432 -U "$1" -d "$2" -c "$4"',
+        "sh", role, database, volume.directory, query]));
+    } catch { throw new Error(databaseMismatch); }
+    if (!Array.isArray(row) || row.length !== 4 || row[0] !== database || row[1] !== role ||
+        row[2] !== volume.directory || typeof row[3] !== "string") throw new Error(databaseMismatch);
+    // PostgreSQL casts booleans to "true"/"false", unlike psql's scalar output.
+    return row[3] === "true" ? "t" : row[3] === "false" ? "f" : row[3];
+  }
+  return { sql, matches: model => isDeepStrictEqual(dataVolume(model), volume) && containerId() === id };
+}
+
 /** Runs before a production/self-host rollback edits its env file or services. */
-export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag }, run = docker) {
+function isSemVerImageTag(tag) {
+  // Docker tags cannot contain SemVer build metadata (+).
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([A-Za-z0-9.-]+))?$/.exec(tag);
+  if (!match) return false;
+  return !match[4] || match[4].split(".").every(id => id !== "" && !/^0\d+$/.test(id));
+}
+
+export function assertIdentityRollbackTarget(options, run = docker) {
+  const { activationRollbackSha } = options;
+  if (activationRollbackSha !== undefined) {
+    if (options.candidateEnvFile || !/^[a-f0-9]{40}$/.test(activationRollbackSha)) {
+      throw new Error("room_plugin_activation_requires_rollback_sha");
+    }
+    checkTarget({ ...options, imageTag: activationRollbackSha }, run, true);
+  }
+  return checkTarget(options, run, activationRollbackSha !== undefined);
+}
+
+function checkTarget({ envFile, composeFile, composeFiles = [composeFile], imageTag, candidateEnvFile }, run, activating) {
   if (typeof imageTag !== "string" || imageTag === "latest" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(imageTag)) throw new Error("invalid_image_tag");
-  const compose = ["compose", "--env-file", envFile, "-f", composeFile];
+  const command = file => ["compose", "--env-file", file, ...composeFiles.flatMap(path => ["-f", path])];
+  const compose = command(envFile);
   let current;
   try { current = JSON.parse(run([...compose, "config", "--format", "json"])); }
   catch { throw new Error("identity_rollout_invalid_compose_model"); }
@@ -37,8 +174,9 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
       && !["PGHOST", "PGHOSTADDR", "PGPORT", "PGOPTIONS", "PGSERVICE", "PGSERVICEFILE"].some(key => postgres[key]);
   } catch { /* Credentials and arbitrary URL values must not reach the error. */ }
   if (!matches) throw new Error("identity_rollout_requires_matching_bundled_database");
-  const sql = text => run([...compose, "exec", "-T", "postgres", "sh", "-c",
-    'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", text]);
+  const live = candidateEnvFile ? rollbackDatabase(run, compose, current) : undefined;
+  const sql = live?.sql ?? (text => run([...compose, "exec", "-T", "postgres", "sh", "-c",
+    'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", text]));
   const exists = (table, code = "identity_rollout_invalid_policy") => {
     const result = sql(`select to_regclass('${table}') is not null`);
     if (result !== "t" && result !== "f") throw new Error(code);
@@ -83,15 +221,40 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
   const boundary = minimum >= 2 || bound;
   // At floor two the running API may create ownerless records after this probe.
   const reader = minimum >= 2 || ownerless;
-  if (!boundary && !reader) return;
-  if (!/^[a-f0-9]{40}$/.test(imageTag)) throw new Error("identity_rollback_requires_immutable_sha");
-  // Shell environment overrides the file only for rendering this candidate.
+  const packages = exists("room_plugin_packages", "room_plugin_rollout_invalid_schema");
+  if (packages !== policy) throw new Error("room_plugin_rollout_invalid_schema");
+  const pluginReader = packages ? sql(ROOM_PLUGIN_READER_SQL) : undefined;
+  if (packages && pluginReader !== "1" && pluginReader !== "2") throw new Error("room_plugin_rollout_invalid_format");
+  if (activating && (!packages || minimum !== 2)) throw new Error("room_plugin_activation_requires_identity_v2");
+  if (!boundary && !reader && !packages && !candidateEnvFile) return;
+  const requiresSha = boundary || reader || pluginReader === "2";
+  if (!/^[a-f0-9]{40}$/.test(imageTag) && (requiresSha || (packages && !isSemVerImageTag(imageTag)))) {
+    throw new Error("identity_rollback_requires_immutable_sha");
+  }
+  // File-based rollback must see the same interpolation as up, including shell
+  // overrides. The standalone probe still simulates the requested tag.
+  const candidate = command(candidateEnvFile || envFile);
+  if (candidateEnvFile) {
+    const tags = run([...candidate, "config", "--environment"]).split(/\r?\n/).filter(line => line.startsWith("IMAGE_TAG="));
+    if (tags.length !== 1 || tags[0] !== `IMAGE_TAG=${imageTag}`) throw new Error("identity_rollout_image_tag_mismatch");
+  }
   let model;
-  try { model = JSON.parse(run([...compose, "config", "--format", "json"], { ...process.env, IMAGE_TAG: imageTag })); }
+  try { model = JSON.parse(run([...candidate, "config", "--format", "json"], candidateEnvFile ? undefined : { ...process.env, IMAGE_TAG: imageTag })); }
   catch { throw new Error("identity_rollout_invalid_compose_model"); }
-  for (const service of boundary ? ["api", "room-state"] : ["api"]) {
+  if (candidateEnvFile && (model.name !== current.name
+    || model.services?.api?.environment?.POSTGRES_URL !== api.POSTGRES_URL
+    || model.services.api.environment.PGOPTIONS
+    || !isDeepStrictEqual(model.services.postgres, current.services.postgres)
+    || !live.matches(model))) {
+    throw new Error("identity_rollout_requires_matching_bundled_database");
+  }
+  const readers = candidateEnvFile || boundary || packages ? ["api", "room-state"] : ["api"];
+  for (const service of readers) {
     const image = model.services?.[service]?.image;
     if (typeof image !== "string" || !image.endsWith(`:${imageTag}`)) throw new Error("identity_rollout_image_tag_mismatch");
+  }
+  for (const service of readers) {
+    const image = model.services[service].image;
     run(["pull", image]);
     if (boundary) {
       const label = run(["image", "inspect", "--format", '{{ index .Config.Labels "io.vrata.identity-protocol-floor-guard" }}', image]);
@@ -102,13 +265,16 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
       if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 2) throw new Error("room_record_rollback_requires_reader2:api");
     }
   }
+  if (packages) {
+    for (const service of ["api", "room-state"]) checkPluginReader(run, model.services[service].image, service, activating ? "2" : pluginReader);
+  }
   // Frame-token v2 follows the identity boundary; checked last so boundary/reader failures keep their codes.
-  if (!boundary) return;
+  if (!boundary && !candidateEnvFile) return;
   const frameCodec = (service, image) => {
     const value = run(["image", "inspect", "--format", '{{ index .Config.Labels "io.vrata.frame-token-codec" }}', image]);
     if (value !== "2") throw new Error(`frame_rollback_requires_codec2:${service}`);
   };
-  frameCodec("api", model.services.api.image);
+  if (boundary) frameCodec("api", model.services.api.image);
   // The API image also contains the paired runtime that resolves scoped media identities.
   if (minimum >= 2) {
     const value = run(["image", "inspect", "--format", '{{ index .Config.Labels "io.vrata.media-identity-codec" }}', model.services.api.image]);
@@ -128,10 +294,11 @@ export function assertIdentityRollbackTarget({ envFile, composeFile, imageTag },
   }
   // compose.demo-local.yml resets the optional browser; an absent consumer verifies no frame tokens.
   const browser = model.services?.["remote-browser"];
-  if (browser == null) return;
+  if (browser == null) return model;
   if (typeof browser.image !== "string" || !browser.image.endsWith(`:${imageTag}`)) throw new Error("frame_rollback_requires_codec2:remote-browser");
   run(["pull", browser.image]);
-  frameCodec("remote-browser", browser.image);
+  if (boundary) frameCodec("remote-browser", browser.image);
+  return model;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -139,11 +306,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const options = {};
     for (let index = 2; index < process.argv.length; index += 2) {
       const key = process.argv[index], value = process.argv[index + 1];
-      if (!["--env-file", "--compose-file", "--image-tag"].includes(key) || !value || Object.hasOwn(options, key)) throw new Error("identity_rollout_invalid_arguments");
+      if (!["--env-file", "--compose-file", "--image-tag", "--activation-rollback-sha"].includes(key) || !value || Object.hasOwn(options, key)) throw new Error("identity_rollout_invalid_arguments");
       options[key] = value;
     }
     if (!options["--env-file"] || !options["--compose-file"] || !options["--image-tag"]) throw new Error("identity_rollout_missing_arguments");
-    assertIdentityRollbackTarget({ envFile: options["--env-file"], composeFile: options["--compose-file"], imageTag: options["--image-tag"] });
+    assertIdentityRollbackTarget({ envFile: options["--env-file"], composeFile: options["--compose-file"], imageTag: options["--image-tag"],
+      activationRollbackSha: options["--activation-rollback-sha"] });
     process.stdout.write("identity_rollout_preflight_passed\n");
   } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }
 }

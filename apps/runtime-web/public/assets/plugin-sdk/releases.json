@@ -1,6 +1,13 @@
 {
   "schemaVersion": 1,
+  "current": "0.4.0",
   "releases": [
+    {
+      "package": "@vrata/room-plugin-sdk",
+      "version": "0.4.0",
+      "sha256": "f99025463fdfce4272c315e71969a988124bbfaa2634da5d2c3d987916d294a8",
+      "url": "/assets/plugin-sdk/0.4.0/f99025463fdfce4272c315e71969a988124bbfaa2634da5d2c3d987916d294a8/vrata-room-plugin-sdk-0.4.0.tgz"
+    },
     {
       "package": "@vrata/room-plugin-sdk",
       "version": "0.3.0",

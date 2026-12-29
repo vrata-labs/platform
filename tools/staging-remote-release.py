@@ -9,8 +9,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from staging_gate_proof import checked_sha, read_json
@@ -28,12 +31,42 @@ accepted = load("staging-accepted-release")
 catalog = load("staging-template-catalog")
 minio = load("staging-minio-rollout")
 
+# Kept identical to the standalone rollback probe by the guard tests.
+ROOM_PLUGIN_READER_SQL = """select greatest(
+  case
+    when not (to_jsonb(p) ? 'room_plugin_schema_version') then 1
+    when to_jsonb(p)->'room_plugin_schema_version' = '1'::jsonb then 1
+    when to_jsonb(p)->'room_plugin_schema_version' = '2'::jsonb and minimum_protocol >= 2 then 2
+    else 3 end,
+  (select max(case manifest->'schemaVersion'
+    when '1'::jsonb then 1 when '2'::jsonb then 2 else 3 end)
+   from room_plugin_packages)
+) as required_reader from room_identity_protocol_policy p where singleton=true"""
+
+
+class ReleaseCatalog(catalog.CatalogHost):
+    """Keep the live database and target checks together before any checkout."""
+
+    def __init__(self, host):
+        super().__init__(host.root)
+        self.host = host
+        self.checked_images = {}
+
+    def prepare(self, target):
+        status = super().prepare(target)
+        previous = self.host.state.manifest()
+        # Preflight and recovery use the already accepted local pair, without
+        # changing tags or requiring a registry login in read-only preflight.
+        pull = previous is None or previous["imageSha"] != target
+        self.checked_images[target] = self.host.require_plugin_readers(target, pull=pull)
+        return status
+
 
 class ReleaseHost:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.state = accepted.AcceptedState(root)
-        self.catalog = catalog.CatalogHost(root)
+        self.catalog = ReleaseCatalog(self)
         self.env_path = self.root / "infra/docker/.env.staging"
 
     def env(self):
@@ -63,6 +96,36 @@ class ReleaseHost:
             print(result.stdout, file=sys.stderr, end="")
         return result.stdout.strip()
 
+    def plugin_sql(self, query):
+        return self.catalog.run(self.catalog.compose + [
+            "exec", "-T", "postgres", "sh", "-c",
+            'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"',
+            "sh", query])
+
+    def require_plugin_readers(self, image_sha, *, pull=False, fresh=False, activating=False):
+        required = "1" if fresh else self.plugin_sql(ROOM_PLUGIN_READER_SQL)
+        if required not in ("1", "2"):
+            raise ValueError("staging_room_plugin_invalid_format")
+        if activating:
+            required = "2"
+        values = self.env()
+        images = {}
+        for service, repository in (("api", "API_IMAGE_REPO"), ("room-state", "ROOM_STATE_IMAGE_REPO")):
+            if not values.get(repository):
+                raise ValueError("staging_room_plugin_image_missing:" + service)
+            image = f"{values[repository]}:{checked_sha(image_sha)}"
+            if pull:
+                self.catalog.run(["docker", "pull", image])
+            raw = self.catalog.run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image])
+            labels = json.loads(raw)
+            if not isinstance(labels, dict):
+                raise ValueError("staging_room_plugin_invalid_labels")
+            formats = labels.get("io.vrata.room-plugin-formats", "1")
+            if formats != "1,2" and not (formats == "1" and required == "1"):
+                raise ValueError("staging_room_plugin_incompatible:" + service)
+            images[service] = image
+        return images
+
     def preflight(self, image_sha, bootstrap=False):
         checked_sha(image_sha)
         values = self.env()
@@ -83,42 +146,184 @@ class ReleaseHost:
         return {**previous, "binding": self.state.binding(image_sha)}
 
     def attempt_path(self, run_id, run_attempt):
-        if not run_id.isdigit() or run_attempt < 1:
+        if not run_id or not run_id.isdigit() or run_attempt < 1:
             raise ValueError("staging_release_invalid_run")
         return self.state.directory / "attempts" / f"{run_id}-{run_attempt}"
 
-    def rollout(self, image_sha, asset_sha, source, run_id, run_attempt, bootstrap=False):
+    def plugin_database(self, *, require_empty=False):
+        self.catalog.validate_identity_database()
+        query = ("select system_identifier::text || ':' || oid::text from pg_control_system(), "
+                 "pg_database where datname=current_database()")
+        if require_empty:
+            query += f" and not exists(select 1 {catalog.USER_RELATIONS_SQL})"
+        identity = self.plugin_sql(query)
+        if require_empty and not identity:
+            raise ValueError("staging_room_plugin_bootstrap_not_new")
+        if len(identity.split(":")) != 2 or not all(part.isdigit() for part in identity.split(":")):
+            raise ValueError("staging_room_plugin_database_unknown")
+        return identity
+
+    def check_plugin_bootstrap(self):
+        if accepted.regular_file_exists(self.state.directory / "previous-release.json") or self.catalog.marker():
+            raise ValueError("staging_room_plugin_bootstrap_not_new")
+
+    def create_plugin_volume(self):
+        model = json.loads(self.catalog.run(self.catalog.compose + ["config", "--format", "json"]))
+        config = model["volumes"]["postgres-data"]
+        volume = config["name"]
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", volume) or config.get("external")
+                or config.get("driver", "local") != "local" or config.get("driver_opts")):
+            raise ValueError("staging_room_plugin_bootstrap_not_new")
+        # Docker create succeeds for an existing volume but never updates its labels.
+        # A fresh label also rules out a concurrent restore between ls and create.
+        nonce = secrets.token_hex(16)
+        self.run(["docker", "volume", "create", "--label", f"com.docker.compose.project={model['name']}",
+                  "--label", "com.docker.compose.volume=postgres-data",
+                  "--label", f"io.vrata.plugin-bootstrap={nonce}", volume], quiet=True)
+        self.check_plugin_volume(volume, nonce)
+        return volume, nonce
+
+    def check_plugin_volume(self, volume, nonce, *, mounted=False):
+        if mounted:
+            container = self.catalog.run(self.catalog.compose + ["ps", "-q", "postgres"])
+            mounts = json.loads(self.run(["docker", "inspect", "--format", "{{json .Mounts}}", container], quiet=True))
+            if [m.get("Name") for m in mounts if m["Destination"] == "/var/lib/postgresql/data"] != [volume]:
+                raise ValueError("staging_room_plugin_bootstrap_not_new")
+        label = self.run(["docker", "volume", "inspect", "--format",
+                          '{{index .Labels "io.vrata.plugin-bootstrap"}}', volume], quiet=True)
+        if label != nonce:
+            raise ValueError("staging_room_plugin_bootstrap_not_new")
+
+    def plugin_activation_compose(self, image_sha, images):
+        compose = ["env", f"IMAGE_TAG={image_sha}", *self.catalog.compose]
+        model = json.loads(self.run(compose + ["config", "--format", "json"], quiet=True))
+        expected = {**images, "remote-browser": f'{self.env()["REMOTE_BROWSER_IMAGE_REPO"]}:{image_sha}'}
+        if any(model["services"][service]["image"] != image for service, image in expected.items()):
+            raise ValueError("staging_release_runtime_image_mismatch")
+        return compose
+
+    def run_plugin_activation(self, attempt, database, image_sha, images, *, rollback):
+        compose = self.plugin_activation_compose(image_sha, images)
+        bootstrap = rollback is None
+        mode = "--activate-fresh-with-identity-v2" if bootstrap else "--confirm-irreversible"
+        release = ["--release", attempt.name, image_sha]
+        if not bootstrap:
+            release.append(checked_sha(rollback))
+        # Both readers are checked against the same immutable candidate SHA.
+        # Only the one-shot container receives this attempt's read-only grant.
+        with tempfile.NamedTemporaryFile(mode="w", dir=attempt) as grant:
+            json.dump({"attempt": attempt.name, "database": database, "candidate": image_sha,
+                       "bootstrap": bootstrap, "rollback": rollback, "formats": "1,2"}, grant)
+            grant.flush()
+            return self.run([*compose, "run", "--rm", "-T", "--no-deps", "--pull", "never",
+                             "--volume", f"{grant.name}:/run/vrata-plugin-activation.json:ro",
+                             "-w", "/app", "api", "node", "apps/api/dist/plugins/activate-v2.js",
+                             mode, "--database", database, *release], quiet=True)
+
+    def install_plugin_bootstrap(self, image_sha, database, attempt, volume_proof):
+        # No services are running yet. Check the exact Compose pair and Identity
+        # contract before the one-shot installer commits both irreversible floors.
+        catalog.assert_target_allowed(None, None, self.catalog.contract(image_sha), image_sha, 2, True, True)
+        self.catalog.validate_identity_configuration()
+        images = self.require_plugin_readers(image_sha, fresh=True, activating=True)
+        if images != self.catalog.checked_images[image_sha]:
+            raise ValueError("staging_release_runtime_image_mismatch")
+        with self.state.locked(create=False, shared=True):
+            previous = self.state.preflight(True, self.env()["LIVEKIT_NODE_IP"])["release"]
+        if previous is not None or read_json(attempt / "previous.json") is not None:
+            raise ValueError("staging_release_previous_state_changed")
+        self.check_plugin_bootstrap()
+        self.check_plugin_volume(*volume_proof, mounted=True)
+        output = self.run_plugin_activation(attempt, database, image_sha, images, rollback=None)
+        result = json.loads(output)
+        if (not isinstance(result, dict) or result.get("ok") is not True or result.get("after") != 2 or result.get("raised") is not True
+                or not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", str(result.get("installation")))):
+            raise ValueError("staging_room_plugin_bootstrap_unconfirmed")
+        return result["installation"]
+
+    def close_plugin_activation(self, run_id, run_attempt):
+        path = self.attempt_path(run_id, run_attempt) / "plugin-activation.json"
+        if accepted.regular_file_exists(path):
+            accepted.atomic_write(path, "null\n")
+
+    def rollout(self, image_sha, asset_sha, source, run_id, run_attempt, bootstrap=False, activate_plugins=False,
+                activate_identity=False):
+        if bootstrap and activate_plugins and not activate_identity:
+            raise ValueError("staging_room_plugin_activation_requires_identity_v2")
         previous = self.preflight(image_sha, bootstrap)
         attempt = self.attempt_path(run_id, run_attempt)
+        if (attempt / "plugin-activation.json").exists():
+            raise ValueError("staging_room_plugin_attempt_reused")
         self.run(["git", "-c", f"safe.directory={self.root}", "fetch", "--no-tags", "--depth=1", "origin", image_sha])
         candidate_compose = self.run(["git", "-c", f"safe.directory={self.root}", "show", f"{image_sha}:infra/docker/compose.staging.yml"], quiet=True)
         if "VRATA_STAGING_SCENE_ROOT" not in candidate_compose:
             raise ValueError("staging_release_target_protocol_unsupported")
+        if activate_plugins and previous["release"] is not None:
+            self.require_plugin_readers(previous["release"]["imageSha"], activating=True)
         if bootstrap:
             try:
                 schema = self.catalog.schema_state()["schema"]
             except RuntimeError as error:
                 if str(error) != "template_rollout_postgres_not_running":
                     raise
+                if activate_plugins:
+                    raise ValueError("staging_room_plugin_bootstrap_not_new") from None
                 self.run(self.catalog.compose + ["up", "-d", "--no-build", "--wait", "postgres"])
                 schema = self.catalog.schema_state()["schema"]
+            if activate_plugins:
+                # With no rollback target, prove freshness before the API installs any tables.
+                active = self.state.directory / "active"
+                self.check_plugin_bootstrap()
+                if previous["release"] is not None or active.is_symlink() or active.exists() or schema != "absent":
+                    raise ValueError("staging_room_plugin_bootstrap_not_new")
+                volume_proof = self.create_plugin_volume()
+                self.run(self.catalog.compose + ["up", "-d", "--no-build", "--wait", "postgres"])
+                if self.catalog.schema_state()["schema"] != "empty":
+                    raise ValueError("staging_room_plugin_bootstrap_not_new")
+                database = self.plugin_database(require_empty=True)
             if schema == "initialized":
                 self.catalog.prepare(image_sha)
+            elif schema in ("absent", "empty"):
+                self.catalog.checked_images[image_sha] = self.require_plugin_readers(
+                    image_sha, pull=True, fresh=True, activating=activate_plugins)
+            else:
+                raise ValueError("staging_room_plugin_preparation_missing")
         else:
+            if activate_plugins:
+                database = self.plugin_database()
             self.catalog.prepare(image_sha)
             self.catalog.require_room_pages_model_fixture(image_sha)
+            if activate_plugins:
+                self.require_plugin_readers(image_sha, activating=True)
+        if activate_plugins and self.plugin_database(require_empty=bootstrap) != database:
+            raise ValueError("staging_room_plugin_activation_mismatch")
         accepted.atomic_write(attempt / "previous.json", json.dumps(previous["release"]) + "\n")
         self.run(["git", "-c", f"safe.directory={self.root}", "checkout", "--detach", image_sha])
         scene_catalog = read_json(self.root / "infra/docker/staging-scene-catalog.json")
         pointer_path = attempt / "scene-urls.json"
         pointer_snapshot = read_json(pointer_path) if accepted.regular_file_exists(pointer_path) else None
         prepare_snapshot(self.state, source, image_sha, asset_sha, scene_catalog, pointer_snapshot)
+        # Snapshot preparation can outlast the pulls. Check the candidate Compose
+        # against the same empty database immediately before switching.
+        installation = None
+        if activate_plugins and bootstrap:
+            if self.plugin_database(require_empty=True) != database:
+                raise ValueError("staging_room_plugin_activation_mismatch")
+            installation = self.install_plugin_bootstrap(image_sha, database, attempt, volume_proof)
         activate_snapshot(self.state, image_sha, asset_sha)
         self.raw_rollout(image_sha)
+        if activate_plugins:
+            accepted.atomic_write(attempt / "plugin-activation.json", json.dumps({
+                "candidate": image_sha, "database": database, "bootstrap": bootstrap, "installation": installation
+            }) + "\n")
         return {"rolledOut": image_sha}
 
     def raw_rollout(self, image_sha):
+        images = self.catalog.checked_images.get(image_sha)
+        if images is None:
+            raise ValueError("staging_room_plugin_preparation_missing")
         env = {**os.environ, "VRATA_STAGING_APP_DIR": str(self.root),
+               "VRATA_CHECKED_PLUGIN_IMAGES": json.dumps(images),
                "VRATA_STAGING_PUBLIC_IP": self.env()["LIVEKIT_NODE_IP"]}
         script = Path(__file__).with_name("rollout-staging-images.sh")
         if not script.is_file():
@@ -147,6 +352,7 @@ class ReleaseHost:
         record = {"schemaVersion": 1, "imageSha": image_sha, "assetSha": asset_sha,
                   "snapshotId": f"{image_sha}-{asset_sha}", "foundationDigests": self.foundation_digests(),
                   "runId": run_id, "runAttempt": run_attempt}
+        self.close_plugin_activation(run_id, run_attempt)
         self.state.publish(record, proof_path, bootstrap, self.env()["LIVEKIT_NODE_IP"])
         self.catalog.record_wave2(image_sha, proof_path)
         return {"published": image_sha}
@@ -196,6 +402,53 @@ class ReleaseHost:
         if self.catalog.minimum_identity_protocol() != 2:
             raise RuntimeError("staging_identity_activation_unconfirmed")
         return {"identityProtocol": {"before": result["before"], "after": 2, "raised": result["raised"], "audit": result["audit"]},
+                "rollbackTarget": previous["imageSha"] if previous else None}
+
+    def activate_room_plugins_v2(self, image_sha, run_id, run_attempt, bootstrap=False):
+        attempt = self.attempt_path(run_id, run_attempt)
+        # The candidate is already running. A full rollout preflight expects the old API.
+        with self.state.locked(create=False, shared=True):
+            previous = self.state.preflight(bootstrap, self.env()["LIVEKIT_NODE_IP"])["release"]
+        if (previous is None) != bootstrap or previous != read_json(attempt / "previous.json"):
+            raise ValueError("staging_release_previous_state_changed")
+        if bootstrap:
+            self.check_plugin_bootstrap()
+        database = self.plugin_database()
+        proof = read_json(attempt / "plugin-activation.json")
+        installation = proof.get("installation") if bootstrap and isinstance(proof, dict) else None
+        if proof != {"candidate": image_sha, "database": database, "bootstrap": bootstrap, "installation": installation}:
+            raise ValueError("staging_room_plugin_activation_mismatch")
+        if bootstrap:
+            if (not isinstance(installation, str) or not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", installation)
+                    or installation != self.plugin_sql("select tableoid::text || ':' || pg_relation_filenode(tableoid)::text "
+                                                       "from room_identity_protocol_policy where singleton=true")):
+                raise ValueError("staging_room_plugin_bootstrap_unconfirmed")
+            args = ["--verify-bootstrap", "--database", database, "--installation", installation]
+        if self.catalog.minimum_identity_protocol() != 2:
+            raise ValueError("staging_room_plugin_activation_requires_identity_v2")
+        self.running_images(image_sha)
+        if previous is not None:
+            self.require_plugin_readers(previous["imageSha"], activating=True)
+        images = self.require_plugin_readers(image_sha, activating=True)
+        for service, image in images.items():
+            container = self.catalog.run(self.catalog.compose + ["ps", "-q", service])
+            running = self.catalog.run(["docker", "inspect", "--format", "{{.Image}}", container])
+            if not running or running != self.catalog.run(["docker", "image", "inspect", "--format", "{{.Id}}", image]):
+                raise ValueError("staging_release_runtime_image_mismatch")
+        if bootstrap:
+            output = self.run(self.catalog.compose + ["exec", "-T", "-w", "/app", "api", "node",
+                                                      "apps/api/dist/plugins/activate-v2.js", *args], quiet=True)
+        else:
+            output = self.run_plugin_activation(attempt, database, image_sha, images,
+                                                rollback=checked_sha(previous["imageSha"]))
+        result = json.loads(output)
+        if (not isinstance(result, dict) or result.get("ok") is not True or result.get("after") != 2
+                or result.get("dryRun") is not bootstrap or type(result.get("raised")) is not bool
+                or (bootstrap and result["raised"])
+                or result.get("before") != (1 if result["raised"] else 2)
+                or self.plugin_sql("select room_plugin_schema_version from room_identity_protocol_policy where singleton=true") != "2"):
+            raise RuntimeError("staging_room_plugin_activation_unconfirmed")
+        return {"roomPluginSchemaVersion": 2, "raised": result["raised"],
                 "rollbackTarget": previous["imageSha"] if previous else None}
 
     def activate_media_codec3(self, image_sha):
@@ -280,6 +533,7 @@ class ReleaseHost:
                 "rollbackTarget": previous["imageSha"] if previous else None}
 
     def rollback(self, image_sha, run_id, run_attempt):
+        self.close_plugin_activation(run_id, run_attempt)
         result = self.state.committed(image_sha, run_id, run_attempt)
         if result["published"]:
             raise RuntimeError("staging_release_committed_metadata_repair_required")
@@ -310,7 +564,7 @@ class ReleaseHost:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["preflight", "rollout", "publish", "rollback", "prune", "committed", "activate-identity-v2",
-                                            "activate-media-codec3", "rotate-media-namespace"])
+                                            "activate-media-codec3", "activate-room-plugins-v2", "rotate-media-namespace"])
     parser.add_argument("--root", required=True)
     parser.add_argument("--image-sha", required=True)
     parser.add_argument("--asset-sha")
@@ -319,21 +573,26 @@ def main():
     parser.add_argument("--run-id")
     parser.add_argument("--run-attempt", type=int, default=1)
     parser.add_argument("--bootstrap", action="store_true")
+    parser.add_argument("--activate-room-plugins-v2", action="store_true")
+    parser.add_argument("--activate-identity-v2", action="store_true")
     args = parser.parse_args()
     host = ReleaseHost(args.root)
     checked_sha(args.image_sha)
     if args.command == "preflight":
         result = host.preflight(args.image_sha, args.bootstrap)
-    elif args.command in ("rollout", "publish", "rollback", "prune", "activate-identity-v2", "activate-media-codec3", "rotate-media-namespace"):
+    elif args.command != "committed":
         with host.operation_lock():
             if args.command == "activate-identity-v2":
                 result = host.activate_identity_v2(args.image_sha)
             elif args.command == "activate-media-codec3":
                 result = host.activate_media_codec3(args.image_sha)
+            elif args.command == "activate-room-plugins-v2":
+                result = host.activate_room_plugins_v2(args.image_sha, args.run_id, args.run_attempt, args.bootstrap)
             elif args.command == "rotate-media-namespace":
                 result = host.rotate_media_namespace(args.image_sha)
             elif args.command == "rollout":
-                result = host.rollout(args.image_sha, checked_sha(args.asset_sha), args.source, args.run_id, args.run_attempt, args.bootstrap)
+                result = host.rollout(args.image_sha, checked_sha(args.asset_sha), args.source, args.run_id, args.run_attempt,
+                                      args.bootstrap, args.activate_room_plugins_v2, args.activate_identity_v2)
             elif args.command == "publish":
                 result = host.publish(args.image_sha, checked_sha(args.asset_sha), args.gate_proof, args.run_id, args.run_attempt, args.bootstrap)
             elif args.command == "prune":

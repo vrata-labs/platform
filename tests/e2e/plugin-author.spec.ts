@@ -1,14 +1,20 @@
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { startLightSceneRoomPluginFixture } from "./room-plugin-no-anchor-fixture";
+import { enterOwnedPluginRoom, enterPluginRoom } from "./room-plugin-fixture";
+import { act, chooseVersion, uploadThroughUi } from "./plugin-author-ui";
+import { withCleanup } from "./test-cleanup";
 import { randomUUID } from "node:crypto";
 import { test, expect } from "playwright/test";
 import type { AuthorHttpPackage, AuthorHttpSession } from "../../apps/api/src/plugins/author-http.test-helper.js";
-import { assertDenied, assertPublicDto, bearer, browserContent, createExternalAuthorProject, downloadPublicSdk,
+import { assertDenied, assertPublicDto, assertReadOnlyPlugins, bearer, browserContent, buildClientExample, createExternalAuthorProject, downloadPublicSdk,
   inviteTokenFromLink, nativeMarker, pluginPath, privateHttp, sha256, startIsolatedAuthorApi, type ExternalArtifact } from "./plugin-author-scenarios";
 
 // Override CI's retained-on-failure trace too: private invitations, RS2, source and
 // arbitrary flat config may only live in memory/the cleaned external author project.
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-test("T05 isolated v2 API author installs external CLI artifacts; admitted browsers receive only exact bound bytes", async ({ page, request }) => {
+test("T05 isolated v2 API author installs external CLI artifacts; admitted browsers receive only exact bound bytes", { tag: "@plugin-v1" }, async ({ page, request }) => {
   test.setTimeout(240_000);
   const api = await startIsolatedAuthorApi();
   let author: Awaited<ReturnType<typeof createExternalAuthorProject>> | undefined;
@@ -39,6 +45,8 @@ test("T05 isolated v2 API author installs external CLI artifacts; admitted brows
       return { ...admitted.json<AuthorHttpSession>(), inviteToken };
     }
     const host = await session("host");
+    const trainer = await buildClientExample(request, "local-trainer");
+    await assertReadOnlyPlugins(api.base, roomId, host.token, trainer.bytes);
     const member = await session("member");
     const guest = await session("guest");
     for (const [session, role] of [[host, "host"], [member, "member"], [guest, "guest"]] as const) {
@@ -176,4 +184,105 @@ test("T05 isolated v2 API author installs external CLI artifacts; admitted brows
     await page.goto("about:blank").catch(() => undefined);
     try { await api.close(); } finally { await author?.close(); }
   }
+});
+
+test("local v2 installation in the room and /admin: consent, stale revision, viewer and v1 coexistence", { tag: "@plugin-coexistence" }, async ({ browser, page, request }) => {
+  test.setTimeout(240_000);
+  const fixture = await startLightSceneRoomPluginFixture();
+  const sdk: typeof import("../../packages/room-plugin-sdk/dist/artifact.js") =
+    createRequire(resolve("apps/runtime-web/package.json"))("@vrata/room-plugin-sdk/artifact");
+  const pluginId = "local.install";
+  function local(version: string) {
+    const pkg = sdk.createRoomPluginV2Artifact({ schemaVersion: 2, sdkApiVersion: 2, id: pluginId, version,
+      displayName: "Local installation", configSchema: {}, capabilities: [
+        { name: "tools", capability: "view.ui", access: "write", version: 1, required: true }
+      ] }, `export function init(c) { return c.sdk.ui.set("tools", [{ kind: "text", name: "note", label: "Running ${version}" }]); }`);
+    return { pluginId, version, bytes: Buffer.from(pkg.bytes) };
+  }
+  const cleanup: Array<() => Promise<unknown>> = [() => fixture.close()];
+  await withCleanup(async () => {
+    const floor = async () => (await privateHttp(fixture.origin, "/health")).json<{ features: { roomPluginSchemaVersion: number } }>().features.roomPluginSchemaVersion;
+    expect(await floor()).toBe(1);
+    expect(fixture.schema).toMatch(/^template_e2e_[0-9a-f]{32}$/);
+    const { Pool } = createRequire(resolve("apps/api/package.json"))("pg");
+    const pool = new Pool({ connectionString: process.env.VRATA_TEST_POSTGRES_URL, options: `-c search_path=${fixture.schema},public` });
+    try {
+      const owner = await pool.query("select current_schema() as schema,n.nspname as owner from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.oid='room_identity_protocol_policy'::regclass");
+      expect(owner.rows).toEqual([{ schema: fixture.schema, owner: fixture.schema }]);
+      expect((await pool.query("update room_identity_protocol_policy set room_plugin_schema_version=2 where singleton and minimum_protocol=2")).rowCount).toBe(1);
+    } finally { await pool.end(); }
+    expect(await floor()).toBe(2);
+    const author = await createExternalAuthorProject(await downloadPublicSdk(request));
+    cleanup.unshift(() => author.close());
+    const legacy = await author.build("external.legacy");
+    const host = await enterOwnedPluginRoom(browser, fixture);
+    cleanup.unshift(() => host.close());
+    const { roomId } = host;
+    const viewer = await enterPluginRoom(browser, fixture, roomId, "member", "Viewer");
+    cleanup.unshift(() => viewer.context.close());
+    await expect(viewer.page.locator("#room-plugin-author")).toBeHidden();
+    const member = (suffix: string) => privateHttp(fixture.origin, pluginPath(roomId, suffix), "GET", bearer(viewer.session.token));
+    assertDenied(await member("packages?schemaVersion=2"), 403, "plugin_author_forbidden");
+    await uploadThroughUi(host.page, legacy);
+    const old = host.page.locator(`[data-plugin-id="${legacy.pluginId}"]`);
+    await old.locator('[data-config-key="greeting"]').fill("Legacy");
+    await old.locator('[data-capability="status.set"]').check();
+    await act(host.page, old, "enable", "Behavior enabled");
+    const entry = host.page.locator(`.room-plugin-author-entry[data-plugin-id="${pluginId}"]`);
+    await uploadThroughUi(host.page, local("1.0.0"));
+    await entry.locator('[data-read-role="host"]').check();
+    await act(host.page, entry, "enable", "Confirm the permissions");
+    await entry.locator('[data-role="approval"]').check();
+    await act(host.page, entry, "enable", "Behavior enabled");
+    const panel = host.page.locator("#room-plugin-panels");
+    await expect(panel).toContainText("Running 1.0.0", { timeout: 30000 });
+    const snapshot = (await member("runtime?schemaVersion=2")).json<{ bindings: { pluginId: string; available?: boolean; contentUrl?: string }[] }>();
+    expect(snapshot.bindings.length).toBe(2);
+    const denied = snapshot.bindings.find(item => item.pluginId === pluginId)!;
+    expect(denied.available).toBe(false); expect(denied.contentUrl).toBeUndefined();
+    const invitation = await privateHttp(fixture.origin, `/api/rooms/${roomId}/invites`, "POST", host.admin, { role: "member" });
+    const inviteToken = inviteTokenFromLink(invitation.json<{ inviteLink: string }>().inviteLink);
+    const owner = await privateHttp(fixture.origin, "/api/tokens/state", "POST", {},
+      { roomId, identityProtocolVersion: 2, displayName: "Page owner", inviteToken });
+    expect(owner.status).toBe(200);
+    const session = owner.json<AuthorHttpSession>();
+    const metadata = await privateHttp(fixture.origin, `/api/rooms/${roomId}`, "GET", host.admin);
+    const { ownerAssignmentRevision } = metadata.json<{ ownerAssignmentRevision: number }>();
+    const assigned = await privateHttp(fixture.origin, `/api/rooms/${roomId}/owner/assign-first`, "POST", host.admin,
+      { participantId: session.participantId, expectedRevision: ownerAssignmentRevision });
+    expect(assigned.status).toBe(201);
+    await page.addInitScript(({ roomId, credential }) => {
+      sessionStorage.setItem(`vrata.identity.v2.${encodeURIComponent(roomId)}`, credential);
+    }, { roomId, credential: session.identityCredential });
+    await page.goto(`${fixture.origin}/rooms/${roomId}/admin?lang=en`);
+    await page.getByRole("button", { name: "Sign in with saved access" }).click();
+    const admin = page.locator(`.room-plugin-author-entry[data-plugin-id="${pluginId}"]`);
+    await expect(admin.locator('[data-read-role="host"]')).toBeChecked();
+    await uploadThroughUi(page, local("1.1.0"));
+    await chooseVersion(admin, "1.1.0");
+    const approve = admin.locator('[data-role="approval"]');
+    await expect(approve).not.toBeChecked();
+    await admin.locator('[data-read-role="host"]').check();
+    await approve.check();
+    // A real concurrent update lands after the form was submitted, before its PUT reaches the server.
+    const library = await privateHttp(fixture.origin, pluginPath(roomId, "packages"), "GET", bearer(host.session.token));
+    const { revision, packages } = library.json<{ revision: number; packages: AuthorHttpPackage[] }>();
+    await page.route(`**/admin/plugins/bindings/${pluginId}`, async route => {
+      const concurrent = await privateHttp(fixture.origin, pluginPath(roomId, `bindings/${legacy.pluginId}`), "PUT",
+        bearer(host.session.token), { expectedRevision: revision, packageId: packages[0].packageId, version: legacy.version,
+          artifactSha256: legacy.artifactSha256, enabled: false, config: { greeting: "Legacy" }, approvedCapabilities: ["status.set"] });
+      expect(concurrent.status).toBe(200);
+      await route.continue();
+    }, { times: 1 });
+    await act(page, admin, "enable", "changed meanwhile");
+    await expect(approve).not.toBeChecked();
+    await approve.check();
+    await act(page, admin, "enable", "Behavior enabled");
+    await expect(panel).toContainText("Running 1.1.0", { timeout: 30000 });
+    await act(page, admin, "disable", "Behavior disabled");
+    await expect(panel).not.toContainText("Running 1.1.0", { timeout: 15000 });
+    await act(page, admin, "unbind", "Behavior removed");
+    await act(page, admin, "delete", "Package version deleted");
+    await expect(admin.locator('[data-role="version"] option')).toHaveCount(1);
+  }, () => cleanup);
 });

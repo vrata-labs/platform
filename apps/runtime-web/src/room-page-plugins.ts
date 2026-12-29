@@ -34,8 +34,8 @@ export function mountRoomPagePlugins(root: HTMLElement, http: RoomPluginAuthorHt
     library: () => guarded(http.library()),
     upload: bytes => guarded(http.upload(bytes)),
     bind: (pluginId, expectedRevision, write, approval) => guarded(http.bind(pluginId, expectedRevision, write, approval)),
-    unbind: (pluginId, expectedRevision) => guarded(http.unbind(pluginId, expectedRevision)),
-    remove: packageId => guarded(http.remove(packageId))
+    unbind: (...args) => guarded(http.unbind(...args)),
+    remove: (...args) => guarded(http.remove(...args))
   };
   const panel = createRoomPluginAuthorPanel({
     document,

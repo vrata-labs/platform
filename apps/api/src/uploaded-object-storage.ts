@@ -3,6 +3,7 @@ import { createHash, createHmac } from "node:crypto";
 import { dirname, extname, join, relative, sep } from "node:path";
 
 import { normalizeSceneBundleRelativePath } from "@vrata/asset-pipeline";
+import { SaxesParser } from "saxes";
 
 import { resolveSceneBundlePublicUrl } from "./scene-bundle-storage.js";
 import type { SceneBundleUploadStorage, DocumentUploadStorage } from "./upload-storage-config.js";
@@ -67,7 +68,9 @@ async function discardResponseBody(response: Response): Promise<void> {
   if (response.body && !response.body.locked) await response.body.cancel().catch(() => undefined);
 }
 
-async function putS3Object(storage: Extract<SceneBundleUploadStorage, { type: "s3" }>, key: string, body: Buffer, contentType: string, errorPrefix = "scene_bundle_object_upload_failed", ifAbsent = false, signal?: AbortSignal): Promise<void> {
+export class PrivateObjectWriteRejected extends Error {}
+
+async function putS3Object(storage: Extract<SceneBundleUploadStorage, { type: "s3" }>, key: string, body: Buffer, contentType: string, errorPrefix = "scene_bundle_object_upload_failed", ifAbsent = false, signal?: AbortSignal, confirmRejection = false): Promise<void> {
   const endpoint = storage.endpoint.endsWith("/") ? storage.endpoint : `${storage.endpoint}/`;
   const url = new URL(`${trimSlashes(storage.bucket)}/${key.split("/").map(encodeURIComponent).join("/")}`, endpoint);
   const payloadHash = sha256Hex(body);
@@ -90,6 +93,7 @@ async function putS3Object(storage: Extract<SceneBundleUploadStorage, { type: "s
 
   const response = await fetch(url, {
     method: "PUT",
+    redirect: "error",
     headers: {
       "authorization": authorization,
       "content-type": contentType,
@@ -101,7 +105,15 @@ async function putS3Object(storage: Extract<SceneBundleUploadStorage, { type: "s
     ...(signal ? { signal } : {})
   });
   try {
-    if (!response.ok) throw new Error(`${errorPrefix}:${response.status}`);
+    if (response.status !== 200 || response.redirected) {
+      const message = `${errorPrefix}:${response.status}`;
+      if (confirmRejection && await confirmsS3Error(response, storage.bucket, key, {
+        400: ["BadDigest", "InvalidDigest"],
+        403: ["AccessDenied", "SignatureDoesNotMatch", "InvalidAccessKeyId", "RequestTimeTooSkewed"],
+        404: ["NoSuchBucket"]
+      })) throw new PrivateObjectWriteRejected(message);
+      throw new Error(message);
+    }
   } finally { await discardResponseBody(response); }
 }
 
@@ -130,7 +142,7 @@ async function writeLocalImmutableObject(target: string, body: Buffer): Promise<
   try { await directory.sync(); } finally { await directory.close(); }
 }
 
-export async function writeDocumentObject(storage: DocumentUploadStorage, storageKey: string, body: Buffer, contentType: string, options?: { ifAbsent?: boolean; signal?: AbortSignal }): Promise<void> {
+export async function writeDocumentObject(storage: DocumentUploadStorage, storageKey: string, body: Buffer, contentType: string, options?: { ifAbsent?: boolean; signal?: AbortSignal; confirmRejection?: boolean }): Promise<void> {
   if (storage.type === "local") {
     const target = join(storage.root, storageKey);
     if (!target.startsWith(`${storage.root}${sep}`)) throw new Error("unsafe_document_storage_key");
@@ -139,10 +151,59 @@ export async function writeDocumentObject(storage: DocumentUploadStorage, storag
     else await writeFile(target, body);
     return;
   }
-  await putS3Object(storage, storageKey, body, contentType, "document_object_upload_failed", options?.ifAbsent, options?.signal);
+  await putS3Object(storage, storageKey, body, contentType, "document_object_upload_failed", options?.ifAbsent, options?.signal, options?.confirmRejection);
 }
 
-async function deleteS3Object(storage: Extract<DocumentUploadStorage, { type: "s3" }>, key: string, signal?: AbortSignal): Promise<void> {
+// Bound error XML independently of object size. Larger responses leave the outcome unknown.
+const S3_ERROR_BODY_MAX_BYTES = 64 * 1024;
+// Error details are optional. Stop waiting for the small XML even if the
+// caller's overall request deadline is longer. A timeout never proves absence.
+const S3_ERROR_BODY_TIMEOUT_MS = 1_000;
+
+function confirmsMissingKey(response: Response, bucket: string, key: string): Promise<boolean> {
+  return confirmsS3Error(response, bucket, key, { 404: ["NoSuchKey"] });
+}
+
+async function confirmsS3Error(response: Response, bucket: string, key: string, expected: Record<number, string[]>): Promise<boolean> {
+  const codes = expected[response.status];
+  if (!codes || response.redirected || response.headers.has("content-range")) return false;
+  const body = await readBoundedBody(response, S3_ERROR_BODY_MAX_BYTES, S3_ERROR_BODY_TIMEOUT_MS).catch(() => undefined);
+  if (!body) return false;
+  // S3 errors have one Error root and flat, unique fields. Never infer absence
+  // from a partial parse or from an error describing another object.
+  const fields = new Map<string, string>();
+  const parser = new SaxesParser();
+  let depth = 0;
+  let text = "";
+  const invalid = () => { throw new Error("invalid_s3_error"); };
+  parser.on("doctype", invalid);
+  parser.on("cdata", invalid);
+  parser.on("opentag", ({ name, attributes }) => {
+    depth++;
+    if (depth > 2 || (depth === 1 && name !== "Error") || name.includes(":") || fields.has(name)) invalid();
+    if (Object.keys(attributes).some(attr => depth !== 1 || attr !== "xmlns"
+      || attributes[attr] !== "http://s3.amazonaws.com/doc/2006-03-01/")) invalid();
+    text = "";
+  });
+  parser.on("text", value => {
+    if (depth === 2) text += value;
+    else if (value.trim()) invalid();
+  });
+  parser.on("closetag", ({ name }) => {
+    if (depth === 2) fields.set(name, text);
+    depth--;
+  });
+  try {
+    parser.write(new TextDecoder("utf-8", { fatal: true }).decode(body)).close();
+  } catch { return false; }
+  const expectedBucket = trimSlashes(bucket);
+  const matches = (name: string, expected: string) => !fields.has(name) || fields.get(name) === expected;
+  return codes.includes(fields.get("Code") ?? "") && matches("Key", key)
+    && matches("BucketName", expectedBucket) && matches("Bucket", expectedBucket)
+    && matches("Resource", `/${expectedBucket}/${key}`);
+}
+
+async function deleteS3Object(storage: Extract<DocumentUploadStorage, { type: "s3" }>, key: string, signal?: AbortSignal, requireMissingKey = false): Promise<void> {
   const endpoint = storage.endpoint.endsWith("/") ? storage.endpoint : `${storage.endpoint}/`;
   const url = new URL(`${trimSlashes(storage.bucket)}/${key.split("/").map(encodeURIComponent).join("/")}`, endpoint);
   const payloadHash = sha256Hex("");
@@ -161,6 +222,7 @@ async function deleteS3Object(storage: Extract<DocumentUploadStorage, { type: "s
   const signature = createHmac("sha256", signingKey).update(stringToSign).digest("hex");
   const response = await fetch(url, {
     method: "DELETE",
+    redirect: "error",
     headers: {
       "authorization": `AWS4-HMAC-SHA256 Credential=${storage.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
       "x-amz-content-sha256": payloadHash,
@@ -169,11 +231,15 @@ async function deleteS3Object(storage: Extract<DocumentUploadStorage, { type: "s
     ...(signal ? { signal } : {})
   });
   try {
-    if (!response.ok && response.status !== 404) throw new Error(`document_object_delete_failed:${response.status}`);
+    const deleted = requireMissingKey ? response.status === 204 || await confirmsMissingKey(response, storage.bucket, key)
+      : response.ok || response.status === 404;
+    if (!deleted) {
+      throw new Error(`document_object_delete_failed:${response.status}`);
+    }
   } finally { await discardResponseBody(response); }
 }
 
-export async function deleteDocumentObject(storage: DocumentUploadStorage, storageKey: string, options?: { signal?: AbortSignal; immutableTemp?: boolean }): Promise<void> {
+export async function deleteDocumentObject(storage: DocumentUploadStorage, storageKey: string, options?: { signal?: AbortSignal; immutableTemp?: boolean; requireMissingKey?: boolean }): Promise<void> {
   if (storage.type === "local") {
     const target = join(storage.root, storageKey);
     if (!target.startsWith(`${storage.root}${sep}`)) throw new Error("unsafe_document_storage_key");
@@ -181,11 +247,22 @@ export async function deleteDocumentObject(storage: DocumentUploadStorage, stora
     if (options?.immutableTemp) await rm(immutableUploadTempKey(target), { force: true });
     return;
   }
-  await deleteS3Object(storage, storageKey, options?.signal);
+  await deleteS3Object(storage, storageKey, options?.signal, options?.requireMissingKey);
+}
+
+export class PrivateObjectTooLargeError extends Error {
+  constructor() { super("private_object_too_large"); this.name = "PrivateObjectTooLargeError"; }
+}
+
+export class PrivateObjectMissingError extends Error {
+  constructor(cause?: Error) {
+    super(cause?.message ?? "private_object_download_failed:404", { cause });
+    this.name = "PrivateObjectMissingError";
+  }
 }
 
 /** Authenticated object read for private objects (room plugin artifacts, room documents); never fetch a public URL. */
-export async function readPrivateUploadedObject(storage: DocumentUploadStorage, key: string, maxBytes: number, signal?: AbortSignal): Promise<Buffer> {
+export async function readPrivateUploadedObject(storage: DocumentUploadStorage, key: string, maxBytes: number, signal?: AbortSignal, requireMissingKey = false): Promise<Buffer> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("invalid_private_object_limit");
   if (storage.type === "local") {
     const target = join(storage.root, key);
@@ -199,7 +276,7 @@ export async function readPrivateUploadedObject(storage: DocumentUploadStorage, 
         if (!bytesRead) break;
         length += bytesRead;
       }
-      if (length > maxBytes) throw new Error("private_object_too_large");
+      if (length > maxBytes) throw new PrivateObjectTooLargeError();
       return buffer.subarray(0, length);
     } finally { await file.close(); }
   }
@@ -213,28 +290,44 @@ export async function readPrivateUploadedObject(storage: DocumentUploadStorage, 
   const canonicalRequest = ["GET", url.pathname, "", canonicalHeaders, signedHeaders, payloadHash].join("\n");
   const signingKey = hmac(hmac(hmac(hmac(`AWS4${storage.secretAccessKey}`, dateStamp), storage.region), "s3"), "aws4_request");
   const signature = createHmac("sha256", signingKey).update(["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonicalRequest)].join("\n")).digest("hex");
-  const response = await fetch(url, { headers: {
+  const response = await fetch(url, { redirect: "error", headers: {
     authorization: `AWS4-HMAC-SHA256 Credential=${storage.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
     "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate
   }, ...(signal ? { signal } : {}) });
-  if (!response.ok) {
-    await discardResponseBody(response);
-    throw new Error(`private_object_download_failed:${response.status}`);
+  if (response.status !== 200 || response.headers.has("content-range")) {
+    try {
+      if (requireMissingKey && await confirmsMissingKey(response, storage.bucket, key)) throw new PrivateObjectMissingError();
+      throw new Error(`private_object_download_failed:${response.status}`);
+    } finally { await discardResponseBody(response); }
   }
+  return readBoundedBody(response, maxBytes);
+}
+
+async function readBoundedBody(response: Response, maxBytes: number, timeoutMs?: number): Promise<Buffer> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("private_object_empty_response");
   const chunks: Buffer[] = [];
   let length = 0;
+  let timedOut = false;
+  const timer = timeoutMs && setTimeout(() => {
+    timedOut = true;
+    void reader.cancel().catch(() => undefined);
+  }, timeoutMs);
   try {
     for (;;) {
       const chunk = await reader.read();
+      if (timedOut) throw new Error("s3_error_body_timeout");
       if (chunk.done) break;
       length += chunk.value.byteLength;
-      if (length > maxBytes) throw new Error("private_object_too_large");
+      if (length > maxBytes) throw new PrivateObjectTooLargeError();
       chunks.push(Buffer.from(chunk.value));
     }
     return Buffer.concat(chunks, length);
-  } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (!timedOut) await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
 }
 
 function awsQueryEncode(value: string): string {

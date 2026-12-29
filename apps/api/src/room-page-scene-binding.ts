@@ -122,7 +122,8 @@ async function checkCatalogModel(request: IncomingMessage, entry: SceneBundleRec
   try {
     const deadline = AbortSignal.timeout(15_000);
     const read = await fetchSceneManifest(url, (input, options) => fetch(input, { ...options, redirect: "error" }));
-    const path = read.kind === "loaded" ? catalogSceneModelPath(read.manifest) : null;
+    if (read.kind !== "loaded") return "unavailable";
+    const path = catalogSceneModelPath(read.manifest);
     if (!path) return "unavailable";
     const base = new URL("./", url).href;
     const assetUrl = new URL(path, base);
@@ -151,7 +152,7 @@ async function checkCatalogModel(request: IncomingMessage, entry: SceneBundleRec
       } finally { reader.releaseLock(); }
       return Buffer.concat(chunks, size);
     };
-    return await isCatalogSceneModel(path, await readAsset(assetUrl), uri => readAsset(new URL(uri, assetUrl)))
+    return await isCatalogSceneModel(path, await readAsset(assetUrl), uri => readAsset(new URL(uri, assetUrl)), read.manifest)
       ? "readable" : "unavailable";
   } catch { return "unavailable"; }
   finally { checkingCatalogModel = false; }

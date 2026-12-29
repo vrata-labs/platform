@@ -1,0 +1,11 @@
+{
+  "name": "vrata-chess-example",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "vrata-room-plugin bundle --client client.js --client-out client.bundle.mjs --room room.js --room-out room.bundle.mjs && vrata-room-plugin pack --manifest manifest.json --client client.bundle.mjs --room room.bundle.mjs --out chess.vrata-plugin.json && vrata-room-plugin validate chess.vrata-plugin.json"
+  },
+  "dependencies": { "@vrata/room-plugin-sdk": "file:./vrata-room-plugin-sdk-0.4.0.tgz" }
+}

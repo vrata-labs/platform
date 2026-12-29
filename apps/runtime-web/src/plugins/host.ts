@@ -9,7 +9,10 @@ const trustedWasm = new TrustedWasmModuleCache(wasmUrl);
 export function loadTrustedPluginWasm(): Promise<WebAssembly.Module> { return trustedWasm.get(); }
 
 type StatusSink = (request: Extract<RoomPluginRequest, { operation: "status.set" }>) => void;
-export interface PluginSandboxStartOptions extends SupervisorOptions { signal?: AbortSignal }
+export interface PluginSandboxStartOptions extends SupervisorOptions {
+  signal?: AbortSignal; sdkApiVersion?: 1 | 2; startDeadline?: () => number | undefined; ui?: boolean;
+  scene?: import("./ui-protocol.js").LocalAccess;
+}
 export type PluginSandbox = Pick<PluginKernelClient, "init" | "event" | "dispose" | "terminate" | "state" | "failure" | "exceptionHint" | "wasmMemoryBytes" | "busy" | "startupTiming">;
 
 export async function startPluginSandbox(
@@ -32,7 +35,7 @@ export async function startPluginSandbox(
   if (options.signal?.aborted) throw new SandboxError("instance_closed");
   const supervisor = createPluginSupervisor(approved, onStatus, { ...options, wasmLoadMs });
   const abort = () => supervisor.terminate(); options.signal?.addEventListener("abort", abort, { once: true });
-  try { await supervisor.init(module, source, config); return supervisor; }
+  try { await supervisor.init(module, source, config, options.sdkApiVersion, options.startDeadline, options.ui, options.scene); return supervisor; }
   catch (error) { supervisor.terminate(); throw error; }
   finally { options.signal?.removeEventListener("abort", abort); }
 }

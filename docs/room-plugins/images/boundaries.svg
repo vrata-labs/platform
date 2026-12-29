@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="602" viewBox="0 0 960 602" role="img" aria-labelledby="title desc">
+  <title id="title">Что исполняет Vrata и какие полномочия получает плагин</title>
+  <desc id="desc">Код из пакета находится в двух изолированных средах. Клиенту доступны только ресурсы браузерного хоста. Серверный модуль получает данные от комнаты. Защищённое подключение принадлежит серверному адаптеру.</desc>
+  <defs>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path fill="#425b73" d="M0 0L7 3.5 0 7Z"/></marker>
+    <style>
+      text{font-family:"DejaVu Sans",sans-serif;font-size:16px;fill:#304961;text-anchor:middle}
+      .title{font-size:20px;fill:#142f48;font-weight:bold}
+      .name{font-size:18px;fill:#142f48;font-weight:bold}
+      .label{font-size:15px}
+      .guest{stroke:#8567b6;stroke-width:2;stroke-dasharray:6 4;fill:#f4efff}
+      .both{stroke:#425b73;stroke-width:2;marker-start:url(#tip);marker-end:url(#tip);fill:none}
+    </style>
+  </defs>
+  <rect width="960" height="602" rx="18" fill="#f8fafc"/>
+  <rect x="22" y="20" width="360" height="422" rx="16" stroke="#a9c5e5" fill="#e2eeff"/>
+  <rect x="578" y="20" width="360" height="422" rx="16" stroke="#92cebe" fill="#ddf5ee"/>
+  <text class="title" x="202" y="58">Браузер участника</text>
+  <text class="title" x="758" y="58">Сервер комнаты</text>
+  <rect class="guest" x="44" y="86" width="316" height="102" rx="10"/>
+  <text class="name" x="202" y="118">Модуль client</text>
+  <text x="202" y="146">Локальная логика</text>
+  <text x="202" y="168">и описание представления</text>
+  <rect class="guest" x="600" y="86" width="316" height="102" rx="10"/>
+  <text class="name" x="758" y="118">Модуль room</text>
+  <text x="758" y="146">Правила перехода</text>
+  <text x="758" y="168">без доступа к сети</text>
+  <text class="label" x="480" y="127" style="fill:#67418e;font-weight:bold">Код из пакета</text>
+  <text class="label" x="480" y="151" style="fill:#67418e">в изоляции</text>
+  <path class="both" d="M87 199V254"/>
+  <path class="both" d="M643 199V254"/>
+  <text x="218" y="233">События и вызовы SDK</text>
+  <text x="774" y="233">Состояние и решение</text>
+  <rect x="44" y="266" width="316" height="150" rx="10" stroke="#9cbde4" fill="white"/>
+  <text class="name" x="202" y="302">runtime-web</text>
+  <text x="202" y="333">Проверка разрешений</text>
+  <text x="202" y="360">Ввод, интерфейс, сцена</text>
+  <text x="202" y="387">Публичные данные</text>
+  <rect x="600" y="266" width="316" height="150" rx="10" stroke="#85c9b9" fill="white"/>
+  <text class="name" x="758" y="302">room-state</text>
+  <text x="758" y="333">Очередь команд</text>
+  <text x="758" y="360">Владелец или посредник</text>
+  <text x="758" y="387">Снимки и общие часы</text>
+  <path class="both" d="M371 340H589"/>
+  <text class="name" x="480" y="325">WebSocket</text>
+  <text class="label" x="480" y="368">Команды, снимки,</text>
+  <text class="label" x="480" y="390">движение</text>
+  <path class="both" d="M130 427V485"/>
+  <path class="both" d="M660 427V485"/>
+  <path class="both" d="M858 427V485"/>
+  <text class="label" x="251" y="463">Пакет и права</text>
+  <text class="label" x="595" y="463">Допуск</text>
+  <text class="label" x="795" y="463">Вызов</text>
+  <rect x="22" y="496" width="660" height="86" rx="12" stroke="#a4b8cb" fill="#e9eff6"/>
+  <text class="name" x="352" y="530">API Vrata</text>
+  <text x="352" y="557">Установка, участники, разрешения и привязка подключения</text>
+  <rect x="700" y="496" width="238" height="86" rx="12" stroke="#d7a552" fill="#ffefd6"/>
+  <text class="name" x="819" y="530">Адаптер API</text>
+  <text x="819" y="557">Ключ и внешний вызов</text>
+</svg>

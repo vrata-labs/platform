@@ -5,6 +5,8 @@ import type { AvatarReliableState, CompactPoseFrame } from "./avatar/avatar-type
 import { parseCompactPoseFrame } from "./avatar/avatar-pose-frame.js";
 import { parseAvatarReliableState } from "./avatar/avatar-reliable-state.js";
 import { identityRequirementFromClose, type IdentityRequirementReason } from "@vrata/shared-types";
+import { ROOM_PLUGIN_LIMITS, ROOM_PLUGIN_SOCKET_VERSION as PLUGIN_SOCKET_VERSION, validateRoomPluginLogicalName,
+  validateRoomPluginV2Message } from "@vrata/room-plugin-sdk";
 
 export interface RoomStateSnapshot {
   serverTimeMs: number;
@@ -24,8 +26,46 @@ const seatCommandId = (value: unknown) => typeof value === "string" && SEAT_COMM
 
 export interface RoomStateClient {
   socket: WebSocket;
+  plugins?: PluginSocket;
+  clock?: RoomClock;
   close(): void;
 }
+
+export interface RoomClock {
+  acquire(onFailure?: () => void): () => void;
+  /** undefined while measuring, null after a failed round. */
+  now(): number | null | undefined;
+}
+
+export interface PluginSocket {
+  send(frame: object): boolean;
+  listen(receive: (frame: Record<string, unknown>) => void, signal: AbortSignal): void;
+}
+
+const vector = (length: number) => ({ type: "array", minItems: length, maxItems: length,
+  items: { type: "number", minimum: -Number.MAX_VALUE, maximum: Number.MAX_VALUE } } as const);
+const poseSchema = { type: "object", properties: { position: vector(3), orientation: vector(4) },
+  required: ["position", "orientation"] } as const;
+
+/** Called only after matching the subscription, generation and control snapshot. */
+export function parsePluginMotion(frame: Record<string, unknown>, name: string, schemaVersion: number) {
+  if (frame.status === "motion_snapshot") {
+    const { referenceTimeMs, seqBoundary } = frame;
+    if (typeof referenceTimeMs !== "number" || !Number.isSafeInteger(referenceTimeMs) || referenceTimeMs < 0
+      || typeof seqBoundary !== "number" || !Number.isSafeInteger(seqBoundary) || seqBoundary < 0) throw Error("invalid_boundary");
+    return { kind: "boundary" as const, seriesId: validateRoomPluginLogicalName(frame.seriesId), referenceTimeMs, seqBoundary };
+  }
+  const sample = validateRoomPluginV2Message({ sdkApiVersion: 2, measurements: [{ name, schemaVersion, schema: poseSchema }] },
+    frame.measurement, { expectedDirection: "host->client" });
+  if (sample.kind !== "measurement" || frame.status !== "measurement") throw Error("invalid_measurement");
+  const { position, orientation } = sample.payload as { position: number[]; orientation: number[] };
+  if (!position.every(value => Number.isFinite(Math.fround(value)))) throw Error("invalid_position");
+  if (Math.abs(Math.hypot(...orientation) - 1) > Number.EPSILON * orientation.length) throw Error("invalid_orientation");
+  return { kind: sample.kind, seriesId: sample.seriesId, seq: sample.seq, sampleTimeMs: sample.sampleTimeMs, position, orientation };
+}
+
+// Independent of the package schema and the version of the guest SDK.
+export { PLUGIN_SOCKET_VERSION };
 
 type SendableSocket = Pick<WebSocket, "OPEN" | "readyState" | "send">;
 
@@ -75,6 +115,106 @@ export function createRoomStateUrl(baseHost: string, roomId: string, participant
   return url.toString();
 }
 
+function roomClock(socket: WebSocket) {
+  // A median of three tolerates one delayed browser callback. Allow two
+  // lost probes within one binding lease, including on the initial draw.
+  const sampleCount = 3, attempts = sampleCount + 2;
+  const period = ROOM_PLUGIN_LIMITS.bindingLeaseMs, timeout = period / attempts;
+  const samples: { offset: number; delay: number }[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let id = 0, remaining = 0, sentAt: number | undefined;
+  let deadline = Infinity;
+  let offset: number | null | undefined;
+  let uncertainty = 0, nextCheck = Infinity;
+  let lastTime = -Infinity;
+  const consumers = new Set<{ onFailure?: () => void }>();
+
+  function probe() {
+    clearTimeout(timer);
+    sentAt = undefined;
+    if (!canSend(socket)) return;
+    const now = performance.now();
+    const expired = now >= deadline;
+    if (expired || samples.length === sampleCount || !remaining) {
+      deadline = Infinity;
+      if (!expired && samples.length === sampleCount) {
+        const median = samples.sort((a, b) => a.offset - b.offset)[1];
+        offset = median.offset;
+        uncertainty = median.delay / 2 + 1; // integer server timestamps
+      } else {
+        offset = null;
+        for (const consumer of consumers) consumer.onFailure?.();
+      }
+      nextCheck = now + timeout;
+      timer = setTimeout(start, offset === null ? timeout : period);
+      return;
+    }
+    remaining--;
+    sentAt = now;
+    timer = setTimeout(probe, Math.min(timeout, deadline - now));
+    try { socket.send(JSON.stringify({ type: "room_clock", probeId: ++id })); }
+    catch { sentAt = undefined; } // retry on timeout unless closed
+  }
+  function start() {
+    if (!consumers.size) return;
+    if (offset === null) offset = undefined;
+    samples.length = 0;
+    remaining = attempts;
+    deadline = performance.now() + period;
+    nextCheck = Infinity;
+    probe();
+  }
+  function stop() {
+    clearTimeout(timer);
+    sentAt = offset = undefined;
+    deadline = Infinity;
+    lastTime = -Infinity;
+    nextCheck = Infinity;
+    consumers.clear();
+  }
+  return {
+    start,
+    stop,
+    acquire(onFailure?: () => void) {
+      const consumer = { onFailure };
+      consumers.add(consumer);
+      if (consumers.size === 1 && canSend(socket)) start();
+      return () => { if (consumers.delete(consumer) && !consumers.size) stop(); };
+    },
+    now() {
+      if (!canSend(socket)) return undefined;
+      const now = performance.now();
+      // A frame can run before a delayed timeout callback.
+      if (now >= deadline) probe();
+      if (typeof offset !== "number") return offset;
+      // A longer return path can move the new estimate behind the last frame.
+      // Hold that frame only until the corrected clock catches up.
+      lastTime = Math.max(lastTime, now + offset);
+      return lastTime;
+    },
+    observe(serverTime: unknown) {
+      if (typeof offset !== "number" || typeof serverTime !== "number" || !Number.isSafeInteger(serverTime)) return;
+      const now = performance.now();
+      // A one-way snapshot can reveal drift but cannot measure the return path.
+      const age = now + offset - serverTime;
+      if (now >= nextCheck && (age < -uncertainty || age > 3 * uncertainty)) start();
+    },
+    receive(probeId: unknown, received: unknown, server: unknown) {
+      if (sentAt === undefined || probeId !== id || !canSend(socket)) return;
+      const now = performance.now();
+      if (now < deadline && typeof received === "number" && Number.isSafeInteger(received) && received >= 0
+        && typeof server === "number" && Number.isSafeInteger(server) && server >= received) {
+        const elapsed = now - sentAt;
+        const delay = elapsed - (server - received);
+        if (delay >= -1 && elapsed <= timeout) {
+          samples.push({ offset: server + Math.max(0, delay) / 2 - now, delay: Math.max(0, delay) });
+        }
+      }
+      probe();
+    }
+  };
+}
+
 export function connectRoomState(
   baseHost: string,
   roomId: string,
@@ -83,8 +223,25 @@ export function connectRoomState(
   accessToken?: string
 ): RoomStateClient {
   const socket = new WebSocket(createRoomStateUrl(baseHost, roomId, participantId, accessToken));
+  const listeners = new Set<(frame: Record<string, unknown>) => void>();
+  const plugins: PluginSocket = {
+    send(frame) {
+      if (!canSend(socket)) return false;
+      try {
+        socket.send(JSON.stringify({ type: "room_plugin", version: PLUGIN_SOCKET_VERSION, ...frame }));
+        return true;
+      } catch { return false; }
+    },
+    listen(receive, signal) {
+      if (signal.aborted) return;
+      listeners.add(receive);
+      signal.addEventListener("abort", () => listeners.delete(receive), { once: true });
+    }
+  };
 
+  const clock = roomClock(socket);
   socket.addEventListener("open", () => {
+    clock.start();
     handlers.onOpen?.();
   });
 
@@ -92,6 +249,8 @@ export function connectRoomState(
     try {
       const payload = JSON.parse(String(event.data)) as {
         type?: string;
+        probeId?: unknown;
+        receivedAtMs?: unknown;
         serverTimeMs?: unknown;
         capabilities?: { surfaceStopRevision?: unknown; seatCommandCorrelation?: unknown; whiteboardResume?: unknown };
         room?: Omit<RoomStateSnapshot, "serverTimeMs">;
@@ -119,11 +278,20 @@ export function connectRoomState(
           revision?: unknown;
         };
       };
+      if (payload.type === "room_clock") {
+        clock.receive(payload.probeId, payload.receivedAtMs, payload.serverTimeMs);
+        return;
+      }
+      if (payload.type === "room_plugin") {
+        if (canSend(socket)) for (const receive of listeners) receive(payload);
+        return;
+      }
       if (payload.type === "guest_scene_switch_access") {
         handlers.onGuestSceneSwitchAccess?.(isGuestSceneSwitchAccess(payload.access) ? payload.access : undefined);
         return;
       }
       if (payload.type === "room_state" && payload.room) {
+        clock.observe(payload.serverTimeMs);
         handlers.onRoomState({
           serverTimeMs: typeof payload.serverTimeMs === "number" ? payload.serverTimeMs : Date.now(),
           roomId: payload.room.roomId,
@@ -203,6 +371,8 @@ export function connectRoomState(
 
   socket.addEventListener("error", handlers.onError);
   socket.addEventListener("close", (event) => {
+    clock.stop();
+    listeners.clear();
     const reason = identityRequirementFromClose(event.code, event.reason);
     if (reason) handlers.onIdentityRequired?.(reason);
     handlers.onClose?.();
@@ -210,7 +380,11 @@ export function connectRoomState(
 
   return {
     socket,
+    plugins,
+    clock,
     close() {
+      clock.stop();
+      listeners.clear();
       socket.close();
     }
   };

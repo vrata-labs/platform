@@ -3,7 +3,10 @@ import { isWalkablePoint, type SceneFloorArea, type FloorPoint } from "@vrata/sh
 
 import type { SceneBundleSeatAnchor } from "../scene-bundle.js";
 
+export interface SceneTarget { kind: "scene-pick"; point: THREE.Vector3; actions: readonly (() => void)[] }
+
 export type InteractionTarget =
+  | SceneTarget
   | { kind: "none" }
   | { kind: "effect-switch"; effectId: string; point: THREE.Vector3 }
   | { kind: "floor"; point: THREE.Vector3; destination?: FloorPoint }
@@ -99,7 +102,7 @@ export function resolveInteractionTarget(input: {
   };
 }
 
-export function resolveInteractionTargetFromRay(input: {
+export function resolveInteractionHit(input: {
   ray: THREE.Ray;
   seatMarkerHitMeshes: THREE.Object3D[];
   seatAnchorMap: ReadonlyMap<string, SceneBundleSeatAnchor>;
@@ -108,17 +111,17 @@ export function resolveInteractionTargetFromRay(input: {
   teleportFloorY: number;
   floorAreas?: SceneFloorArea[];
   maxDistance?: number;
-}): InteractionTarget {
+}): InteractionTarget | { kind: "blocked"; point: THREE.Vector3 } {
   const marker = resolveSeatMarkerTarget(input);
   const fallback = resolveInteractionTarget(input);
   // Do not tunnel through an occupied seat's existing interaction envelope to
   // either the floor or another marker. Free-seat marker priority is unchanged.
   if (fallback.kind === "seat" && isSeatMarkerBlocked(fallback.seatId, input.seatMarkerHitMeshes)
       && (!marker || fallback.point.distanceTo(input.ray.origin) <= marker.point.distanceTo(input.ray.origin))) {
-    return { kind: "none" };
+    return { kind: "blocked", point: fallback.point };
   }
   if (marker) {
-    if (isSeatMarkerBlocked(marker.seatAnchor.id, input.seatMarkerHitMeshes)) return { kind: "none" };
+    if (isSeatMarkerBlocked(marker.seatAnchor.id, input.seatMarkerHitMeshes)) return { kind: "blocked", point: marker.point };
     return {
       kind: "seat",
       point: marker.point,
@@ -126,7 +129,10 @@ export function resolveInteractionTargetFromRay(input: {
       seatAnchor: marker.seatAnchor
     };
   }
-  return fallback.kind === "seat" && isSeatMarkerBlocked(fallback.seatId, input.seatMarkerHitMeshes)
-    ? { kind: "none" }
-    : fallback;
+  return fallback;
+}
+
+export function resolveInteractionTargetFromRay(input: Parameters<typeof resolveInteractionHit>[0]): InteractionTarget {
+  const hit = resolveInteractionHit(input);
+  return hit.kind === "blocked" ? { kind: "none" } : hit;
 }

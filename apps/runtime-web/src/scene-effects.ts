@@ -3,6 +3,7 @@ import type { SceneEffect, SceneEffectSwitchState } from "@vrata/shared-types";
 import { SceneEffectSound, type LoadSceneEffectSound } from "./scene-effect-audio.js";
 import { bindHeldSceneProp, type HeldPropFrame, type HeldSceneProp } from "./scene-held-prop.js";
 import { collectSpriteMeshes, createSceneSpriteAnimator } from "./scene-sprite-effect.js";
+import { isVisibleHit } from "./interaction/visible-hit.js";
 
 interface ClipBinding {
   node: Object3D;
@@ -134,13 +135,13 @@ export class SceneEffects {
     let nearest: { kind: "effect-switch"; effectId: string; point: ReturnType<Ray["at"]> } | undefined;
     for (const [id, e] of this.bindings) {
       if (!e.control?.synchronized || (onlyEffectId !== undefined && id !== onlyEffectId)) continue;
-      const hit = picker.intersectObject(e.control.mount, true)[0];
+      const hit = picker.intersectObject(e.control.mount, true).find(isVisibleHit);
       if (hit) {
         nearest = { kind: "effect-switch", effectId: id, point: hit.point };
         picker.far = hit.distance;
       }
     }
-    return nearest && picker.intersectObjects(this.occluders, false)[0] ? undefined : nearest;
+    return nearest && picker.intersectObjects(this.occluders, false).some(isVisibleHit) ? undefined : nearest;
   }
   hasAudio(): boolean { return [...this.bindings.values()].some(b => b.sound) || this.heldProps.some(prop => prop.hasAudio); }
   hasHeldProps(): boolean { return this.heldProps.length > 0; }

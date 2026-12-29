@@ -1,5 +1,5 @@
 import { initPostgresStorageWithRetry } from "./storage-init-retry.js";
-import type { Pool, PoolClient } from "pg";
+import { Client, type Pool, type PoolClient } from "pg";
 import { RoomPluginStorageError } from "./plugins/contracts.js";
 import { expectedReferenceCatalog, getTemplateVersion as getSeedTemplateVersion, listReferenceTemplateVersionContracts, listTemplateDefinitions, planReferenceCatalogTransition, PRODUCT_ROOM_TEMPLATE_IDS, PRODUCT_ROOM_TEMPLATE_VERSION, type ReferenceCatalogState, type TemplateCatalogPointer } from "@vrata/templates";
 import { DEFAULT_PRIVATE_ROOM_MEDIA_MODES, roomSceneHashFromManifestPath, type RoomTemplateStatus, type RoomTemplateVersionSnapshotV1 } from "@vrata/shared-types";
@@ -73,7 +73,7 @@ import type {
   XrTelemetryEventRecord
 } from "./storage-contracts.js";
 
-import { initializePostgresStorage } from "./storage-postgres-init.js";
+import { initializePostgresStorage, type PostgresStorageInitHooks } from "./storage-postgres-init.js";
 import { DEFAULT_SESSION_CONTROL_JSON, DEFAULT_PERSONAL_STATE_JSON, installManagedRoomReadKeyGuard, installRoomPageSchema } from "./storage-postgres-schema.js";
 import type { RoomMonitorChange } from "@vrata/shared-types";
 import type { PageObservation } from "./room-monitor.js";
@@ -108,7 +108,7 @@ import {
 import {
   assertLegacyControlLease, captureLegacyRoomControl, reduceLegacyRoomControl, type LegacyRoomControlInput, type LegacyRoomControlOptions
 } from "./identity/legacy-room-control.js";
-import { isRoomDisabled, sanitizeSessionControlState } from "./room-session-control.js";
+import { isRoomDisabled, managedRoomCutoffMs, sanitizeSessionControlState } from "./room-session-control.js";
 import { createRoomEffectFacade } from "./identity/effect-facade.js";
 import { createMemoryTelemetryStage, type MemoryTelemetrySink } from "./identity/memory-telemetry-stage.js";
 import { assertVirtualRoomDeadline, captureVirtualRoomGuard, runVirtualRoomEffect } from "./identity/virtual-effect-facade.js";
@@ -126,6 +126,7 @@ import { IdentityStorageError, type RoomIdentityRecord } from "./identity/contra
 import { createMemoryIdentityProtocol, createPostgresIdentityProtocol } from "./identity/protocol.js";
 import { createMemoryRoomPlugins } from "./plugins/memory.js";
 import { createPostgresRoomPluginAdapter, preparePostgresRoomPluginRemoval } from "./plugins/postgres.js";
+import { isPrivateGuestIdentity, privateRoomGuestGrantActive } from "./private-room-guest-access.js";
 import { installRoomPluginSchema } from "./plugins/postgres-schema.js";
 import { assertPluginAuthor, pluginSessionGuard } from "./plugins/access-policy.js";
 import { MemoryIntegrationOperations, PostgresIntegrationOperations } from "./storage-integration-operations.js";
@@ -349,16 +350,28 @@ export class MemoryStorage implements Storage {
       (roomId, command) => this.roomReadKeys.manage(roomId, command),
       (roomId, change) => this.roomMonitorChanges.set(roomId, change), this);
     this.pluginAdapter = createMemoryRoomPlugins(roomId => this.rooms.get(roomId), {
-      minimum: () => this.identityPolicy.current(), now: identityNow,
+      roomInstance: roomId => this.mediaIncarnation(roomId),
+      managedWindow: roomId => {
+        const room = this.rooms.get(roomId);
+        return room?.managed ? { status: room.managed.status, cutoffMs: managedRoomCutoffMs(room)! } : undefined;
+      },
+      minimum: () => this.identityPolicy.current(),
+      pluginSchemaVersion: () => this.identityPolicy.currentRoomPluginSchemaVersion(),
+      now: identityNow,
       recordPageChange: (roomId, change) => this.roomMonitorChanges.set(roomId, change),
-      check: (actor, author) => {
+      check: (actor, author, server) => {
         const scope = actor.actorType === "room-session" ? actor.proof : actor.scope;
         const room = this.rooms.get(scope.roomId);
         if (!room || room.tenantId !== scope.tenantId) throw new IdentityStorageError("room_not_found");
         if (actor.actorType === "room-session") {
           const current = this.identityAdapter.assertCurrentEffect(pluginSessionGuard(actor, author));
+          const { provenance } = current.identity;
+          if (server && isPrivateGuestIdentity(room, provenance)
+            && !privateRoomGuestGrantActive(room, this.managedRooms.currentGrant(provenance.grantId))) {
+            throw new IdentityStorageError("identity_forbidden");
+          }
           if (author) assertPluginAuthor(current, room.roomType);
-          return current.identity.identityId;
+          return current;
         } else if (actor.actorType === "page-session") {
           if (!author) throw new IdentityStorageError("identity_forbidden");
           return this.roomPageSessions.assertPluginAuthor(actor);
@@ -825,6 +838,8 @@ export class MemoryStorage implements Storage {
     if (!existing) {
       return null;
     }
+    const expected = expectedTemplateBinding?.expectedRoom;
+    if (expected && (existing.status !== expected.status || existing.name !== expected.name)) throw new Error("room_precondition_failed");
     assertRoomTemplatePatch(existing, input);
     if (
       expectedTemplateBinding
@@ -1657,7 +1672,7 @@ export class PostgresStorage implements Storage {
         assertMediaGrantPin(guard.media, { codec: policy?.media_codec, namespace: policy?.media_namespace, incarnation,
           accessEpoch: await this.lockedAccessEpoch(client, guard.roomId) });
       }
-      const current = await assertPostgresEffect(client, guard, this.identityNow, pollingRead);
+      const current = await assertPostgresEffect(client, guard, this.identityNow, { pollingRead });
       // The parent lock pins role/epoch, but awaited SQL can outlive the original
       // session deadline: recheck it before each operation and before COMMIT.
       const check = () => { checkAlive(); assertCurrentEffect(guard, current, this.identityNow()); };
@@ -1779,10 +1794,72 @@ export class PostgresStorage implements Storage {
   }
 
   async init(): Promise<void> {
+    await this.initialize();
+  }
+
+  /** Only the first installation may attest the policy relation it created. */
+  async bootstrapPluginDatabase(database: string, activate: (client: PoolClient, installation: string) => Promise<void>,
+    fixtures: Array<Partial<RoomRecord> & { pageVisibility?: RoomPageVisibility }>): Promise<string> {
+    let installation: string | undefined;
+    const requireEmpty = async (client: Client | PoolClient) => {
+      const result = await client.query(`select 1 from pg_control_system(), pg_database
+        where datname=current_database() and system_identifier::text || ':' || oid::text = $1
+        and current_schema() = 'public'
+        and not exists (select 1 from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid=c.relnamespace
+          where n.nspname not in ('pg_catalog','information_schema') and n.nspname !~ '^pg_(toast|temp)'
+            and c.relkind in ('r','p','v','m','S','f'))`, [database]);
+      if (result.rowCount !== 1) throw new Error("room_plugin_bootstrap_not_new");
+    };
+    await this.initialize({
+      requireEmpty: async client => {
+        await requireEmpty(client);
+        // The staging catalog expects public. Never follow "$user" during installation.
+        await client.query("set local search_path = public");
+      },
+      activate: async client => {
+        const policy = await client.query(`select minimum_protocol,
+          tableoid::text || ':' || pg_relation_filenode(tableoid)::text as installation
+          from public.room_identity_protocol_policy where singleton=true for update`);
+        const created = policy.rows[0];
+        if (created?.minimum_protocol !== 1 || !created.installation) throw new Error("room_plugin_bootstrap_not_new");
+        // Fence new DDL. Completed DDL can release its catalog locks before COMMIT,
+        // but the transaction retains locks on the relations it created, even at PREPARE.
+        await client.query("lock table pg_catalog.pg_namespace, pg_catalog.pg_class in share mode nowait");
+        // Sample lock owners BEFORE taking the observer's snapshot. A restore that
+        // released its locks before this sample is already visible to the observer.
+        const competing = await client.query(`select 1 from pg_catalog.pg_locks
+          where database = (select oid from pg_database where datname = current_database())
+            and pid is distinct from pg_backend_pid() and granted
+          union all select 1 from pg_catalog.pg_prepared_xacts where database = current_database()
+          limit 1`);
+        // A separate session sees committed restores, but none of our uncommitted DDL.
+        // This also covers tables accepted by CREATE TABLE IF NOT EXISTS in extensions.
+        const observer = new Client(this.pool.options);
+        try {
+          await observer.connect();
+          await requireEmpty(observer);
+          if (competing.rowCount) throw new Error("room_plugin_bootstrap_database_busy");
+        } finally { await observer.end(); }
+        for (const { pageVisibility, ...input } of fixtures) {
+          await this.insertAdministrativeRoom(client, created.minimum_protocol, input, pageVisibility);
+        }
+        await activate(client, created.installation);
+        const result = await client.query(`select tableoid::text || ':' || pg_relation_filenode(tableoid)::text as installation
+          from public.room_identity_protocol_policy where singleton=true and minimum_protocol=2 and room_plugin_schema_version=2`);
+        if (result.rows[0]?.installation !== created.installation) throw new Error("room_plugin_bootstrap_installation_mismatch");
+        installation = created.installation;
+      }
+    });
+    if (!installation) throw new Error("room_plugin_bootstrap_missing");
+    return installation;
+  }
+
+  private async initialize(freshBootstrap?: PostgresStorageInitHooks["freshBootstrap"]): Promise<void> {
     await initializePostgresStorage(this.pool, {
+      freshBootstrap,
       installRoomExtensions: async (client) => {
-        await installRoomIdentitySchema(client);
-        await installRoomPluginSchema(client);
+        await installRoomIdentitySchema(client, !!freshBootstrap);
+        await installRoomPluginSchema(client, !!freshBootstrap);
         await installRoomPageSchema(client);
       },
       installManagedRoomExtensions: installManagedRoomReadKeyGuard,
@@ -2294,12 +2371,15 @@ export class PostgresStorage implements Storage {
   async createRoom(input: Partial<RoomRecord>): Promise<RoomRecord> { return this.insertRoom(input, this.pool); }
   async createAdministrativeRoom(input: Partial<RoomRecord>, pageVisibility?: RoomPageVisibility): Promise<RoomRecord> {
     input = structuredClone(input);
-    return this.roomCreationTransaction("admin", async (client, minimumProtocol) => {
-      const floor = assertAdministrativeRoomSeed(minimumProtocol, input);
-      const room = await this.insertRoom(input, client, { allowUnownedPersonal: floor >= 2 });
-      if (pageVisibility) await this.insertRoomPageSettings(client, room, pageVisibility);
-      return room;
-    });
+    return this.roomCreationTransaction("admin", (client, minimumProtocol) =>
+      this.insertAdministrativeRoom(client, minimumProtocol, input, pageVisibility));
+  }
+  private async insertAdministrativeRoom(client: PoolClient, minimumProtocol: number,
+    input: Partial<RoomRecord>, pageVisibility?: RoomPageVisibility): Promise<RoomRecord> {
+    const floor = assertAdministrativeRoomSeed(minimumProtocol, input);
+    const room = await this.insertRoom(input, client, { allowUnownedPersonal: floor >= 2 });
+    if (pageVisibility) await this.insertRoomPageSettings(client, room, pageVisibility);
+    return room;
   }
   private async insertRoomPageSettings(client: PoolClient, room: RoomRecord, visibility: RoomPageVisibility): Promise<void> {
     const settings = initialRoomPageSettings(room, visibility);
@@ -2377,6 +2457,8 @@ export class PostgresStorage implements Storage {
       // update cannot restore old lifecycle settings or participant access.
       const existing = await new PostgresStorage(this.pool, this.identityNow, client).getRoom(roomId);
       if (!existing) return null;
+      const expected = expectedTemplateBinding?.expectedRoom;
+      if (expected && (existing.status !== expected.status || existing.name !== expected.name)) throw new Error("room_precondition_failed");
       if (existing.templateId !== snapshot.templateId || existing.templateVersion !== snapshot.templateVersion
         || existing.roomType !== snapshot.roomType || existing.tenantId !== snapshot.tenantId) {
         throw new Error("room_template_binding_changed");

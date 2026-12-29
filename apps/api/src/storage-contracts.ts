@@ -686,6 +686,7 @@ export interface Storage extends IntegrationStore {
 export interface ExpectedRoomTemplateBinding {
   templateId: string;
   templateVersion: string;
+  expectedRoom?: { status: "active" | "disabled"; name: string };
 }
 
 /** Only database operations belong inside a room fence. */

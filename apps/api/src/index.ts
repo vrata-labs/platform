@@ -47,6 +47,7 @@ import { changesDocumentBinding, DocumentSurfaceCleanupPending } from "./documen
 
 import {
   isDevRoleQueryAllowed,
+  isRoomStateRealtimeEnabled,
   isSpatialAudioFeatureEnabled,
   isXrFeatureEnabled,
   isRoomAccessPolicyEnabled,
@@ -112,12 +113,16 @@ import { parseBody, readRequestBuffer } from "./request-body.js";
 import { DOCUMENT_MULTIPART_OVERHEAD_BYTES, getDocumentUploadPolicy } from "./document-upload-policy.js";
 
 import { serveStatic, json, text } from "./http-responses.js";
+import { publicInputs } from "./plugins/public-inputs.js";
+import { serverConnections } from "./plugins/server-connections.js";
 
 import { createApiMetrics, incrementCounter } from "./api-metrics.js";
 
 import { createUploadStorageConfig } from "./upload-storage-config.js";
 import { configuredRoomPluginBlobStorage, deleteRoomWithPluginCleanup, roomPluginDeletionFailure, isRoomDeletionRequest } from "./plugins/index.js";
 import { handleRoomPluginHttp } from "./plugins/http.js";
+import { ROOM_PLUGIN_EXECUTION_PATH, ROOM_PLUGIN_SOCKET_VERSION, ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
+import { releaseServerPlugins } from "./plugins/server-http.js";
 import { RoomPluginHttpError } from "./plugins/http-errors.js";
 import type { RoomPluginAuthorActor } from "./plugins/access-contracts.js";
 
@@ -311,6 +316,8 @@ const runtimeStaticRoot = normalize(join(fileURLToPath(new URL("../../runtime-we
 const runtimePublicRoot = normalize(join(fileURLToPath(new URL("../../runtime-web/public", import.meta.url))));
 const controlPlaneStaticRoot = normalize(join(fileURLToPath(new URL("../../control-plane/dist", import.meta.url))));
 const presenceTtlMs = ROOM_PRESENCE_TTL_MS;
+publicInputs(); // Reject invalid operator configuration before opening storage or listening.
+await serverConnections().checkSecrets();
 const storagePromise = createStorage();
 const legacyIdentityBoundary = createLegacyIdentityBoundary(storagePromise);
 const requiredProductionApiEnvVars = ["CONTROL_PLANE_ADMIN_TOKEN", "ROOM_STATE_PUBLIC_URL", "RUNTIME_BASE_URL", "STATE_TOKEN_SECRET", "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"] as const;
@@ -2398,7 +2405,18 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
   // floor 1 it denies before legacy actors, artifact buffering or blob IO.
   if (method !== "OPTIONS" && await handleRoomPluginHttp(request, response, url, {
     storage, getBlobs: () => configuredRoomPluginBlobStorage(runtimePublicRoot, request, publicBaseUrlFromRequest),
-    resolveActor: resolveRoomPluginActor, logEvent
+    resolveActor: resolveRoomPluginActor, logEvent,
+    async roomExecutionGeneration() {
+      const base = process.env.ROOM_STATE_INTERNAL_URL?.trim();
+      if (!base || !getInternalServiceToken()) return;
+      const response = await fetch(new URL(ROOM_PLUGIN_EXECUTION_PATH, base), {
+        headers: getInternalServiceHeaders(), redirect: "error", signal: AbortSignal.timeout(ROOM_PLUGIN_LIMITS.bindingLeaseMs)
+      });
+      if (!response.ok) return;
+      const { socketVersion, generation } = await response.json();
+      if (socketVersion !== ROOM_PLUGIN_SOCKET_VERSION) return;
+      if (generation === null || typeof generation === "string") return generation;
+    }
   })) return;
 
   // Only v2 Bearers defer classification to handlers with body-bound identity.
@@ -2508,12 +2526,13 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       timestamp: new Date().toISOString(),
       features: {
         ...(identityProtocolVersion ? { identityProtocolVersion } : {}),
+        roomPluginSchemaVersion: await storage.identityProtocol.roomPluginSchemaVersion(),
         ...(mediaIdentityCodec ? { mediaIdentityCodec } : {}),
         xrEnabled: isXrFeatureEnabled(),
         voiceEnabled: process.env.FEATURE_VOICE !== "false",
         screenShareEnabled: process.env.FEATURE_SCREEN_SHARE !== "false",
         spatialAudioEnabled: isSpatialAudioFeatureEnabled(),
-        roomStateRealtimeEnabled: process.env.FEATURE_ROOM_STATE_REALTIME !== "false",
+        roomStateRealtimeEnabled: isRoomStateRealtimeEnabled(),
         remoteDiagnosticsEnabled: process.env.FEATURE_REMOTE_DIAGNOSTICS !== "false",
         sceneBundlesEnabled: process.env.FEATURE_SCENE_BUNDLES !== "false",
         sceneBundleUploadEnabled: isSceneBundleUploadEnabled(),
@@ -2594,7 +2613,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     const uploadedScenePath = url.pathname.match(/^\/assets\/uploaded-scene-bundles\/(.+)$/)?.[1];
     const normalizedUploadedScenePath = uploadedScenePath ? normalizeSceneBundleRelativePath(uploadedScenePath) : null;
     const served = (localUploadRoot && normalizedUploadedScenePath ? await serveStatic(response, join(localUploadRoot, normalizedUploadedScenePath)) : false)
-      || await serveStatic(response, join(runtimeStaticRoot, url.pathname.slice(1)))
+      || await serveStatic(response, join(runtimeStaticRoot, url.pathname.slice(1)), runtimeStaticRoot)
       || await serveStatic(response, join(runtimePublicRoot, url.pathname.slice(1)));
     if (!served) json(response, 404, { error: "asset_not_found" });
     return;
@@ -2691,32 +2710,48 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
 
   if (method === "POST" && url.pathname === "/api/internal/identity-session/verify") {
     if (!isAuthorizedInternalRequest(request)) return json(response, 403, { error: "forbidden" });
-    const payload = await parseBody<{ roomId?: unknown; participantId?: unknown; sessionToken?: unknown; includeSceneContext?: unknown }>(request);
+    const payload = await parseBody<{ roomId?: unknown; participantId?: unknown; sessionToken?: unknown; includeSceneContext?: unknown;
+      pluginRequest?: unknown }>(request);
     if (typeof payload?.roomId !== "string" || typeof payload?.participantId !== "string"
       || typeof payload?.sessionToken !== "string" || payload.sessionToken.length > 4096) {
       return json(response, 400, { error: "invalid_identity_session_request" });
     }
-    if (await legacyIdentityBoundary.minimum() < 2) return json(response, 409, { error: "identity_required", reason: "identity_upgrade_required" });
-    const admissionRoom = await storage.getRoom(payload.roomId);
-    if (!admissionRoom) return json(response, 401, { error: "identity_required", reason: "identity_recovery_required" });
-    // Room-state re-verifies every socket each second, so a withdrawn managed room drops its sockets within that.
-    const managedVerifyBlock = getManagedAccessBlockReason(admissionRoom);
-    if (managedVerifyBlock) return json(response, 403, { error: "room_access_denied", reason: managedVerifyBlock });
-    const session = await resolveRoomRequestV2({ storage, secret: getStateTokenSecret(), token: payload.sessionToken,
-      expectedRoomId: payload.roomId, participantId: payload.participantId });
+    let session: VerifiedRoomRequestV2 | null;
+    try {
+      if (await legacyIdentityBoundary.minimum() < 2) return json(response, 409, { error: "identity_required", reason: "identity_upgrade_required" });
+      const admissionRoom = await storage.getRoom(payload.roomId);
+      if (!admissionRoom) return json(response, 401, { error: "identity_required", reason: "identity_recovery_required" });
+      // Room-state re-verifies every socket each second, so a withdrawn managed room drops its sockets within that.
+      const managedVerifyBlock = getManagedAccessBlockReason(admissionRoom);
+      if (managedVerifyBlock) return json(response, 403, { error: "room_access_denied", reason: managedVerifyBlock });
+      session = await resolveRoomRequestV2({ storage, secret: getStateTokenSecret(), token: payload.sessionToken,
+        expectedRoomId: payload.roomId, participantId: payload.participantId });
+    } catch (error) {
+      // Only failures before releaseServerPlugins can rule out delivery here.
+      const plugin = payload.pluginRequest;
+      if (!plugin || typeof plugin !== "object" || !("writeExternal" in plugin)
+        || error instanceof ManagedRoomAccessBlocked || (error instanceof IdentityBoundaryError && error.status !== 503)) throw error;
+      return json(response, 503, { error: "plugin_configuration_unavailable", deliveryUnknown: false });
+    }
     if (!session || session.identity.participantId !== payload.participantId) {
       return json(response, 401, { error: "identity_required", reason: "identity_recovery_required" });
     }
     const { room, identity } = session;
+    if (payload.pluginRequest !== undefined) {
+      if (!getInternalServiceToken()) return json(response, 403, { error: "forbidden" });
+      return releaseServerPlugins(storage, session, payload.pluginRequest, response,
+        () => configuredRoomPluginBlobStorage(runtimePublicRoot, request, publicBaseUrlFromRequest));
+    }
     const assignmentOnly = isAssignmentOnlyAdministratorIdentity(identity);
     managedRoomEnforcer.observe(room, session.identity.identityId);
     const context = payload.includeSceneContext === true ? roomTemplateSessionContext(room) : null;
     const mediaPolicy = effectiveRoomMediaPolicy(room);
     const body = {
-      tenantId: room.tenantId, roomId: room.roomId, identityId: session.identity.identityId,
+      tenantId: room.tenantId, roomId: room.roomId, roomInstance: session.roomInstance, identityId: session.identity.identityId,
       participantId: session.identity.participantId, displayName: session.identity.displayName,
       authEpoch: session.identity.authEpoch, sessionId: session.sessionId,
       expiresAtSeconds: session.expiresAtSeconds, authorityRevision: session.authority.revision,
+      ...(session.isOwner ? { isOwner: true } : {}),
       role: session.role, permissions: session.permissions,
       ...(session.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: session.roomAdministratorRevision }),
       ...(session.roomAdministratorAssignmentId ? { roomAdministratorAssignmentId: session.roomAdministratorAssignmentId } : {}),
@@ -3649,7 +3684,11 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     const roomId = decodeURIComponent(roomItemMatch[1]);
     const actor = await requireControlPlanePermission(request, response, { permission: "room.update", action: "room.update", objectType: "room", objectId: roomId });
     if (!actor) return;
-    const rawPayload = (await parseBody<RoomPayloadInput>(request)) ?? {};
+    const { expectedRoom, ...rawPayload } = (await parseBody<RoomPayloadInput & {
+      expectedRoom?: { status: "active" | "disabled"; name: string }
+    }>(request)) ?? {};
+    if (expectedRoom !== undefined && (!expectedRoom || typeof expectedRoom.name !== "string"
+      || !["active", "disabled"].includes(expectedRoom.status))) return json(response, 400, { error: "invalid_room_precondition" });
     const existingRoom = await storage.getRoom(roomId);
     if (!existingRoom) return json(response, 404, { error: "room_not_found" });
     if (existingRoom.managed) return writeManagedResourceDenied(request, response, "room", roomId);
@@ -3689,10 +3728,12 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     let updated: RoomRecord | null;
     try {
       updated = await storage.updateRoom(roomId, payload, {
+        expectedRoom,
         templateId: existingRoom.templateId,
         templateVersion: existingRoom.templateVersion
       });
     } catch (error) {
+      if (error instanceof Error && error.message === "room_precondition_failed") return json(response, 409, { error: error.message });
       const templateFailure = templateInputError(error);
       if (templateFailure) return json(response, templateFailure.status, { error: templateFailure.code });
       if (error instanceof Error && error.message === "room_remote_browser_url_policy_not_supported") {

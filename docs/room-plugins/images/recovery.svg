@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="548" viewBox="0 0 960 548" role="img" aria-labelledby="title desc">
+  <title id="title">Внешняя команда: восстановление после потери ответа</title>
+  <desc id="desc">Сервис применил команду K, но ответ потерялся. Вместо повтора адаптер проверяет результат по ключу K. Состояние обновляется по снимку владельца, когда права получателя ещё действуют.</desc>
+  <defs>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path fill="#365874" d="M0 0L7 3.5 0 7Z"/></marker>
+    <style>
+      text{font-family:"DejaVu Sans",sans-serif;font-size:16px;fill:#193752;text-anchor:middle}
+      .name{font-size:18px;font-weight:bold}
+      .line{stroke:#365874;stroke-width:2;fill:none;marker-end:url(#tip)}
+      .note{font-size:15px}
+    </style>
+  </defs>
+  <rect width="960" height="548" rx="18" fill="#f7f9fc"/>
+  <rect x="22" y="20" width="212" height="52" rx="10" fill="#e2eeff" stroke="#9cbde4"/>
+  <rect x="341" y="20" width="278" height="52" rx="10" fill="#ddf5ee" stroke="#85c9b9"/>
+  <rect x="704" y="20" width="236" height="52" rx="10" fill="#ffefd6" stroke="#e5bc7b"/>
+  <text class="name" x="128" y="53">Участник</text>
+  <text class="name" x="480" y="53">Комната и адаптер</text>
+  <text class="name" x="822" y="53">Внешний сервис</text>
+  <path stroke="#9eb1c5" stroke-dasharray="5 5" stroke-width="1.5" d="M128 72V528M480 72V528M822 72V528"/>
+  <path class="line" d="M128 120H477"/>
+  <text x="304" y="109">Действие на версии 17</text>
+  <rect x="352" y="138" width="256" height="40" rx="8" fill="#ddf5ee"/>
+  <text x="480" y="164">Проверка права на запись</text>
+  <path class="line" d="M480 214H819"/>
+  <text x="651" y="203">Команда K, версия 17</text>
+  <rect x="706" y="232" width="232" height="48" rx="8" fill="#ffefd6"/>
+  <text class="note" x="822" y="252">Действие применено</text>
+  <text class="note" x="822" y="271">K сохранён с версией 18</text>
+  <path d="M822 315H526" stroke="#ad372c" stroke-dasharray="6 4" stroke-width="2" fill="none"/>
+  <path d="M508 307L524 323M524 307L508 323" stroke="#ad372c" stroke-width="3"/>
+  <text x="674" y="305" style="fill:#9d3126">Ответ потерян</text>
+  <path class="line" d="M480 352H131"/>
+  <text x="304" y="341">Исход пока неизвестен</text>
+  <path class="line" d="M480 394H819"/>
+  <text x="651" y="383">Каков результат K?</text>
+  <path class="line" d="M822 439H483"/>
+  <text x="651" y="428">Подтверждение и снимок</text>
+  <rect x="367" y="452" width="226" height="36" rx="8" fill="#ddf5ee"/>
+  <text class="note" x="480" y="475">Проверка права чтения</text>
+  <path class="line" d="M480 514H131"/>
+  <text x="304" y="503">Состояние версии 18</text>
+  <text class="note" x="652" y="519" style="fill:#106b59;font-weight:bold">Команда выполнена один раз</text>
+</svg>

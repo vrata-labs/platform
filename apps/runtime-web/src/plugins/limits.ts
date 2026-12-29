@@ -2,6 +2,9 @@ import { ROOM_PLUGIN_LIMITS } from "@vrata/room-plugin-sdk";
 
 export const SANDBOX_LIMITS = Object.freeze({
   ...ROOM_PLUGIN_LIMITS,
+  // Fixed Worker metadata (lifecycle, counters, timings and reset bits).
+  // The requests array retains its own SDK message budget.
+  workerTurnBytes: ROOM_PLUGIN_LIMITS.messageBytes + 256,
   // The pinned WASM reserves 5 MiB for its linear C stack, but Chromium's
   // compiled-WASM/native call stack can exhaust first. Keep VM checks earlier.
   vmStackBytes: 32 * 1024,
@@ -17,7 +20,7 @@ export const SANDBOX_LIMITS = Object.freeze({
 });
 
 export const SANDBOX_FAILURES = [
-  "execution_timeout", "execution_budget_second", "execution_budget_minute",
+  "execution_timeout", "execution_budget_second", "execution_budget_minute", "lease_expired",
   "execution_sample_limit", "interrupt_limit", "job_limit", "pending_promise",
   "memory_exhausted", "stack_exhausted", "guest_exception", "native_failure",
   "invalid_lifecycle", "invalid_lifecycle_result", "invalid_data", "unsafe_key",

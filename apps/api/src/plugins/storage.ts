@@ -1,7 +1,12 @@
+import { localPolicy, resolveLocalPlugin, type PluginScene } from "./local-binding.js";
 import { randomUUID } from "node:crypto";
-import { ROOM_PLUGIN_LIMITS, validateRoomPluginCapabilities, validateRoomPluginConfig, validateRoomPluginData } from "@vrata/room-plugin-sdk";
-import { validateRoomPluginArtifact, validateRoomPluginSha256 } from "@vrata/room-plugin-sdk/artifact";
-import { RoomPluginStorageError, type RoomPluginBindingInput, type RoomPluginRepository, type RoomPluginScope,
+import { isDeepStrictEqual } from "node:util";
+import { bindingDescriptorSha256, resolvePluginBinding, type RoomPluginBindingPolicy } from "./access-policy.js";
+import { ROOM_PLUGIN_LIMITS, validateRoomPluginCapabilities, validateRoomPluginData } from "@vrata/room-plugin-sdk";
+import { validateAnyRoomPluginArtifact, validateRoomPluginArtifact, validateRoomPluginSha256, type ValidatedRoomPluginArtifact,
+  type ValidatedRoomPluginV2Artifact } from "@vrata/room-plugin-sdk/artifact";
+import { validateBindingConfig, validatePersistedRoomPluginManifest } from "./format.js";
+import { RoomPluginStorageError, type RoomPluginBindingDescriptor, type RoomPluginBindingInput, type RoomPluginRepository, type RoomPluginScope,
   type RoomPluginStorage, type RoomPluginTransaction, type RoomPluginPackage } from "./contracts.js";
 import { ROOM_PLUGIN_STORAGE_LIMITS } from "./policy.js";
 
@@ -51,7 +56,33 @@ async function requirePackage(tx: RoomPluginTransaction, id: string): Promise<Ro
 }
 async function snapshot(tx: RoomPluginTransaction) { return { revision: tx.state.revision, bindings: await tx.listBindings() }; }
 
-export function createRoomPluginStorage(repository: RoomPluginRepository, options: { resumeSettledUploads?: boolean } = {}): RoomPluginStorage {
+export interface RoomPluginUploadPolicy {
+  validate(bytes: Uint8Array, expectedHash?: string): ValidatedRoomPluginArtifact | ValidatedRoomPluginV2Artifact;
+  assertWritable(version: RoomPluginPackage["manifest"]["schemaVersion"], threshold: RoomPluginTransaction["pluginSchemaVersion"]): void;
+}
+
+// Unscoped storage has no admission transaction and remains v1-only.
+export const legacyUploadPolicy: RoomPluginUploadPolicy = {
+  validate: validateRoomPluginArtifact,
+  assertWritable(version) {
+    if (version !== 1) throw new RoomPluginStorageError("plugin_invalid_transition");
+  }
+};
+
+export const authorUploadPolicy: RoomPluginUploadPolicy = {
+  validate: validateAnyRoomPluginArtifact,
+  assertWritable(version, threshold) {
+    if (version !== 1 && !(version === 2 && threshold === 2)) {
+      throw new RoomPluginStorageError("plugin_invalid_transition");
+    }
+  }
+};
+
+export function createRoomPluginStorage(repository: RoomPluginRepository, options: {
+  local?: { scene?: PluginScene; removeV2?: boolean; room?: boolean; external?: boolean };
+  resumeSettledUploads?: boolean; uploadPolicy?: RoomPluginUploadPolicy; bindingPolicy?: RoomPluginBindingPolicy
+} = {}): RoomPluginStorage {
+  const uploads = options.uploadPolicy ?? legacyUploadPolicy;
   const transact = <T>(scope: RoomPluginScope, operation: (tx: RoomPluginTransaction, owned: RoomPluginScope) => Promise<T>, readOnly = false) => {
     const owned = { tenantId: scope.tenantId, roomId: scope.roomId };
     roomPluginPrefix(owned);
@@ -59,12 +90,14 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
   };
   return {
     async reservePackage(scope, bytes, backendFingerprint) {
-      const validated = validateRoomPluginArtifact(bytes);
+      const validated = uploads.validate(bytes);
       validateRoomPluginSha256(backendFingerprint);
       const manifest = validated.artifact.manifest;
-      assertRoomPluginPersistedText(manifest);
+      if (manifest.schemaVersion === 1) assertRoomPluginPersistedText(manifest);
+      else validatePersistedRoomPluginManifest(manifest);
       return transact(scope, async (tx, owned) => {
         writable(tx);
+        uploads.assertWritable(manifest.schemaVersion, tx.pluginSchemaVersion);
         const existing = await tx.findVersion(manifest.id, manifest.version);
         if (existing) {
           if (existing.artifactSha256 !== validated.artifactSha256) throw new RoomPluginStorageError("plugin_version_conflict");
@@ -92,12 +125,14 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
     },
     confirmPackageUpload: (scope, id) => transact(scope, async tx => {
       const value = await requirePackage(tx, id);
+      uploads.assertWritable(value.manifest.schemaVersion, tx.pluginSchemaVersion);
       if (value.uploadSettled) return;
       if (value.state !== "reserved") throw new RoomPluginStorageError("plugin_invalid_transition");
       await tx.setUploadSettled(id);
     }),
     publishPackage: (scope, id) => transact(scope, async tx => {
       const value = await requirePackage(tx, id);
+      uploads.assertWritable(value.manifest.schemaVersion, tx.pluginSchemaVersion);
       if (!value.uploadSettled) throw new RoomPluginStorageError("plugin_upload_pending");
       if (value.state === "ready" || value.state === "cleanup-pending") return value;
       if (value.state !== "reserved") throw new RoomPluginStorageError("plugin_invalid_transition");
@@ -107,6 +142,7 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
     }),
     failPackageUpload: (scope, id) => transact(scope, async tx => {
       const value = await requirePackage(tx, id);
+      if (!tx.state.deleting) uploads.assertWritable(value.manifest.schemaVersion, tx.pluginSchemaVersion);
       // A writer-confirmed recovery may have already published the successful PUT.
       if (value.state !== "reserved") return value;
       await tx.setUploadSettled(id);
@@ -122,11 +158,15 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
       return repository.readRevision ? repository.readRevision(owned) : transact(owned, async tx => tx.state.revision, true);
     },
     async putBinding(scope, pluginId, raw, expected) {
-      const data = validateRoomPluginData(raw, { maxBytes: ROOM_PLUGIN_STORAGE_LIMITS.bindingEnvelopeBytes });
+      const maxBytes = ROOM_PLUGIN_STORAGE_LIMITS.bindingEnvelopeBytes;
+      const data = validateRoomPluginData(raw, { maxBytes: maxBytes + ROOM_PLUGIN_STORAGE_LIMITS.choiceBytes });
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new RoomPluginStorageError("plugin_invalid_binding");
       const input = data as unknown as RoomPluginBindingInput;
+      if (!input.choice) validateRoomPluginData(input, { maxBytes });
       const keys = Object.keys(input);
-      if (keys.some(key => !["packageId", "version", "artifactSha256", "enabled", "config", "approvedCapabilities", "capabilityApproval"].includes(key)) ||
+      const v2 = input.schemaVersion === 2;
+      const approvalFields = v2 ? ["schemaVersion", "bindingApproval", "choice"] : ["capabilityApproval"];
+      if (keys.some(key => !["packageId", "version", "artifactSha256", "enabled", "config", "approvedCapabilities", ...approvalFields].includes(key)) ||
         typeof input.packageId !== "string" || typeof input.version !== "string" || typeof input.enabled !== "boolean") {
         throw new RoomPluginStorageError("plugin_invalid_binding");
       }
@@ -137,10 +177,35 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
         const value = await requirePackage(tx, input.packageId);
         if (value.state !== "ready" || !value.uploadSettled) throw new RoomPluginStorageError("plugin_package_not_ready");
         if (value.pluginId !== pluginId || value.version !== input.version || value.artifactSha256 !== input.artifactSha256 ||
-          capabilities.some(capability => !value.manifest.requestedCapabilities.includes(capability))) throw new RoomPluginStorageError("plugin_invalid_binding");
-        const config = validateRoomPluginConfig(value.manifest.configSchema, input.config);
+          value.manifest.schemaVersion !== (v2 ? 2 : 1)) throw new RoomPluginStorageError("plugin_invalid_binding");
+        const manifest = value.manifest;
+        if (manifest.schemaVersion === 1 && capabilities.some(capability => !manifest.requestedCapabilities.includes(capability))) {
+          throw new RoomPluginStorageError("plugin_invalid_binding");
+        }
+        const config = validateBindingConfig(manifest, input.config);
         assertRoomPluginPersistedText(config);
-        const previous = await tx.getBinding(pluginId);
+        const bindings = await tx.listBindings();
+        const previous = bindings.find(binding => binding.pluginId === pluginId);
+        let descriptor: RoomPluginBindingDescriptor | undefined;
+        if (v2) {
+          if ((!options.bindingPolicy && !options.local) || tx.pluginSchemaVersion !== 2 || capabilities.length) {
+            throw new RoomPluginStorageError("plugin_invalid_binding");
+          }
+          const approval = input.bindingApproval;
+          // Revocation must still work when the scene or operator target has disappeared.
+          if (!input.enabled && approval === undefined && previous?.descriptor && previous.packageId === value.packageId
+            && isDeepStrictEqual(previous.config, config)) {
+            descriptor = previous.descriptor;
+          } else {
+            descriptor = options.bindingPolicy ? resolvePluginBinding(options.bindingPolicy, value)
+              : resolveLocalPlugin(value, localPolicy(tx, value.roomId, options.local?.scene, options.local?.room,
+                options.local?.external), options.local?.scene, input.choice);
+            if (!approval || Object.keys(approval).some(key => !["artifactSha256", "descriptorSha256"].includes(key))
+              || approval.artifactSha256 !== value.artifactSha256 || approval.descriptorSha256 !== bindingDescriptorSha256(descriptor)) {
+              throw new RoomPluginStorageError("plugin_capability_approval_required");
+            }
+          }
+        } else if (previous?.descriptor) throw new RoomPluginStorageError("plugin_invalid_binding");
         const gained = previous && capabilities.some(capability => !previous.approvedCapabilities.includes(capability));
         if (gained || input.capabilityApproval !== undefined) {
           const approval = input.capabilityApproval;
@@ -152,21 +217,35 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
             throw new RoomPluginStorageError("plugin_capability_approval_required");
           }
         }
-        const bindings = await tx.listBindings();
+        // The installer cannot attest a state transfer. Require explicit removal
+        // before starting another generation of the same in-memory application.
+        if (!options.bindingPolicy && input.enabled && previous &&
+            (previous.descriptor?.channels.length || descriptor?.channels.length)) {
+          throw new RoomPluginStorageError("plugin_invalid_binding");
+        }
+        if (input.enabled && descriptor?.resources.some(ref => ref.access === "write" && bindings.some(other =>
+          other.enabled && other.pluginId !== pluginId && other.descriptor?.resources.some(target =>
+            target.access === "write" && target.hostResource === ref.hostResource && target.property === ref.property)))) {
+          throw new RoomPluginStorageError("plugin_invalid_binding");
+        }
         if (input.enabled && bindings.filter(binding => binding.enabled && binding.pluginId !== pluginId).length >= ROOM_PLUGIN_LIMITS.enabledPluginsPerRoom) {
           throw new RoomPluginStorageError("plugin_quota_exceeded");
         }
         const nextRevision = advance(tx);
         await tx.saveBinding({ ...owned, packageId: value.packageId, pluginId, version: value.version, artifactSha256: value.artifactSha256,
           bindingId: previous?.bindingId ?? randomUUID(), generation: nextRevision, bindingRevision: nextRevision,
-          enabled: input.enabled, approvedCapabilities: capabilities, config });
+          enabled: input.enabled, approvedCapabilities: capabilities, config, ...(descriptor ? { descriptor } : {}) });
         await tx.saveState();
         return snapshot(tx);
       });
     },
     removeBinding: (scope, pluginId, expected) => transact(scope, async tx => {
       writable(tx); revision(tx, expected);
-      if (await tx.getBinding(pluginId)) {
+      const previous = await tx.getBinding(pluginId);
+      if (options.local?.removeV2) {
+        if (tx.pluginSchemaVersion !== 2 || !previous?.descriptor || previous.enabled) throw new RoomPluginStorageError("plugin_invalid_binding");
+      } else if (previous?.descriptor) throw new RoomPluginStorageError("plugin_invalid_binding");
+      if (previous) {
         await tx.deleteBinding(pluginId); advance(tx); await tx.saveState();
       }
       return snapshot(tx);
@@ -175,12 +254,14 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
       const value = await requirePackage(tx, id);
       if ((await tx.listBindings()).some(binding => binding.packageId === id)) throw new RoomPluginStorageError("plugin_package_bound");
       if (value.state === "reserved" || !value.uploadSettled) throw new RoomPluginStorageError("plugin_upload_pending");
+      if (value.manifest.schemaVersion !== 1 && (!options.local || tx.pluginSchemaVersion !== 2)) throw new RoomPluginStorageError("plugin_package_not_found");
       if (value.state === "deleted" || value.state === "cleanup-pending") return value;
       await tx.setPackageState(id, "cleanup-pending");
       return { ...value, state: "cleanup-pending" };
     }),
     confirmPackageDeletion: (scope, id) => transact(scope, async tx => {
       const value = await requirePackage(tx, id);
+      if (!tx.state.deleting) uploads.assertWritable(value.manifest.schemaVersion, tx.pluginSchemaVersion);
       if (value.state === "deleted") return;
       if (value.state !== "cleanup-pending") throw new RoomPluginStorageError("plugin_invalid_transition");
       if (!value.uploadSettled) throw new RoomPluginStorageError("plugin_upload_pending");

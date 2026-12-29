@@ -52,6 +52,7 @@ export function pluginHttpFixture() {
       send({ revision, packages: value.state === "deleted" ? [] : [structuredClone(value)], bindings: structuredClone(bindings) }); }
   };
   const runtime: RoomPluginRuntimeAccess = {
+    async allowsChannel() { return false; },
     async releaseSnapshot(send) { calls.push("release-snapshot"); admit();
       send({ revision, bindings: structuredClone(bindings), leaseExpiresAtMs: Math.min(Date.now() + 5000, actor.expiresAtSeconds * 1000) }); },
     async prepareBoundContent() { calls.push("prepare-content"); admit();
@@ -63,7 +64,7 @@ export function pluginHttpFixture() {
       if (revision !== saved.revision) throw new RoomPluginAccessError("plugin_binding_changed");
       send(validated.bytes); }
   };
-  const access: RoomPluginAccessFactory = { author: () => author, runtime: () => runtime, continuation: {
+  const access: RoomPluginAccessFactory = { server() { throw new Error("unexpected_server_access"); }, author: () => author, runtime: () => runtime, continuation: {
     async settleUpload(_ticket, outcome) { calls.push(`settle-${outcome}`); value.uploadSettled = true;
       if (outcome === "acked") return null;
       if (value.state === "ready") return null;

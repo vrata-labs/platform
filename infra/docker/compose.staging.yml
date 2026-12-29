@@ -60,6 +60,8 @@ services:
     environment:
       NODE_ENV: production
       ROOM_STATE_PORT: 2567
+      ROOM_PLUGIN_MOTION_FRAME_MIN_BYTES: ${ROOM_PLUGIN_MOTION_FRAME_MIN_BYTES:-0}
+      ROOM_PLUGIN_PROFILE_BYTES_PER_SECOND: ${ROOM_PLUGIN_PROFILE_BYTES_PER_SECOND:-0}
       API_INTERNAL_URL: http://api:4000
       STATE_TOKEN_SECRET: ${STATE_TOKEN_SECRET:?STATE_TOKEN_SECRET is required}
       VRATA_INTERNAL_SERVICE_TOKEN: ${VRATA_INTERNAL_SERVICE_TOKEN:?VRATA_INTERNAL_SERVICE_TOKEN is required}
@@ -153,6 +155,8 @@ services:
     restart: "no"
 
   api:
+    volumes:
+      - ${ROOM_PLUGIN_SECRET_DIR:-plugin-secrets}:/run/vrata-plugin-secrets:ro
     restart: unless-stopped
     image: ${API_IMAGE_REPO}:${IMAGE_TAG}
     networks: [default, remote-browser-internal]
@@ -221,6 +225,8 @@ services:
       ROOM_TEMPLATE_ASSET_BASE_URL: ${ROOM_TEMPLATE_ASSET_BASE_URL:-}
       VRATA_DEPLOY_SHA: ${IMAGE_TAG:-}
       ROOM_PLUGIN_ANONYMOUS_ENDPOINT: ${ROOM_PLUGIN_ANONYMOUS_ENDPOINT:-}
+      ROOM_PLUGIN_PUBLIC_INPUTS: ${ROOM_PLUGIN_PUBLIC_INPUTS:-[]}
+      ROOM_PLUGIN_SERVER_CONNECTIONS: ${ROOM_PLUGIN_SERVER_CONNECTIONS:-[]}
       SCENE_BUNDLE_PROVIDER: ${SCENE_BUNDLE_PROVIDER:-minio-default}
       FEATURE_SCENE_BUNDLE_UPLOAD: ${FEATURE_SCENE_BUNDLE_UPLOAD:-true}
       FEATURE_DOCUMENTS: ${FEATURE_DOCUMENTS:-true}
@@ -270,6 +276,7 @@ services:
       - caddy-config:/config
 
 volumes:
+  plugin-secrets:
   postgres-data:
   storage-data:
   caddy-data:

@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { SceneFloorLink } from "@vrata/shared-types";
 import type { InteractionTarget } from "./interaction-targets.js";
+import { isVisibleHit } from "./visible-hit.js";
 
 export type FloorLinkPicker = (ray: THREE.Ray, floorY: number, maxDistance: number) =>
   Extract<InteractionTarget, { kind: "floor" }> | null;
@@ -29,10 +30,10 @@ export function createFloorLinkPicker(root: THREE.Object3D | null, links?: Scene
     const level = levels.get(y);
     if (!level) return null;
     caster.ray.copy(ray); caster.far = maxDistance;
-    const hit = caster.intersectObjects([...level.keys()], false)[0];
+    const hit = caster.intersectObjects([...level.keys()], false).find(isVisibleHit);
     if (!hit) return null;
     caster.far = hit.distance - 0.005;
-    if (caster.intersectObjects(meshes, false).some(other => !level.has(other.object))) return null;
+    if (caster.intersectObjects(meshes, false).some(other => !level.has(other.object) && isVisibleHit(other))) return null;
     return { kind: "floor", point: hit.point, destination: level.get(hit.object)!.destination };
   };
 }

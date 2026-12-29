@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { required } from "./check-plugin-coverage.mjs";
 import { assignShards, DEFAULT_SECONDS, listSpecs, readWeights } from "./e2e-shard.mjs";
 
 const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
@@ -12,6 +13,7 @@ test("every local e2e spec runs in exactly one CI shard", () => {
   assert(specs.includes("tests/e2e/room-plugin-auto-seat.spec.ts"), "the auto-seat race scenario must reach CI");
   const shards = assignShards(specs, readWeights(), total);
   const assigned = shards.flatMap(shard => shard.specs).sort();
+  for (const file of Object.keys(required)) assert(assigned.includes(`tests/e2e/${file}`), file);
   assert.deepEqual(assigned, specs);
   assert.equal(new Set(assigned).size, assigned.length);
   assert(shards.every(shard => shard.specs.length > 0));

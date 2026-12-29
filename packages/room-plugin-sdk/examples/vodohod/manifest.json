@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 2,
+  "sdkApiVersion": 2,
+  "id": "vodohod.bridge",
+  "version": "1.0.0",
+  "displayName": "Водоход",
+  "configSchema": {},
+  "capabilities": [
+    { "name": "instruments", "capability": "view.ui", "access": "write", "version": 1, "required": true },
+    { "name": "controls", "capability": "input.ui", "access": "read", "version": 1, "required": true },
+    { "name": "read", "capability": "shared.snapshot.read", "access": "read", "version": 1, "required": true },
+    { "name": "write", "capability": "shared.command.send", "access": "write", "version": 1, "required": true },
+    { "name": "voyage", "capability": "motion.stream.read", "access": "read", "version": 1, "required": true },
+    { "name": "hull", "capability": "motion.bind", "resource": "voyage", "access": "write", "version": 1, "required": true }
+  ],
+  "channels": [{
+    "name": "voyage", "owner": "external", "connection": "navigation", "protocolVersion": 2, "stateVersion": 1,
+    "commands": [{
+      "name": "mark", "schemaVersion": 1,
+      "payloadSchema": { "type": "number", "minimum": 0, "maximum": 9007199254740991 }
+    }],
+    "publicSnapshot": { "schemaVersion": 1, "schema": {
+      "type": "object", "required": ["speed", "depth", "marks"],
+      "properties": {
+        "speed": { "type": "number", "minimum": 0, "maximum": 10 },
+        "depth": { "type": "number", "minimum": 0, "maximum": 100 },
+        "marks": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    } }
+  }]
+}

@@ -136,7 +136,7 @@ export async function activateSurfaceHandler(pool: Pool, observedGeneration: str
   });
 }
 
-async function isCurrentHandler(client: PoolClient, generation: string, instanceId?: string): Promise<boolean> {
+export async function isCurrentHandler(client: PoolClient, generation: string, instanceId?: string): Promise<boolean> {
   // Take the lock even when the generation may be stale. A successful read
   // and any dependent write commit on the same side of handler replacement.
   const { rows } = await client.query<{ generation: string; instance_id: string }>(

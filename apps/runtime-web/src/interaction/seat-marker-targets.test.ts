@@ -36,6 +36,9 @@ test("occupied/current collider blocks floor fall-through and stale forced-seat 
     // The invisible target remains in the hit list; removing it would expose the floor.
     assert.equal(resolveSeatMarkerTarget(input)?.seatAnchor.id, "seat");
     assert.deepEqual(resolveInteractionTargetFromRay(input), { kind: "none" });
+    assert.deepEqual(resolveInteractionTargetForRay({ ...input,
+      pickScene: ray => ({ kind: "scene-pick", point: ray.at(3, new THREE.Vector3()), actions: [] })
+    }), { kind: "none" });
     assert.deepEqual(resolveInteractionTargetForRay({ ...input, forcedSeatId: "seat" }), { kind: "none" });
     const planner = createInteractionCommandPlanner();
     assert.deepEqual(planner.plan({

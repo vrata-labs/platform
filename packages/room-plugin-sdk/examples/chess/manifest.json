@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 2,
+  "sdkApiVersion": 2,
+  "id": "chess.puzzle",
+  "version": "1.0.0",
+  "displayName": "Chess: Fool's mate",
+  "configSchema": {},
+  "capabilities": [
+    { "name": "boardView", "capability": "view.ui", "access": "write", "version": 1, "required": true },
+    { "name": "moves", "capability": "input.ui", "access": "read", "version": 1, "required": true },
+    { "name": "position", "capability": "shared.snapshot.read", "access": "read", "version": 1, "required": true },
+    { "name": "play", "capability": "shared.command.send", "access": "write", "version": 1, "required": true },
+    { "name": "rules", "capability": "room.execute", "access": "write", "version": 1, "required": true }
+  ],
+  "channels": [{
+    "name": "board", "owner": "room", "stateVersion": 1,
+    "commands": [{
+      "name": "move", "schemaVersion": 1,
+      "payloadSchema": { "type": "enum", "values": ["g2g4", "g2g5", "d8h4"] }
+    }],
+    "publicSnapshot": { "schemaVersion": 1, "schema": { "type": "string", "minBytes": 1, "maxBytes": 128 } }
+  }]
+}

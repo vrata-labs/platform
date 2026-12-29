@@ -1,9 +1,13 @@
 export async function verifySceneBytes(bytes: ArrayBuffer, expectedSha256: string, kind: "manifest" | "asset" | "audio"): Promise<void> {
   if (!/^[a-f0-9]{64}$/.test(expectedSha256)) throw new Error("invalid_scene_integrity");
+  const actual = await sceneDigest(bytes);
+  if (actual !== expectedSha256) throw new Error(`scene_${kind}_checksum_mismatch`);
+}
+
+export async function sceneDigest(bytes: ArrayBuffer): Promise<string> {
   if (!globalThis.crypto?.subtle) throw new Error("scene_integrity_crypto_unavailable");
   const digest = await crypto.subtle.digest("SHA-256", bytes);
-  const actual = [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join("");
-  if (actual !== expectedSha256) throw new Error(`scene_${kind}_checksum_mismatch`);
+  return [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join("");
 }
 
 export function assertSelfContainedGlb(bytes: ArrayBuffer): void {

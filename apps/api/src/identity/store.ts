@@ -347,6 +347,7 @@ export function createRoomIdentityStorage(persistence: IdentityPersistence, now 
         const roomAdministratorAssignmentId = state.roomAdministratorAssignments?.get(identity.identityId);
         const runtimeAssignmentId = runtimeRoomAdministratorAssignment(state, identity);
         return { identity, authority: state.authority, role, permissions: getRoomPermissions(role), isOwner: isRuntimeOwner(state, identity.identityId),
+          roomInstance: state.mediaIncarnation,
           ...(state.roomAdministratorRevision === undefined ? {} : { roomAdministratorRevision: state.roomAdministratorRevision }),
           ...(runtimeAssignmentId ? { roomAdministratorAssignmentId: runtimeAssignmentId }
             : roomAdministratorAssignmentId ? { isRoomPageAdministrator: true } : {}) };

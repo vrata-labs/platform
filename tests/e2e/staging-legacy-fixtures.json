@@ -1,4 +1,10 @@
 {
+  "plugin-assembly": "meeting-room-basic",
+  "plugin-machine": "meeting-room-basic",
+  "plugin-motion": "meeting-room-basic",
+  "plugin-profile-plain": "meeting-room-basic",
+  "plugin-profile-anchor": "meeting-room-basic",
+  "plugin-profile-external": "meeting-room-basic",
   "pdf": "meeting-room-basic",
   "documents": "meeting-room-basic",
   "voice": "meeting-room-basic",

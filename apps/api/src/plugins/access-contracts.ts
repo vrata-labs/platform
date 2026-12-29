@@ -1,5 +1,7 @@
+import type { LocalPluginPolicy, RoomPluginV2Manifest } from "@vrata/room-plugin-sdk";
+import type { PluginScene } from "./local-binding.js";
 import type { RoomIdentityProof } from "../identity/contracts.js";
-import type { RoomPluginBindingInput, RoomPluginBindings, RoomPluginPackage, RoomPluginScope, StoredRoomPluginBinding } from "./contracts.js";
+import type { RoomPluginAccessRole, RoomPluginBindingInput, RoomPluginBindings, RoomPluginPackage, RoomPluginScope, StoredRoomPluginBinding } from "./contracts.js";
 
 /** Server-verified admission only. Body/query role, IDs or deadlines are never actors. */
 export interface RoomPluginSessionActor {
@@ -7,6 +9,8 @@ export interface RoomPluginSessionActor {
   proof: RoomIdentityProof;
   expiresAtSeconds: number;
   roomAdministratorAssignmentId?: string;
+  /** Resolved by Identity v2, never copied from the plugin request. */
+  serverAuthority?: Pick<import("../identity/effect-write-guard.js").RoomEffectActor, "role" | "isOwner"> & { revision: number };
 }
 export interface RoomPluginAdministratorActor {
   actorType: "administrator";
@@ -47,8 +51,10 @@ export interface RoomPluginContentTicket {
   readonly binding: Readonly<StoredRoomPluginBinding>;
   readonly revision: number;
 }
-export interface RoomPluginAuthorLibrary extends RoomPluginBindings { packages: RoomPluginPackage[] }
+export interface RoomPluginAuthorLibrary extends RoomPluginBindings { local?: LocalPluginPolicy; packages: RoomPluginPackage[] }
 export interface RoomPluginRuntimeSnapshot extends RoomPluginBindings {
+  local?: Map<string, { clientSha256: string; shared?: { name: string; commands: string[]; motion?: string }[];
+    scene?: { manifestSha256: string; assetSha256: string } }>;
   /** Computed at fenced release, bounded by the original session deadline. */
   leaseExpiresAtMs: number;
 }
@@ -58,18 +64,24 @@ export interface RoomPluginAuthorAccess {
   authorize(): Promise<string | void>;
   reservePackage(bytes: Uint8Array, backendFingerprint: string): Promise<RoomPluginUploadTicket>;
   publishPackage(ticket: RoomPluginUploadTicket): Promise<RoomPluginPackage>;
-  putBinding(pluginId: string, input: RoomPluginBindingInput, expectedRevision: number): Promise<RoomPluginBindings>;
-  removeBinding(pluginId: string, expectedRevision: number): Promise<RoomPluginBindings & {
+  putBinding(pluginId: string, input: RoomPluginBindingInput, expectedRevision: number, scene?: PluginScene, generation?: string | null): Promise<RoomPluginBindings>;
+  removeBinding(pluginId: string, expectedRevision: number, format?: 1 | 2): Promise<RoomPluginBindings & {
     previous?: Pick<StoredRoomPluginBinding, "version" | "artifactSha256">;
   }>;
-  beginPackageDeletion(packageId: string): Promise<RoomPluginCleanupTicket>;
-  releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined): Promise<void>;
+  beginPackageDeletion(packageId: string, format?: 1 | 2): Promise<RoomPluginCleanupTicket>;
+  releaseLibrary(send: (library: RoomPluginAuthorLibrary) => undefined, scene?: PluginScene, generation?: string | null): Promise<void>;
 }
-export interface RoomPluginRuntimeAccess {
-  releaseSnapshot(send: (snapshot: RoomPluginRuntimeSnapshot) => undefined): Promise<void>;
+export interface RoomPluginContentAccess<T> {
   prepareBoundContent(packageId: string): Promise<RoomPluginContentTicket>;
-  /** Validates a private byte copy, then rechecks session/tuple at synchronous release. */
-  releaseBoundContent(ticket: RoomPluginContentTicket, bytes: Uint8Array, send: (validatedBytes: Uint8Array) => undefined): Promise<void>;
+  /** Validates the private object, then rechecks admission before synchronous delivery of only T. */
+  releaseBoundContent(ticket: RoomPluginContentTicket, bytes: Uint8Array, send: (part: T) => undefined): Promise<void>;
+}
+export interface RoomPluginRuntimeAccess extends RoomPluginContentAccess<Uint8Array> {
+  client?(bindingId: string, generation: number): RoomPluginContentAccess<{ bytes: Uint8Array; clientPartSha256: string }>;
+  /** Point-in-time decision only; never a transferable grant. */
+  allowsChannel(pluginId: string, bindingId: string, generation: number,
+    action: import("./access-policy.js").PluginChannelAction): Promise<boolean>;
+  releaseSnapshot(send: (snapshot: RoomPluginRuntimeSnapshot) => undefined, withShared?: boolean, withExternal?: boolean): Promise<void>;
 }
 /** Continuations can settle/clean an admitted operation; they cannot publish or bind. */
 export interface RoomPluginContinuation {
@@ -77,8 +89,43 @@ export interface RoomPluginContinuation {
   abandonUnpublished(ticket: RoomPluginUploadTicket): Promise<RoomPluginCleanupTicket | null>;
   confirmDeletion(ticket: RoomPluginCleanupTicket): Promise<void>;
 }
+export class PluginHandlerReplaced extends Error {}
+export type PluginHandler = { instanceId: string; generation: string } | null;
+export interface ServerPluginSnapshot {
+  roomInstance: string;
+  revision: number;
+  leaseExpiresAtMs: number;
+  installedBindingIds: string[];
+  bindings: Array<Pick<StoredRoomPluginBinding, "bindingId" | "generation" | "packageId" | "artifactSha256" | "config">
+    & { manifest: RoomPluginV2Manifest; roomSha256?: string; descriptorSha256: string; externalCommandEnabled?: true;
+      channels: { name: string; readers: RoomPluginAccessRole[]; commands: { name: string; roles: RoomPluginAccessRole[] }[] }[] }>;
+}
+export type ServerPluginAction =
+  | { kind: "command"; channel: string; operation: string }
+  | { kind: "subscribe"; channel: string }
+  | { kind: "outcome"; channel: string; senderIdentityId: string };
+export interface ServerPluginAuthorization {
+  roomInstance: string;
+  bindingId: string;
+  generation: number;
+  revision: number;
+  packageId: string;
+  artifactSha256: string;
+  descriptorSha256: string;
+  leaseExpiresAtMs: number;
+  action: ServerPluginAction;
+}
 export interface RoomPluginAccessFactory {
-  author(actor: RoomPluginAuthorActor): RoomPluginAuthorAccess;
-  runtime(actor: RoomPluginSessionActor): RoomPluginRuntimeAccess;
+  server(actor: RoomPluginSessionActor, handler: PluginHandler, scene?: PluginScene): {
+    authorize(request: ServerPluginAuthorization, capture?: (target: import("./external-reader.js").ExternalRead) => void,
+      phase?: "external-result"): Promise<boolean>;
+    snapshot(send: (value: ServerPluginSnapshot) => undefined): Promise<void>;
+    module(target: { roomInstance: string; bindingId: string; generation: number; revision: number; leaseExpiresAtMs: number }):
+      RoomPluginContentAccess<{ bytes: Uint8Array; roomSha256: string }>;
+  };
+  readonly uploadPolicy?: import("./storage.js").RoomPluginUploadPolicy;
+  author(actor: RoomPluginAuthorActor, client?: { shared: boolean; external: boolean }): RoomPluginAuthorAccess;
+  /** undefined skips scene lookup (v1); null means v2 could not obtain an inventory. */
+  runtime(actor: RoomPluginSessionActor, scene?: PluginScene | null): RoomPluginRuntimeAccess;
   readonly continuation: RoomPluginContinuation;
 }

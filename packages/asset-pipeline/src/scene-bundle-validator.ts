@@ -1,7 +1,7 @@
 /// <reference path="./gltf-validator.d.ts" />
 import { constants as fsConstants } from "node:fs";
 import { createHash } from "node:crypto";
-import { isFloorPoint, isSceneFloorAreas, isSceneFloorLinks, isWalkablePoint } from "@vrata/shared-types";
+import { checkSceneGlb, isSceneResources, parseGlbJson, isFloorPoint, isSceneFloorAreas, isSceneFloorLinks, isWalkablePoint } from "@vrata/shared-types";
 import { isSceneAudioWav, isSceneEffects, SCENE_AUDIO_MAX_BYTES, type SceneAudioPath } from "@vrata/shared-types";
 import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -229,33 +229,6 @@ function readZipEntry(buffer: Buffer, entry: ZipEntry, maxOutputLength?: number,
   throw new Error(`unsupported_zip_compression:${entry.compressionMethod}`);
 }
 
-function parseGlbJson(buffer: Buffer, validateChunks = false): unknown {
-  if (buffer.byteLength < 20
-    || buffer.readUInt32LE(0) !== 0x46546c67
-    || buffer.readUInt32LE(4) !== 2
-    || buffer.readUInt32LE(8) !== buffer.byteLength) {
-    throw new Error("invalid_glb_header");
-  }
-  let offset = 12;
-  let result: unknown;
-  while (offset + 8 <= buffer.byteLength) {
-    const chunkLength = buffer.readUInt32LE(offset);
-    const chunkType = buffer.readUInt32LE(offset + 4);
-    const chunkStart = offset + 8;
-    const chunkEnd = chunkStart + chunkLength;
-    if (chunkEnd > buffer.byteLength || (validateChunks && chunkLength % 4 !== 0)) throw new Error("invalid_glb_chunk");
-    if (chunkType === 0x4e4f534a) {
-      if (validateChunks && offset !== 12) throw new Error("invalid_glb_json_chunk");
-      result = JSON.parse(buffer.subarray(chunkStart, chunkEnd).toString("utf8").replace(/[\0 ]+$/, ""));
-      if (!validateChunks) return result;
-    }
-    offset = chunkEnd;
-  }
-  if (validateChunks && offset !== buffer.byteLength) throw new Error("invalid_glb_chunk");
-  if (result !== undefined) return result;
-  throw new Error("missing_glb_json_chunk");
-}
-
 async function validateBakedPbrAsset(repositoryPath: string, readAsset: () => Promise<Buffer>,
   hasAsset: (path: string) => boolean | Promise<boolean>): Promise<SceneBundleValidationIssue[]> {
   const extension = extname(repositoryPath).toLowerCase();
@@ -476,7 +449,7 @@ export function unpackPersonalScene(zip: Buffer): { manifest: Buffer; model: Buf
     audio.set(path, bytes);
   }
   const model = read("scene.glb", defaultMaxMainAssetBytes);
-  const glb = parseGlbJson(model);
+  const glb = meta.sceneResources === undefined ? parseGlbJson(model) : checkSceneGlb(meta, model).json;
   if (!isRecord(glb) || ![glb.buffers, glb.images].every(list => list === undefined ||
       Array.isArray(list) && list.every(entry => isRecord(entry) && entry.uri === undefined))) {
     throw new Error("private_scene_must_be_self_contained");
@@ -560,6 +533,9 @@ function validateManifestShape(input: unknown, issues: SceneBundleValidationIssu
 
   if (input.renderMode !== undefined && input.renderMode !== "default" && input.renderMode !== "clean") {
     issues.push(issue("error", "scene.json#/renderMode", "invalid_scene_bundle_render_mode", "renderMode must be default or clean."));
+  }
+  if (input.sceneResources !== undefined && (!isSceneResources(input.sceneResources) || !normalizedGlbPath?.endsWith(".glb"))) {
+    issues.push(issue("error", "scene.json#/sceneResources", "invalid_scene_resources", "Resources must declare named GLB nodes, actions and property units."));
   }
   if (input.sceneEffects !== undefined && (!isSceneEffects(input.sceneEffects) || !String(input.glbPath).endsWith(".glb"))) {
     issues.push(issue("error", "scene.json#/sceneEffects", "invalid_scene_effects", "Effects must bind named assets in the bundle GLB."));
@@ -862,7 +838,7 @@ export function catalogSceneModelPath(manifest: unknown): string | null {
 }
 
 export async function isCatalogSceneModel(path: string, bytes: Buffer,
-  readResource: (uri: string) => Promise<Uint8Array>): Promise<boolean> {
+  readResource: (uri: string) => Promise<Uint8Array>, manifest?: unknown): Promise<boolean> {
   try {
     const extension = extname(path).toLowerCase();
     if (extension === ".fbx") {
@@ -870,7 +846,7 @@ export async function isCatalogSceneModel(path: string, bytes: Buffer,
       return header.startsWith("Kaydara FBX Binary  \0\x1a\0") || /^;\s*FBX\s+[\d.]+\s+project file/i.test(header);
     }
     const format = extension === ".glb" ? "glb" : "gltf";
-    if (format === "glb") parseGlbJson(bytes, true);
+    if (format === "glb") checkSceneGlb(manifest ?? {}, bytes);
     const result = await validateBytes(bytes, { format, externalResourceFunction: readResource });
     return result.issues.numErrors === 0;
   } catch {
@@ -904,7 +880,7 @@ export async function inspectRoomSceneZip(zip: Buffer, custom: boolean,
       if (bytes.length > SCENE_AUDIO_MAX_BYTES || !validSceneAudio(bytes, hash)) throw new Error("invalid_scene_audio");
     }
     const model = files.get(glbPath)!;
-    const gltf = parseGlbJson(model, true);
+    const { json: gltf } = checkSceneGlb(manifest, model);
     if (!isRecord(gltf) || !isRecord(gltf.asset) || gltf.asset.version !== "2.0") throw new Error("invalid_scene_bundle_glb");
     // The browser must not fetch buffers or textures outside the archive.
     if (![gltf.buffers, gltf.images].every(list => list === undefined ||
@@ -1054,6 +1030,12 @@ export async function validateSceneBundlePath(inputPath: string, options: SceneB
         stats.mainAssetBytes = info.size;
         if (info.size > (options.maxMainAssetBytes ?? defaultMaxMainAssetBytes)) {
           issues.push(issue("error", reference.path, "scene_asset_too_large", `Scene asset is ${info.size} bytes, over the ${options.maxMainAssetBytes ?? defaultMaxMainAssetBytes} byte limit.`));
+        } else if (isRecord(manifest) && manifest.sceneResources !== undefined && isSceneResources(manifest.sceneResources)) {
+          try {
+            checkSceneGlb(manifest, await readFile(absolutePath));
+          } catch {
+            issues.push(issue("error", "scene.json#/sceneResources", "invalid_scene_resources", "Resources must resolve to unambiguous, available properties in the active GLB scene."));
+          }
         }
       }
     } catch {

@@ -164,7 +164,7 @@ export interface RoomIdentityStorage {
   /** Selected participants are read in the same snapshot as the room authority (at most 4096). */
   screenSourceAuthority(scope: RoomIdentityScope, participantIds?: readonly string[]): Promise<RoomScreenSourceAuthority | null>;
   mediaIncarnation(scope: RoomIdentityScope): Promise<string | null>;
-  resolve(proof: RoomIdentityProof): Promise<Omit<RoomIdentityView, "slots"> | null>;
+  resolve(proof: RoomIdentityProof): Promise<(Omit<RoomIdentityView, "slots"> & { roomInstance?: string }) | null>;
   resolveView(proof: RoomIdentityProof): Promise<RoomIdentityView | null>;
   claimHost(proof: RoomIdentityMutationProof, expectedRevision: number): Promise<RoomIdentityAuthority>;
   assignFirstOwner(scope: RoomIdentityScope, actor: RoomIdentityActor, participantId: string, expectedRevision: number):

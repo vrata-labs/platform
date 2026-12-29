@@ -12,6 +12,7 @@ RUN pnpm prune --prod --config.confirmModulesPurge=false --config.node-linker=ho
 
 FROM node:22-bookworm-slim AS runtime
 LABEL io.vrata.identity-protocol-floor-guard="1"
+LABEL io.vrata.room-plugin-formats="1,2"
 LABEL io.vrata.room-record-reader="2"
 LABEL io.vrata.frame-token-codec="2"
 LABEL io.vrata.media-identity-codec="2"
@@ -26,6 +27,8 @@ COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/apps/api/package.json ./apps/api/package.json
 COPY --from=build /app/apps/api/dist ./apps/api/dist
+COPY --from=build /app/tools/seed-staging-template-fixtures.mjs ./tools/
+COPY --from=build /app/tests/e2e/staging-legacy-fixtures.json ./tests/e2e/
 COPY --from=build /app/packages/shared-types/package.json ./packages/shared-types/package.json
 COPY --from=build /app/packages/shared-types/dist ./packages/shared-types/dist
 COPY --from=build /app/packages/shared-types/package.json ./node_modules/@vrata/shared-types/package.json

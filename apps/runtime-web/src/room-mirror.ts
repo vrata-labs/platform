@@ -152,6 +152,8 @@ export function createRoomMirror(scene: THREE.Scene, anchor: SceneBundleMirrorAn
 
   return {
     render,
+    // The shader discards the whole surface when no eye has a reflection.
+    get activeSurface() { return textures.size ? surface : undefined; },
     getRenderState: () => ({ passes, views: textures.size, targets: targets.size, width, height }),
     dispose() {
       if (disposed) return;

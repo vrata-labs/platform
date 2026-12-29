@@ -9,6 +9,10 @@ const POSTGRES_INIT_ADVISORY_LOCK_SQL = "select pg_advisory_lock(hashtextextende
 const POSTGRES_INIT_ADVISORY_UNLOCK_SQL = "select pg_advisory_unlock(hashtextextended('vrata:postgres-storage-init:v1', 0)) as unlocked";
 
 export interface PostgresStorageInitHooks {
+freshBootstrap?: {
+  requireEmpty(client: PoolClient): Promise<void>;
+  activate(client: PoolClient): Promise<void>;
+};
 installRoomExtensions(client: PoolClient): Promise<void>;
 installManagedRoomExtensions?(client: PoolClient): Promise<void>;
 seed(client: PoolClient): Promise<void>;
@@ -26,7 +30,9 @@ export async function initializePostgresStorage(pool: Pool, hooks: PostgresStora
     lockAcquired = true;
     await client.query("begin");
     transactionStarted = true;
+    await hooks.freshBootstrap?.requireEmpty(client);
     await initWithClient(client, hooks);
+    await hooks.freshBootstrap?.activate(client);
     await client.query("commit");
     transactionStarted = false;
   } catch (error) {
@@ -49,7 +55,7 @@ export async function initializePostgresStorage(pool: Pool, hooks: PostgresStora
 }
 
 async function initWithClient(client: PoolClient, hooks: PostgresStorageInitHooks): Promise<void> {
-  await ensurePostgresStorageSchema(client, hooks.installRoomExtensions);
+  await ensurePostgresStorageSchema(client, hooks.installRoomExtensions, !!hooks.freshBootstrap);
   await ensureTemplateVersionBaseConstraints(client);
   await hooks.seed(client);
   await hooks.validateStoredTemplateVersions(client);

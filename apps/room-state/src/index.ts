@@ -32,9 +32,14 @@ import {
   type RoomRole
 } from "@vrata/shared-types";
 import { getRoomSessionTokenSecret, isRotatedDevelopmentSession, verifyRoomSessionToken } from "@vrata/shared-types/session-token";
-import { createIdentityProtocolReader, guardLegacySocket, SocketAuthorityError, type ReadIdentityProtocolPolicy } from "./identity-boundary.js";
+import { createIdentityProtocolReader, decodeSocketMessage, guardLegacySocket, SocketAuthorityError, type ReadIdentityProtocolPolicy } from "./identity-boundary.js";
 import { createRoomSessionV2Verifier, latestVerifiedRoomSession, latestVerifiedParticipantAuthority,
   type VerifiedParticipantAuthority, type VerifiedRoomSessionV2 } from "./identity-v2-session.js";
+import { createConfigurationReader } from "./plugins/configuration.js";
+import { createRoomBindings } from "./plugins/room-bindings.js";
+import { createPluginMessages, limitProfileWrites, motionFrameMinBytes, observeProfileQueue, profileWriteRate,
+  sendRoomFrame, sendRoomSnapshot } from "./plugins/messages.js";
+import { ROOM_PLUGIN_EXECUTION_PATH, ROOM_PLUGIN_SOCKET_VERSION } from "@vrata/room-plugin-sdk";
 import { createDocumentSurfaceGuard, guardedSelectAssignment, guardedStopBinding, SurfaceGuardUnavailable, SurfaceHandlerReplaced,
   SurfaceAdministratorDenied, SurfaceSelectionChanged, surfaceGuardInternalPath, type DelegatedSurfaceEffect } from "./document-surface-guard.js";
 
@@ -515,12 +520,12 @@ function ensureRoom(server: RoomStateServer, roomId: string): RoomState {
   return room;
 }
 
-function broadcastRoom(server: RoomStateServer, roomId: string): void {
+function broadcastRoom(server: RoomStateServer, roomId: string, presenceOnly = false): void {
   const room = server.rooms.get(roomId);
   const payload = JSON.stringify({ type: "room_state", serverTimeMs: Date.now(), capabilities: { surfaceStopRevision: 1, seatCommandCorrelation: 1, whiteboardResume: 1 }, room: room ? serializeRoomState(room) : null });
   for (const client of server.clients.get(roomId) ?? []) {
     if (client.readyState === client.OPEN) {
-      client.send(payload);
+      sendRoomSnapshot(client, payload, presenceOnly);
     }
   }
 }
@@ -537,13 +542,7 @@ function getRoomReliableStates(server: RoomStateServer, roomId: string): Map<str
 
 function sendToSocket(socket: WebSocket, payload: unknown): void {
   if (socket.readyState === socket.OPEN) {
-    socket.send(JSON.stringify(payload));
-  }
-}
-
-function broadcastToRoom(server: RoomStateServer, roomId: string, payload: unknown): void {
-  for (const client of server.clients.get(roomId) ?? []) {
-    sendToSocket(client, payload);
+    sendRoomFrame(socket, JSON.stringify(payload));
   }
 }
 
@@ -654,7 +653,7 @@ export function applyParticipantUpdate(server: RoomStateServer, roomId: string, 
     ...nextState,
     serverTimeMs: Date.now()
   }));
-  broadcastRoom(server, roomId);
+  broadcastRoom(server, roomId, true);
 }
 
 export function applyPrivilegedRoomCommand(server: RoomStateServer, roomId: string, participantId: string, permission: RoomPermission): PrivilegedRoomCommandResultPayload {
@@ -902,11 +901,19 @@ export function applyAvatarReliableState(server: RoomStateServer, roomId: string
     ...reliableState,
     participantId
   };
-  getRoomReliableStates(server, roomId).set(participantId, sanitizedState);
-  broadcastToRoom(server, roomId, {
-    type: "avatar_reliable_state",
-    reliableState: sanitizedState
-  });
+  const states = getRoomReliableStates(server, roomId);
+  const previous = states.get(participantId);
+  states.set(participantId, sanitizedState);
+  // Presence renews updatedAt even when nothing visible changed. Always echo
+  // to the sender and deliver every transition, including a return to a prior state.
+  const repeated = previous && previous.avatarId === sanitizedState.avatarId &&
+    previous.recipeVersion === sanitizedState.recipeVersion && previous.inputMode === sanitizedState.inputMode &&
+    previous.seated === sanitizedState.seated && previous.seatId === sanitizedState.seatId &&
+    previous.muted === sanitizedState.muted && previous.audioActive === sanitizedState.audioActive;
+  for (const client of server.clients.get(roomId) ?? []) {
+    if (repeated && client.bufferedAmount && server.socketParticipants.get(client)?.participantId !== participantId) continue;
+    sendToSocket(client, { type: "avatar_reliable_state", reliableState: sanitizedState });
+  }
 }
 
 export function applySeatClaim(server: RoomStateServer, roomId: string, participantId: string, seatId: string): SeatClaimResultPayload {
@@ -968,11 +975,9 @@ export function relayAvatarPoseFrame(server: RoomStateServer, roomId: string, pa
   if (!isCompactPoseFramePayload(poseFrame)) {
     throw new Error("invalid_avatar_pose_preview");
   }
-  broadcastToRoom(server, roomId, {
-    type: "avatar_pose_preview",
-    participantId,
-    poseFrame
-  });
+  for (const client of server.clients.get(roomId) ?? []) {
+    if (!client.bufferedAmount) sendToSocket(client, { type: "avatar_pose_preview", participantId, poseFrame });
+  }
 }
 
 function getRemoteBrowserInternalUrl(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -1208,6 +1213,8 @@ function stopRemoteBrowserSession(server: RoomStateServer, object: MediaObjectIn
 }
 
 export function startRoomStateService(port = Number.parseInt(process.env.ROOM_STATE_PORT ?? "2567", 10), dependencies: { readIdentityPolicy?: ReadIdentityProtocolPolicy } = {}) {
+  const minMotionBytes = motionFrameMinBytes(process.env.ROOM_PLUGIN_MOTION_FRAME_MIN_BYTES);
+  const profileRate = profileWriteRate(process.env.ROOM_PLUGIN_PROFILE_BYTES_PER_SECOND);
   getStateTokenSecret();
   const configuredApiUrl = process.env.API_INTERNAL_URL?.trim();
   const internalToken = getInternalServiceToken();
@@ -1224,12 +1231,14 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
   // With no explicit endpoint or service token, keep standalone development mutations local.
   const surfaceGuard = createDocumentSurfaceGuard({ baseUrl: internalToken ? apiBaseUrl : configuredApiUrl, token: internalToken,
     onReplaced: () => {
+      plugins.dispose();
       for (const roomClients of authority.clients.values()) {
         for (const socket of roomClients) socket.close(1012, "room_state_replaced");
       }
     }
   });
   authority.surfaceGuard = surfaceGuard;
+  const plugins = createRoomBindings(createConfigurationReader({ baseUrl: apiBaseUrl, internalToken, guard: surfaceGuard }));
   void surfaceGuard.warmUp().catch(() => undefined); // API may start after room-state; the next use retries registration.
   const guardedMutation = <T>(roomId: string, project: (room: RoomState | undefined) => RoomState | undefined, commit: () => T,
     options?: Parameters<typeof surfaceGuard.mutate>[4]) =>
@@ -1286,6 +1295,12 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
       if (request.method === "GET" && url.pathname === "/metrics") {
         text(response, 200, roomStateMetricsText(authority));
         return;
+      }
+      if (request.method === "GET" && url.pathname === ROOM_PLUGIN_EXECUTION_PATH) {
+        if (!internalToken || !isAuthorizedInternalRequest(request)) return json(response, 403, { error: "forbidden" });
+        const handler = await surfaceGuard.registration().catch(() => undefined);
+        if (handler === undefined) return json(response, 503, { error: "unavailable" });
+        return json(response, 200, { socketVersion: ROOM_PLUGIN_SOCKET_VERSION, generation: handler?.generation ?? null });
       }
       if (request.method === "GET" && url.pathname === surfaceGuardInternalPath) {
         if (!isAuthorizedInternalRequest(request)) return json(response, 403, { error: "forbidden" });
@@ -1430,10 +1445,27 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
       if (admission) return guardedMutation(roomId, room => room, apply, { alive, delegatedEffect: () => admission });
       apply();
     };
-    const dispatch = async (raw: RawData, receivedAssignmentId?: string) => {
+    let pluginSession: ReturnType<typeof plugins.join>;
+    const pluginMessages = createPluginMessages(socket, minMotionBytes);
+    const queueProfile = profileRate && v2 ? observeProfileQueue(socket) : undefined;
+    const closeSocket = (code: number, reason: string) => {
+      pluginSession?.close();
+      socket.close(code, reason);
+    };
+    const dispatch = async (raw: RawData, receivedAssignmentId: string | undefined, receivedAtMs: number) => {
+      let text: string, parsed: unknown;
       try {
-        const payload = JSON.parse(String(raw)) as {
+        text = decodeSocketMessage(raw);
+        parsed = JSON.parse(text);
+      } catch {
+        // JSON syntax errors can include excerpts from private commands.
+        logEvent({ service: "room-state", errorCode: "invalid_socket_json", roomId, participantId });
+        return;
+      }
+      try {
+        const payload = parsed as {
           type?: string;
+          probeId?: unknown;
           participant?: Partial<PresenceState>;
           reliableState?: unknown;
           poseFrame?: unknown;
@@ -1449,6 +1481,19 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
           effectId?: unknown;
           versionId?: unknown;
         };
+        if (payload.type === "profile_queue" && queueProfile) {
+          sendToSocket(socket, queueProfile());
+          return;
+        }
+        if (payload.type === "room_clock") {
+          const probeId = Number.isSafeInteger(payload.probeId) ? payload.probeId : undefined;
+          sendToSocket(socket, { type: "room_clock", probeId, receivedAtMs, serverTimeMs: Date.now() });
+          return;
+        }
+        if (payload.type === "room_plugin") {
+          pluginMessages(payload, text, pluginSession, receivedAssignmentId);
+          return;
+        }
         if (payload.type === "participant_update") {
           const participant = payload.participant;
           if (participant) await applyAdmissionMutation(() => applyParticipantUpdate(authority, roomId, { ...participant, participantId }));
@@ -1659,15 +1704,15 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
         }
       } catch (error) {
         if (error instanceof SurfaceAdministratorDenied) {
-          socket.close(1008, "invalid_session_token");
+          closeSocket(1008, "invalid_session_token");
           return;
         }
         if (error instanceof SurfaceHandlerReplaced) {
-          socket.close(1012, "room_state_replaced");
+          closeSocket(1012, "room_state_replaced");
           return;
         }
         if (error instanceof SurfaceGuardUnavailable) {
-          socket.close(1013, "surface_guard_unavailable");
+          closeSocket(1013, "surface_guard_unavailable");
           return;
         }
         logEvent({
@@ -1681,10 +1726,16 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
         });
       }
     };
-    const onDenied = (event: { code: number; reason: string; queuedMessages: number; queuedBytes: number; errorKind?: string }) =>
+    const onDenied = (event: { code: number; reason: string; queuedMessages: number; queuedBytes: number; errorKind?: string }) => {
+      pluginSession?.close();
       logEvent({ service: "room-state", event: "identity_boundary_denied", roomId, participantId, ...event });
+    };
     const admit = async (admittedAccess: ParticipantAccessState) => {
       const admission = assignmentAdmissionEffect(lastVerified);
+      if (profileRate && v2 && request.headers["x-vrata-slow-viewer"] === "1") {
+        limitProfileWrites(request.socket, profileRate);
+        sendToSocket(socket, { type: "profile_write_rate", bytesPerSecond: profileRate });
+      }
       try {
         await guardedMutation(roomId, previous => {
           const room = participantTemplateRoom(roomOrDefault(previous, roomId), roomId, admittedAccess);
@@ -1711,10 +1762,12 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
         // Reuse the bounded ordered socket bridge; v2 authorization is checked
         // against the real floor AND fresh API authority before every effect.
         readPolicy: async () => {
-          const current = latestVerifiedRoomSession(lastVerified, await verifyV2Session(roomId, participantId, token!,
-            !authority.socketParticipants.has(socket)));
+          const incoming = await verifyV2Session(roomId, participantId, token!, !authority.socketParticipants.has(socket));
+          const current = latestVerifiedRoomSession(lastVerified, incoming);
           if (socket.readyState !== socket.OPEN) throw new SocketAuthorityError(1008, "invalid_session_token");
           lastVerified = current;
+          if (pluginSession) pluginSession.updateSession(current);
+          else plugins.observe(current); // Revoke pending work even while this socket waits for admission.
           const accessUpdate = { ...current,
             sceneMediaSurfaces: current.sceneMediaSurfaces ?? verifiedAccess?.sceneMediaSurfaces,
             roomTemplate: current.roomTemplate ?? verifiedAccess?.roomTemplate };
@@ -1741,12 +1794,17 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
         admit: async () => {
           if (!verifiedAccess) throw new Error("identity_authority_unavailable");
           await admit(verifiedAccess);
+          if (lastVerified && alive()) {
+            pluginSession = plugins.join(lastVerified, token!, alive);
+            void pluginSession?.refresh();
+          }
         }
       });
     } else guardLegacySocket({ socket, roomId, readPolicy: readIdentityPolicy, onDenied,
       admit: () => admit(access!), dispatch });
 
     socket.on("close", () => {
+      pluginSession?.close();
       metrics.socketDisconnectsTotal += 1;
       releaseVerifiedParticipantSocket(authority, socket);
       if (authority.socketParticipants.has(socket)) disconnectParticipant(authority, roomId, participantId, socket);
@@ -1766,6 +1824,7 @@ export function startRoomStateService(port = Number.parseInt(process.env.ROOM_ST
   });
 
   httpServer.once("close", surfaceGuard.dispose);
+  httpServer.once("close", plugins.dispose);
   return httpServer.listen(port, () => {
     logEvent({ service: "room-state", event: "listening", env: process.env.NODE_ENV ?? "development", port, timestamp: new Date().toISOString() });
   });

@@ -1,14 +1,19 @@
 import {
-  ROOM_PLUGIN_LIMITS, parseRoomPluginEvent, parseRoomPluginRequest,
+  ROOM_PLUGIN_LIMITS, validateRoomPluginRequest,
   validateRoomPluginData, validateRoomPluginCapabilities, validateRoomPluginResponse, parseRoomPluginJson, RoomPluginValidationError,
   roomPluginUtf8ByteLength, type RoomPluginConfig, type RoomPluginRequest, type RoomPluginCapability
 } from "@vrata/room-plugin-sdk";
 import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule, VmCallResult } from "quickjs-emscripten-core";
+import { allowsLocalEvent, validateSandboxEvent, validateSandboxRequest, type SandboxRequest } from "./ui-protocol.js";
 import { ExecutionBudget, SANDBOX_FAILURES, SANDBOX_LIMITS, SandboxError, type SandboxFailure } from "./limits.js";
 import { VM_BOOTSTRAP } from "./vm-bootstrap.js";
 
 export interface VmTurn {
-  requests: RoomPluginRequest[]; executionMs: number; jobs: number;
+  /** Bits in shared grant order, acknowledged only after the lifecycle succeeds. */
+  deliveredSnapshots?: number;
+  deliveredResets?: number;
+  deferredPanel?: boolean;
+  requests: SandboxRequest[]; executionMs: number; jobs: number;
   lifecycle: "fulfilled" | "pending";
   /** Actual WASM buffer size, NOT VM heap usage or total Worker/browser memory. */
   wasmMemoryBytes: number;
@@ -36,6 +41,7 @@ export class PluginVm {
   private readonly budget = new ExecutionBudget();
   private readonly helpers = new Map<string, QuickJSHandle>();
   private started = 0;
+  get turnStartedMs() { return this.started; }
   private active = false;
   private firstComputation = true;
   private phase: "new" | "initializing" | "ready" | "event" | "disposing" | "disposed" = "new";
@@ -44,6 +50,7 @@ export class PluginVm {
   private interrupts = 0;
   private jobs = 0;
   private interrupted?: SandboxFailure;
+  private initDeadlineMs?: number;
   private bootstrapping = false;
   private readonly approvedCapabilities: readonly RoomPluginCapability[];
 
@@ -71,7 +78,7 @@ export class PluginVm {
           this.drain();
           const collected = this.call("collect");
           let requests: RoomPluginRequest[];
-          try { requests = (JSON.parse(this.vm.getString(collected)) as string[]).map(parseRoomPluginRequest); }
+          try { requests = JSON.parse(this.vm.getString(collected)).map(validateRoomPluginRequest); }
           finally { collected.dispose(); }
           if (requests.some(request => request.operation !== "status.set")) throw new SandboxError("capability_denied");
           if (requests.length) this.withStrings([JSON.stringify(requests.map(request => ({ sdkApiVersion: 1, requestId: request.requestId, ok: true, result: null })))],
@@ -84,8 +91,8 @@ export class PluginVm {
         const collected = this.call("collect");
         try {
           // Trusted program + the same budgeted VM serializer, never guest dump.
-          const requests = JSON.parse(this.vm.getString(collected)) as string[];
-          for (const request of requests) parseRoomPluginRequest(request);
+          const requests = JSON.parse(this.vm.getString(collected)) as unknown[];
+          for (const request of requests) validateRoomPluginRequest(request);
         } finally { collected.dispose(); }
         this.guard();
       }
@@ -121,7 +128,7 @@ export class PluginVm {
     try {
       const root = this.result(this.vm.evalCode(VM_BOOTSTRAP, "platform-bootstrap.js", { type: "global" }));
       try {
-        for (const name of ["configure", "bind", "begin", "invoke", "validateReturn", "collect", "pending", "deliver", "code", "exceptionCode"]) this.helpers.set(name, this.vm.getProp(root, name));
+        for (const name of ["configure", "bind", "begin", "invoke", "validateReturn", "collect", "deliveredSnapshots", "deliveredResets", "deferredPanel", "pending", "deliver", "code", "exceptionCode"]) this.helpers.set(name, this.vm.getProp(root, name));
       } finally { root.dispose(); }
       this.guard();
     } catch (error) {
@@ -130,7 +137,10 @@ export class PluginVm {
     } finally { this.active = this.bootstrapping = false; }
   }
 
-  init(source: string, config: RoomPluginConfig = {}): VmTurn {
+  private ui = false;
+  private access?: import("./ui-protocol.js").LocalAccess;
+  init(source: string, config: RoomPluginConfig = {}, sdkApiVersion: 1 | 2 = 1, startDeadlineMs?: number, ui = false,
+    access?: import("./ui-protocol.js").LocalAccess): VmTurn {
     if (!this.closed && !this.helpers.size) this.prepare();
     return this.turn(() => {
       if (this.phase !== "new") throw new SandboxError("invalid_lifecycle");
@@ -138,24 +148,36 @@ export class PluginVm {
       const safeConfig = validateRoomPluginData(config);
       if (safeConfig === null || Array.isArray(safeConfig) || typeof safeConfig !== "object" ||
           Object.values(safeConfig).some((value) => !["string", "number", "boolean"].includes(typeof value))) throw new SandboxError("invalid_input");
-      this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities)], (args) => {
+      if (sdkApiVersion !== 1 && (sdkApiVersion !== 2 || this.approvedCapabilities.length)) throw new SandboxError("invalid_input");
+      this.ui = sdkApiVersion === 2 && ui === true;
+      this.access = sdkApiVersion === 2 ? access : undefined;
+      this.withStrings([JSON.stringify(safeConfig), JSON.stringify(this.approvedCapabilities), String(sdkApiVersion), String(this.ui),
+        String(this.access?.write), String(this.access?.series), String(this.access?.minPublicPeriodMs ?? 0),
+        JSON.stringify(this.access?.shared ?? [])], (args) => {
         this.call("configure", args).dispose();
       });
       this.begin();
+      if (sdkApiVersion === 2) {
+        if (startDeadlineMs === undefined || !Number.isFinite(startDeadlineMs)) throw new SandboxError("lease_expired");
+        this.initDeadlineMs = startDeadlineMs;
+        this.guard();
+      }
       const namespace = this.result(this.vm.evalCode(source, "room-plugin.mjs", { type: "module" }));
       try {
         this.settled(namespace, (exports) => { this.call("bind", [exports]).dispose(); });
       } finally { namespace.dispose(); }
       this.phase = "initializing";
+      this.guard();
       this.lifecycleHandle = this.invoke("init");
     });
   }
 
-  event(eventJson: string): VmTurn {
+  event(eventJson: string, pacedSnapshot = false, panelReadyMs = 0, panelReplay = false): VmTurn {
     return this.turn(() => {
       if (this.phase !== "ready") throw new SandboxError("invalid_lifecycle");
-      parseRoomPluginEvent(eventJson);
-      this.begin();
+      const event = validateSandboxEvent(parseRoomPluginJson(eventJson));
+      if (!allowsLocalEvent(event, this.ui, this.access)) throw new SandboxError("capability_denied");
+      this.begin(pacedSnapshot && event.type === "shared.snapshot", panelReadyMs, panelReplay);
       this.phase = "event";
       this.lifecycleHandle = this.invoke("onEvent", eventJson);
     });
@@ -188,16 +210,16 @@ export class PluginVm {
     try { this.vm.dispose(); } finally { if (this.runtime.alive) this.runtime.dispose(); }
   }
 
-  private checkDeadline(): SandboxFailure | undefined {
-    const now = this.clock();
+  private checkDeadline(now = this.clock()): SandboxFailure | undefined {
+    if (this.initDeadlineMs !== undefined && !(performance.timeOrigin + now < this.initDeadlineMs)) return "lease_expired";
     const elapsed = Math.max(0, now - this.started);
     if (elapsed > (this.bootstrapping ? SANDBOX_LIMITS.workerModuleLoadDeadlineMs : SANDBOX_LIMITS.handlerBudgetMs)) return "execution_timeout";
     if (!this.firstComputation) return this.budget.check(now, elapsed);
     return undefined;
   }
 
-  private guard(): void {
-    this.interrupted ??= this.checkDeadline();
+  private guard(now?: number): void {
+    this.interrupted ??= this.checkDeadline(now);
     if (this.interrupted) throw new SandboxError(this.interrupted);
   }
 
@@ -218,12 +240,22 @@ export class PluginVm {
       const collected = this.call("collect");
       let json: string;
       try { this.guard(); json = this.vm.getString(collected); } finally { collected.dispose(); }
-      const requests = JSON.parse(json) as string[];
+      const requests = parseRoomPluginJson(json, { maxDepth: SANDBOX_LIMITS.dataDepth + 1 });
       if (!Array.isArray(requests) || requests.length > SANDBOX_LIMITS.requestQueueSize) throw new SandboxError("worker_protocol");
-      const parsed = requests.map((request) => parseRoomPluginRequest(request));
+      const parsed = requests.map(request => this.ui || this.access?.write || this.access?.series || this.access?.shared ? validateSandboxRequest(request) : validateRoomPluginRequest(request));
+      let deliveredSnapshots = 0, deliveredResets = 0, deferredPanel = false;
+      if (this.access?.shared && lifecycle === "fulfilled") {
+        const snapshots = this.call("deliveredSnapshots");
+        try { deliveredSnapshots = this.vm.getNumber(snapshots); } finally { snapshots.dispose(); }
+        const bits = this.call("deliveredResets");
+        try { deliveredResets = this.vm.getNumber(bits); } finally { bits.dispose(); }
+        const deferred = this.call("deferredPanel");
+        try { deferredPanel = this.vm.getNumber(deferred) === 1; } finally { deferred.dispose(); }
+      }
       const wasmMemoryBytes = this.module.getWasmMemory().buffer.byteLength;
-      this.guard();
       const ended = this.clock();
+      this.guard(ended);
+      if (lifecycle === "fulfilled") this.initDeadlineMs = undefined;
       const executionMs = Math.max(0, ended - this.started);
       if (executionMs > SANDBOX_LIMITS.handlerBudgetMs) throw new SandboxError("execution_timeout");
       if (!this.firstComputation) {
@@ -231,7 +263,10 @@ export class PluginVm {
         if (failure) throw new SandboxError(failure);
       }
       this.firstComputation = false;
-      const turn = { requests: parsed, executionMs, jobs: this.jobs, wasmMemoryBytes, lifecycle };
+      const turn = { requests: parsed, executionMs, jobs: this.jobs, wasmMemoryBytes, lifecycle,
+        ...(deliveredSnapshots ? { deliveredSnapshots } : {}),
+        ...(deferredPanel ? { deferredPanel } : {}),
+        ...(deliveredResets ? { deliveredResets } : {}) };
       if (this.phase === "disposed") this.close();
       return turn;
     } catch (error) {
@@ -242,9 +277,11 @@ export class PluginVm {
     } finally { this.active = false; }
   }
 
-  private begin(): void {
+  private begin(pacedSnapshot = false, panelReadyMs = 0, panelReplay = false): void {
     const now = this.vm.newNumber(this.started);
-    try { this.call("begin", [now]).dispose(); } finally { now.dispose(); }
+    const ready = this.vm.newNumber(panelReadyMs);
+    const mode = this.phase === "event" ? this.vm.undefined : pacedSnapshot ? this.vm.true : this.vm.false;
+    try { this.call("begin", [now, mode, ready, panelReplay ? this.vm.true : this.vm.false]).dispose(); } finally { now.dispose(); ready.dispose(); }
   }
 
   private lifecycleState(): "fulfilled" | "pending" {

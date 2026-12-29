@@ -1,4 +1,5 @@
 import { isFloorPoint, isSceneEffects, isSceneFloorAreas, isSceneFloorLinks, type SceneEffect, type SceneFloorLink, isWalkablePoint, type FloorPoint, type SceneFloorArea } from "@vrata/shared-types";
+import { isSceneResources, type SceneResource } from "@vrata/shared-types";
 
 export interface SceneBundleSpawnPoint {
   id: string;
@@ -82,6 +83,7 @@ export interface SceneBundleAttribution {
 
 export interface SceneBundleManifest {
   sceneEffects?: SceneEffect[];
+  sceneResources?: SceneResource[];
   schemaVersion: 1;
   sceneId: string;
   label: string;
@@ -422,6 +424,10 @@ export function parseSceneBundleManifest(input: unknown): SceneBundleManifest {
       throw new Error("invalid_scene_bundle_render_mode");
     }
     manifest.renderMode = payload.renderMode;
+  }
+  if (payload.sceneResources !== undefined) {
+    if (!isSceneResources(payload.sceneResources) || !manifest.glbPath.endsWith(".glb")) throw new Error("invalid_scene_resources");
+    manifest.sceneResources = payload.sceneResources;
   }
   if (payload.sceneEffects !== undefined) {
     if (!isSceneEffects(payload.sceneEffects) || !manifest.glbPath.endsWith(".glb")) throw new Error("invalid_scene_effects");

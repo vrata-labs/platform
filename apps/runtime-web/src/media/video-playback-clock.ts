@@ -1,12 +1,27 @@
 import type { VideoPlayerState } from "@vrata/shared-types";
 
+export interface PlaybackAnchor {
+  anchorServerTimeMs: number;
+  positionMs: number;
+  speed: number;
+  loop?: boolean;
+}
+
+export function resolvePlaybackSeconds(anchor: PlaybackAnchor, durationMs: number, serverNowMs: number): number {
+  if (durationMs <= 0) return 0;
+  const elapsed = Math.max(0, serverNowMs - anchor.anchorServerTimeMs);
+  const position = anchor.positionMs + elapsed * anchor.speed;
+  if (anchor.loop === false) return Math.max(0, Math.min(position, durationMs)) / 1000;
+  const phase = position % durationMs;
+  return (phase < 0 ? phase + durationMs : phase) / 1000;
+}
+
 export function resolveVideoTargetSeconds(state: VideoPlayerState, serverNowMs: number): number {
-  if (state.durationMs <= 0) return 0;
-  const elapsed = state.playbackState === "playing" && state.anchorServerTimeMs !== null
-    ? Math.max(0, serverNowMs - state.anchorServerTimeMs)
-    : 0;
-  const position = state.positionMs + elapsed;
-  return (state.loop ? position % state.durationMs : Math.min(position, state.durationMs)) / 1000;
+  return resolvePlaybackSeconds({
+    anchorServerTimeMs: state.anchorServerTimeMs ?? serverNowMs,
+    positionMs: state.positionMs, loop: state.loop,
+    speed: state.playbackState === "playing" ? 1 : 0
+  }, state.durationMs, serverNowMs);
 }
 
 export function planVideoPlaybackCorrection(actualSeconds: number, targetSeconds: number, paused: boolean): { mode: "none" | "rate" | "seek"; playbackRate: number; seekToSeconds: number | null; driftMs: number } {

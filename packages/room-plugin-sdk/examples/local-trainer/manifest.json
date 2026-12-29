@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 2,
+  "sdkApiVersion": 2,
+  "id": "local.trainer",
+  "version": "1.0.0",
+  "displayName": "Gearbox assembly",
+  "configSchema": {},
+  "capabilities": [
+    { "name": "guide", "capability": "view.ui", "access": "write", "version": 1, "required": true },
+    { "name": "controls", "capability": "input.ui", "access": "read", "version": 1, "required": true },
+    { "name": "bearing", "capability": "input.scene", "access": "read", "version": 1, "required": true },
+    { "name": "shaft", "capability": "input.scene", "access": "read", "version": 1, "required": true },
+    { "name": "moveBearing", "capability": "view.scene", "access": "write", "version": 1, "required": true },
+    { "name": "moveShaft", "capability": "view.scene", "access": "write", "version": 1, "required": true }
+  ]
+}

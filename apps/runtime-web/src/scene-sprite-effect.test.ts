@@ -24,7 +24,8 @@ test("a scene switch affects only its own sprites, moves the handle and does not
   mount.add(handle);
   const obstacle = new Mesh(new BoxGeometry(1, 1, .1), new MeshStandardMaterial());
   obstacle.position.set(5, 0, 1);
-  scene.add(flames, mount, obstacle);
+  const wall = new Group().add(obstacle);
+  scene.add(flames, mount, wall);
   scene.updateMatrixWorld(true);
   const effects = new SceneEffects(scene, [], [hearth]);
   const ray = new Ray(new Vector3(0, 0, 2), new Vector3(0, 0, -1));
@@ -38,6 +39,8 @@ test("a scene switch affects only its own sprites, moves the handle and does not
   obstacle.position.x = 0;
   scene.updateMatrixWorld(true);
   assert.equal(effects.pickSwitch(ray, 3), undefined);
+  wall.visible = false;
+  assert.equal(effects.pickSwitch(ray, 3)?.effectId, "hearth");
   effects.applySwitchState({ versionId: "v1", switches: [{ id: "hearth", enabled: false }] });
   effects.tick(.2);
   assert.equal(flames.visible, false);

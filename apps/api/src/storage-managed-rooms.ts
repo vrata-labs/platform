@@ -126,6 +126,10 @@ export class MemoryManagedRooms {
   }
 
   async getManagedRoomGrant(grantId: string): Promise<ManagedRoomGrantRecord | null> {
+    return this.currentGrant(grantId);
+  }
+
+  currentGrant(grantId: string): ManagedRoomGrantRecord | null {
     const grant = this.grants.get(grantId);
     return grant ? this.publicGrant(grant) : null;
   }

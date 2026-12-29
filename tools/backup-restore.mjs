@@ -205,17 +205,6 @@ function captureDockerCompose(compose, args) {
   });
 }
 
-function listComposeServices(compose) {
-  try {
-    return captureDockerCompose(compose, ["config", "--services"])
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
-  } catch {
-    return ["api", "room-state", "remote-browser"];
-  }
-}
-
 function gitCommit(cwd = process.cwd()) {
   try {
     return captureProcess("git", ["rev-parse", "HEAD"], { cwd }).trim() || "unknown";
@@ -1199,7 +1188,7 @@ export function updateImageTagInEnvText(text, imageTag) {
   return rendered.join("\n");
 }
 
-async function runRollback(options) {
+async function runRollback(options, operations = {}) {
   if (options["confirm-rollback"] !== true) {
     throw new Error("rollback_requires_--confirm-rollback");
   }
@@ -1214,21 +1203,41 @@ async function runRollback(options) {
     throw new Error("rollback_requires_smoke_base_url");
   }
 
-  assertIdentityRollbackTarget({ envFile: compose.envFile, composeFile: compose.composeFile, imageTag });
+  const runCompose = operations.runCompose || runDockerCompose;
+  const candidateText = updateImageTagInEnvText(readFileSync(compose.envFile, "utf8"), imageTag);
+  const temp = createTempBackupDir();
+  try {
+    const candidateEnvFile = join(temp, "candidate.env");
+    writeFileSync(candidateEnvFile, candidateText, { mode: 0o600 });
+    compose.model = assertIdentityRollbackTarget({
+      envFile: compose.envFile, composeFiles: compose.composeFiles, candidateEnvFile, imageTag
+    }, operations.docker);
+
+    // up cannot pull anything, so prepare missing dependencies separately.
+    // An override can give another service the same image as a checked reader.
+    const services = compose.model.services;
+    const checked = new Set([services.api.image, services["room-state"].image, services["remote-browser"]?.image]);
+    const missing = [], refresh = [];
+    for (const [name, { image, pull_policy: policy }] of Object.entries(services)) {
+      if (!image || checked.has(image) || policy === "never" || policy === "build") continue;
+      if (!policy || policy === "missing" || policy === "if_not_present") missing.push(name);
+      else refresh.push(name);
+    }
+    const candidate = { ...compose, envFile: candidateEnvFile };
+    if (missing.length) runCompose(candidate, ["pull", "--policy", "missing", ...missing]);
+    if (refresh.length) runCompose(candidate, ["pull", ...refresh]);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 
   const rollbackEnvDir = resolve(options["rollback-env-dir"] || join(DEFAULT_OUTPUT_DIR, "rollback-env"));
   mkdirSync(rollbackEnvDir, { recursive: true, mode: 0o700 });
   const envBackupPath = join(rollbackEnvDir, `${basename(compose.envFile)}.${timestampForName()}`);
   copyFileSync(compose.envFile, envBackupPath);
-  writeFileSync(compose.envFile, updateImageTagInEnvText(readFileSync(compose.envFile, "utf8"), imageTag), { mode: 0o600 });
+  writeFileSync(compose.envFile, candidateText, { mode: 0o600 });
+  runCompose(compose, ["up", "-d", "--no-build", "--pull", "never"]);
 
-  const services = listComposeServices(compose).filter((service) => ["api", "room-state", "remote-browser"].includes(service));
-  if (services.length > 0) {
-    runDockerCompose(compose, ["pull", ...services]);
-  }
-  runDockerCompose(compose, ["up", "-d", "--no-build"]);
-
-  await runSmokeChecks({
+  await (operations.smoke || runSmokeChecks)({
     baseUrl: smokeBaseUrl,
     adminToken: smokeAdminToken(compose),
     roomId: options["smoke-room-id"] || DEFAULT_SMOKE_ROOM_ID
@@ -1393,7 +1402,7 @@ export async function main(argv, operations = {}) {
       await runRestore(options, operations);
       return;
     case "rollback":
-      await runRollback(options);
+      await runRollback(options, operations);
       return;
     case "smoke":
       await runSmoke(options);

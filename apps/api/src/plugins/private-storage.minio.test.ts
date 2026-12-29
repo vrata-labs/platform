@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import { Pool } from "pg";
 import { PostgresStorage } from "../storage.js";
 import { roomPluginUploadStorage } from "./blob-config.js";
+import { createRoomPluginBlobStorage, isUnrecoverableBlobRead } from "./blob-storage.js";
+import { roomPluginPrefix } from "./storage.js";
 import { verifyPluginPrivateStorage, PluginPrivateStorageVerificationFailed } from "./verify-private-storage.js";
 
 const endpoint = process.env.VRATA_TEST_PLUGIN_MINIO_ENDPOINT;
@@ -34,6 +36,23 @@ test("real MinIO private namespace proof, public-bucket rejection and compiled o
     ROOM_PLUGIN_ANONYMOUS_ENDPOINT: endpoint, POSTGRES_URL: connection.href };
   const config = roomPluginUploadStorage("/runtime/public", env);
   assert.equal(config.type, "s3"); if (config.type !== "s3") assert.fail();
+  await t.test("MinIO rejects a signed PUT with clock skew before storing any bytes", async t => {
+    const scope = { tenantId: "test", roomId: randomUUID() };
+    const key = `${roomPluginPrefix(scope)}${randomUUID()}/${"a".repeat(64)}.vrata-plugin.json`;
+    const blobs = createRoomPluginBlobStorage(config);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() - 3_600_000 });
+    try {
+      await assert.rejects(blobs.put(scope, key, Buffer.from("test")), /plugin_blob_put_failed/);
+    } finally { t.mock.timers.reset(); }
+    await assert.rejects(blobs.read(scope, key), isUnrecoverableBlobRead);
+  });
+  await t.test("signed GET distinguishes a missing key from a missing bucket", async () => {
+    const scope = { tenantId: "test", roomId: randomUUID() };
+    const key = `${roomPluginPrefix(scope)}${randomUUID()}/${"a".repeat(64)}.vrata-plugin.json`;
+    await assert.rejects(createRoomPluginBlobStorage(config).read(scope, key), isUnrecoverableBlobRead);
+    const unavailable = createRoomPluginBlobStorage({ ...config, bucket: `missing-${randomUUID()}` });
+    await assert.rejects(unavailable.read(scope, key), error => !isUnrecoverableBlobRead(error));
+  });
   const before = await storage.listRooms();
   let published = 0;
   const original = storage.roomPlugins.publishPackage;

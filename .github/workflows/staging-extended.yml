@@ -10,6 +10,10 @@ on:
     - cron: "37 2 * * *"
   workflow_dispatch:
     inputs:
+      plugin_acceptance:
+        description: Run mandatory plugin acceptance on a prepared stand
+        type: boolean
+        default: false
       request:
         description: Identifier of an automated dispatch, shown in the run name
         required: false
@@ -33,6 +37,7 @@ jobs:
       BASE_URL: ${{ secrets.STAGING_BASE_URL }}
       PLAYWRIGHT_NO_WEB_SERVER: "1"
       PLAYWRIGHT_REPORT_NAME: staging-extended
+      STAGING_PLUGIN_PRICES_URL: ${{ vars.STAGING_PLUGIN_PRICES_URL }}
       STAGING_ADMIN_TOKEN: ${{ secrets.STAGING_ADMIN_TOKEN }}
       # A vrata-stage stand is ready only after its reference catalog activation, so extended runs use it.
       VRATA_REFERENCE_CATALOG_ACTIVE: "1"
@@ -69,7 +74,12 @@ jobs:
         run: pnpm exec playwright install --with-deps chromium
 
       - name: Run extended staging scenarios
-        run: pnpm test:e2e:staging-extended
+        if: ${{ !inputs.plugin_acceptance }}
+        run: pnpm test:e2e:staging-extended -- --grep-invert 'plugin-apps-staging\.spec\.ts'
+
+      - name: Run plugin acceptance
+        if: inputs.plugin_acceptance
+        run: pnpm test:e2e:staging-extended -- tests/e2e/plugin-apps-staging.spec.ts
 
       - name: Upload Playwright artifacts
         if: always()

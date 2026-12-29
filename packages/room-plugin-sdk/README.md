@@ -1,9 +1,68 @@
 # @vrata/room-plugin-sdk
 
-SDK API v1 and schema v1 for external, untrusted Vrata room-behavior plugins.
+SDK APIs and package schemas v1 and v2 for external, untrusted Vrata room plugins.
 Apache-2.0. This package has no workspace or runtime-web dependencies. Its TypeScript
 configuration is standalone; pnpm pack includes built JavaScript, declarations,
-source, license and the welcome-status example.
+source, license and seven standalone examples.
+
+## Build a v2 application outside the workspace
+
+Use Node 22 and a fresh directory. Set `ORIGIN` to your trusted Vrata HTTPS
+origin without a trailing slash. Check `current` in `/assets/plugin-sdk/releases.json`
+when choosing a release; pin the version and digest for repeat builds. These
+instructions select the version matching the examples in this archive.
+
+```sh
+set -eu
+curl -fsS "$ORIGIN/assets/plugin-sdk/releases.json" -o releases.json
+version=0.4.0
+file="vrata-room-plugin-sdk-$version.tgz"
+hash=$(node -p "require('./releases.json').releases.find(r => r.package === '@vrata/room-plugin-sdk' && r.version === '$version').sha256")
+curl -fsS --max-filesize 1048576 "$ORIGIN/assets/plugin-sdk/$version/$hash/$file" -o "$file"
+printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
+example=chess
+tar -xzf "$file" "package/examples/$example"
+cp "$file" "package/examples/$example/"
+cd "package/examples/$example"
+npm install --ignore-scripts
+npm run build
+```
+
+Upload only the resulting `.vrata-plugin.json` in Room behaviors. The build
+scripts show the full `bundle`, `pack`, `validate` sequence. Bundle `client`
+and optional `room` separately; neither output may import another module.
+`validateRoomPluginV2Artifact` from `@vrata/room-plugin-sdk/artifact` checks
+the whole file in Node. Only the extracted client runs in the browser VM.
+Neither VM gets network access, tokens, storage or scene objects.
+
+| Example | Assignments and first check |
+|---|---|
+| `local-trainer` | Map `bearing` and `shaft` to selectable parts and `moveBearing` and `moveShaft` to their writable resources. Assemble and reset in one browser; another stays unchanged. |
+| `public-chart` | Assign `prices` to an approved public feed; the client draws `chart`. Accept reading the source, then switch Gold/Silver locally. |
+| `chess` | Enable `room.execute` and snapshot access for `board`. Grant the move command to players; a viewer sees the same position. |
+| `machine` | Assign the two clip resources `shaft` and `bearing`, enable room execution and grant control to the operator. Check pause and resume with a late viewer. |
+| `vodohod` | Select a protected `navigation` connection with motion for `voyage` and map `hull` to a pose node. Grant `mark` only to the leader. |
+
+Use the manifest as the list of logical names; select actual resources and
+role policies when installing. Package approval does not grant a viewer
+command authority. Check the active session, role, binding generation and
+selected resources on denial. A missing required capability or incompatible
+version blocks installation; only declared optional fallbacks can substitute.
+Package semver is independent of `schemaVersion` and `sdkApiVersion` (both 2
+here), capability versions, channel `stateVersion`, command and public snapshot
+schemas, and external `protocolVersion`. Keep v1 for v1-only hosts.
+
+To check an artifact, run `./node_modules/.bin/vrata-room-plugin validate`
+with the output filename. The CLI reports `error.code` on failure. For the
+field path, call `validateAnyRoomPluginArtifact(bytes)` from
+`@vrata/room-plugin-sdk/artifact` and inspect `RoomPluginValidationError.path`
+on the caught validation error. Compare the exact
+file digest with the upload, then check the selected owner, scene and first
+snapshot. A conflict requires a fresh view; an unknown outcome requires
+reconciliation by command ID before another dependent action. Never log
+tokens, operation bodies or private replies.
+
+The following single-entry examples and lifecycle instructions describe v1.
 
 ## Public exports
 
@@ -30,7 +89,7 @@ the explicit require condition uses the separate `dist/commonjs/*.js` graph.
 This prevents CJS transforms from being reused for ESM imports of the same file
 in mixed loaders such as Playwright. The package build generates both graphs.
 
-The future CLI and author API must both use `validateRoomPluginArtifact` with
+For v1 the CLI and author API use `validateRoomPluginArtifact` with
 original bytes, rather than independently validating or reserializing an upload.
 All validation failures throw `RoomPluginValidationError` with stable `code` and
 a bounded `path`. Never render an exception from plugin code as trusted HTML.
@@ -252,7 +311,7 @@ credentials. Public registry dependencies are pinned: Acorn 8.18.0 and esbuild
 0.25.12, including esbuild's platform-specific executable.
 
 ```sh
-npm install --ignore-scripts /absolute/path/to/vrata-room-plugin-sdk-0.3.0.tgz
+npm install --ignore-scripts /absolute/path/to/vrata-room-plugin-sdk-0.4.0.tgz
 ./node_modules/.bin/vrata-room-plugin bundle --entry src/entry.ts --out entry.bundle.mjs
 ./node_modules/.bin/vrata-room-plugin pack --manifest manifest.json --entry entry.bundle.mjs --out example.vrata-plugin.json
 ./node_modules/.bin/vrata-room-plugin validate example.vrata-plugin.json
@@ -342,8 +401,8 @@ the real pnpm tarball's manifest and exported files to enforce this contract.
 
 Copy either `examples/welcome-status` or `examples/auto-seat` to a fresh directory
 outside the monorepo. Download/copy the verified SDK tarball into that project as
-`vrata-room-plugin-sdk-0.3.0.tgz` **before install**. Both manifests depend on
-`file:./vrata-room-plugin-sdk-0.3.0.tgz`, so a missing tarball fails locally instead
+`vrata-room-plugin-sdk-0.4.0.tgz` **before install**. Both manifests depend on
+`file:./vrata-room-plugin-sdk-0.4.0.tgz`, so a missing tarball fails locally instead
 of querying the registry for an unrelated SDK package. Then run from that project:
 
 ```sh
