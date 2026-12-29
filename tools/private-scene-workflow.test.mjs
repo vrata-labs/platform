@@ -308,7 +308,6 @@ test("incompatible candidate reader leaves the accepted S3 snapshot and checkout
   const f = await fixture(t);
   await f.bootstrap();
   const before = await f.readState();
-  await rm(join(f.dir, "private-scene-source"), { recursive: true });
   await f.select(f.b, "301");
   await f.fetch();
   await f.run("Upload candidate source without replacing accepted files");
