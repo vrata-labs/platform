@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "task": "Платформа: выбор сцены и плагина в настройках пространства",
+  "domain": "general",
+  "scope": [
+    "."
+  ],
+  "criteria": [
+    {
+      "id": "core",
+      "kind": "command",
+      "required": true,
+      "description": "Сборка, статические проверки и тесты пакетов.",
+      "argv": [
+        "bash",
+        "-eo",
+        "pipefail",
+        "-c",
+        "pnpm build && pnpm typecheck && pnpm lint && pnpm test"
+      ],
+      "timeout_seconds": 21600
+    },
+    {
+      "id": "browser",
+      "kind": "command",
+      "required": true,
+      "description": "Гостевой вход и регрессии комнат на локальном стеке.",
+      "argv": [
+        "bash",
+        "-eo",
+        "pipefail",
+        "-c",
+        "pnpm test:e2e --workers=1"
+      ],
+      "timeout_seconds": 21600
+    }
+  ]
+}
