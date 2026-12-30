@@ -4,10 +4,15 @@ import { openMeetingPanel } from "./meeting-tools-acceptance";
 
 export async function uploadThroughUi(page: Page, artifact: Pick<ExternalArtifact, "pluginId" | "version" | "bytes">) {
   if (!new URL(page.url()).pathname.endsWith("/admin")) await openMeetingPanel(page, "room");
-  await page.locator(".room-plugin-upload-input").setInputFiles({ name: `${artifact.pluginId}-${artifact.version}.vrata-plugin.json`,
+  const file = page.locator(".room-plugin-upload-input");
+  await expect(file).toBeEnabled();
+  await file.setInputFiles({ name: `${artifact.pluginId}-${artifact.version}.vrata-plugin.json`,
     mimeType: "application/json", buffer: artifact.bytes });
   await page.locator(".room-plugin-upload-button").click();
   await expect(page.locator(".room-plugin-author-message")).toContainText("Package uploaded", { timeout: 20_000 });
+  // Success precedes the library refresh. The previous handler still clears the file afterwards.
+  await expect(file).toHaveValue("");
+  await expect(file).toBeEnabled();
 }
 export async function chooseVersion(entry: Locator, version: string) {
   const option = entry.locator('[data-role="version"] option', { hasText: version });
