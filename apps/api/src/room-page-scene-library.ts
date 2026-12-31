@@ -22,6 +22,8 @@ import { existingSceneUpload, type PersonalSceneStorageLimits, type StoredRoomSc
 const MAX_PARALLEL_UPLOADS = 2;
 const UPLOAD_TIMEOUT_MS = 90_000;
 let uploads = 0;
+const uploadingRooms = new Set<string>();
+let publicPersonalUploads = 0;
 export type SceneLibraryAuthority = <T>(write: boolean, effect: PageControlEffect<T>) => Promise<T | null>;
 
 async function validateSceneImage(path: string, bytes: Buffer): Promise<void> {
@@ -124,8 +126,10 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
       json(response, 200, result);
       return null;
     }
+    const publicPersonal = policy.uploadAllowed && isPersonalReferenceRoom(room)
+      && !await storage.usesPersonalSceneTenantQuota(roomId, page.tenantId);
     assertCurrent();
-    return { ...policy, items, tenantId: page.tenantId };
+    return { ...policy, items, tenantId: page.tenantId, publicPersonal };
   });
   if (!access) return;
   const reject = (status: number, error: string) => {
@@ -141,8 +145,14 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
     return reject(415, "expected_room_scene_zip");
   }
   if (Number(request.headers["content-length"]) > MAX_ROOM_SCENE_ZIP_BYTES) return reject(413, "room_scene_zip_too_large");
-  if (uploads >= MAX_PARALLEL_UPLOADS) return reject(503, "room_scene_upload_busy");
+  // Keep one of the replica's slots available to rooms outside the public personal pool.
+  if (uploads >= MAX_PARALLEL_UPLOADS || uploadingRooms.has(roomId)
+    || access.publicPersonal && publicPersonalUploads >= MAX_PARALLEL_UPLOADS - 1) {
+    return reject(503, "room_scene_upload_busy");
+  }
   uploads++;
+  uploadingRooms.add(roomId);
+  if (access.publicPersonal) publicPersonalUploads++;
   try {
     const archive = await readBoundedUpload(request, MAX_ROOM_SCENE_ZIP_BYTES, UPLOAD_TIMEOUT_MS, status =>
       new RoomSceneUploadError(status));
@@ -182,6 +192,8 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
       : error.status === 408 ? "room_scene_upload_timeout" : "incomplete_room_scene_upload");
   } finally {
     uploads--;
+    uploadingRooms.delete(roomId);
+    if (access.publicPersonal) publicPersonalUploads--;
   }
 }
 

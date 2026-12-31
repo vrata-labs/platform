@@ -295,6 +295,7 @@ export class MemoryStorage implements Storage {
   private roomPageImages = new Map<string, (StoredPageImage & { bytes: Buffer })[]>();
   private roomSceneLibrary = createMemoryRoomSceneLibrary();
   listRoomSceneVersions = this.roomSceneLibrary.listRoomSceneVersions;
+  usesPersonalSceneTenantQuota = this.roomSceneLibrary.usesPersonalSceneTenantQuota;
   readRoomSceneArchive = this.roomSceneLibrary.readRoomSceneArchive;
   async roomSceneRevision(roomId: string) { return this.roomSceneLibrary.roomSceneRevision(roomId); }
   saveRoomSceneVersion = this.roomSceneLibrary.saveRoomSceneVersion;
@@ -3125,7 +3126,7 @@ export class PostgresStorage implements Storage {
   }
   async listSceneBundleVersions(bundleId: string, versionForShare?: string): Promise<SceneBundleRecord[]> {
     const result = await this.effectDatabase.query(`select bundle_id, storage_key, public_url, checksum, size_bytes, schema_version, entry_scene, preview_url, created_by, content_type, provider, version, status, is_current, created_at from scene_bundles where bundle_id = $1
-      and ($2::text is null or version = $2) order by created_at desc ${versionForShare === undefined ? "" : "for key share"}`, [bundleId, versionForShare ?? null]);
+      and ($2::text is null or version = $2) order by created_at desc ${versionForShare === undefined ? "" : "for share"}`, [bundleId, versionForShare ?? null]);
     return result.rows.map((row: { bundle_id: string; storage_key: string; public_url: string; checksum: string | null; size_bytes: string | number | null; schema_version: number | null; entry_scene: string | null; preview_url: string | null; created_by: string | null; content_type: string; provider: SceneBundleRecord["provider"]; version: string; status: SceneBundleRecord["status"]; is_current: boolean; created_at: string }) => ({
       bundleId: row.bundle_id,
       storageKey: row.storage_key,

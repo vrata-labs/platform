@@ -1,7 +1,7 @@
 /// <reference path="./gltf-validator.d.ts" />
 import { constants as fsConstants } from "node:fs";
 import { createHash } from "node:crypto";
-import { checkSceneGlb, isSceneResources, parseGlbJson, isFloorPoint, isSceneFloorAreas, isSceneFloorLinks, isWalkablePoint } from "@vrata/shared-types";
+import { checkSceneGlb, isSceneResources, parseGlbJson, parseSceneBundleManifest, isFloorPoint, isSceneFloorAreas, isSceneFloorLinks, isWalkablePoint } from "@vrata/shared-types";
 import { isSceneAudioWav, isSceneEffects, SCENE_AUDIO_MAX_BYTES, type SceneAudioPath } from "@vrata/shared-types";
 import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -865,6 +865,7 @@ export async function inspectRoomSceneZip(zip: Buffer, custom: boolean,
     const manifest: unknown = JSON.parse(manifestBytes.toString("utf8"));
     const { glbPath, preview, materialMapPaths } = validateManifestShape(manifest, issues, templateSurfaces);
     if (issues.some(entry => entry.severity === "error") || !isRecord(manifest)) return issues;
+    parseSceneBundleManifest(manifest, templateSurfaces);
     if (!glbPath || extname(glbPath) !== ".glb") throw new Error("room_scene_requires_glb");
     if (custom && (glbPath !== "scene.glb" || preview || materialMapPaths.length > 0)) {
       throw new Error("private_scene_must_be_self_contained");
@@ -893,8 +894,8 @@ export async function inspectRoomSceneZip(zip: Buffer, custom: boolean,
       issues.push(...await checkBakedPbrAsset(glbPath, gltf));
     }
   } catch (error) {
-    const code = error instanceof Error && /^(?:[a-z][a-z0-9_]{2,80})$/.test(error.message)
-      ? error.message : "invalid_scene_bundle_zip";
+    const message = error instanceof Error ? error.message.split(":", 1)[0]! : "";
+    const code = /^[a-z][a-z0-9_]{2,80}$/.test(message) ? message : "invalid_scene_bundle_zip";
     issues.push(issue("error", "scene.json", code, "Invalid room scene package."));
   }
   return issues;

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { catalogSceneModelPath, isCatalogSceneModel, readRoomSceneFile } from "@vrata/asset-pipeline";
 import {
-  assertTemplateSceneSurfaces, ROOM_SCENE_HASH_PATTERN, ROOM_SCENE_VERSION_PATTERN, roomSceneHashFromManifestPath, roomSceneManifestPath,
+  assertTemplateSceneSurfaces, parseSceneBundleManifest, ROOM_SCENE_HASH_PATTERN, ROOM_SCENE_VERSION_PATTERN, roomSceneHashFromManifestPath, roomSceneManifestPath,
   type ActiveRoomScene, type ChangeRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneVersion, type RoomTemplateAssetLock
 } from "@vrata/shared-types";
 import { referenceTemplateContract } from "@vrata/templates";
@@ -133,6 +133,7 @@ let checkingStoredScene = false;
 type SceneCheck = { status: "readable"; mediaSurfaces?: unknown[] } | { status: "unavailable" };
 
 async function fetchStoredSceneFile(url: URL, signal: AbortSignal): Promise<Response> {
+  if (url.protocol === "data:") return fetch(url, { signal });
   const origin = url.origin;
   for (let redirects = 0; redirects <= 5; redirects++) {
     if (!["http:", "https:"].includes(url.protocol) || url.origin !== origin || url.username || url.password) break;
@@ -146,33 +147,31 @@ async function fetchStoredSceneFile(url: URL, signal: AbortSignal): Promise<Resp
   throw new Error("invalid_scene_redirect");
 }
 
-function storedSceneModelPath(manifest: Record<string, unknown>): string | null {
-  const { glbPath, sceneId, label, source, spawnPoints } = manifest;
-  // Previously bound scenes predate the catalog publication rules.
-  return typeof glbPath === "string" && typeof sceneId === "string" && typeof label === "string"
-    && typeof source === "string" && Array.isArray(spawnPoints) ? glbPath : null;
-}
-
 async function checkStoredScene(request: IncomingMessage, storedUrl: string, verifyModel: boolean,
   lock?: RoomTemplateAssetLock, legacy = false): Promise<SceneCheck> {
   const url = resolveSceneMediaSurfaceUrl(storedUrl, `http://127.0.0.1:${request.socket.localPort}`);
-  if (!(url instanceof URL) || !["http:", "https:"].includes(url.protocol) || url.username || url.password) return { status: "unavailable" };
+  if (!(url instanceof URL) || (!legacy && url.protocol === "data:") || url.username || url.password) return { status: "unavailable" };
   try {
     const deadline = AbortSignal.timeout(15_000);
     const read = await fetchSceneManifest(url, (_input, options) =>
       fetchStoredSceneFile(url, options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline), lock?.sceneManifest.sha256);
     if (read.kind !== "loaded") return { status: "unavailable" };
+    const manifest = parseSceneBundleManifest(read.manifest, !!lock);
     const checked: SceneCheck = { status: "readable", mediaSurfaces: Array.isArray(read.manifest.mediaSurfaces) ? read.manifest.mediaSurfaces : undefined };
     if (!verifyModel) return checked;
-    const path = lock || legacy ? storedSceneModelPath(read.manifest) : catalogSceneModelPath(read.manifest);
+    const path = lock || legacy ? manifest.glbPath : catalogSceneModelPath(read.manifest);
     if (!path) return { status: "unavailable" };
-    const base = new URL("./", read.url).href;
-    const assetUrl = new URL(path, base);
-    if (!/\.(?:glb|gltf|fbx)$/i.test(assetUrl.pathname)) return { status: "unavailable" };
+    const assetUrl = new URL(path, read.url);
+    const inline = legacy && assetUrl.protocol === "data:";
+    if (!inline && !/\.(?:glb|gltf|fbx)$/i.test(assetUrl.pathname)) return { status: "unavailable" };
+    const base = legacy ? null : new URL("./", read.url).href;
     let remainingBytes = lock?.sceneAsset.sizeBytes ?? MAX_CATALOG_MODEL_BYTES;
     let remainingFiles = 64;
     const readAsset = async (target: URL): Promise<Buffer> => {
-      if (!target.href.startsWith(base) || target.search || target.hash || remainingFiles-- <= 0) throw new Error("invalid_catalog_resource");
+      const allowed = inline ? target.protocol === "data:"
+        : target.origin === read.url.origin && (target.protocol === "http:" || target.protocol === "https:")
+          && (!base || target.href.startsWith(base) && !target.search && !target.hash);
+      if (!allowed || remainingFiles-- <= 0) throw new Error("invalid_catalog_resource");
       const asset = await fetchStoredSceneFile(target, deadline);
       if (asset.status !== 200 || !asset.body || Number(asset.headers.get("content-length")) > remainingBytes) {
         await asset.body?.cancel();
@@ -195,8 +194,10 @@ async function checkStoredScene(request: IncomingMessage, storedUrl: string, ver
       return Buffer.concat(chunks, size);
     };
     const model = await readAsset(assetUrl);
+    const inlineGlb = inline && model.subarray(0, 4).toString("ascii") === "glTF";
+    const modelPath = inlineGlb ? "scene.glb" : inline ? "scene.gltf" : assetUrl.pathname;
     const valid = lock ? createHash("sha256").update(model).digest("hex") === lock.sceneAsset.sha256
-      : await isCatalogSceneModel(assetUrl.pathname, model, uri => readAsset(new URL(uri, assetUrl)), read.manifest);
+      : await isCatalogSceneModel(modelPath, model, uri => readAsset(new URL(uri, assetUrl)), read.manifest);
     return valid ? checked : { status: "unavailable" };
   } catch { return { status: "unavailable" }; }
 }
@@ -264,9 +265,13 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
     ? roomSceneHashFromManifestPath(roomId, originalUrl)
     : target.source === "library" ? target.archiveSha256 : null;
   const modelUrl = catalog?.publicUrl ?? (archiveHash ? undefined : originalUrl);
+  // The first choice in a retained room must not save an original that this API cannot restore.
+  const firstOriginalUrl = target.source !== "original" && !template && !room.managed && !room.originalScene
+    && room.sceneBundleUrl !== nextUrl ? room.sceneBundleUrl : undefined;
+  const firstOriginalHash = roomSceneHashFromManifestPath(roomId, firstOriginalUrl);
   let templateMediaSurfaces: unknown[] | undefined;
   let prepared: PrivateSceneVersion | null = null;
-  if (archiveHash || modelUrl) {
+  if (archiveHash || modelUrl || firstOriginalUrl) {
     if (checkingStoredScene) {
       // A busy check does not change the last outcome shown in the monitor.
       response.setHeader("retry-after", String(SCENE_CHECK_RETRY_AFTER_SECONDS));
@@ -275,24 +280,38 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
     checkingStoredScene = true;
     try {
       const archive = archiveHash ? await readVerifiedSceneArchive(store, room, archiveHash) : null;
-      const manifest = archive && !approval ? readRoomSceneFile(archive, "scene.json") : null;
-      if (archiveHash && (!archive || (!approval && !manifest))) {
+      const manifest = archive && readRoomSceneFile(archive, "scene.json");
+      if (archiveHash && !manifest) {
         return reject(denied(422, "room_scene_version_unavailable"));
       }
-      if (template && manifest) {
+      if (manifest) {
         try {
-          const { mediaSurfaces } = JSON.parse(manifest.toString("utf8"));
-          // A declared replacement plane must match the room-wide media policy.
-          if (mediaSurfaces !== undefined) assertTemplateSceneSurfaces(template.defaults.surfaces, mediaSurfaces, true);
-          else if (room.referenceSceneSurfaces) templateMediaSurfaces = room.referenceSceneSurfaces;
-          else {
-            if (!room.sceneBundleUrl) return reject(denied(503, "room_scene_unavailable"));
-            const check = await checkStoredScene(request, room.sceneBundleUrl, false, template.assetLock);
-            if (check.status !== "readable") return reject(denied(503, "room_scene_unavailable"));
-            assertTemplateSceneSurfaces(template.defaults.surfaces, check.mediaSurfaces as Parameters<typeof assertTemplateSceneSurfaces>[1]);
-            templateMediaSurfaces = check.mediaSurfaces;
+          const scene = parseSceneBundleManifest(JSON.parse(manifest.toString("utf8")), !!template);
+          if (template && !approval) {
+            const { mediaSurfaces } = scene;
+            // A declared replacement plane must match the room-wide media policy.
+            if (mediaSurfaces !== undefined) assertTemplateSceneSurfaces(template.defaults.surfaces, mediaSurfaces, true);
+            else if (room.referenceSceneSurfaces) templateMediaSurfaces = room.referenceSceneSurfaces;
+            else {
+              if (!room.sceneBundleUrl) return reject(denied(503, "room_scene_unavailable"));
+              const check = await checkStoredScene(request, room.sceneBundleUrl, false, template.assetLock);
+              if (check.status !== "readable") return reject(denied(503, "room_scene_unavailable"));
+              assertTemplateSceneSurfaces(template.defaults.surfaces, check.mediaSurfaces as Parameters<typeof assertTemplateSceneSurfaces>[1]);
+              templateMediaSurfaces = check.mediaSurfaces;
+            }
           }
         } catch { return reject(denied(422, "room_scene_version_unavailable")); }
+      }
+      if (firstOriginalHash) {
+        const saved = await readVerifiedSceneArchive(store, room, firstOriginalHash);
+        const savedManifest = saved && readRoomSceneFile(saved, "scene.json");
+        try {
+          if (!savedManifest) return reject(denied(503, "room_scene_unavailable"));
+          parseSceneBundleManifest(JSON.parse(savedManifest.toString("utf8")));
+        } catch { return reject(denied(503, "room_scene_unavailable")); }
+      } else if (firstOriginalUrl &&
+          (await checkStoredScene(request, firstOriginalUrl, true, undefined, true)).status !== "readable") {
+        return reject(denied(503, "room_scene_unavailable"));
       }
       if (modelUrl) {
         const check = await checkStoredScene(request, modelUrl, true, template?.assetLock, target.source === "original");

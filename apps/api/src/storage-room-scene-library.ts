@@ -11,6 +11,7 @@ export type SceneUploadResult =
 
 export interface RoomSceneLibraryStorage {
   listRoomSceneVersions(roomId: string, tenantId: string): Promise<StoredRoomSceneVersion[]>;
+  usesPersonalSceneTenantQuota(roomId: string, tenantId: string): Promise<boolean>;
   roomSceneRevision(roomId: string): Promise<string>;
   saveRoomSceneVersion(roomId: string, tenantId: string, version: StoredRoomSceneVersion, archive: Buffer,
     assertCurrent: () => void, limits?: PersonalSceneStorageLimits): Promise<SceneUploadResult>;
@@ -39,6 +40,7 @@ export function createMemoryRoomSceneLibrary() {
   };
   return {
     useTenantQuota(roomId: string) { tenantQuotaRooms.add(roomId); },
+    async usesPersonalSceneTenantQuota(roomId: string) { return tenantQuotaRooms.has(roomId); },
     async listRoomSceneVersions(roomId, tenantId) {
       return items(roomId, tenantId).map(({ metadata }) => metadata);
     },
@@ -117,8 +119,14 @@ export function postgresRoomSceneLibrary(client: PoolClient): RoomSceneLibrarySt
       from room_scene_versions where room_id=$1 and tenant_id=$2 order by uploaded_at desc, version`, [roomId, tenantId]);
     return result.rows;
   }
+  async function usesPersonalSceneTenantQuota(roomId: string, tenantId: string) {
+    const { rows: [room] } = await client.query<{ personal_scene_tenant_quota: boolean }>(
+      "select personal_scene_tenant_quota from rooms where room_id = $1 and tenant_id = $2", [roomId, tenantId]);
+    return room?.personal_scene_tenant_quota === true;
+  }
   return {
     listRoomSceneVersions,
+    usesPersonalSceneTenantQuota,
     async roomSceneRevision(roomId) {
       const result = await client.query<{ revision: string }>("select scene_binding_revision as revision from rooms where room_id=$1", [roomId]);
       return result.rows[0]!.revision;
@@ -132,9 +140,7 @@ export function postgresRoomSceneLibrary(client: PoolClient): RoomSceneLibrarySt
         if (current.reduce((sum, item) => sum + item.sizeBytes, version.sizeBytes) > limits.room) return { kind: "quota" };
         // Per-room write fences do not serialize uploads to different personal rooms.
         await client.query("select pg_advisory_xact_lock(hashtextextended('vrata:personal-reference-scene-storage:' || current_schema(), 0))");
-        const { rows: [room] } = await client.query<{ personal_scene_tenant_quota: boolean }>(
-          "select personal_scene_tenant_quota from rooms where room_id = $1 and tenant_id = $2", [roomId, tenantId]);
-        const usesTenantQuota = room?.personal_scene_tenant_quota === true;
+        const usesTenantQuota = await usesPersonalSceneTenantQuota(roomId, tenantId);
         const { rows: [total] } = await client.query<{ fits: boolean }>(`
           select coalesce(sum(v.size_bytes), 0) + $1 <= $2
             and coalesce(sum(v.size_bytes) filter (where v.tenant_id = $3), 0) + $1 <= $4 as fits

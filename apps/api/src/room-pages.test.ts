@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { once } from "node:events";
 import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
@@ -624,16 +624,18 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const roomId = "scene-library-room";
   const otherRoom = "other-tenant-scene-room";
   const originalArchive = roomScenePackage("Legacy original");
-  const legacyManifest = { ...JSON.parse(readRoomSceneFile(originalArchive, "scene.json")!.toString()), spawnPoints: [] };
+  const legacyManifest = { ...JSON.parse(readRoomSceneFile(originalArchive, "scene.json")!.toString()),
+    glbPath: "../model/scene.glb", spawnPoints: [] };
   let originalModelAvailable = true;
+  let originalManifest = legacyManifest;
   const originalHost = createServer((request, response) => {
-    if (request.url === "/scene.json" || request.url === "/original/scene.glb") {
-      response.writeHead(302, { location: request.url === "/scene.json" ? "/original/manifest.json" : "/model/scene.glb" });
+    if (request.url === "/scene.json" || request.url === "/model/scene.glb") {
+      response.writeHead(302, { location: request.url === "/scene.json" ? "/original/manifest.json" : "/assets/scene.glb" });
       response.end();
       return;
     }
-    const bytes = request.url === "/original/manifest.json" ? Buffer.from(JSON.stringify(legacyManifest))
-      : request.url === "/model/scene.glb" && originalModelAvailable ? readRoomSceneFile(originalArchive, "scene.glb") : undefined;
+    const bytes = request.url === "/original/manifest.json" ? Buffer.from(JSON.stringify(originalManifest))
+      : request.url === "/assets/scene.glb" && originalModelAvailable ? readRoomSceneFile(originalArchive, "scene.glb") : undefined;
     response.writeHead(bytes ? 200 : 404);
     response.end(bytes);
   });
@@ -688,6 +690,13 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   ]));
   assert.equal(brokenPreview.status, 422);
   assert.deepEqual((await brokenPreview.json()).issues, ["invalid_room_scene_image"]);
+  const badManifest = createStoredZip([
+    { name: "scene.json", content: JSON.stringify({ ...manifestWithPreview, preview: undefined, anchors: { mirror: {} } }) },
+    { name: "scene.glb", content: readRoomSceneFile(archive, "scene.glb")! }
+  ]);
+  const invalidMirror = await upload("v1", badManifest);
+  assert.equal(invalidMirror.status, 422);
+  assert.deepEqual((await invalidMirror.json()).issues, ["invalid_scene_bundle_mirror"]);
   assert.equal((await upload("v1", Buffer.alloc(MAX_ROOM_SCENE_ZIP_BYTES + 1))).status, 413);
   assert.equal((await uploadScene(api, modelPath, token, "v1", archive, "application/json")).status, 415);
   assert.equal((await uploadScene(api, `/api/v1/rooms/${otherRoom}/admin/scene-versions`, token, "v1", archive)).status, 404);
@@ -756,6 +765,10 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
     assert.equal(model.status, 200);
     assert.deepEqual(Buffer.from(await model.arrayBuffer()), readRoomSceneFile(bytes, "scene.glb"));
   };
+  originalManifest = { ...legacyManifest, spawnPoints: [{ id: "main" }] };
+  assert.equal((await bind(empty.binding, targetA)).status, 503);
+  assert.deepEqual((await library()).binding, empty.binding);
+  originalManifest = legacyManifest;
   assert.equal((await sceneRead(modelA)).status, 404, "an uploaded but inactive version stays private");
   const [accepted, stale] = await Promise.all([bind(empty.binding, targetA), bind(empty.binding, targetA, replica)]);
   assert.deepEqual([accepted.status, stale.status].sort(), [200, 409]);
@@ -973,6 +986,10 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   await assertUnavailable(await bind(beforeRestore, { source: "original" }), "room_scene_unavailable");
   await checkActive(targetA, modelA, archive);
   originalModelAvailable = true;
+  originalManifest = { ...legacyManifest, spawnPoints: [{ id: "main" }] };
+  await assertUnavailable(await bind(beforeRestore, { source: "original" }), "room_scene_unavailable");
+  await checkActive(targetA, modelA, archive);
+  originalManifest = legacyManifest;
   const restored = await bind(beforeRestore, { source: "original" });
   assert.equal(restored.status, 200);
   const defaultBinding = await restored.json();
@@ -989,6 +1006,8 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const cleanup = await setCatalogStatus(catalog.version);
   assert.equal(cleanup.status, 409);
   assert.deepEqual(await cleanup.json(), { error: "scene_bundle_version_still_bound" });
+  await assert.rejects(pool.query("update scene_bundles set status='cleanup-ready' where bundle_id=$1 and version=$2",
+    [catalog.bundleId, catalog.version]), { code: "23514", message: "scene_bundle_version_still_bound" });
   catalogModelAvailable = false;
   await assertUnavailable(await bind(withCatalogOriginal, { source: "original" }), "room_scene_unavailable");
   assert.deepEqual((await library()).binding, withCatalogOriginal);
@@ -1021,6 +1040,14 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
     { bundleId: catalog.bundleId, version: "broken" }, undefined, { "x-vrata-admin-token": adminToken });
   assert.equal(cleaned.status, 409);
   assert.deepEqual((await library()).binding.active, catalog);
+
+  const inlineModel = `data:model/gltf-binary;base64,${readRoomSceneFile(originalArchive, "scene.glb")!.toString("base64")}`;
+  const inlineManifest = { ...legacyManifest, glbPath: inlineModel };
+  const inlineScene = `data:application/json;base64,${Buffer.from(JSON.stringify(inlineManifest)).toString("base64")}`;
+  await storage.setRoomSceneBundleUrl(tenantId, roomId, inlineScene);
+  assert.equal((await bind((await library()).binding, targetA)).status, 200);
+  assert.equal((await bind((await library()).binding, { source: "original" })).status, 200);
+  assert.deepEqual(await manifestScene(), { url: inlineScene });
 
   // An archive already active before the first page change becomes the original.
   await storage.setRoomSceneBundleUrl(tenantId, roomId, modelA);
@@ -1106,6 +1133,16 @@ test("a new independent reference room selects and restores an archive without c
   assert.equal((await bind(before, target, visit)).status, 404);
   assert.equal((await bind(before, target, siblingGuest)).status, 404);
   const physicalManifest = JSON.parse(readRoomSceneFile(archive, "scene.json")!.toString());
+  // A version recorded before the runtime manifest check was added cannot replace a working scene.
+  const invalidArchive = createStoredZip([
+    { name: "scene.json", content: JSON.stringify({ ...physicalManifest, anchors: { mirror: {} } }) },
+    { name: "scene.glb", content: readRoomSceneFile(archive, "scene.glb")! }
+  ]);
+  const invalidHash = createHash("sha256").update(invalidArchive).digest("hex");
+  await pool.query(`insert into room_scene_versions (room_id,tenant_id,version,archive_sha256,size_bytes,warnings,archive)
+    values ($1,$2,'older-release',$3,$4,'{}',$5)`, [roomId, tenantId, invalidHash, invalidArchive.length, invalidArchive]);
+  assert.equal((await bind(before, { source: "library", archiveSha256: invalidHash })).status, 422);
+  assert.deepEqual(await manifest(roomId, visit), original);
   const transform = { x: 0, y: 1.6, z: 0 };
   const expectedSurfaces = original.templateSnapshot.defaults.surfaces as Array<{
     surfaceId: string; aspectRatio: { width: number; height: number };
@@ -1245,6 +1282,7 @@ test("personal reference rooms enforce room, tenant and shared scene quotas acro
     const libraryPath = `${path}/scene-versions`;
     return {
       token,
+      libraryUrl: `${server.baseUrl}${libraryPath}`,
       upload: (version = "v1", bytes = archive) => uploadScene(server, libraryPath, token, version, bytes),
       library: async () => (await apiRequest(server, libraryPath, "GET", undefined, token)).json() as Promise<RoomSceneLibrary>,
       bind: (binding: RoomSceneBinding, target: RoomSceneBindingTarget) => apiRequest(server, `${path}/scene-binding`, "PATCH",
@@ -1290,7 +1328,29 @@ test("personal reference rooms enforce room, tenant and shared scene quotas acro
     return manage(api, roomId, (await entered.json()).identityCredential);
   };
   const reserved = await createReserved("personal-reserved-a");
-  assert.equal((await reserved.upload()).status, 201);
+  const slowUpload = httpRequest(`${first.libraryUrl}?version=v1`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${first.token}`, "content-type": "application/zip", "content-length": archive.length }
+  });
+  const slowReceipt = once(slowUpload, "response");
+  void slowReceipt.catch(() => undefined);
+  slowUpload.write(archive.subarray(0, 1));
+  try {
+    // Let admission of the first streaming request finish before checking the other slot.
+    const deadline = AbortSignal.timeout(3000);
+    for (;;) {
+      const probe = await third.upload("probe", Buffer.alloc(0));
+      const body = await probe.json();
+      if (probe.status === 503 && body.error === "room_scene_upload_busy") break;
+      assert.equal(probe.status, 422);
+      await delay(20, undefined, { signal: deadline });
+    }
+    assert.equal((await reserved.upload()).status, 201);
+    slowUpload.end(archive.subarray(1));
+    const [receipt] = await slowReceipt;
+    receipt.resume();
+    assert.equal(receipt.statusCode, 200);
+  } finally { slowUpload.destroy(); }
   const reserveFull = await createReserved("personal-reserved-b");
   assert.equal((await reserveFull.upload()).status, 409);
   const before = await first.library();

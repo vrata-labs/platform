@@ -30,7 +30,7 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
         -- pg_dump can restore data with an empty search_path.
         execute format($query$
           select count(*) > 0, coalesce(bool_or(status is distinct from 'cleanup-ready'), false)
-          from (select status from %I.scene_bundles where public_url = $1 order by bundle_id, version for key share) versions
+          from (select status from %I.scene_bundles where public_url = $1 order by bundle_id, version for share) versions
         $query$, tg_table_schema) into has_catalog_match, has_available_match using candidate_url;
         if has_catalog_match and not has_available_match then
           raise exception 'scene_bundle_version_unavailable' using errcode = '23514';
@@ -41,6 +41,23 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
     $$;
     create or replace trigger guard_room_catalog_scene before insert or update of scene_bundle_url, original_scene on rooms
       for each row execute function vrata_guard_room_catalog_scene();
+    create or replace function vrata_guard_catalog_cleanup() returns trigger language plpgsql as $$
+    declare
+      still_bound boolean;
+    begin
+      -- Also protect references when the previous API writes status during a rollback.
+      execute format($query$
+        select exists(select 1 from %I.rooms where scene_bundle_url = $1 or original_scene->>'url' = $1)
+      $query$, tg_table_schema) into still_bound using old.public_url;
+      if still_bound then
+        raise exception 'scene_bundle_version_still_bound' using errcode = '23514';
+      end if;
+      return new;
+    end;
+    $$;
+    create or replace trigger guard_catalog_cleanup before update of status on scene_bundles
+      for each row when (new.status = 'cleanup-ready' and old.status is distinct from new.status)
+      execute function vrata_guard_catalog_cleanup();
     create or replace function vrata_version_room_scene_binding() returns trigger language plpgsql as $$
     begin
       if old.scene_bundle_url is distinct from new.scene_bundle_url or old.original_scene is distinct from new.original_scene then
@@ -437,8 +454,8 @@ export async function ensurePostgresStorageSchema(client: PoolClient, installRoo
     create or replace trigger version_room_browser_policy before update of remote_browser_url_policy, visibility, status, disabled_at, session_control on rooms
       for each row execute function vrata_version_room_browser_policy();
   `);
-  await installRoomExtensions(client);
   await client.query(`alter table scene_bundles add column if not exists status text not null default 'active'`);
+  await installRoomExtensions(client);
   await client.query(`alter table scene_bundles add column if not exists is_current boolean not null default true`);
   await client.query(`alter table scene_bundles add column if not exists schema_version integer`);
   await client.query(`alter table scene_bundles add column if not exists entry_scene text`);
