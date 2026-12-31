@@ -19,6 +19,7 @@ export interface RoomManifest {
     url: string;
     integrity?: SceneBundleIntegrity;
     roomArchiveSha256?: string;
+    templateMediaSurfaces?: unknown[];
   };
   privateScene?: { bundleVersionId:string; contentHash:string; integrity:SceneBundleIntegrity };
   realtime: {

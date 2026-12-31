@@ -145,6 +145,7 @@ export async function loadSceneBundle(input: {
   bundleUrl: string;
   privateFile?: PrivateSceneFileFetch;
   roomFile?: RoomSceneFileFetch;
+  templateSurfaces?: boolean;
   integrity?: SceneBundleIntegrity;
   renderer?: THREE.WebGLRenderer;
   onLoadStage?: (stage: string) => void;
@@ -165,7 +166,7 @@ export async function loadSceneBundle(input: {
     input.onLoadStage?.("manifest_verified");
   }
   const manifestData: unknown = JSON.parse(new TextDecoder().decode(bytes));
-  const manifest = parseSceneBundleManifest(manifestData);
+  const manifest = parseSceneBundleManifest(manifestData, input.templateSurfaces);
   if (input.integrity && manifest.materialOverrides?.some(override => override.mapPath)) throw new Error("verified_scene_external_resource");
   input.onLoadStage?.("manifest_loaded");
   const group = new THREE.Group();

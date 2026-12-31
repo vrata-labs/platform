@@ -78,6 +78,18 @@ The bundled compose file runs LiveKit in `--dev` mode for the `0.1` beta quickst
 
 Remote browser is experimental and defaults to `REMOTE_BROWSER_ENABLED=false`. To opt in, set a narrow `REMOTE_BROWSER_ALLOWED_ORIGINS` list and review `REMOTE_BROWSER_MAX_SESSIONS`, `REMOTE_BROWSER_SESSION_TTL_SECONDS`, `REMOTE_BROWSER_CPU_LIMIT`, `REMOTE_BROWSER_MEMORY_LIMIT`, and `REMOTE_BROWSER_PIDS_LIMIT`. Do not expose the executor port directly to untrusted networks.
 
+To customize [personal reference room scene quotas](room-pages-api.md#библиотека-моделей), add a Compose override after the base file. Pass whole bytes to the API and use identical settings on every API replica. Omit the override to use the documented defaults; adding variables to `--env-file` alone does not pass them to the container.
+
+```yaml
+services:
+  api:
+    environment:
+      ROOM_PERSONAL_SCENE_STORAGE_BYTES: "209715200"
+      ROOM_PUBLIC_PERSONAL_SCENE_STORAGE_BYTES: "104857600"
+      ROOM_PERSONAL_SCENE_TENANT_STORAGE_BYTES: "157286400"
+      ROOM_PERSONAL_SCENE_ROOM_STORAGE_BYTES: "104857600"
+```
+
 ## Bundled Object Storage
 
 The compose service `minio` runs [SeaweedFS](https://github.com/seaweedfs/seaweedfs) (Apache-2.0) with its S3 gateway on port 9000, pinned by image digest. MinIO community was archived with unpatched advisories and its images are no longer published, so it is not used any more. The service name, the port, the `MINIO_*` variables and the `minio-default` provider are kept for compatibility: the API endpoint and the room-plugin storage fingerprint stay `http://minio:9000`.

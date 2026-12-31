@@ -12,6 +12,7 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
     alter table rooms add column if not exists scene_binding_revision uuid not null default gen_random_uuid();
     alter table rooms add column if not exists original_scene jsonb;
     alter table rooms add column if not exists reference_scene_archive_url text;
+    alter table rooms add column if not exists reference_scene_surfaces jsonb;
     alter table rooms add column if not exists personal_scene_tenant_quota boolean not null default false;
     create or replace function vrata_version_room_scene_binding() returns trigger language plpgsql as $$
     begin
@@ -29,8 +30,9 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
       return new;
     end;
     $$;
-    create or replace trigger version_reference_scene_binding before update of reference_scene_archive_url on rooms
-      for each row when (old.reference_scene_archive_url is distinct from new.reference_scene_archive_url)
+    create or replace trigger version_reference_scene_binding before update of reference_scene_archive_url, reference_scene_surfaces on rooms
+      for each row when (old.reference_scene_archive_url is distinct from new.reference_scene_archive_url
+          or old.reference_scene_surfaces is distinct from new.reference_scene_surfaces)
       execute function vrata_version_reference_scene_binding();
     create or replace function vrata_revoke_room_scene_plugin_bindings() returns trigger language plpgsql as $$
     begin

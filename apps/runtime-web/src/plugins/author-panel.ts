@@ -338,7 +338,7 @@ export function createRoomPluginAuthorPanel(input: Elements & {
     if (needsRemoval) article.append(element("p", "To change this room application, disable and remove it first. Reinstalling starts with fresh state."));
     const enable = () => ({ type: "enable" as const, pluginId: entry.pluginId, packageId: selected.packageId, approved: [...current.approved],
       choice: current.local, confirmed: consent?.checked,
-      config: readRoomPluginConfigForm(selected.manifest.configSchema, current.form) });
+      config: restartsRoomApplication ? binding.config : readRoomPluginConfigForm(selected.manifest.configSchema, current.form) });
     actions.append(button(binding?.enabled ? sameVersion ? "Apply settings" : `Switch to version ${selected.version}` : `Enable version ${selected.version}`, "enable", enable,
       needsRemoval || !roomPluginPackageUsable(selected) || (selected.manifest.schemaVersion === 2 && !consent)));
     if (binding?.enabled) actions.append(button("Disable", "disable", () => ({ type: "disable", pluginId: entry.pluginId })));

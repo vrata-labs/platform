@@ -684,7 +684,7 @@
               "type": "object", "additionalProperties": false, "required": ["uploadAllowed", "items", "binding", "catalog"],
               "properties": {
                 "uploadAllowed": { "type": "boolean" },
-                "canDeleteUnused": { "type": "boolean", "description": "May delete unused versions from an independent personal reference room." },
+                "canDeleteUnused": { "type": "boolean", "description": "May delete unused versions from this editable independent room." },
                 "items": { "type": "array", "maxItems": 8, "items": { "$ref": "#/components/schemas/RoomSceneVersion" } },
                 "binding": { "$ref": "#/components/schemas/RoomSceneBinding" },
                 "catalog": { "type": "array", "description": "Empty for independent reference rooms even when library selection is allowed.", "items": { "$ref": "#/components/schemas/CatalogSceneChoice" } }
@@ -728,8 +728,8 @@
         }
       },
       "delete": {
-        "operationId": "deleteUnusedPersonalRoomSceneVersion",
-        "summary": "Remove an unused version from an independent personal reference room",
+        "operationId": "deleteUnusedRoomSceneVersion",
+        "summary": "Remove an unused version from an editable independent room",
         "security": [{ "RoomPageToken": [] }],
         "parameters": [
           { "name": "archiveSha256", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
@@ -741,7 +741,10 @@
           "401": { "$ref": "#/components/responses/RoomSceneError" },
           "403": { "$ref": "#/components/responses/RoomSceneError" },
           "404": { "$ref": "#/components/responses/PageAccessDenied" },
-          "409": { "description": "The scene version is active or saved for restoration" },
+          "409": {
+            "$ref": "#/components/responses/RoomSceneError",
+            "description": "room_scene_version_in_use if the archive is active or saved for restoration; room_scene_binding_conflict if the archive exists but the expected revision is stale."
+          },
           "503": { "$ref": "#/components/responses/RoomSceneError" }
         }
       }
@@ -1298,6 +1301,7 @@
           "active": { "$ref": "#/components/schemas/ActiveRoomScene" },
           "revision": { "type": "string", "format": "uuid" },
           "canRestoreOriginal": { "type": "boolean", "description": "True when an independent room has an original scene to restore, including no scene." },
+          "originalArchiveSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "The original scene when it is a library archive retained for restoration." },
           "restriction": { "enum": ["reference-template", "managed", "room-unavailable", null] }
         }
       },

@@ -7,6 +7,7 @@ import type { SurfaceGuardInput, SurfaceGuardResult, SurfaceMarkBatch, SurfaceMa
 export type RoomSceneBindingGuard = {
   revision: string;
   assertCurrent: () => void;
+  templateMediaSurfaces?: unknown[];
 };
 
 export interface TenantRecord {
@@ -178,6 +179,7 @@ export interface RoomRecord {
   remoteBrowserUrlPolicy?: RemoteBrowserUrlPolicy;
   sceneBundleUrl?: string;
   referenceSceneArchiveUrl?: string;
+  referenceSceneSurfaces?: unknown[];
   originalScene?: { url: string | null };
   features: RoomFeatures;
   assetIds: string[];

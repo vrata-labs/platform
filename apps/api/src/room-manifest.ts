@@ -42,7 +42,7 @@ export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, 
       ...(privateVersion && sceneFile && modelFile ? {privateScene:{bundleVersionId:privateVersion.bundleVersionId,contentHash:privateVersion.contentHash,
         integrity:{manifestSha256:sceneFile.sha256,assetSha256:modelFile.sha256}}} : {}),
       sceneBundle: sceneUrl ? { url: sceneUrl,
-        ...(roomArchiveSha256 ? { roomArchiveSha256 } : {}),
+        ...(roomArchiveSha256 ? { roomArchiveSha256, templateMediaSurfaces: room.referenceSceneSurfaces } : {}),
         ...(contract && !roomArchiveSha256 ? { integrity: { manifestSha256: contract.assetLock.sceneManifest.sha256, assetSha256: contract.assetLock.sceneAsset.sha256 } } : {})
       } : undefined,
       realtime: {

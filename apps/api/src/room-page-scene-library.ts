@@ -38,7 +38,8 @@ async function validateSceneImage(path: string, bytes: Buffer): Promise<void> {
 
 function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | null) {
   const custom = room?.managed?.kind === "custom";
-  return { custom, uploadAllowed: !!room && !referenceSceneLocked(room)
+  const templateSurfaces = Boolean(room?.templateSnapshot.assetLock);
+  return { custom, templateSurfaces, uploadAllowed: !!room && !referenceSceneLocked(room)
     && canEditRoomPage(roomId, page) && (!page.managed || custom) };
 }
 
@@ -82,7 +83,7 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
     const result = await authorize(true, async (storage, page, actor, assertCurrent) => {
       const room = await storage.getRoom(roomId);
       assertCurrent();
-      if (!room || !libraryPolicy(roomId, page, room).uploadAllowed || !isPersonalReferenceRoom(room)) return { status: 403 } as const;
+      if (!room || room.managed || !libraryPolicy(roomId, page, room).uploadAllowed) return { status: 403 } as const;
       if (hash === activeRoomSceneHash(room) || hash === roomSceneHashFromManifestPath(roomId, room.originalScene?.url)) {
         return { status: 409 } as const;
       }
@@ -116,7 +117,7 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
       const { binding, catalog, privateScene } = await readSceneBinding(storage, page, room, items);
       const result: RoomSceneLibrary = {
         uploadAllowed: policy.uploadAllowed,
-        ...(policy.uploadAllowed && isPersonalReferenceRoom(room) ? { canDeleteUnused: true } : {}),
+        ...(policy.uploadAllowed && !room.managed ? { canDeleteUnused: true } : {}),
         items: items.map(item => publicVersion(item, room, privateScene)), binding, catalog
       };
       assertCurrent();
@@ -149,7 +150,7 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
     // Repeats, conflicts and full libraries never require decompression. The
     // decision is recalculated under the write lock against the current library.
     const previous = existingSceneUpload(access.items, item);
-    const issues = previous ? [] : await inspectRoomSceneZip(archive, access.custom, validateSceneImage);
+    const issues = previous ? [] : await inspectRoomSceneZip(archive, access.custom, validateSceneImage, access.templateSurfaces);
     const errors = issues.filter(entry => entry.severity === "error");
     if (errors.length > 0) {
       return json(response, 422, { error: "room_scene_validation_failed", issues: [...new Set(errors.map(entry => entry.code))].slice(0, 20) });
@@ -159,7 +160,8 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
       const room = await storage.getRoom(roomId);
       const policy = libraryPolicy(roomId, page, room);
       assertCurrent();
-      if (!room || !policy.uploadAllowed || page.tenantId !== access.tenantId || policy.custom !== access.custom) return null;
+      if (!room || !policy.uploadAllowed || page.tenantId !== access.tenantId || policy.custom !== access.custom
+        || policy.templateSurfaces !== access.templateSurfaces) return null;
       const outcome = previous
         ? existingSceneUpload(await storage.listRoomSceneVersions(roomId, page.tenantId), item) ?? { kind: "conflict" } as const
         : await storage.saveRoomSceneVersion(roomId, page.tenantId, { ...item, warnings }, archive, assertCurrent, personalSceneStorageLimits(room));

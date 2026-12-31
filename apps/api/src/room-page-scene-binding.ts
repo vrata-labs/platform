@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { catalogSceneModelPath, isCatalogSceneModel, readRoomSceneFile } from "@vrata/asset-pipeline";
 import {
   assertTemplateSceneSurfaces, ROOM_SCENE_HASH_PATTERN, ROOM_SCENE_VERSION_PATTERN, roomSceneHashFromManifestPath, roomSceneManifestPath,
-  type ActiveRoomScene, type ChangeRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneVersion
+  type ActiveRoomScene, type ChangeRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneVersion, type RoomTemplateAssetLock
 } from "@vrata/shared-types";
 import { referenceTemplateContract } from "@vrata/templates";
 
@@ -58,6 +58,12 @@ function selectedRoomScene(room: RoomRecord, catalog: SceneBundleRecord[]): Acti
   return room.sceneBundleUrl || room.managed?.publishedVersionId ? { source: "legacy" } : null;
 }
 
+function originalSceneOption(room: RoomRecord): Pick<RoomSceneBinding, "canRestoreOriginal" | "originalArchiveSha256"> {
+  if (!room.originalScene && !room.referenceSceneArchiveUrl) return {};
+  const hash = roomSceneHashFromManifestPath(room.roomId, room.originalScene?.url);
+  return { canRestoreOriginal: true, ...(hash ? { originalArchiveSha256: hash } : {}) };
+}
+
 export async function readSceneBinding(storage: PageControlStorage, page: RoomPageSource, room: RoomRecord,
   items?: StoredRoomSceneVersion[]) {
   const custom = room.managed?.kind === "custom";
@@ -77,10 +83,10 @@ export async function readSceneBinding(storage: PageControlStorage, page: RoomPa
       revision: await storage.roomSceneRevision(room.roomId),
       active: privateHash ? { source: "library" as const, archiveSha256: privateHash } : selectedRoomScene(room, identifiable),
       restriction,
-      ...(!restriction && (room.originalScene || room.referenceSceneArchiveUrl) ? { canRestoreOriginal: true } : {})
+      ...(!restriction ? originalSceneOption(room) : {})
     },
     catalog: identifiable.filter(item => item.status !== "cleanup-ready").map(catalogChoice),
-    records: identifiable, privateScene, privateItems
+    records: identifiable, allCatalog: catalog, privateScene, privateItems
   };
 }
 
@@ -120,26 +126,29 @@ function selectedCatalog(records: SceneBundleRecord[], choice: Extract<RoomScene
 }
 
 const MAX_CATALOG_MODEL_BYTES = 128 * 1024 * 1024;
-// One catalog model check runs per API process; a concurrent request is told to retry after this many seconds.
-const CATALOG_CHECK_RETRY_AFTER_SECONDS = 5;
-let checkingCatalogModel = false;
+// A process checks one stored scene at a time; a concurrent request can retry.
+const SCENE_CHECK_RETRY_AFTER_SECONDS = 5;
+let checkingStoredScene = false;
 
-type CatalogCheck = "readable" | "unavailable" | "busy";
+type SceneCheck = { status: "readable"; mediaSurfaces?: unknown[] } | { status: "unavailable" | "busy" };
 
-async function checkCatalogModel(request: IncomingMessage, entry: SceneBundleRecord): Promise<CatalogCheck> {
-  const url = resolveSceneMediaSurfaceUrl(entry.publicUrl, `http://127.0.0.1:${request.socket.localPort}`);
-  if (!(url instanceof URL) || !["http:", "https:"].includes(url.protocol) || url.username || url.password) return "unavailable";
-  if (checkingCatalogModel) return "busy";
-  checkingCatalogModel = true;
+async function checkStoredScene(request: IncomingMessage, storedUrl: string, verifyModel: boolean,
+  lock?: RoomTemplateAssetLock): Promise<SceneCheck> {
+  const url = resolveSceneMediaSurfaceUrl(storedUrl, `http://127.0.0.1:${request.socket.localPort}`);
+  if (!(url instanceof URL) || !["http:", "https:"].includes(url.protocol) || url.username || url.password) return { status: "unavailable" };
+  if (checkingStoredScene) return { status: "busy" };
+  checkingStoredScene = true;
   try {
     const deadline = AbortSignal.timeout(15_000);
-    const read = await fetchSceneManifest(url, (input, options) => fetch(input, { ...options, redirect: "error" }));
-    if (read.kind !== "loaded") return "unavailable";
-    const path = catalogSceneModelPath(read.manifest);
-    if (!path) return "unavailable";
+    const read = await fetchSceneManifest(url, (input, options) => fetch(input, { ...options, redirect: "error" }), lock?.sceneManifest.sha256);
+    if (read.kind !== "loaded") return { status: "unavailable" };
+    const checked: SceneCheck = { status: "readable", mediaSurfaces: Array.isArray(read.manifest.mediaSurfaces) ? read.manifest.mediaSurfaces : undefined };
+    if (!verifyModel) return checked;
+    const path = lock && typeof read.manifest.glbPath === "string" ? read.manifest.glbPath : catalogSceneModelPath(read.manifest);
+    if (!path) return { status: "unavailable" };
     const base = new URL("./", url).href;
     const assetUrl = new URL(path, base);
-    let remainingBytes = MAX_CATALOG_MODEL_BYTES;
+    let remainingBytes = lock?.sceneAsset.sizeBytes ?? MAX_CATALOG_MODEL_BYTES;
     let remainingFiles = 64;
     const readAsset = async (target: URL): Promise<Buffer> => {
       if (!target.href.startsWith(base) || target.search || target.hash || remainingFiles-- <= 0) throw new Error("invalid_catalog_resource");
@@ -164,10 +173,12 @@ async function checkCatalogModel(request: IncomingMessage, entry: SceneBundleRec
       } finally { reader.releaseLock(); }
       return Buffer.concat(chunks, size);
     };
-    return await isCatalogSceneModel(path, await readAsset(assetUrl), uri => readAsset(new URL(uri, assetUrl)), read.manifest)
-      ? "readable" : "unavailable";
-  } catch { return "unavailable"; }
-  finally { checkingCatalogModel = false; }
+    const model = await readAsset(assetUrl);
+    const valid = lock ? createHash("sha256").update(model).digest("hex") === lock.sceneAsset.sha256
+      : await isCatalogSceneModel(path, model, uri => readAsset(new URL(uri, assetUrl)), read.manifest);
+    return valid ? checked : { status: "unavailable" };
+  } catch { return { status: "unavailable" }; }
+  finally { checkingStoredScene = false; }
 }
 
 class PrivateSceneConflict extends Error {}
@@ -202,7 +213,7 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
   const selection = await authorize(false, async (storage, page, _actor, assertCurrent) => {
     const room = await storage.getRoom(roomId);
     if (!room) return null;
-    const { binding, records, privateScene, privateItems } = await readSceneBinding(storage, page, room);
+    const { binding, records, allCatalog, privateScene, privateItems } = await readSceneBinding(storage, page, room);
     assertCurrent();
     if (binding.restriction) return denied(403, "room_scene_binding_forbidden");
     if (!sameBinding(binding)) return denied(409, "room_scene_binding_conflict");
@@ -215,7 +226,7 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
       return { room, catalog, approval, nextUrl: catalog.publicUrl };
     }
     const originalUrl = target.source === "original" ? room.originalScene?.url : null;
-    const originals = originalUrl ? (await storage.listSceneBundles(true)).filter(item => item.publicUrl === originalUrl) : [];
+    const originals = originalUrl ? allCatalog.filter(item => item.publicUrl === originalUrl) : [];
     const catalog = originals.find(item => item.status !== "cleanup-ready");
     if (originals.length && !catalog) return denied(422, "room_scene_version_unavailable");
     return { room, catalog, approval,
@@ -224,31 +235,49 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
   if (!selection) return;
   if ("error" in selection) return reject(selection);
   const { room, catalog, approval, nextUrl } = selection;
+  const template = referenceTemplateContract(room.templateSnapshot);
+  const originalUrl = target.source === "original"
+    ? template && room.referenceSceneArchiveUrl ? room.sceneBundleUrl : room.originalScene?.url
+    : undefined;
   // Read bytes outside the authority lock; the write phase reacquires the lock and compares both preconditions.
   const archiveHash = target.source === "original"
-    ? roomSceneHashFromManifestPath(roomId, room.originalScene?.url)
+    ? roomSceneHashFromManifestPath(roomId, originalUrl)
     : target.source === "library" ? target.archiveSha256 : null;
   const archive = archiveHash ? await readVerifiedSceneArchive(store, room, archiveHash) : null;
   const manifest = archive && !approval ? readRoomSceneFile(archive, "scene.json") : null;
   if (archiveHash && (!archive || (!approval && !manifest))) {
     return reject(denied(422, "room_scene_version_unavailable"));
   }
-  const template = referenceTemplateContract(room.templateSnapshot);
+  const rejectSceneCheck = async (check: SceneCheck) => {
+    if (check.status === "busy") {
+      // Another request holds the shared check: this change was not judged, so the monitor keeps its last outcome.
+      response.setHeader("retry-after", String(SCENE_CHECK_RETRY_AFTER_SECONDS));
+      return json(response, 503, { error: "room_scene_check_busy" });
+    }
+    return reject(denied(503, "room_scene_unavailable"));
+  };
+  let templateMediaSurfaces: unknown[] | undefined;
   if (template && manifest) {
     try {
       const { mediaSurfaces } = JSON.parse(manifest.toString("utf8"));
       // Object-only archives need no media surfaces. Declared planes must match
       // the template's room-wide media policy, which also applies to existing clients.
-      if (mediaSurfaces !== undefined) assertTemplateSceneSurfaces(template.defaults.surfaces, mediaSurfaces);
+      if (mediaSurfaces !== undefined) assertTemplateSceneSurfaces(template.defaults.surfaces, mediaSurfaces, true);
+      else if (room.referenceSceneSurfaces) templateMediaSurfaces = room.referenceSceneSurfaces;
+      else {
+        if (!room.sceneBundleUrl) return reject(denied(503, "room_scene_unavailable"));
+        const check = await checkStoredScene(request, room.sceneBundleUrl, false, template.assetLock);
+        if (check.status !== "readable") return rejectSceneCheck(check);
+        assertTemplateSceneSurfaces(template.defaults.surfaces, check.mediaSurfaces as Parameters<typeof assertTemplateSceneSurfaces>[1]);
+        templateMediaSurfaces = check.mediaSurfaces;
+      }
     } catch { return reject(denied(422, "room_scene_version_unavailable")); }
   }
-  const catalogCheck = catalog && await checkCatalogModel(request, catalog);
-  if (catalogCheck === "busy") {
-    // Another request holds the shared check: this change was not judged, so the monitor keeps its last outcome.
-    response.setHeader("retry-after", String(CATALOG_CHECK_RETRY_AFTER_SECONDS));
-    return json(response, 503, { error: "room_scene_check_busy" });
+  const modelUrl = catalog?.publicUrl ?? (archiveHash ? undefined : originalUrl);
+  if (modelUrl) {
+    const check = await checkStoredScene(request, modelUrl, true, template?.assetLock);
+    if (check.status !== "readable") return rejectSceneCheck(check);
   }
-  if (catalogCheck === "unavailable") return reject(denied(503, "room_scene_unavailable"));
   const prepared = approval && archive ? await prepareRoomPrivateScene(approval, archive).catch(() => null) : null;
   if (approval && !prepared) return reject(denied(503, "room_scene_unavailable"));
   const outcome = await authorize(true, async (storage, page, actor, assertCurrent) => {
@@ -288,14 +317,16 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
         return denied(409, "room_scene_binding_conflict");
       }
     }
-    const updated = await storage.setRoomSceneBundleUrl(current.tenantId, roomId, nextUrl, { revision: expectedRevision, assertCurrent });
+    const updated = await storage.setRoomSceneBundleUrl(current.tenantId, roomId, nextUrl, {
+      revision: expectedRevision, assertCurrent, templateMediaSurfaces
+    });
     if (!updated) return denied(409, "room_scene_binding_conflict");
     const revision = await storage.roomSceneRevision(roomId);
     const changed = revision !== binding.revision;
     await storage.recordPageChange(roomId, "scene-binding", changed ? "updated" : "unchanged");
     const nextBinding: RoomSceneBinding = {
       revision, active: selectedRoomScene(updated, records), restriction: null,
-      ...(updated.originalScene || updated.referenceSceneArchiveUrl ? { canRestoreOriginal: true } : {})
+      ...originalSceneOption(updated)
     };
     return { binding: nextBinding, actorId, changed };
   }).catch(error => {

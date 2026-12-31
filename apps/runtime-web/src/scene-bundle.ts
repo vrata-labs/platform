@@ -399,7 +399,24 @@ function parseAttribution(input: unknown, index: number): SceneBundleAttribution
   return parsed;
 }
 
-export function parseSceneBundleManifest(input: unknown): SceneBundleManifest {
+export function parseSceneBundleMediaSurfaces(input: unknown, templateSurfaces = false): SceneBundleMediaSurface[] {
+  if (!Array.isArray(input)) throw new Error("invalid_scene_bundle_media_surfaces");
+  if (!input.length) throw new Error("invalid_scene_bundle_media_surfaces_empty");
+  const surfaces = input.map((entry, index) => parseMediaSurface(entry, index));
+  const ids = new Set<string>();
+  for (const [index, surface] of surfaces.entries()) {
+    if (ids.has(surface.surfaceId)) throw new Error(`duplicate_scene_bundle_media_surface_id:${index}`);
+    ids.add(surface.surfaceId);
+  }
+  const formats = new Set(surfaces.map(surface => surface.manifestFormat));
+  if (formats.size > 1) throw new Error("invalid_scene_bundle_media_surfaces_mixed_formats");
+  if (formats.has("f3") && !templateSurfaces && !ids.has("debug-main")) {
+    throw new Error("invalid_scene_bundle_media_surfaces_debug_main_count:0");
+  }
+  return surfaces;
+}
+
+export function parseSceneBundleManifest(input: unknown, templateSurfaces = false): SceneBundleManifest {
   const payload = assertObject(input, "invalid_scene_bundle_manifest");
   if (payload.schemaVersion !== 1) {
     throw new Error(`unsupported_scene_bundle_schema:${String(payload.schemaVersion ?? "unknown")}`);
@@ -473,32 +490,7 @@ export function parseSceneBundleManifest(input: unknown): SceneBundleManifest {
   }
 
   if (payload.mediaSurfaces !== undefined) {
-    if (!Array.isArray(payload.mediaSurfaces)) {
-      throw new Error("invalid_scene_bundle_media_surfaces");
-    }
-    if (payload.mediaSurfaces.length === 0) {
-      throw new Error("invalid_scene_bundle_media_surfaces_empty");
-    }
-    const mediaSurfaces = payload.mediaSurfaces.map((entry, index) => parseMediaSurface(entry, index));
-    const surfaceIds = new Set<string>();
-    for (let index = 0; index < mediaSurfaces.length; index += 1) {
-      const surfaceId = mediaSurfaces[index]!.surfaceId;
-      if (surfaceIds.has(surfaceId)) {
-        throw new Error(`duplicate_scene_bundle_media_surface_id:${index}`);
-      }
-      surfaceIds.add(surfaceId);
-    }
-    const manifestFormats = new Set(mediaSurfaces.map((surface) => surface.manifestFormat));
-    if (manifestFormats.size > 1) {
-      throw new Error("invalid_scene_bundle_media_surfaces_mixed_formats");
-    }
-    if (manifestFormats.has("f3")) {
-      const debugMainCount = mediaSurfaces.filter((surface) => surface.surfaceId === "debug-main").length;
-      if (debugMainCount !== 1) {
-        throw new Error(`invalid_scene_bundle_media_surfaces_debug_main_count:${debugMainCount}`);
-      }
-    }
-    manifest.mediaSurfaces = mediaSurfaces;
+    manifest.mediaSurfaces = parseSceneBundleMediaSurfaces(payload.mediaSurfaces, templateSurfaces);
   }
 
   if (payload.bounds !== undefined) {

@@ -561,9 +561,11 @@ export class MemoryStorage implements Storage {
       if (!room || room.tenantId !== tenantId) return null;
       guard?.assertCurrent();
       if (guard && this.roomSceneLibrary.roomSceneRevision(roomId) !== guard.revision) return null;
-      const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard));
+      const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard), guard?.templateMediaSurfaces);
       if (updated !== room) {
-        revokeBindings();
+        if ((room.referenceSceneArchiveUrl ?? room.sceneBundleUrl) !== (updated.referenceSceneArchiveUrl ?? updated.sceneBundleUrl)) {
+          revokeBindings();
+        }
         this.roomSceneLibrary.changeBinding(roomId);
         this.rooms.set(roomId, updated);
       }
@@ -876,6 +878,7 @@ export class MemoryStorage implements Storage {
       ...existingWithoutTemplateMetadata,
       ...safeInput,
       referenceSceneArchiveUrl: existing.referenceSceneArchiveUrl,
+      referenceSceneSurfaces: existing.referenceSceneSurfaces,
       originalScene: input.sceneBundleUrl === undefined || input.sceneBundleUrl === existing.sceneBundleUrl ? existing.originalScene : undefined,
       roomType: defaultRoomType(input.roomType ?? existing.roomType),
       ownerParticipantId: input.ownerParticipantId !== undefined ? input.ownerParticipantId : existing.ownerParticipantId ?? null,
@@ -1798,17 +1801,18 @@ export class PostgresStorage implements Storage {
     if (this.effectClient && !this.effectRoomWrite) throw new Error("scene_binding_requires_room_write_fence");
     const room = await this.getRoom(roomId);
     if (!room || room.tenantId !== tenantId) return null;
-    const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard));
+    const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard), guard?.templateMediaSurfaces);
     guard?.assertCurrent();
     const result = await this.effectDatabase.query(`update rooms set scene_bundle_url=$3, original_scene=$8::jsonb,
        template_snapshot=jsonb_set(coalesce(template_snapshot,$6::jsonb),'{roomConfig,sceneBundleUrl}', $9::jsonb,true),
-       reference_scene_archive_url=$10
+       reference_scene_archive_url=$10, reference_scene_surfaces=$11::jsonb
        where tenant_id=$1 and room_id=$2 and template_id=$4
          and coalesce(template_version,(select t.current_version from templates t where t.template_id=rooms.template_id))=$5
          and ($7::uuid is null or scene_binding_revision=$7)
        returning room_id`, [tenantId, roomId, updated.sceneBundleUrl ?? null, room.templateId, room.templateVersion,
       JSON.stringify(room.templateSnapshot), guard?.revision ?? null, updated.originalScene ? JSON.stringify(updated.originalScene) : null,
-      JSON.stringify(updated.templateSnapshot.roomConfig.sceneBundleUrl), updated.referenceSceneArchiveUrl ?? null]);
+      JSON.stringify(updated.templateSnapshot.roomConfig.sceneBundleUrl), updated.referenceSceneArchiveUrl ?? null,
+      updated.referenceSceneSurfaces ? JSON.stringify(updated.referenceSceneSurfaces) : null]);
     if (!result.rowCount) {
       if (guard) return null;
       if (await this.getRoom(roomId)) throw new Error("room_template_binding_changed");
@@ -2185,7 +2189,7 @@ export class PostgresStorage implements Storage {
              tv.snapshot as template_version_snapshot, tv.content_hash as template_version_content_hash,
              r.name, r.room_type, r.owner_participant_id,
              r.status, r.disabled_at, r.disabled_by, r.visibility, r.remote_browser_url_policy, r.scene_bundle_url,
-             r.reference_scene_archive_url, r.original_scene, r.features,
+             r.reference_scene_archive_url, r.reference_scene_surfaces, r.original_scene, r.features,
              r.asset_ids, r.theme, r.guest_allowed, r.avatar_config, r.session_control, r.personal_state,
              p.visibility as page_visibility, ${MANAGED_ROOM_COLUMNS_SQL}
       from rooms r
@@ -2336,7 +2340,7 @@ export class PostgresStorage implements Storage {
              tv.snapshot as template_version_snapshot, tv.content_hash as template_version_content_hash,
              r.name, r.room_type, r.owner_participant_id,
              r.status, r.disabled_at, r.disabled_by, r.visibility, r.remote_browser_url_policy, r.scene_bundle_url,
-             r.reference_scene_archive_url, r.original_scene, r.features,
+             r.reference_scene_archive_url, r.reference_scene_surfaces, r.original_scene, r.features,
              r.asset_ids, r.theme, r.guest_allowed, r.avatar_config, r.session_control, r.personal_state,
              r.remote_browser_policy_revision, ir.remote_browser_policy_revision as managed_browser_policy_revision,
              d.capacity as shared_demo_capacity, d.enabled as shared_demo_enabled, d.media_epoch as shared_demo_media_epoch,
@@ -2519,6 +2523,7 @@ export class PostgresStorage implements Storage {
       ...existingWithoutTemplateMetadata,
       ...safeInput,
       referenceSceneArchiveUrl: existing.referenceSceneArchiveUrl,
+      referenceSceneSurfaces: existing.referenceSceneSurfaces,
       originalScene: input.sceneBundleUrl === undefined || input.sceneBundleUrl === existing.sceneBundleUrl ? existing.originalScene : undefined,
       roomType: defaultRoomType(input.roomType ?? existing.roomType),
       ownerParticipantId: input.ownerParticipantId !== undefined ? input.ownerParticipantId : existing.ownerParticipantId ?? null,

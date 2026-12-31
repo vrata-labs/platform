@@ -26,6 +26,7 @@ export type RoomSceneBinding = {
   active: ActiveRoomScene;
   restriction: "reference-template" | "managed" | "room-unavailable" | null;
   canRestoreOriginal?: boolean;
+  originalArchiveSha256?: string;
 };
 
 export type ChangeRoomScene = {

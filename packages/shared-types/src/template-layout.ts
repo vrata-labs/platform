@@ -10,7 +10,8 @@ interface PhysicalSurface {
   visible?: boolean;
 }
 
-export function assertTemplateSceneSurfaces(required: RoomTemplateSurface[], physical: PhysicalSurface[] | undefined): void {
+export function assertTemplateSceneSurfaces(required: RoomTemplateSurface[], physical: PhysicalSurface[] | undefined,
+  requirePixelDimensions = false): void {
   const byId = new Map<string, PhysicalSurface>();
   for (const surface of physical ?? []) {
     if (byId.has(surface.surfaceId)) throw new Error(`duplicate_template_surface:${surface.surfaceId}`);
@@ -27,6 +28,7 @@ export function assertTemplateSceneSurfaces(required: RoomTemplateSurface[], phy
       const expected = width / height;
       const pixels = actual.pixelDimensions ?? { width: actual.widthPx, height: actual.heightPx };
       if (Math.abs(actual.widthM / actual.heightM / expected - 1) > maxRelativeError
+        || (requirePixelDimensions && (pixels.width === undefined || pixels.height === undefined))
         || (pixels.width === undefined) !== (pixels.height === undefined)
         || (pixels.width !== undefined && pixels.height !== undefined
           && Math.abs(pixels.width / pixels.height / expected - 1) > maxRelativeError)) {

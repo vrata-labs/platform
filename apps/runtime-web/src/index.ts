@@ -16,6 +16,7 @@ interface RoomManifest {
     url: string;
     integrity?: SceneBundleIntegrity;
     roomArchiveSha256?: string;
+    templateMediaSurfaces?: unknown[];
   };
   privateScene?: {bundleVersionId:string;contentHash:string;integrity:SceneBundleIntegrity};
   realtime: {
@@ -404,6 +405,7 @@ export interface RuntimeBootResult {
   templateLabel?: string;
   templateSettings?: RoomTemplateSettings;
   templateSurfaces?: RoomTemplateSurface[];
+  templateMediaSurfaces?: unknown[];
   templateSurfaceSource?: { url: string; manifestSha256: string };
   sceneReleaseId?: string;
   sceneIntegrity?: SceneBundleIntegrity;
@@ -601,6 +603,7 @@ export async function refreshRuntimeSceneBinding(apiBaseUrl: string, roomId: str
     integrity: manifest.sceneBundle.integrity,
     roomSceneFiles: Boolean(path),
     requiredSurfaces: manifest.templateSnapshot?.defaults?.surfaces,
+    templateMediaSurfaces: path ? manifest.sceneBundle.templateMediaSurfaces : undefined,
     templateSurfaceSource: path ? templateSurfaceSource(manifest, apiBaseUrl) : undefined
   };
 }
@@ -655,7 +658,8 @@ export async function bootRuntime(
     ...(manifest.sceneBundle?.integrity ? { sceneIntegrity: manifest.sceneBundle.integrity } : {}),
     sceneBundleUrl: manifest.privateScene ? new URL(`/api/rooms/${encodeURIComponent(roomId)}/delivery-descriptor`,apiBaseUrl).href
       : roomScenePath ? new URL(roomScenePath, apiBaseUrl).href : manifest.sceneBundle?.url,
-    ...(roomScenePath ? { roomSceneFiles: true, templateSurfaceSource: templateSurfaceSource(manifest, apiBaseUrl) } : {}),
+    ...(roomScenePath ? { roomSceneFiles: true, templateSurfaceSource: templateSurfaceSource(manifest, apiBaseUrl),
+      templateMediaSurfaces: manifest.sceneBundle?.templateMediaSurfaces } : {}),
     ...(manifest.privateScene ? {privateScene:{bundleVersionId:manifest.privateScene.bundleVersionId,contentHash:manifest.privateScene.contentHash},
       sceneIntegrity:manifest.privateScene.integrity} : {}),
     roomStateUrl: manifest.realtime.roomStateUrl,

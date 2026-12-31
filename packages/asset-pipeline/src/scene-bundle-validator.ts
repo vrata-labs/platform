@@ -478,7 +478,7 @@ function validatePosition(issues: SceneBundleValidationIssue[], value: unknown, 
   return invalidAxes.length === 0;
 }
 
-function validateManifestShape(input: unknown, issues: SceneBundleValidationIssue[]): { glbPath: string | null; preview: string | null; materialMapPaths: string[] } {
+function validateManifestShape(input: unknown, issues: SceneBundleValidationIssue[], templateSurfaces = false): { glbPath: string | null; preview: string | null; materialMapPaths: string[] } {
   if (!isRecord(input)) {
     issues.push(issue("error", "scene.json", "invalid_scene_bundle_manifest", "scene.json must contain a JSON object."));
     return { glbPath: null, preview: null, materialMapPaths: [] };
@@ -788,7 +788,7 @@ function validateManifestShape(input: unknown, issues: SceneBundleValidationIssu
       });
       if (f3SurfaceCount > 0 && legacySurfaceCount > 0) {
         issues.push(issue("error", "scene.json#/mediaSurfaces", "invalid_scene_bundle_media_surfaces_mixed_formats", "mediaSurfaces must use either the F3 form or the deprecated legacy v1 form, not both."));
-      } else if (f3SurfaceCount > 0 && debugMainCount !== 1) {
+      } else if (f3SurfaceCount > 0 && !templateSurfaces && debugMainCount !== 1) {
         issues.push(issue("error", "scene.json#/mediaSurfaces", "invalid_scene_bundle_media_surfaces_debug_main_count", `mediaSurfaces must contain exactly one surfaceId=debug-main; received ${debugMainCount}.`));
       }
     }
@@ -856,14 +856,14 @@ export async function isCatalogSceneModel(path: string, bytes: Buffer,
 
 /** Untrusted room uploads reuse the scene manifest and baked GLB checks without extracting to disk. */
 export async function inspectRoomSceneZip(zip: Buffer, custom: boolean,
-  validateImage: (path: string, bytes: Buffer) => Promise<void>): Promise<SceneBundleValidationIssue[]> {
+  validateImage: (path: string, bytes: Buffer) => Promise<void>, templateSurfaces = false): Promise<SceneBundleValidationIssue[]> {
   const issues: SceneBundleValidationIssue[] = [];
   try {
     const files = readRoomSceneZip(zip, custom);
     const manifestBytes = files.get("scene.json");
     if (!manifestBytes) throw new Error("missing_scene_json");
     const manifest: unknown = JSON.parse(manifestBytes.toString("utf8"));
-    const { glbPath, preview, materialMapPaths } = validateManifestShape(manifest, issues);
+    const { glbPath, preview, materialMapPaths } = validateManifestShape(manifest, issues, templateSurfaces);
     if (issues.some(entry => entry.severity === "error") || !isRecord(manifest)) return issues;
     if (!glbPath || extname(glbPath) !== ".glb") throw new Error("room_scene_requires_glb");
     if (custom && (glbPath !== "scene.glb" || preview || materialMapPaths.length > 0)) {

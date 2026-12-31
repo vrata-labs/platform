@@ -8964,6 +8964,7 @@ async function main(): Promise<void> {
           return binding && {
             bundleUrl: binding.bundleUrl, integrity: binding.integrity,
             requiredSurfaces: binding.requiredSurfaces,
+            templateMediaSurfaces: binding.templateMediaSurfaces,
             templateSurfaceSource: binding.templateSurfaceSource,
             roomFile: binding.roomSceneFiles ? roomSceneSource(binding.bundleUrl, () => roomStateAccessToken) : undefined
           };
@@ -8971,6 +8972,7 @@ async function main(): Promise<void> {
       } : {}),
       integrity: boot.sceneIntegrity,
       requiredSurfaces: boot.templateSurfaces,
+      templateMediaSurfaces: boot.templateMediaSurfaces,
       templateSurfaceSource: boot.templateSurfaceSource,
       requestedCleanSceneMode,
       sceneFitEnabled,

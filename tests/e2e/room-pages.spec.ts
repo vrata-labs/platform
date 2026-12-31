@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 import { roomSceneModel, roomScenePackage } from "../../apps/api/src/testing/room-scene-package";
+import { createStoredZip } from "../../apps/api/src/stored-zip";
 import { installFunctionalFrameBudget } from "./functional-frame-budget";
 import { completeGuestEntry } from "./guest-entry";
 import { assignTrainerParts, expectTrainerState, observeTrainerParts, pickTrainerPart } from "./plugin-apps-local";
@@ -515,6 +516,7 @@ test("the owner configures a trainer on a selected ZIP and a guest can use it fr
     whileActive?: (visitor: Page) => Promise<void>) => {
     const visitor = await browser.newPage({ viewport: { width: 800, height: 500 }, deviceScaleFactor: .4 });
     try {
+      if (scene) await visitor.route(originalUrl, route => route.abort());
       await installFunctionalFrameBudget(visitor);
       await observeTrainerParts(visitor);
       const checkModel = scene && await observeSceneBytes(visitor, `${scenePath(scene)}/scene.glb`, scene.model);
@@ -587,8 +589,19 @@ test("the personal room owner can delete a released scene version from the libra
     Omit<RoomLinks, "roomId"> & { room: { roomId: string }; identityCredential: string };
   await signInManager(page, { roomId, roomLink, aboutUrl }, identityCredential);
   const library = page.locator(".room-page-scene-library");
+  const personalScene = createStoredZip([{
+    name: "scene.json", content: JSON.stringify({
+      schemaVersion: 1, sceneId: "personal-board", label: "Personal board", source: "fixture", glbPath: "scene.glb",
+      spawnPoints: [{ id: "entry", position: { x: 0, y: 1.6, z: 2 } }],
+      mediaSurfaces: [{
+        surfaceId: "workspace-main", representation: "platform-runtime-plane", position: { x: 0, y: 1.6, z: -2 },
+        yaw: 0, widthM: 16 / 9, heightM: 1, pixelDimensions: { width: 1920, height: 1080 }, frontFace: "local-positive-z",
+        input: { enabled: true, maxDistanceM: 4 }
+      }]
+    })
+  }, { name: "scene.glb", content: roomSceneModel() }]);
   await library.getByLabel("Scene ZIP file").setInputFiles({
-    name: "v1.zip", mimeType: "application/zip", buffer: roomScenePackage()
+    name: "v1.zip", mimeType: "application/zip", buffer: personalScene
   });
   await library.getByRole("button", { name: "Upload scene version" }).click();
   const select = library.getByLabel("Scene version to activate");
@@ -599,6 +612,19 @@ test("the personal room owner can delete a released scene version from the libra
   await activate.click();
   await expect(library.getByText("Active scene: v1", { exact: true })).toBeVisible();
   await expect(remove).toBeHidden();
+  const ownerView = await page.context().newPage();
+  try {
+    await ownerView.addInitScript(({ roomId, identityCredential }) => {
+      sessionStorage.setItem(`vrata.identity.v2.${encodeURIComponent(roomId)}`, identityCredential);
+    }, { roomId, identityCredential });
+    await installFunctionalFrameBudget(ownerView);
+    await ownerView.goto(roomLink);
+    const url = `${fixture.origin}/api/rooms/${roomId}/scene-files/${sha256(personalScene)}/scene.json`;
+    await expect.poll(() => ownerView.evaluate(() => {
+      const debug = (window as any).__VRATA_DEBUG__;
+      return debug?.sceneBundleState === "loaded" ? debug.sceneDebug?.bundleUrl : null;
+    }), { timeout: 30_000 }).toBe(url);
+  } finally { await ownerView.close(); }
   await select.selectOption({ label: "Original room scene" });
   await activate.click();
   await expect(remove).toBeVisible();

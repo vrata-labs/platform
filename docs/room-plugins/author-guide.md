@@ -53,7 +53,7 @@ independent. Identity v2 supplies the current participant and role. A changed
 assignment requires a fresh review. Access expires or can be revoked while a
 command is queued; a public snapshot never carries a personal reply.
 
-For a plugin that uses scene objects, activate a compatible ZIP under **Scene model** first. Map the objects and grant guests only the access they need. Replacing the ZIP invalidates the old assignment even if the node names are identical. Select the objects again and approve the assignment for the new ZIP. To recover after disabling the plugin, restore the compatible ZIP and explicitly enable the package again.
+For a plugin that uses scene objects, activate a compatible ZIP under **Scene model** first. Map the objects and grant guests only the access they need. Replacing the ZIP invalidates the old assignment even if the node names are identical. Select the objects again and approve the assignment for the new ZIP. Before changing the ZIP or settings of an application whose channels are all room-owned, disable and remove its binding. To restart that application with the same ZIP, package version, and saved settings, explicitly enable it again. It starts a fresh instance with no previous state.
 
 - `local-trainer`: choose pick and position resources for each of `bearing`
   and `shaft` in a compatible scene. Check reset from two independent clients.

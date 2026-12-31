@@ -104,7 +104,8 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
       const warnings = item.warnings.length ? ` (${item.warnings.join(", ")})` : "";
       row.append(`${item.version} — ${state}${warnings}, ${format.format(item.sizeBytes)}`, root.ownerDocument.createElement("br"), checksum);
       const selected = library?.binding.active;
-      if (library?.canDeleteUnused && !(selected?.source === "library" && selected.archiveSha256 === item.archiveSha256)) {
+      if (library?.canDeleteUnused && item.archiveSha256 !== library.binding.originalArchiveSha256
+        && !(selected?.source === "library" && selected.archiveSha256 === item.archiveSha256)) {
         const remove = root.ownerDocument.createElement("button");
         remove.type = "button";
         remove.textContent = t("roomScenes.deleteVersion", { version: item.version }, locale());

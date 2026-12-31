@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname } from "node:path";
 import { finished } from "node:stream/promises";
 import { readRoomSceneFile } from "@vrata/asset-pipeline";
-import { roomSceneHashFromManifestPath, roomSceneManifestPath } from "@vrata/shared-types";
+import { roomSceneHashFromManifestPath } from "@vrata/shared-types";
 import { referenceTemplateContract } from "@vrata/templates";
 
 import { ManagedRoomAccessBlocked, resolveRoomRequestV2 } from "./identity/http-authority.js";
@@ -56,7 +56,7 @@ export async function readVerifiedSceneArchive(storage: Pick<Storage, "readRoomS
 
 export function loadBoundSceneMediaSurfaces(storage: Storage, room: RoomRecord, localOrigin: string) {
   const hash = activeRoomSceneHash(room);
-  return hash ? loadSceneMediaSurfaces(roomSceneManifestPath(room.roomId, hash), localOrigin, async () => {
+  return hash ? loadSceneMediaSurfaces(room.sceneBundleUrl, localOrigin, async () => {
     const archive = await readVerifiedSceneArchive(storage, room, hash);
     const manifest = archive && readRoomSceneFile(archive, "scene.json");
     return manifest ? new Response(new Uint8Array(manifest)) : new Response(null, { status: 404 });

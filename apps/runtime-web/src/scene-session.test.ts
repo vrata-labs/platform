@@ -38,6 +38,11 @@ test("room-scoped boot refetches a changed binding once if the selected model wa
   const selected = "https://example.com/old/scene.json";
   const replacement = "https://example.com/new/scene.json";
   const roomFile = async () => new Response(null, { status: 404 });
+  const inherited = {
+    surfaceId: "workspace-main", representation: "platform-runtime-plane", position: { x: 0, y: 1, z: -2 },
+    yaw: 0, widthM: 2, heightM: 1, pixelDimensions: { width: 800, height: 400 }, frontFace: "local-positive-z",
+    input: { enabled: true, maxDistanceM: 4 }
+  };
   const sources: string[] = [];
   let refreshes = 0;
   const result = await startSceneBundleSession({
@@ -47,11 +52,15 @@ test("room-scoped boot refetches a changed binding once if the selected model wa
     applySceneDebugFit() {}, setFallbackEnvironmentVisible() {},
     async refreshRoomBinding() {
       refreshes++;
-      return { bundleUrl: replacement, roomFile };
+      return {
+        bundleUrl: replacement, roomFile, templateMediaSurfaces: [inherited],
+        requiredSurfaces: [{ surfaceId: "workspace-main", label: "Screen", purpose: "presentation", allowedObjectTypes: [] }]
+      };
     },
     async loadSceneBundleImpl(input) {
       sources.push(input.bundleUrl);
       if (input.bundleUrl === selected) throw new Error("failed_to_load_scene_asset:404");
+      assert.equal(input.templateSurfaces, true);
       return {
         group: new THREE.Group(),
         manifest: { schemaVersion: 1, sceneId: "replacement", label: "New scene", source: "fixture", glbPath: "scene.glb", spawnPoints: [] },
@@ -64,4 +73,5 @@ test("room-scoped boot refetches a changed binding once if the selected model wa
   assert.equal(refreshes, 1);
   assert.equal(result.sceneBundleState, "loaded");
   assert.equal(result.sceneDebug.bundleUrl, replacement);
+  assert.equal(result.sceneManifest?.mediaSurfaces?.[0]?.surfaceId, inherited.surfaceId);
 });

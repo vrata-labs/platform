@@ -1,7 +1,7 @@
 import * as THREE from "three";
 
 import { inspectSceneObject, type SceneDiagnosticsSnapshot } from "./scene-debug.js";
-import { parseSceneBundleManifest, type SceneBundleManifest, type SceneBundleRenderProfile, type SceneBundleSpawnPoint } from "./scene-bundle.js";
+import { parseSceneBundleManifest, parseSceneBundleMediaSurfaces, type SceneBundleManifest, type SceneBundleRenderProfile, type SceneBundleSpawnPoint } from "./scene-bundle.js";
 import { disposeSceneObject } from "./scene-dispose.js";
 import { loadSceneBundle } from "./scene-loader.js";
 import { verifySceneBytes } from "./scene-integrity.js";
@@ -10,6 +10,7 @@ import { assertTemplateSceneSurfaces, type RoomTemplateSurface } from "@vrata/sh
 
 type SceneBinding = Pick<Parameters<typeof loadSceneBundle>[0], "bundleUrl" | "roomFile" | "integrity"> & {
   requiredSurfaces?: RoomTemplateSurface[];
+  templateMediaSurfaces?: unknown[];
   templateSurfaceSource?: { url: string; manifestSha256: string };
 };
 
@@ -58,6 +59,7 @@ export async function startSceneBundleSession(input: SceneBinding & {
       bundleUrl: selected.bundleUrl,
       ...(input.privateFile ? {privateFile:input.privateFile} : {}),
       roomFile: selected.roomFile,
+      templateSurfaces: Boolean(selected.requiredSurfaces),
       integrity: selected.integrity,
       renderer: input.renderer,
       onLoadStage(stage) {
@@ -81,16 +83,19 @@ export async function startSceneBundleSession(input: SceneBinding & {
     candidateSceneRoot = loadedScene.group;
     let sceneManifest = loadedScene.manifest;
     if (binding.requiredSurfaces) {
-      if (binding.roomFile && !sceneManifest.mediaSurfaces && binding.templateSurfaceSource) {
+      const declaredInArchive = Boolean(binding.roomFile && sceneManifest.mediaSurfaces);
+      if (binding.roomFile && !sceneManifest.mediaSurfaces && binding.templateMediaSurfaces) {
+        sceneManifest = { ...sceneManifest, mediaSurfaces: parseSceneBundleMediaSurfaces(binding.templateMediaSurfaces, true) };
+      } else if (binding.roomFile && !sceneManifest.mediaSurfaces && binding.templateSurfaceSource) {
         const source = binding.templateSurfaceSource;
         const response = await fetch(source.url, { signal: AbortSignal.timeout(10_000) });
         if (!response.ok) throw new Error(`failed_to_load_template_surfaces:${response.status}`);
         const bytes = await response.arrayBuffer();
         await verifySceneBytes(bytes, source.manifestSha256, "manifest");
-        const { mediaSurfaces } = parseSceneBundleManifest(JSON.parse(new TextDecoder().decode(bytes)));
+        const { mediaSurfaces } = parseSceneBundleManifest(JSON.parse(new TextDecoder().decode(bytes)), true);
         sceneManifest = { ...sceneManifest, mediaSurfaces };
       }
-      assertTemplateSceneSurfaces(binding.requiredSurfaces, sceneManifest.mediaSurfaces);
+      assertTemplateSceneSurfaces(binding.requiredSurfaces, sceneManifest.mediaSurfaces, declaredInArchive);
     }
     const effectiveCleanSceneMode = input.requestedCleanSceneMode || loadedScene.manifest.renderMode === "clean";
     input.applySceneMaterialDebugMode(loadedScene.group);

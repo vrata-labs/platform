@@ -219,6 +219,7 @@ export function mapRoomRow(row: {
   remote_browser_url_policy?: unknown;
   scene_bundle_url: string | null;
   reference_scene_archive_url?: string | null;
+  reference_scene_surfaces?: unknown[] | null;
   original_scene?: RoomRecord["originalScene"] | null;
   features: RoomFeatures;
   asset_ids: string[];
@@ -246,6 +247,7 @@ export function mapRoomRow(row: {
     ...(row.remote_browser_url_policy === "public-https" ? { remoteBrowserUrlPolicy: row.remote_browser_url_policy } : {}),
     sceneBundleUrl: row.scene_bundle_url ?? undefined,
     ...(row.reference_scene_archive_url ? { referenceSceneArchiveUrl: row.reference_scene_archive_url } : {}),
+    ...(Array.isArray(row.reference_scene_surfaces) ? { referenceSceneSurfaces: row.reference_scene_surfaces } : {}),
     ...(row.original_scene ? { originalScene: row.original_scene } : {}),
     features: row.features,
     assetIds: row.asset_ids,
