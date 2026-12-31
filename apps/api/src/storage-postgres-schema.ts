@@ -66,7 +66,7 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
       return new;
     end;
     $$;
-    create or replace trigger version_room_scene_binding before update of scene_bundle_url on rooms
+    create or replace trigger version_room_scene_binding before update of scene_bundle_url, original_scene on rooms
       for each row execute function vrata_version_room_scene_binding();
     create or replace function vrata_version_reference_scene_binding() returns trigger language plpgsql as $$
     begin
@@ -80,17 +80,19 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
       execute function vrata_version_reference_scene_binding();
     create or replace function vrata_revoke_room_scene_plugin_bindings() returns trigger language plpgsql as $$
     begin
-      with next_revision as (
-        update room_plugin_state s set revision = s.revision + 1
-        where s.tenant_id = old.tenant_id and s.room_id = old.room_id and exists (
-          select 1 from room_plugin_bindings b where b.tenant_id = s.tenant_id and b.room_id = s.room_id
-            and b.enabled and b.descriptor #>> '{scene,contentHash}' is not null
+      execute format($query$
+        with next_revision as (
+          update %1$I.room_plugin_state s set revision = s.revision + 1
+          where s.tenant_id = $1 and s.room_id = $2 and exists (
+            select 1 from %1$I.room_plugin_bindings b where b.tenant_id = s.tenant_id and b.room_id = s.room_id
+              and b.enabled and b.descriptor #>> '{scene,contentHash}' is not null
+          )
+          returning tenant_id, room_id, revision
         )
-        returning tenant_id, room_id, revision
-      )
-      update room_plugin_bindings b set enabled = false, generation = r.revision, binding_revision = r.revision
-      from next_revision r where b.tenant_id = r.tenant_id and b.room_id = r.room_id
-        and b.enabled and b.descriptor #>> '{scene,contentHash}' is not null;
+        update %1$I.room_plugin_bindings b set enabled = false, generation = r.revision, binding_revision = r.revision
+        from next_revision r where b.tenant_id = r.tenant_id and b.room_id = r.room_id
+          and b.enabled and b.descriptor #>> '{scene,contentHash}' is not null
+      $query$, tg_table_schema) using old.tenant_id, old.room_id;
       return new;
     end;
     $$;

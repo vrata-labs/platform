@@ -52,6 +52,37 @@ export function configureGltfLoader(loader: GLTFLoader, options: GltfLoaderOptio
   return loader;
 }
 
+function createSceneGltfLoader(missingAssets: Set<string>, renderer?: THREE.WebGLRenderer): GLTFLoader {
+  const manager = new THREE.LoadingManager();
+  manager.onError = url => { missingAssets.add(url); };
+  return configureGltfLoader(new GLTFLoader(manager), { renderer });
+}
+
+async function parseExternalGltf(assetBuffer: ArrayBuffer, resolvedBase: string, requestedBase: string,
+  renderer?: THREE.WebGLRenderer) {
+  const parse = async (base: string) => {
+    // A failed parse can leave requests in flight after the next attempt starts.
+    const missingAssets = new Set<string>();
+    const gltf = await createSceneGltfLoader(missingAssets, renderer).parseAsync(assetBuffer, base);
+    return { gltf, missingAssets };
+  };
+  if (resolvedBase === requestedBase) return parse(resolvedBase);
+
+  const primary = await parse(resolvedBase).catch(() => null);
+  if (!primary) return parse(requestedBase);
+  if (primary.missingAssets.size === 0) return primary;
+
+  // Keep the loaded scene unless the original location gives a better result.
+  const fallback = await parse(requestedBase).catch(() => null);
+  if (!fallback) return primary;
+  if (fallback.missingAssets.size < primary.missingAssets.size) {
+    disposeSceneObject(primary.gltf.scene);
+    return fallback;
+  }
+  disposeSceneObject(fallback.gltf.scene);
+  return primary;
+}
+
 function materialOverrideMatches(pattern: string, materialName: string): boolean {
   if (pattern.endsWith("*")) {
     return materialName.startsWith(pattern.slice(0, -1));
@@ -192,11 +223,6 @@ export async function loadSceneBundle(input: {
     const fbx = await loader.loadAsync(sceneAssetUrl);
     group.add(fbx);
   } else {
-    const manager = new THREE.LoadingManager();
-    manager.onError = (url) => {
-      missingAssets.add(url);
-    };
-    const loader = configureGltfLoader(new GLTFLoader(manager), { renderer: input.renderer });
     let gltf;
     if (/[.]glb$/i.test(sceneAssetUrl)) {
       input.onLoadStage?.("asset_response_requested");
@@ -216,10 +242,22 @@ export async function loadSceneBundle(input: {
         pin = input.integrity ?? { manifestSha256: await sceneDigest(bytes), assetSha256: await sceneDigest(assetBuffer) };
       }
       if (input.integrity || input.roomFile || pin) assertSelfContainedGlb(assetBuffer);
+      const loader = createSceneGltfLoader(missingAssets, input.renderer);
       gltf = await loader.parseAsync(assetBuffer, new URL("./", sceneAssetUrl).toString());
       input.onLoadStage?.("asset_parsed");
+    } else if (/[.]gltf$/i.test(new URL(sceneAssetUrl).pathname) && !sceneAssetUrl.startsWith("data:")) {
+      const assetResponse = await fetchBundleFile(sceneAssetUrl);
+      if (!assetResponse.ok) throw new Error(`failed_to_load_scene_asset:${assetResponse.status}`);
+      const assetBuffer = await readSceneAsset(assetResponse, input.onAssetProgress);
+      const requested = new URL("./", sceneAssetUrl);
+      const resolved = new URL("./", assetResponse.url || sceneAssetUrl);
+      const requestedBase = requested.href;
+      const resolvedBase = resolved.origin === requested.origin ? resolved.href : requestedBase;
+      const parsed = await parseExternalGltf(assetBuffer, resolvedBase, requestedBase, input.renderer);
+      gltf = parsed.gltf;
+      for (const url of parsed.missingAssets) missingAssets.add(url);
     } else {
-      gltf = await loader.loadAsync(sceneAssetUrl);
+      gltf = await createSceneGltfLoader(missingAssets, input.renderer).loadAsync(sceneAssetUrl);
     }
     try {
       if (manifest.renderProfile === "baked-pbr-v1") {

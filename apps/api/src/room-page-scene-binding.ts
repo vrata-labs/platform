@@ -132,11 +132,12 @@ let checkingStoredScene = false;
 
 type SceneCheck = { status: "readable"; mediaSurfaces?: unknown[] } | { status: "unavailable" };
 
-async function fetchStoredSceneFile(url: URL, signal: AbortSignal): Promise<Response> {
-  if (url.protocol === "data:") return fetch(url, { signal });
+async function fetchStoredSceneFile(url: URL, signal: AbortSignal, allowed?: (target: URL) => boolean): Promise<Response> {
+  if (url.protocol === "data:" && (!allowed || allowed(url))) return fetch(url, { signal });
   const origin = url.origin;
   for (let redirects = 0; redirects <= 5; redirects++) {
-    if (!["http:", "https:"].includes(url.protocol) || url.origin !== origin || url.username || url.password) break;
+    if (!["http:", "https:"].includes(url.protocol) || url.origin !== origin || url.username || url.password
+      || (allowed && !allowed(url))) break;
     const response = await fetch(url, { redirect: "manual", signal });
     if (![301, 302, 303, 307, 308].includes(response.status)) return response;
     await response.body?.cancel();
@@ -165,15 +166,13 @@ async function checkStoredScene(request: IncomingMessage, storedUrl: string, ver
     const inline = legacy && assetUrl.protocol === "data:";
     if (!inline && !/\.(?:glb|gltf|fbx)$/i.test(assetUrl.pathname)) return { status: "unavailable" };
     const base = legacy ? null : new URL("./", read.url).href;
-    let remainingBytes = lock?.sceneAsset.sizeBytes ?? MAX_CATALOG_MODEL_BYTES;
-    let remainingFiles = 64;
-    const readAsset = async (target: URL): Promise<Buffer> => {
-      const allowed = inline ? target.protocol === "data:"
-        : target.origin === read.url.origin && (target.protocol === "http:" || target.protocol === "https:")
-          && (!base || target.href.startsWith(base) && !target.search && !target.hash);
-      if (!allowed || remainingFiles-- <= 0) throw new Error("invalid_catalog_resource");
-      const asset = await fetchStoredSceneFile(target, deadline);
-      if (asset.status !== 200 || !asset.body || Number(asset.headers.get("content-length")) > remainingBytes) {
+    const modelBudget = { bytes: lock?.sceneAsset.sizeBytes ?? MAX_CATALOG_MODEL_BYTES, files: 64 };
+    const allowed = (target: URL) => inline ? target.protocol === "data:"
+      : target.origin === read.url.origin && (!base || target.href.startsWith(base) && !/[?#]/.test(target.href));
+    const readAsset = async (target: URL, budget: typeof modelBudget) => {
+      if (budget.files-- <= 0) throw new Error("invalid_catalog_resource");
+      const asset = await fetchStoredSceneFile(target, deadline, allowed);
+      if (asset.status !== 200 || !asset.body || Number(asset.headers.get("content-length")) > budget.bytes) {
         await asset.body?.cancel();
         throw new Error("catalog_resource_unavailable");
       }
@@ -183,21 +182,34 @@ async function checkStoredScene(request: IncomingMessage, storedUrl: string, ver
       try {
         for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
           size += chunk.value.byteLength;
-          remainingBytes -= chunk.value.byteLength;
-          if (remainingBytes < 0) {
+          budget.bytes -= chunk.value.byteLength;
+          if (budget.bytes < 0) {
             await reader.cancel();
             throw new Error("catalog_resource_too_large");
           }
           chunks.push(chunk.value);
         }
       } finally { reader.releaseLock(); }
-      return Buffer.concat(chunks, size);
+      return { bytes: Buffer.concat(chunks, size), url: asset.url || target.href };
     };
-    const model = await readAsset(assetUrl);
-    const inlineGlb = inline && model.subarray(0, 4).toString("ascii") === "glTF";
+    const model = await readAsset(assetUrl, modelBudget);
+    const inlineGlb = inline && model.bytes.subarray(0, 4).toString("ascii") === "glTF";
     const modelPath = inlineGlb ? "scene.glb" : inline ? "scene.gltf" : assetUrl.pathname;
-    const valid = lock ? createHash("sha256").update(model).digest("hex") === lock.sceneAsset.sha256
-      : await isCatalogSceneModel(modelPath, model, uri => readAsset(new URL(uri, assetUrl)), read.manifest);
+    if (lock) {
+      return createHash("sha256").update(model.bytes).digest("hex") === lock.sceneAsset.sha256
+        ? checked : { status: "unavailable" };
+    }
+    const relocatedGltf = !inline && /\.gltf$/i.test(modelPath)
+      && new URL("./", model.url).href !== new URL("./", assetUrl).href;
+    const validate = (resourceBase: string) => {
+      // Count the model in each attempt without carrying over the other base's dependencies.
+      const budget = { ...modelBudget };
+      return isCatalogSceneModel(modelPath, model.bytes,
+        async uri => (await readAsset(new URL(uri, resourceBase), budget)).bytes, read.manifest);
+    };
+    // Older browser loaders resolved dependencies relative to the requested glTF URL.
+    const valid = await validate(relocatedGltf ? model.url : assetUrl.href)
+      || (relocatedGltf && await validate(assetUrl.href));
     return valid ? checked : { status: "unavailable" };
   } catch { return { status: "unavailable" }; }
 }

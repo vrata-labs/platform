@@ -847,7 +847,12 @@ export async function isCatalogSceneModel(path: string, bytes: Buffer,
     }
     const format = extension === ".glb" ? "glb" : "gltf";
     if (format === "glb") checkSceneGlb(manifest ?? {}, bytes);
-    const result = await validateBytes(bytes, { format, externalResourceFunction: readResource });
+    const result = await validateBytes(bytes, { format, externalResourceFunction: async uri => {
+      const resource = await readResource(uri);
+      // The validator reads the entire backing buffer for external resources.
+      return resource.byteOffset === 0 && resource.byteLength === resource.buffer.byteLength
+        ? resource : Uint8Array.from(resource);
+    } });
     return result.issues.numErrors === 0;
   } catch {
     return false;

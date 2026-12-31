@@ -547,7 +547,8 @@ test("Memory validates room grants and delivers both modules for raw negative-ze
 for (const backend of ["Memory", "PostgreSQL"]) {
   test(`${backend} fences plugin commands, subscriptions and private outcomes against the original session`,
     { skip: backend === "PostgreSQL" && skipPostgres }, async t => {
-      const pool = backend === "PostgreSQL" ? (await createIsolatedPostgres(fn => t.after(fn))).pool : undefined;
+      const fixtureDatabase = backend === "PostgreSQL" ? await createIsolatedPostgres(fn => t.after(fn)) : undefined;
+      const pool = fixtureDatabase?.pool;
       const storage = pool ? new PostgresStorage(pool) : new MemoryStorage();
       if (storage instanceof PostgresStorage) await storage.init();
       await storage.identityProtocol.raise(2);
@@ -699,7 +700,33 @@ for (const backend of ["Memory", "PostgreSQL"]) {
       assert.equal(restored.role, renewed.role);
       await request(renewed, command, 403);
       await request(restored, command, 200);
-      await changeWhileCommandIsQueued(restored, () => selectScene("e".repeat(64)));
+      await changeWhileCommandIsQueued(restored, async () => {
+        const nextHash = "e".repeat(64);
+        if (!fixtureDatabase) return selectScene(nextHash);
+        const { pool, schema } = fixtureDatabase;
+        const client = await pool.connect();
+        try {
+          await client.query("begin");
+          await client.query("select set_config('search_path', '', true)");
+          const rooms = `"${schema}".rooms`;
+          const revision = async () => (await client.query<{ scene_binding_revision: string }>(
+            `select scene_binding_revision from ${rooms} where room_id = $1`, [roomId]
+          )).rows[0]!.scene_binding_revision;
+          const before = await revision();
+          const setOriginal = () => client.query(`update ${rooms} set original_scene = $2::jsonb where room_id = $1`,
+            [roomId, JSON.stringify({ url: roomSceneManifestPath(roomId, RW_FIXTURE_SCENE_HASH) })]);
+          await setOriginal();
+          const after = await revision();
+          assert.notEqual(after, before);
+          await setOriginal();
+          assert.equal(await revision(), after);
+          await client.query(`update ${rooms} set scene_bundle_url = $2 where room_id = $1`,
+            [roomId, roomSceneManifestPath(roomId, nextHash)]);
+          await client.query("commit");
+        } finally {
+          await client.query("rollback").finally(() => client.release());
+        }
+      });
       const afterSceneChange = await storage.roomPlugins.readBindings(scope);
       const revokedBinding = afterSceneChange.bindings.find(item => item.bindingId === target.bindingId)!;
       assert.equal(revokedBinding.enabled, false);

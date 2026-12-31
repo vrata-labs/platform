@@ -22,12 +22,14 @@ import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
 
 import { ROOM_SCENE_FILES_ROUTE, serveRoomSceneFile } from "./room-scene-files.js";
+import { serveRoomSceneLibrary } from "./room-page-scene-library.js";
+import { pageCredential } from "./room-pages.js";
 import { runBuiltInRoomPageCommand } from "./builtin-room-page-cli.js";
 import { MediaBoundaryChanged } from "./identity/effect-write-guard.js";
 import { PostgresStorage } from "./storage.js";
 import { createStoredZip } from "./stored-zip.js";
 import { startApiProcess, type ApiProcess } from "./testing/api-process.js";
-import { roomScenePackage } from "./testing/room-scene-package.js";
+import { roomSceneModel, roomScenePackage } from "./testing/room-scene-package.js";
 
 const postgresUrl = process.env.VRATA_TEST_POSTGRES_URL;
 const previousApi = process.env.VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY;
@@ -624,18 +626,23 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const roomId = "scene-library-room";
   const otherRoom = "other-tenant-scene-room";
   const originalArchive = roomScenePackage("Legacy original");
+  const glb = roomSceneModel(1, "triangle.bin");
+  const binaryOffset = 20 + glb.readUInt32LE(12);
+  const legacyModel = glb.subarray(20, binaryOffset);
+  const legacyBuffer = glb.subarray(binaryOffset + 8);
   const legacyManifest = { ...JSON.parse(readRoomSceneFile(originalArchive, "scene.json")!.toString()),
-    glbPath: "../model/scene.glb", spawnPoints: [] };
+    glbPath: "../model/scene.gltf", spawnPoints: [] };
   let originalModelAvailable = true;
   let originalManifest = legacyManifest;
   const originalHost = createServer((request, response) => {
-    if (request.url === "/scene.json" || request.url === "/model/scene.glb") {
-      response.writeHead(302, { location: request.url === "/scene.json" ? "/original/manifest.json" : "/assets/scene.glb" });
+    if (request.url === "/scene.json" || request.url === "/model/scene.gltf") {
+      response.writeHead(302, { location: request.url === "/scene.json" ? "/original/manifest.json" : "/assets/scene.gltf" });
       response.end();
       return;
     }
     const bytes = request.url === "/original/manifest.json" ? Buffer.from(JSON.stringify(originalManifest))
-      : request.url === "/assets/scene.glb" && originalModelAvailable ? readRoomSceneFile(originalArchive, "scene.glb") : undefined;
+      : request.url === "/assets/scene.gltf" && originalModelAvailable ? legacyModel
+        : request.url === "/assets/triangle.bin" ? legacyBuffer : undefined;
     response.writeHead(bytes ? 200 : 404);
     response.end(bytes);
   });
@@ -733,7 +740,46 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   assert.deepEqual(lastSlot.map(response => response.status).sort(), [201, 409]);
   assert.deepEqual(await lastSlot.find(response => response.status === 409)!.json(), { error: "room_scene_library_full" });
   assert.equal((await upload("v1")).status, 200, "a repeat still fits a full library");
-  assert.equal((await library()).items.length, MAX_ROOM_SCENE_VERSIONS);
+  const fullLibrary = await library();
+  assert.equal(fullLibrary.items.length, MAX_ROOM_SCENE_VERSIONS);
+  const released = fullLibrary.items.find(item => item.version.startsWith("last-"))!;
+  const waitingArchive = roomScenePackage("Waiting for space");
+  const uploadWhileRemoving = async (removedHash: string, expectedRevision: string) => {
+    let writing!: () => void;
+    const beforeWrite = new Promise<void>(resolve => { writing = resolve; });
+    let resume!: () => void;
+    const removed = new Promise<void>(resolve => { resume = resolve; });
+    const server = createServer((request, response) => {
+      const credential = pageCredential(request)!;
+      const url = new URL(request.url!, `http://${request.headers.host}`);
+      void serveRoomSceneLibrary(request, response, url, roomId, async (write, effect) => {
+        if (write) { writing(); await removed; }
+        return storage.roomPageSessions.withControls(roomId, credential.hash, write, effect);
+      }, () => {}).catch(error => response.destroy(error));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const pending = fetch(`${baseUrl}${modelPath}?version=after-delete`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/zip" },
+      body: new Uint8Array(waitingArchive), signal: AbortSignal.timeout(20_000)
+    });
+    try {
+      try {
+        await Promise.race([beforeWrite, pending.then(response => assert.fail(`Upload finished early: ${response.status}`))]);
+        const query = new URLSearchParams({ archiveSha256: removedHash, expectedRevision });
+        assert.equal((await apiRequest(replica, `${modelPath}?${query}`, "DELETE", undefined, token)).status, 204);
+      } finally { resume(); }
+      const receipt = await pending;
+      assert.equal(receipt.status, 201, await receipt.clone().text());
+      return await receipt.json() as RoomSceneVersion;
+    } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+  };
+  const uploadedAfterQuotaRelease = await uploadWhileRemoving(released.archiveSha256, fullLibrary.binding.revision);
+  const beforeRetry = await library();
+  assert.deepEqual(await uploadWhileRemoving(uploadedAfterQuotaRelease.archiveSha256, beforeRetry.binding.revision),
+    uploadedAfterQuotaRelease);
+  const beforeFirstBinding = (await library()).binding;
   assert.deepEqual(await manifestScene(), active);
   assert.deepEqual(await page(replica, roomId), publishedPage(roomId));
 
@@ -766,11 +812,11 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
     assert.deepEqual(Buffer.from(await model.arrayBuffer()), readRoomSceneFile(bytes, "scene.glb"));
   };
   originalManifest = { ...legacyManifest, spawnPoints: [{ id: "main" }] };
-  assert.equal((await bind(empty.binding, targetA)).status, 503);
-  assert.deepEqual((await library()).binding, empty.binding);
+  assert.equal((await bind(beforeFirstBinding, targetA)).status, 503);
+  assert.deepEqual((await library()).binding, beforeFirstBinding);
   originalManifest = legacyManifest;
   assert.equal((await sceneRead(modelA)).status, 404, "an uploaded but inactive version stays private");
-  const [accepted, stale] = await Promise.all([bind(empty.binding, targetA), bind(empty.binding, targetA, replica)]);
+  const [accepted, stale] = await Promise.all([bind(beforeFirstBinding, targetA), bind(beforeFirstBinding, targetA, replica)]);
   assert.deepEqual([accepted.status, stale.status].sort(), [200, 409]);
   const boundA = await (accepted.ok ? accepted : stale).json() as RoomSceneBinding;
   await checkActive(targetA, modelA, archive);
@@ -890,6 +936,10 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const requested = new Promise<void>(resolve => { catalogRequested = resolve; });
   let missingBufferLookups = 0;
   let catalogModelAvailable = true;
+  let catalogModelRedirect = "/good/assets/scene.glb";
+  let dependencyCount = 64;
+  const redirectedDependencies: string[] = [];
+  const catalogModelRequests: string[] = [];
   const assetHost = createServer(async (req, res) => {
     if (req.url === "/good/scene.json") {
       catalogRequested();
@@ -897,6 +947,10 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
       res.end(readRoomSceneFile(archive, "scene.json"));
     } else if (req.url === "/good/scene.glb") {
       if (!catalogModelAvailable) { res.writeHead(404); res.end(); return; }
+      res.writeHead(302, { location: catalogModelRedirect });
+      res.end();
+    } else if (req.url?.includes("/assets/scene.glb")) {
+      catalogModelRequests.push(req.url);
       res.end(readRoomSceneFile(archive, "scene.glb"));
     } else if (req.url === "/broken/scene.json") {
       res.end(readRoomSceneFile(archive, "scene.json"));
@@ -907,6 +961,19 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
       res.end(JSON.stringify({ ...manifest, glbPath: "scene.gltf" }));
     } else if (req.url === "/missing-buffer/scene.gltf") {
       res.end(JSON.stringify({ asset: { version: "2.0" }, buffers: [{ uri: "missing.bin", byteLength: 4 }] }));
+    } else if (req.url === "/legacy-dependencies/scene.json") {
+      const manifest = JSON.parse(readRoomSceneFile(archive, "scene.json")!.toString());
+      res.end(JSON.stringify({ ...manifest, glbPath: "scene.gltf" }));
+    } else if (req.url === "/legacy-dependencies/scene.gltf") {
+      res.writeHead(302, { location: "/legacy-dependencies/assets/scene.gltf" });
+      res.end();
+    } else if (req.url === "/legacy-dependencies/assets/scene.gltf") {
+      const buffers = Array.from({ length: dependencyCount }, (_, index) => ({ uri: `part-${index}.bin`, byteLength: 4 }));
+      res.end(JSON.stringify({ asset: { version: "2.0" }, buffers }));
+    } else if (req.url?.startsWith("/legacy-dependencies/") && req.url.endsWith(".bin")) {
+      redirectedDependencies.push(req.url);
+      if (req.url === `/legacy-dependencies/assets/part-${dependencyCount - 1}.bin`) res.writeHead(404);
+      res.end(Buffer.alloc(4));
     } else {
       if (req.url === "/missing-buffer/missing.bin") missingBufferLookups++;
       res.writeHead(404); res.end();
@@ -915,7 +982,7 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   await new Promise<void>(resolve => assetHost.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>(resolve => assetHost.close(() => resolve())));
   const catalogOrigin = `http://127.0.0.1:${(assetHost.address() as { port: number }).port}`;
-  for (const version of ["good", "missing", "broken", "missing-buffer"]) {
+  for (const version of ["good", "missing", "broken", "missing-buffer", "legacy-dependencies"]) {
     await storage.createSceneBundle({ bundleId: "test-catalog", version, storageKey: `${version}/scene.json`,
       publicUrl: `${catalogOrigin}/${version}/scene.json`, provider: "minio-default" });
   }
@@ -979,6 +1046,27 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   assert.deepEqual((await library()).binding, catalogBinding);
   assert.equal((await bind(catalogBinding, targetA)).status, 200);
   await checkActive(targetA, modelA, archive);
+  assert.ok(catalogModelRequests.includes("/good/assets/scene.glb"));
+  const beforeRedirectChecks = (await library()).binding;
+  for (const destination of ["/another/assets/scene.glb", "/good/assets/scene.glb?v=1", "/good/assets/scene.glb#model"]) {
+    catalogModelRedirect = destination;
+    const requestsBefore = catalogModelRequests.length;
+    await assertUnavailable(await bind(beforeRedirectChecks, catalog), "room_scene_unavailable");
+    assert.equal(catalogModelRequests.length, requestsBefore);
+    assert.deepEqual((await library()).binding, beforeRedirectChecks);
+  }
+  catalogModelRedirect = "/good/assets/scene.glb";
+  const legacyDependencies = { ...catalog, version: "legacy-dependencies" };
+  await assertUnavailable(await bind(beforeRedirectChecks, legacyDependencies), "room_scene_unavailable");
+  assert.deepEqual((await library()).binding, beforeRedirectChecks, "a model with 64 dependencies exceeds the file limit");
+  assert.equal(redirectedDependencies.filter(path => path.startsWith("/legacy-dependencies/part-")).length, 63);
+  dependencyCount = 63;
+  redirectedDependencies.length = 0;
+  const legacyBound = await bind(beforeRedirectChecks, legacyDependencies);
+  assert.equal(legacyBound.status, 200, await legacyBound.clone().text());
+  assert.equal(redirectedDependencies.filter(path => path.startsWith("/legacy-dependencies/assets/")).length, 63);
+  assert.equal(redirectedDependencies.filter(path => path.startsWith("/legacy-dependencies/part-")).length, 63);
+  assert.equal((await bind(await legacyBound.json() as RoomSceneBinding, targetA)).status, 200);
   const monitor = await apiRequest(replica, `${path}/monitor`, "GET", undefined, token);
   assert.equal((await monitor.json() as RoomMonitor).configuration.sceneVersion, "v1");
   const beforeRestore = (await library()).binding;
@@ -1383,6 +1471,22 @@ test("personal reference rooms enforce room, tenant and shared scene quotas acro
   const connected = await first.bind(empty.binding, next);
   assert.equal(connected.status, 200, await connected.clone().text());
   assert.deepEqual((await connected.json() as RoomSceneBinding).active, next);
+
+  const withBlankLimits = await start({
+    ROOM_TEMPLATE_ASSET_BASE_URL: mirror.url,
+    ROOM_PERSONAL_SCENE_STORAGE_BYTES: "",
+    ROOM_PUBLIC_PERSONAL_SCENE_STORAGE_BYTES: "  ",
+    ROOM_PERSONAL_SCENE_TENANT_STORAGE_BYTES: " ",
+    ROOM_PERSONAL_SCENE_ROOM_STORAGE_BYTES: ""
+  });
+  const thirdPath = new URL(third.libraryUrl).pathname;
+  assert.equal((await uploadScene(withBlankLimits, thirdPath, third.token, "v1", archive)).status, 201);
+  const withZeroLimit = await start({
+    ROOM_TEMPLATE_ASSET_BASE_URL: mirror.url, ROOM_PERSONAL_SCENE_ROOM_STORAGE_BYTES: "0"
+  });
+  const blocked = await uploadScene(withZeroLimit, thirdPath, third.token, "v2", otherArchive);
+  assert.equal(blocked.status, 409);
+  assert.deepEqual(await blocked.json(), { error: "room_scene_library_full" });
 });
 
 test("previous API and candidate API complete a PostgreSQL rollback cycle without reviving room page access", {
