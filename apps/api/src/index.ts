@@ -3019,26 +3019,9 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     if (!payload.status || !["active", "obsolete", "cleanup-ready"].includes(payload.status)) {
       return json(response, 400, { error: "invalid_scene_bundle_status" });
     }
-    const versions = await storage.listSceneBundleVersions(bundleId);
-    const target = versions.find((item) => item.version === version);
-    if (!target) return json(response, 404, { error: "scene_bundle_version_not_found" });
-    if (payload.status === "cleanup-ready") {
-      const rooms = await storage.listRooms();
-      if (rooms.some(room => room.sceneBundleUrl === target.publicUrl || room.originalScene?.url === target.publicUrl)) {
-        return json(response, 409, { error: "scene_bundle_version_still_bound" });
-      }
-    }
-    const updated = await storage.updateSceneBundle(bundleId, {
-      version,
-      storageKey: target.storageKey,
-      publicUrl: target.publicUrl,
-      contentType: target.contentType,
-      checksum: target.checksum,
-      sizeBytes: target.sizeBytes,
-      provider: target.provider,
-      status: payload.status,
-      isCurrent: target.isCurrent
-    } as Partial<SceneBundleCreateInput> & { publicUrl: string; provider: SceneBundleProvider; status: SceneBundleRecord["status"]; isCurrent: boolean });
+    const updated = await storage.setSceneBundleVersionStatus(bundleId, version, payload.status);
+    if (!updated) return json(response, 404, { error: "scene_bundle_version_not_found" });
+    if (updated === "still-bound") return json(response, 409, { error: "scene_bundle_version_still_bound" });
     json(response, 200, updated);
     return;
   }
@@ -4323,6 +4306,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       ? (await storage.listSceneBundleVersions(payload.bundleId)).find((item) => item.version === payload.version) ?? null
       : await storage.getSceneBundle(payload.bundleId);
     if (!bundle) return json(response, 404, { error: "scene_bundle_not_found" });
+    if (bundle.status === "cleanup-ready") return json(response, 409, { error: "scene_bundle_version_unavailable" });
     let room: RoomRecord | null;
     try { room = await runGuardedRoomEffect(storage, actor, existingRoom, "room.join",
       scoped => scoped.setRoomSceneBundleUrl(existingRoom.tenantId, roomId, bundle.publicUrl), { hostOrOwner: true, roomWrite: true }); } catch (error) {

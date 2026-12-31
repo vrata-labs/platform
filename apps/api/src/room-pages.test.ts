@@ -393,6 +393,8 @@ test("presence summary projects only published fields, shares leases across repl
     assert.equal((await heartbeat(api, first, tab, "PUT", token)).status, 200);
     assert.equal((await heartbeat(replica, first, tab, "DELETE", token)).status, 200);
   }
+  // Keep the independent visitor present after the 40 requests on the first visitor's tabs.
+  assert.equal((await heartbeat(replica, second)).status, 200);
   assert.equal((await heartbeat(api, first, "reloaded-tab-0000", "PUT", token)).status, 200);
   await project({ count: 1, names: ["<Same name>"] }, api);
   const reloaded = "reloaded-tab-next";
@@ -622,10 +624,16 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const roomId = "scene-library-room";
   const otherRoom = "other-tenant-scene-room";
   const originalArchive = roomScenePackage("Legacy original");
+  const legacyManifest = { ...JSON.parse(readRoomSceneFile(originalArchive, "scene.json")!.toString()), spawnPoints: [] };
   let originalModelAvailable = true;
   const originalHost = createServer((request, response) => {
-    const bytes = request.url === "/scene.json" ? readRoomSceneFile(originalArchive, "scene.json")
-      : request.url === "/scene.glb" && originalModelAvailable ? readRoomSceneFile(originalArchive, "scene.glb") : undefined;
+    if (request.url === "/scene.json" || request.url === "/original/scene.glb") {
+      response.writeHead(302, { location: request.url === "/scene.json" ? "/original/manifest.json" : "/model/scene.glb" });
+      response.end();
+      return;
+    }
+    const bytes = request.url === "/original/manifest.json" ? Buffer.from(JSON.stringify(legacyManifest))
+      : request.url === "/model/scene.glb" && originalModelAvailable ? readRoomSceneFile(originalArchive, "scene.glb") : undefined;
     response.writeHead(bytes ? 200 : 404);
     response.end(bytes);
   });
@@ -899,6 +907,9 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
       publicUrl: `${catalogOrigin}/${version}/scene.json`, provider: "minio-default" });
   }
   const catalog = { source: "catalog", bundleId: "test-catalog", version: "good" } as const;
+  const setCatalogStatus = (version: string, status = "cleanup-ready") =>
+    apiRequest(replica, `/api/scene-bundles/${catalog.bundleId}/versions/${version}/status`, "POST",
+      { status }, undefined, { "x-vrata-admin-token": adminToken });
   const beforeCatalog = (await library()).binding;
   await assertUnavailable(await bind(beforeCatalog, { ...catalog, version: "missing" }), "room_scene_unavailable");
   assert.equal((await bind(beforeCatalog, { ...catalog, version: "broken" })).status, 503);
@@ -975,8 +986,7 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   await storage.setRoomSceneBundleUrl(tenantId, roomId, `${catalogOrigin}/good/scene.json`);
   assert.equal((await bind((await library()).binding, targetA)).status, 200);
   const withCatalogOriginal = (await library()).binding;
-  const cleanup = await apiRequest(api, `/api/scene-bundles/${catalog.bundleId}/versions/${catalog.version}/status`, "POST",
-    { status: "cleanup-ready" }, undefined, { "x-vrata-admin-token": adminToken });
+  const cleanup = await setCatalogStatus(catalog.version);
   assert.equal(cleanup.status, 409);
   assert.deepEqual(await cleanup.json(), { error: "scene_bundle_version_still_bound" });
   catalogModelAvailable = false;
@@ -985,6 +995,31 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   await checkActive(targetA, modelA, archive);
   catalogModelAvailable = true;
   assert.equal((await bind(withCatalogOriginal, { source: "original" })).status, 200);
+  assert.deepEqual((await library()).binding.active, catalog);
+
+  // The cleanup request must recheck references after an in-flight binding commits.
+  const catalogWriter = await pool.connect();
+  let concurrentCleanup: Promise<Response> | undefined;
+  try {
+    await catalogWriter.query("begin");
+    const { rows: [{ pid }] } = await catalogWriter.query<{ pid: number }>("select pg_backend_pid() as pid");
+    await catalogWriter.query("update rooms set scene_bundle_url=$2 where room_id=$1", [otherRoom, `${catalogOrigin}/missing/scene.json`]);
+    concurrentCleanup = setCatalogStatus("missing");
+    void concurrentCleanup.catch(() => undefined);
+    const deadline = AbortSignal.timeout(3000);
+    while (!(await pool.query("select exists(select 1 from pg_stat_activity where $1=any(pg_blocking_pids(pid))) as waiting", [pid])).rows[0].waiting) {
+      await delay(20, undefined, { signal: deadline });
+    }
+    await catalogWriter.query("commit");
+  } finally {
+    await catalogWriter.query("rollback").finally(() => catalogWriter.release());
+  }
+  assert.equal((await concurrentCleanup).status, 409);
+  assert.equal((await storage.listSceneBundleVersions(catalog.bundleId)).find(item => item.version === "missing")?.status, "active");
+  assert.equal((await setCatalogStatus("broken")).status, 200);
+  const cleaned = await apiRequest(replica, `/api/rooms/${roomId}/bind-scene-bundle`, "POST",
+    { bundleId: catalog.bundleId, version: "broken" }, undefined, { "x-vrata-admin-token": adminToken });
+  assert.equal(cleaned.status, 409);
   assert.deepEqual((await library()).binding.active, catalog);
 
   // An archive already active before the first page change becomes the original.
@@ -1112,6 +1147,15 @@ test("a new independent reference room selects and restores an archive without c
   const pending = bind(before, { source: "library", archiveSha256: racedHash });
   try {
     await Promise.race([reading, pending.then(response => { throw new Error(`expected_template_read:${response.status}`); })]);
+    const archiveWriter = await pool.connect();
+    try {
+      await archiveWriter.query("begin");
+      await archiveWriter.query("lock table room_scene_versions in access exclusive mode");
+      const busy = await bind(before, target);
+      assert.equal(busy.status, 503);
+      assert.deepEqual(await busy.json(), { error: "room_scene_check_busy" });
+      assert.equal(busy.headers.get("retry-after"), "5");
+    } finally { await archiveWriter.query("rollback").finally(() => archiveWriter.release()); }
     const query = new URLSearchParams({ archiveSha256: racedHash, expectedRevision: before.revision });
     assert.equal((await apiRequest(replica, `${libraryPath}?${query}`, "DELETE", undefined, token)).status, 204);
   } finally { release(); }

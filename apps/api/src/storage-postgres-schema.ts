@@ -14,6 +14,33 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
     alter table rooms add column if not exists reference_scene_archive_url text;
     alter table rooms add column if not exists reference_scene_surfaces jsonb;
     alter table rooms add column if not exists personal_scene_tenant_quota boolean not null default false;
+    create or replace function vrata_guard_room_catalog_scene() returns trigger language plpgsql as $$
+    declare
+      candidate_url text;
+      has_catalog_match boolean;
+      has_available_match boolean;
+    begin
+      for candidate_url in
+        select distinct url from unnest(array[new.scene_bundle_url, new.original_scene->>'url']) as candidate(url)
+          where url is not null and (tg_op = 'INSERT' or
+            (url is distinct from old.scene_bundle_url and url is distinct from old.original_scene->>'url'))
+          order by url
+      loop
+        -- Status changes take the conflicting row lock before checking room references.
+        -- pg_dump can restore data with an empty search_path.
+        execute format($query$
+          select count(*) > 0, coalesce(bool_or(status is distinct from 'cleanup-ready'), false)
+          from (select status from %I.scene_bundles where public_url = $1 order by bundle_id, version for key share) versions
+        $query$, tg_table_schema) into has_catalog_match, has_available_match using candidate_url;
+        if has_catalog_match and not has_available_match then
+          raise exception 'scene_bundle_version_unavailable' using errcode = '23514';
+        end if;
+      end loop;
+      return new;
+    end;
+    $$;
+    create or replace trigger guard_room_catalog_scene before insert or update of scene_bundle_url, original_scene on rooms
+      for each row execute function vrata_guard_room_catalog_scene();
     create or replace function vrata_version_room_scene_binding() returns trigger language plpgsql as $$
     begin
       if old.scene_bundle_url is distinct from new.scene_bundle_url or old.original_scene is distinct from new.original_scene then

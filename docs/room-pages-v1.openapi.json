@@ -1066,7 +1066,7 @@
         } } }
       },
       "RoomSceneBindingUnavailable": {
-        "description": "room_scene_unavailable: the selected version could not be read and the rejection is recorded in the monitor. room_scene_check_busy: another request holds this API process's catalog model check; nothing is recorded. room_page_unavailable: the operation could not be confirmed because of a storage or processing failure. Retry-After is sent only for room_scene_check_busy.",
+        "description": "room_scene_unavailable: the selected version could not be read and the rejection is recorded in the monitor. room_scene_check_busy: this API process is already checking a ZIP or external model; nothing is recorded. room_page_unavailable: the operation could not be confirmed because of a storage or processing failure. Retry-After is sent only for room_scene_check_busy.",
         "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" }, "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
         "content": { "application/json": { "schema": {
           "type": "object", "additionalProperties": false, "required": ["error"],

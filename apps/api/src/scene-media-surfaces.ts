@@ -22,17 +22,19 @@ export function resolveSceneMediaSurfaceUrl(sceneBundleUrl: string, localOrigin:
 }
 
 type SceneManifestLoad = Extract<SceneMediaSurfaceLoad, { kind: "failed" }> |
-  { kind: "loaded"; manifest: { schemaVersion: 1; glbPath?: unknown; mediaSurfaces?: unknown } };
+  { kind: "loaded"; url: URL; manifest: Record<string, unknown> & { schemaVersion: 1 } };
 
 /** Bounded read with a 2 s abort. No credentials are forwarded. */
 export async function fetchSceneManifest(url: URL, fetchManifest: typeof fetch, sha256?: string): Promise<SceneManifestLoad> {
   let text: string;
+  let finalUrl = url;
   try {
     const response = await fetchManifest(url, { signal: AbortSignal.timeout(2000) });
     if (!response.ok || !response.body) {
       await response.body?.cancel();
       return { kind: "failed", reason: "http" };
     }
+    if (response.url) finalUrl = new URL(response.url);
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
     let size = 0;
@@ -54,10 +56,10 @@ export async function fetchSceneManifest(url: URL, fetchManifest: typeof fetch, 
     const name = typeof error === "object" && error !== null ? (error as { name?: unknown }).name : undefined;
     return { kind: "failed", reason: name === "TimeoutError" || name === "AbortError" ? "timeout" : "http" };
   }
-  let manifest: { schemaVersion: 1; glbPath?: unknown; mediaSurfaces?: unknown } | null;
+  let manifest: (Record<string, unknown> & { schemaVersion: 1 }) | null;
   try { manifest = JSON.parse(text); } catch { return { kind: "failed", reason: "parse" }; }
   if (typeof manifest !== "object" || manifest === null || manifest.schemaVersion !== 1) return { kind: "failed", reason: "parse" };
-  return { kind: "loaded", manifest };
+  return { kind: "loaded", url: finalUrl, manifest };
 }
 
 export async function fetchSceneMediaSurfaces(url: URL, fetchManifest: typeof fetch): Promise<SceneMediaSurfaceLoad> {

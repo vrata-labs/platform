@@ -65,7 +65,6 @@ import type {
   RoomSceneBindingGuard,
   RoomSessionControlState,
   RuntimeDiagnosticRecord,
-  SceneBundleUpdateInput,
   Storage,
   TemplateRecord,
   TenantRecord,
@@ -168,7 +167,6 @@ export type {
   RoomType,
   RoomVisibility,
   RuntimeDiagnosticRecord,
-  SceneBundleUpdateInput,
   Storage,
   TemplateRecord,
   TenantRecord,
@@ -563,6 +561,7 @@ export class MemoryStorage implements Storage {
       if (guard && this.roomSceneLibrary.roomSceneRevision(roomId) !== guard.revision) return null;
       const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard), guard?.templateMediaSurfaces);
       if (updated !== room) {
+        this.assertCatalogSceneAvailable(updated.sceneBundleUrl, room);
         if ((room.referenceSceneArchiveUrl ?? room.sceneBundleUrl) !== (updated.referenceSceneArchiveUrl ?? updated.sceneBundleUrl)) {
           revokeBindings();
         }
@@ -766,6 +765,7 @@ export class MemoryStorage implements Storage {
     const templateId = input.templateId ?? (input.roomType === "personal" ? "personal-workspace-basic" : "meeting-room-basic");
     const versionSnapshot = this.requireActiveTemplateVersion(templateId);
     input = materializeStoredRoomInput(versionSnapshot, input, options);
+    this.assertCatalogSceneAvailable(input.sceneBundleUrl);
     const roomType = defaultRoomType(input.roomType);
     const roomWithoutTemplateMetadata: RoomRecordWithoutTemplateMetadata = {
       roomId: input.roomId ?? crypto.randomUUID(),
@@ -862,6 +862,7 @@ export class MemoryStorage implements Storage {
     const expected = expectedTemplateBinding?.expectedRoom;
     if (expected && (existing.status !== expected.status || existing.name !== expected.name)) throw new Error("room_precondition_failed");
     assertRoomTemplatePatch(existing, input);
+    this.assertCatalogSceneAvailable(input.sceneBundleUrl, existing);
     if (
       expectedTemplateBinding
       && (existing.templateId !== expectedTemplateBinding.templateId || existing.templateVersion !== expectedTemplateBinding.templateVersion)
@@ -1293,33 +1294,21 @@ export class MemoryStorage implements Storage {
     this.sceneBundles.set(this.sceneBundleKey(record.bundleId, record.version), record);
     return record;
   }
-  async updateSceneBundle(bundleId: string, input: SceneBundleUpdateInput): Promise<SceneBundleRecord | null> {
-    const existing = (await this.listSceneBundleVersions(bundleId)).find((item) => item.version === input.version) ?? await this.getSceneBundle(bundleId);
-    if (!existing) return null;
-    const updated: SceneBundleRecord = {
-      ...existing,
-      storageKey: input.storageKey ?? existing.storageKey,
-      publicUrl: input.publicUrl ?? existing.publicUrl,
-      checksum: input.checksum ?? existing.checksum,
-      sizeBytes: input.sizeBytes ?? existing.sizeBytes,
-      schemaVersion: input.schemaVersion ?? existing.schemaVersion,
-      entryScene: input.entryScene ?? existing.entryScene,
-      previewUrl: input.previewUrl ?? existing.previewUrl,
-      createdBy: input.createdBy ?? existing.createdBy,
-      contentType: input.contentType ?? existing.contentType,
-      provider: input.provider ?? existing.provider,
-      version: input.version ?? existing.version,
-      status: input.status ?? existing.status ?? "active",
-      isCurrent: input.isCurrent ?? existing.isCurrent ?? true
-    };
-    if (updated.isCurrent) {
-      for (const item of this.sceneBundles.values()) {
-        if (item.bundleId === bundleId && item.version !== updated.version) {
-          item.isCurrent = false;
-        }
-      }
+  private assertCatalogSceneAvailable(url: string | undefined, previous?: RoomRecord): void {
+    if (!url || url === previous?.sceneBundleUrl || url === previous?.originalScene?.url) return;
+    const matches = [...this.sceneBundles.values()].filter(item => item.publicUrl === url);
+    if (matches.length && matches.every(item => item.status === "cleanup-ready")) {
+      throw new Error("scene_bundle_version_unavailable");
     }
-    this.sceneBundles.set(this.sceneBundleKey(bundleId, updated.version), updated);
+  }
+  async setSceneBundleVersionStatus(bundleId: string, version: string, status: NonNullable<SceneBundleRecord["status"]>) {
+    const key = this.sceneBundleKey(bundleId, version);
+    const existing = this.sceneBundles.get(key);
+    if (!existing) return null;
+    if (status === "cleanup-ready" && [...this.rooms.values()].some(room =>
+      room.sceneBundleUrl === existing.publicUrl || room.originalScene?.url === existing.publicUrl)) return "still-bound" as const;
+    const updated = { ...existing, status };
+    this.sceneBundles.set(key, updated);
     return updated;
   }
   async listSceneBundleVersions(bundleId: string, versionForShare?: string): Promise<SceneBundleRecord[]> {
@@ -3119,39 +3108,24 @@ export class PostgresStorage implements Storage {
     );
     return record;
   }
-  async updateSceneBundle(bundleId: string, input: SceneBundleUpdateInput): Promise<SceneBundleRecord | null> {
-    const existing = input.version
-      ? (await this.listSceneBundleVersions(bundleId)).find((item) => item.version === input.version) ?? null
-      : await this.getSceneBundle(bundleId);
-    if (!existing) return null;
-    const updated: SceneBundleRecord = {
-      ...existing,
-      storageKey: input.storageKey ?? existing.storageKey,
-      publicUrl: input.publicUrl ?? existing.publicUrl,
-      checksum: input.checksum ?? existing.checksum,
-      sizeBytes: input.sizeBytes ?? existing.sizeBytes,
-      schemaVersion: input.schemaVersion ?? existing.schemaVersion,
-      entryScene: input.entryScene ?? existing.entryScene,
-      previewUrl: input.previewUrl ?? existing.previewUrl,
-      createdBy: input.createdBy ?? existing.createdBy,
-      contentType: input.contentType ?? existing.contentType,
-      provider: input.provider ?? existing.provider,
-      version: input.version ?? existing.version,
-      status: input.status ?? existing.status ?? "active",
-      isCurrent: input.isCurrent ?? existing.isCurrent ?? true
-    };
-    if (updated.isCurrent) {
-      await this.pool.query(`update scene_bundles set is_current = false where bundle_id = $1 and version <> $2`, [bundleId, existing.version]);
-    }
-    await this.pool.query(
-      `update scene_bundles set storage_key = $3, public_url = $4, checksum = $5, size_bytes = $6, schema_version = $7, entry_scene = $8, preview_url = $9, created_by = $10, content_type = $11, provider = $12, status = $13, is_current = $14 where bundle_id = $1 and version = $2`,
-      [bundleId, existing.version, updated.storageKey, updated.publicUrl, updated.checksum ?? null, updated.sizeBytes ?? null, updated.schemaVersion ?? null, updated.entryScene ?? null, updated.previewUrl ?? null, updated.createdBy ?? null, updated.contentType, updated.provider, updated.status ?? "active", updated.isCurrent ?? true]
-    );
-    return updated;
+  async setSceneBundleVersionStatus(bundleId: string, version: string, status: NonNullable<SceneBundleRecord["status"]>) {
+    return roomFenceTransaction(this.pool, {}, async client => {
+      const { rows: [target] } = await client.query<{ public_url: string }>(
+        "select public_url from scene_bundles where bundle_id=$1 and version=$2 for update", [bundleId, version]);
+      if (!target) return null;
+      if (status === "cleanup-ready") {
+        const { rowCount } = await client.query(
+          "select 1 from rooms where scene_bundle_url=$1 or original_scene->>'url'=$1 limit 1", [target.public_url]);
+        if (rowCount) return "still-bound" as const;
+      }
+      await client.query("update scene_bundles set status=$3 where bundle_id=$1 and version=$2", [bundleId, version, status]);
+      const scoped = new PostgresStorage(this.pool, this.identityNow, client);
+      return (await scoped.listSceneBundleVersions(bundleId, version))[0] ?? null;
+    });
   }
   async listSceneBundleVersions(bundleId: string, versionForShare?: string): Promise<SceneBundleRecord[]> {
     const result = await this.effectDatabase.query(`select bundle_id, storage_key, public_url, checksum, size_bytes, schema_version, entry_scene, preview_url, created_by, content_type, provider, version, status, is_current, created_at from scene_bundles where bundle_id = $1
-      and ($2::text is null or version = $2) order by created_at desc ${versionForShare === undefined ? "" : "for share"}`, [bundleId, versionForShare ?? null]);
+      and ($2::text is null or version = $2) order by created_at desc ${versionForShare === undefined ? "" : "for key share"}`, [bundleId, versionForShare ?? null]);
     return result.rows.map((row: { bundle_id: string; storage_key: string; public_url: string; checksum: string | null; size_bytes: string | number | null; schema_version: number | null; entry_scene: string | null; preview_url: string | null; created_by: string | null; content_type: string; provider: SceneBundleRecord["provider"]; version: string; status: SceneBundleRecord["status"]; is_current: boolean; created_at: string }) => ({
       bundleId: row.bundle_id,
       storageKey: row.storage_key,

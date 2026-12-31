@@ -682,7 +682,8 @@ export interface Storage extends IntegrationStore {
   listSceneBundles(allVersions?: boolean): Promise<SceneBundleRecord[]>;
   getSceneBundle(bundleId: string): Promise<SceneBundleRecord | null>;
   createSceneBundle(input: SceneBundleCreateInput & { publicUrl: string; provider: SceneBundleRecord["provider"] }): Promise<SceneBundleRecord>;
-  updateSceneBundle(bundleId: string, input: SceneBundleUpdateInput): Promise<SceneBundleRecord | null>;
+  setSceneBundleVersionStatus(bundleId: string, version: string, status: NonNullable<SceneBundleRecord["status"]>):
+    Promise<SceneBundleRecord | "still-bound" | null>;
   listSceneBundleVersions(bundleId: string, versionForShare?: string): Promise<SceneBundleRecord[]>;
   setCurrentSceneBundleVersion(bundleId: string, version: string): Promise<SceneBundleRecord | null>;
 }
@@ -747,10 +748,3 @@ export type LegacyRoomControlReceipt =
 export type VirtualRoomEffectStorage = Pick<RoomEffectDatabase, "addDiagnostic" | "addXrTelemetry"> & { releaseResponse(send: () => void): void };
 /** pinAbsence holds absence through release/COMMIT for virtual state-token issuance. */
 export type VirtualRoomEffectOptions = LegacyRoomEffectOptions & { expiresAtSeconds?: number; pinAbsence?: boolean };
-
-export type SceneBundleUpdateInput = Partial<SceneBundleCreateInput> & {
-  publicUrl?: string;
-  provider?: SceneBundleRecord["provider"];
-  status?: SceneBundleRecord["status"];
-  isCurrent?: boolean;
-};
