@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { catalogSceneModelPath, isCatalogSceneModel, readRoomSceneFile } from "@vrata/asset-pipeline";
 import {
-  ROOM_SCENE_HASH_PATTERN, ROOM_SCENE_VERSION_PATTERN, roomSceneManifestPath,
+  assertTemplateSceneSurfaces, ROOM_SCENE_HASH_PATTERN, ROOM_SCENE_VERSION_PATTERN, roomSceneHashFromManifestPath, roomSceneManifestPath,
   type ActiveRoomScene, type ChangeRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneVersion
 } from "@vrata/shared-types";
 import { referenceTemplateContract } from "@vrata/templates";
@@ -50,8 +50,8 @@ export async function publishedPrivateScene(storage: PageControlStorage, room: R
   return room.managed?.kind === "custom" && id ? storage.getPrivateSceneVersion(room.tenantId, id) : null;
 }
 
-function selectedRoomScene(room: RoomRecord, catalog: SceneBundleRecord[], privateHash?: string): ActiveRoomScene {
-  const hash = privateHash ?? activeRoomSceneHash(room);
+function selectedRoomScene(room: RoomRecord, catalog: SceneBundleRecord[]): ActiveRoomScene {
+  const hash = activeRoomSceneHash(room);
   if (hash) return { source: "library", archiveSha256: hash };
   const boundCatalog = catalog.find(item => item.publicUrl === room.sceneBundleUrl);
   if (boundCatalog) return catalogChoice(boundCatalog);
@@ -74,8 +74,10 @@ export async function readSceneBinding(storage: PageControlStorage, page: RoomPa
   const privateHash = privateItems.find(item => isPrivateSceneItem(privateScene, item))?.archiveSha256;
   return {
     binding: {
-      revision: await storage.roomSceneRevision(room.roomId), active: selectedRoomScene(room, identifiable, privateHash), restriction,
-      ...(!restriction && room.originalScene ? { canRestoreOriginal: true } : {})
+      revision: await storage.roomSceneRevision(room.roomId),
+      active: privateHash ? { source: "library" as const, archiveSha256: privateHash } : selectedRoomScene(room, identifiable),
+      restriction,
+      ...(!restriction && (room.originalScene || room.referenceSceneArchiveUrl) ? { canRestoreOriginal: true } : {})
     },
     catalog: identifiable.filter(item => item.status !== "cleanup-ready").map(catalogChoice),
     records: identifiable, privateScene, privateItems
@@ -207,17 +209,34 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
     const item = target.source === "library" ? privateItems.find(item => item.archiveSha256 === target.archiveSha256) : undefined;
     const approval = item && matchingApproval(room, privateScene, item);
     if (privateScene && !approval) return notApproved();
-    const catalog = target.source === "catalog" ? selectedCatalog(records, target) : undefined;
-    if (target.source === "catalog" && !catalog) return denied(422, "room_scene_version_unavailable");
-    return { room, catalog, approval };
+    if (target.source === "catalog") {
+      const catalog = selectedCatalog(records, target);
+      if (!catalog) return denied(422, "room_scene_version_unavailable");
+      return { room, catalog, approval, nextUrl: catalog.publicUrl };
+    }
+    return { room, catalog: undefined, approval,
+      nextUrl: target.source === "library" ? roomSceneManifestPath(roomId, target.archiveSha256) : null };
   });
   if (!selection) return;
   if ("error" in selection) return reject(selection);
-  const { room, catalog, approval } = selection;
+  const { room, catalog, approval, nextUrl } = selection;
   // Read bytes outside the authority lock; the write phase reacquires the lock and compares both preconditions.
-  const archive = target.source === "library" ? await readVerifiedSceneArchive(store, room, target.archiveSha256) : null;
-  if (target.source === "library" && (!archive || (!approval && !readRoomSceneFile(archive, "scene.json")))) {
+  const archiveHash = target.source === "original"
+    ? roomSceneHashFromManifestPath(roomId, room.originalScene?.url)
+    : target.source === "library" ? target.archiveSha256 : null;
+  const archive = archiveHash ? await readVerifiedSceneArchive(store, room, archiveHash) : null;
+  const manifest = archive && !approval ? readRoomSceneFile(archive, "scene.json") : null;
+  if (archiveHash && (!archive || (!approval && !manifest))) {
     return reject(denied(422, "room_scene_version_unavailable"));
+  }
+  const template = referenceTemplateContract(room.templateSnapshot);
+  if (template && manifest) {
+    try {
+      const { mediaSurfaces } = JSON.parse(manifest.toString("utf8"));
+      // Object-only archives need no media surfaces. Declared planes must match
+      // the template's room-wide media policy, which also applies to existing clients.
+      if (mediaSurfaces !== undefined) assertTemplateSceneSurfaces(template.defaults.surfaces, mediaSurfaces);
+    } catch { return reject(denied(422, "room_scene_version_unavailable")); }
   }
   const catalogCheck = catalog && await checkCatalogModel(request, catalog);
   if (catalogCheck === "busy") {
@@ -228,7 +247,6 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
   if (catalogCheck === "unavailable") return reject(denied(503, "room_scene_unavailable"));
   const prepared = approval && archive ? await prepareRoomPrivateScene(approval, archive).catch(() => null) : null;
   if (approval && !prepared) return reject(denied(503, "room_scene_unavailable"));
-  const nextUrl = target.source === "library" ? roomSceneManifestPath(roomId, target.archiveSha256) : catalog?.publicUrl ?? null;
   const outcome = await authorize(true, async (storage, page, actor, assertCurrent) => {
     const current = await storage.getRoom(roomId);
     if (!current) return null;
@@ -254,7 +272,7 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
         throw new PrivateSceneConflict();
       }
       await storage.recordPageChange(roomId, "scene-binding", "updated");
-      return { binding: { ...binding, active: selectedRoomScene(current, records, prepared.archiveSha256),
+      return { binding: { ...binding, active: { source: "library" as const, archiveSha256: prepared.archiveSha256 },
         revision: await storage.roomSceneRevision(roomId) }, actorId, changed: true };
     }
     if (privateScene || prepared) return denied(409, "room_scene_binding_conflict");
@@ -271,7 +289,7 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
     await storage.recordPageChange(roomId, "scene-binding", changed ? "updated" : "unchanged");
     const nextBinding: RoomSceneBinding = {
       revision, active: selectedRoomScene(updated, records), restriction: null,
-      ...(updated.originalScene ? { canRestoreOriginal: true } : {})
+      ...(updated.originalScene || updated.referenceSceneArchiveUrl ? { canRestoreOriginal: true } : {})
     };
     return { binding: nextBinding, actorId, changed };
   }).catch(error => {

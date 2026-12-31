@@ -8,6 +8,7 @@ import { createRoomPluginAccess } from "./access.js";
 import { assertPluginIdentityFloor, pluginSessionRoles } from "./access-policy.js";
 import type { RoomEffectActor } from "../identity/effect-write-guard.js";
 import { assertManagedAccessWindow } from "../identity/authority.js";
+import type { RoomRecord } from "../storage-contracts.js";
 import type { RoomPluginAuthorActor } from "./access-contracts.js";
 import type { RoomMonitorChange } from "@vrata/shared-types";
 
@@ -17,7 +18,7 @@ interface MemoryRoomPlugins extends RoomPluginRoomState {
 }
 interface MemoryRoomLock { tail: Promise<void>; readers: Set<Promise<void>>; writers: number }
 
-export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId: string; sceneBundleUrl?: string } | undefined,
+export function createMemoryRoomPlugins(getRoom: (roomId: string) => Pick<RoomRecord, "tenantId" | "sceneBundleUrl" | "referenceSceneArchiveUrl"> | undefined,
   access?: { minimum(): number; pluginSchemaVersion?(): RoomPluginSchemaVersion;
     check(actor: RoomPluginAuthorActor, author: boolean, server: boolean): string | void | RoomEffectActor; now(): number;
     roomInstance?(roomId: string): string | undefined;
@@ -80,7 +81,10 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
           supportsRoomExecution: async generation => generation === null,
           roomInstance,
           get managedCutoffMs() { return access?.managedWindow?.(scope.roomId)?.cutoffMs; },
-          get sceneBundleUrl() { return getRoom(scope.roomId)?.sceneBundleUrl; },
+          get sceneBundleUrl() {
+            const room = getRoom(scope.roomId);
+            return room?.referenceSceneArchiveUrl ?? room?.sceneBundleUrl;
+          },
           state,
           ...(pluginSchemaVersion !== undefined ? { pluginSchemaVersion } : {}),
           actorId: actorId ?? undefined,

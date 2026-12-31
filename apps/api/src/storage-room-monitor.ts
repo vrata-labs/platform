@@ -32,7 +32,7 @@ export async function readPostgresRoomMonitor(client: PoolClient, roomId: string
     select coalesce(private.version_id::text, (
              select min(b.version) from (select version from scene_bundles
              where public_url=r.scene_bundle_url limit 2) b having count(*)=1
-           )) as "sceneVersion", r.scene_bundle_url as "sceneUrl", scene.version as "libraryVersion",
+           )) as "sceneVersion", coalesce(r.reference_scene_archive_url,r.scene_bundle_url) as "sceneUrl", scene.version as "libraryVersion",
            (select count(*)::integer from room_plugin_bindings b
              join room_plugin_packages p using (tenant_id,room_id,package_id)
              where b.tenant_id=r.tenant_id and b.room_id=r.room_id and b.enabled and p.state='ready') as "enabledPluginCount",
@@ -40,7 +40,7 @@ export async function readPostgresRoomMonitor(client: PoolClient, roomId: string
       from rooms r
       left join integration_private_room_versions private on private.room_id=r.room_id and private.tenant_id=r.tenant_id and private.published
       left join room_scene_versions scene on scene.room_id=r.room_id and scene.tenant_id=r.tenant_id
-        and scene.archive_sha256=split_part(r.scene_bundle_url,'/',6)
+        and scene.archive_sha256=split_part(coalesce(r.reference_scene_archive_url,r.scene_bundle_url),'/',6)
       left join room_monitor_changes change on change.room_id=r.room_id
      where r.room_id=$1`, [roomId]);
   return {

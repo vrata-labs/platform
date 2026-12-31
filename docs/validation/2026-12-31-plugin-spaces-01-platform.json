@@ -16,7 +16,7 @@
         "-eo",
         "pipefail",
         "-c",
-        "test -n \"$VRATA_TEST_POSTGRES_URL\" && pnpm build && pnpm typecheck && pnpm lint && node --test --test-concurrency=1 apps/api/dist/room-template-policy.test.js apps/api/dist/storage-room-records.test.js && node --test --test-name-pattern=\"scene uploads|independent reference room\" apps/api/dist/room-pages.test.js && node --test apps/runtime-web/dist/scene-session.test.js apps/runtime-web/dist/scene-integrity.test.js apps/runtime-web/dist/plugins/author-{http,model,session}.test.js"
+        "test -n \"$VRATA_TEST_POSTGRES_URL\" && pnpm build && pnpm typecheck && pnpm lint && node --test --test-concurrency=1 apps/api/dist/room-template-policy.test.js apps/api/dist/storage-room-records.test.js && node --test --test-name-pattern=\"scene uploads|independent reference room|personal reference rooms|PostgreSQL rollback cycle\" apps/api/dist/room-pages.test.js && node --test apps/runtime-web/dist/scene-session.test.js apps/runtime-web/dist/scene-integrity.test.js apps/runtime-web/dist/plugins/author-{http,model,session}.test.js"
       ],
       "timeout_seconds": 21600
     },

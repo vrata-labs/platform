@@ -11,6 +11,7 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
   await client.query(`
     alter table rooms add column if not exists scene_binding_revision uuid not null default gen_random_uuid();
     alter table rooms add column if not exists original_scene jsonb;
+    alter table rooms add column if not exists reference_scene_archive_url text;
     create or replace function vrata_version_room_scene_binding() returns trigger language plpgsql as $$
     begin
       if old.scene_bundle_url is distinct from new.scene_bundle_url or old.original_scene is distinct from new.original_scene then
@@ -21,6 +22,15 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
     $$;
     create or replace trigger version_room_scene_binding before update of scene_bundle_url on rooms
       for each row execute function vrata_version_room_scene_binding();
+    create or replace function vrata_version_reference_scene_binding() returns trigger language plpgsql as $$
+    begin
+      new.scene_binding_revision := gen_random_uuid();
+      return new;
+    end;
+    $$;
+    create or replace trigger version_reference_scene_binding before update of reference_scene_archive_url on rooms
+      for each row when (old.reference_scene_archive_url is distinct from new.reference_scene_archive_url)
+      execute function vrata_version_reference_scene_binding();
     create table if not exists room_page_settings (
       room_id text primary key references rooms(room_id) on delete cascade,
       visibility text not null check (visibility in ('public', 'authenticated')),

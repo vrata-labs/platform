@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { roomScenePackage } from "../../apps/api/src/testing/room-scene-package";
 import { startReferenceTemplateFixture } from "./reference-template-fixture";
 import { startRoomPagesEmbedHost } from "./room-pages-embed-fixture";
 
@@ -131,10 +132,25 @@ test("the pinned admin module and standalone panel share reads, writes and uploa
   const directBody = await direct.text();
   expect(direct.status(), directBody).toBe(200);
   expect(JSON.parse(directBody).name).toBe("Embedded owner space");
-  const scenesUrl = `${host.origin}/cabinet/rooms/${roomId}/page-api/admin/scene-versions`;
+  const adminUrl = `${host.origin}/cabinet/rooms/${roomId}/page-api/admin`;
+  const scenesUrl = `${adminUrl}/scene-versions`;
   const scenes = await request.get(scenesUrl);
   expect(scenes.status()).toBe(200);
-  expect(await scenes.json()).toMatchObject({ uploadAllowed: false, binding: { restriction: "reference-template" } });
+  const library = await scenes.json();
+  expect(library).toMatchObject({ uploadAllowed: false, binding: { restriction: "reference-template" } });
+  const cabinetWrite = { origin: host.origin, "x-cabinet-request": "room-pages-v1" };
+  const blockedUpload = await request.post(`${scenesUrl}?version=v1`, {
+    headers: { ...cabinetWrite, "content-type": "application/zip" }, data: roomScenePackage()
+  });
+  expect(blockedUpload.status()).toBe(403);
+  expect(await blockedUpload.json()).toEqual({ error: "room_scene_upload_forbidden" });
+  const blockedBinding = await request.patch(`${adminUrl}/scene-binding`, {
+    headers: cabinetWrite,
+    data: { expectedRevision: library.binding.revision, expectedActive: library.binding.active, target: { source: "original" } }
+  });
+  expect(blockedBinding.status()).toBe(403);
+  expect(await blockedBinding.json()).toEqual({ error: "room_scene_binding_forbidden" });
+  expect(await (await request.get(scenesUrl)).json()).toEqual(library);
 
   await page.route(`${appOrigin}/**`, async route => {
     const { pathname, search } = new URL(route.request().url());

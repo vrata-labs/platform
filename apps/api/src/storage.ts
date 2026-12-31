@@ -554,7 +554,7 @@ export class MemoryStorage implements Storage {
     guard?.assertCurrent();
     if (guard && this.roomSceneLibrary.roomSceneRevision(roomId) !== guard.revision) return null;
     const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard));
-    if (room.sceneBundleUrl !== updated.sceneBundleUrl || room.originalScene !== updated.originalScene) this.roomSceneLibrary.changeBinding(roomId);
+    if (updated !== room) this.roomSceneLibrary.changeBinding(roomId);
     this.rooms.set(roomId, updated);
     return updated;
   }
@@ -686,7 +686,7 @@ export class MemoryStorage implements Storage {
     if (!monitor) return presence ? { ...room, presence } : room;
     const catalogVersions = record.sceneBundleUrl
       ? [...this.sceneBundles.values()].filter(bundle => bundle.publicUrl === record.sceneBundleUrl) : [];
-    const libraryHash = roomSceneHashFromManifestPath(roomId, record.sceneBundleUrl);
+    const libraryHash = roomSceneHashFromManifestPath(roomId, record.referenceSceneArchiveUrl ?? record.sceneBundleUrl);
     return { ...room, presence, monitor: {
       sceneVersion: libraryHash ? this.roomSceneLibrary.versionOf(roomId, room.tenantId, libraryHash)
         : catalogVersions.length === 1 ? catalogVersions[0]!.version : null,
@@ -853,6 +853,7 @@ export class MemoryStorage implements Storage {
     const updatedWithoutTemplateMetadata: RoomRecordWithoutTemplateMetadata = {
       ...existingWithoutTemplateMetadata,
       ...safeInput,
+      referenceSceneArchiveUrl: existing.referenceSceneArchiveUrl,
       originalScene: input.sceneBundleUrl === undefined || input.sceneBundleUrl === existing.sceneBundleUrl ? existing.originalScene : undefined,
       roomType: defaultRoomType(input.roomType ?? existing.roomType),
       ownerParticipantId: input.ownerParticipantId !== undefined ? input.ownerParticipantId : existing.ownerParticipantId ?? null,
@@ -1775,13 +1776,14 @@ export class PostgresStorage implements Storage {
     const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard));
     guard?.assertCurrent();
     const result = await this.effectDatabase.query(`update rooms set scene_bundle_url=$3, original_scene=$8::jsonb,
-       template_snapshot=jsonb_set(coalesce(template_snapshot,$6::jsonb),'{roomConfig,sceneBundleUrl}', $9::jsonb,true)
+       template_snapshot=jsonb_set(coalesce(template_snapshot,$6::jsonb),'{roomConfig,sceneBundleUrl}', $9::jsonb,true),
+       reference_scene_archive_url=$10
        where tenant_id=$1 and room_id=$2 and template_id=$4
          and coalesce(template_version,(select t.current_version from templates t where t.template_id=rooms.template_id))=$5
          and ($7::uuid is null or scene_binding_revision=$7)
        returning room_id`, [tenantId, roomId, updated.sceneBundleUrl ?? null, room.templateId, room.templateVersion,
       JSON.stringify(room.templateSnapshot), guard?.revision ?? null, updated.originalScene ? JSON.stringify(updated.originalScene) : null,
-      JSON.stringify(updated.templateSnapshot.roomConfig.sceneBundleUrl)]);
+      JSON.stringify(updated.templateSnapshot.roomConfig.sceneBundleUrl), updated.referenceSceneArchiveUrl ?? null]);
     if (!result.rowCount) {
       if (guard) return null;
       if (await this.getRoom(roomId)) throw new Error("room_template_binding_changed");
@@ -2157,7 +2159,8 @@ export class PostgresStorage implements Storage {
              tv.template_id as template_version_template_id, tv.version as template_version_resolved,
              tv.snapshot as template_version_snapshot, tv.content_hash as template_version_content_hash,
              r.name, r.room_type, r.owner_participant_id,
-             r.status, r.disabled_at, r.disabled_by, r.visibility, r.remote_browser_url_policy, r.scene_bundle_url, r.original_scene, r.features,
+             r.status, r.disabled_at, r.disabled_by, r.visibility, r.remote_browser_url_policy, r.scene_bundle_url,
+             r.reference_scene_archive_url, r.original_scene, r.features,
              r.asset_ids, r.theme, r.guest_allowed, r.avatar_config, r.session_control, r.personal_state,
              p.visibility as page_visibility, ${MANAGED_ROOM_COLUMNS_SQL}
       from rooms r
@@ -2307,7 +2310,8 @@ export class PostgresStorage implements Storage {
              tv.template_id as template_version_template_id, tv.version as template_version_resolved,
              tv.snapshot as template_version_snapshot, tv.content_hash as template_version_content_hash,
              r.name, r.room_type, r.owner_participant_id,
-             r.status, r.disabled_at, r.disabled_by, r.visibility, r.remote_browser_url_policy, r.scene_bundle_url, r.original_scene, r.features,
+             r.status, r.disabled_at, r.disabled_by, r.visibility, r.remote_browser_url_policy, r.scene_bundle_url,
+             r.reference_scene_archive_url, r.original_scene, r.features,
              r.asset_ids, r.theme, r.guest_allowed, r.avatar_config, r.session_control, r.personal_state,
              r.remote_browser_policy_revision, ir.remote_browser_policy_revision as managed_browser_policy_revision,
              d.capacity as shared_demo_capacity, d.enabled as shared_demo_enabled, d.media_epoch as shared_demo_media_epoch,
@@ -2487,6 +2491,7 @@ export class PostgresStorage implements Storage {
     const updatedWithoutTemplateMetadata: RoomRecordWithoutTemplateMetadata = {
       ...existingWithoutTemplateMetadata,
       ...safeInput,
+      referenceSceneArchiveUrl: existing.referenceSceneArchiveUrl,
       originalScene: input.sceneBundleUrl === undefined || input.sceneBundleUrl === existing.sceneBundleUrl ? existing.originalScene : undefined,
       roomType: defaultRoomType(input.roomType ?? existing.roomType),
       ownerParticipantId: input.ownerParticipantId !== undefined ? input.ownerParticipantId : existing.ownerParticipantId ?? null,
@@ -2523,7 +2528,7 @@ export class PostgresStorage implements Storage {
         theme = $12::jsonb, guest_allowed = $13, avatar_config = $14::jsonb,
         session_control = case when $24::boolean then $15::jsonb else session_control end,
         personal_state = case when $21::boolean then $16::jsonb else personal_state end,
-         template_version = $17, template_snapshot = $18::jsonb, original_scene = $27::jsonb,
+        template_version = $17, template_snapshot = $18::jsonb, original_scene = $27::jsonb,
         remote_browser_url_policy = case
           when $8 <> 'private' or $26 = 'allowlist' then null
           when $26 = 'public-https' then 'public-https'
@@ -2539,7 +2544,7 @@ export class PostgresStorage implements Storage {
         JSON.stringify(updated.avatarConfig), JSON.stringify(updated.sessionControl), JSON.stringify(updated.personalState),
         updated.templateVersion, JSON.stringify(updated.templateSnapshot), existing.templateId, existing.templateVersion,
         input.personalState != null, input.roomType != null, input.ownerParticipantId !== undefined, input.sessionControl != null,
-         defaultRoomType(existing.roomType), input.remoteBrowserUrlPolicy ?? null, updated.originalScene ? JSON.stringify(updated.originalScene) : null
+        defaultRoomType(existing.roomType), input.remoteBrowserUrlPolicy ?? null, updated.originalScene ? JSON.stringify(updated.originalScene) : null
       ]
     );
     if (!result.rowCount) throw new Error("room_template_binding_changed");

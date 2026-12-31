@@ -8969,7 +8969,7 @@ async function main(): Promise<void> {
         }
       } : {}),
       integrity: boot.sceneIntegrity,
-      requiredSurfaces: boot.roomSceneFiles ? undefined : boot.templateSurfaces,
+      requiredSurfaces: boot.templateSurfaces,
       requestedCleanSceneMode,
       sceneFitEnabled,
       previousSceneDebug: debugState.sceneDebug,

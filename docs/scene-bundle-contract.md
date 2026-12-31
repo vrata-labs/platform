@@ -11,6 +11,8 @@ For product-quality scene authoring and validator thresholds, see `docs/scene-te
 - Meaning: absolute or relative URL to `scene.json`
 - Compatibility: optional; rooms without `sceneBundle` continue using the built-in fallback scene
 
+An original reference scene includes `sceneBundle.integrity` with the pinned manifest and model hashes. A ZIP selected from a room library uses `sceneBundle.roomArchiveSha256` and a protected room URL instead. A reference ZIP may omit media surfaces for an object-only scene. When it declares surfaces, it must match the template's IDs and aspect ratios; the template still controls which media object types each surface accepts.
+
 ## Bundle layout
 
 ```text

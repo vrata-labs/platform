@@ -6,8 +6,7 @@ import { disposeSceneObject } from "./scene-dispose.js";
 import { loadSceneBundle } from "./scene-loader.js";
 import type { PrivateSceneFileFetch } from "./private-scene-source.js";
 import type { RoomSceneFileFetch } from "./room-scene-source.js";
-import type { RoomTemplateSurface, SceneBundleIntegrity } from "@vrata/shared-types";
-import { assertTemplateSceneSurfaces } from "./template-layout.js";
+import { assertTemplateSceneSurfaces, type RoomTemplateSurface, type SceneBundleIntegrity } from "@vrata/shared-types";
 
 type SceneBinding = Pick<Parameters<typeof loadSceneBundle>[0], "bundleUrl" | "roomFile" | "integrity"> & {
   requiredSurfaces?: RoomTemplateSurface[];
@@ -83,7 +82,9 @@ export async function startSceneBundleSession(input: {
       return load(current);
     });
     candidateSceneRoot = loadedScene.group;
-    if (binding.requiredSurfaces) assertTemplateSceneSurfaces(binding.requiredSurfaces, loadedScene.manifest.mediaSurfaces);
+    if (binding.requiredSurfaces && (!binding.roomFile || loadedScene.manifest.mediaSurfaces)) {
+      assertTemplateSceneSurfaces(binding.requiredSurfaces, loadedScene.manifest.mediaSurfaces);
+    }
     const effectiveCleanSceneMode = input.requestedCleanSceneMode || loadedScene.manifest.renderMode === "clean";
     input.applySceneMaterialDebugMode(loadedScene.group);
     const renderProfileStartedAt = performance.now();

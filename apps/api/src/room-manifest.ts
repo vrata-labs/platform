@@ -10,6 +10,7 @@ import { isRoomDisabled } from "./room-session-control.js";
 import { roomAllowsScreenShare } from "./room-media-policy.js";
 import { referenceTemplateContract } from "@vrata/templates";
 import { activeRoomSceneHash } from "./room-scene-files.js";
+import { roomSceneManifestPath } from "@vrata/shared-types";
 
 export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, "getRoom" | "getTemplateVersion" | "listAssets"> & Partial<Pick<Storage,"getPrivateSceneVersion">>>) {
   async function buildManifest(roomId: string, request?: IncomingMessage, checkedRoom?: RoomRecord | null): Promise<RoomManifest> {
@@ -25,6 +26,7 @@ export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, 
     const roomAssets = (await storage.listAssets()).filter((asset) => room.assetIds.includes(asset.assetId));
     const contract = referenceTemplateContract(room.templateSnapshot);
     const roomArchiveSha256 = activeRoomSceneHash(room);
+    const sceneUrl = roomArchiveSha256 ? roomSceneManifestPath(roomId, roomArchiveSha256) : room.sceneBundleUrl;
     const privateVersion=room.managed?.kind==="custom" && room.managed.publishedVersionId ?
       await storage.getPrivateSceneVersion?.(room.tenantId,room.managed.publishedVersionId) : null;
     const sceneFile=privateVersion?.files.find(f=>f.path==="scene.json"), modelFile=privateVersion?.files.find(f=>f.path==="scene.glb");
@@ -39,7 +41,7 @@ export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, 
       templateSnapshot: room.templateSnapshot,
       ...(privateVersion && sceneFile && modelFile ? {privateScene:{bundleVersionId:privateVersion.bundleVersionId,contentHash:privateVersion.contentHash,
         integrity:{manifestSha256:sceneFile.sha256,assetSha256:modelFile.sha256}}} : {}),
-      sceneBundle: room.sceneBundleUrl ? { url: room.sceneBundleUrl,
+      sceneBundle: sceneUrl ? { url: sceneUrl,
         ...(roomArchiveSha256 ? { roomArchiveSha256 } : {}),
         ...(contract && !roomArchiveSha256 ? { integrity: { manifestSha256: contract.assetLock.sceneManifest.sha256, assetSha256: contract.assetLock.sceneAsset.sha256 } } : {})
       } : undefined,

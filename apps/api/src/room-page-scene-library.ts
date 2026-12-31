@@ -3,7 +3,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname } from "node:path";
 
 import { inspectRoomSceneZip } from "@vrata/asset-pipeline";
-import { MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
+import { MAX_ROOM_SCENE_LIBRARY_BYTES, MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
+import { referenceTemplateContract } from "@vrata/templates";
 import sharp from "sharp";
 
 import { json } from "./http-responses.js";
@@ -37,6 +38,13 @@ function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | 
   const custom = room?.managed?.kind === "custom";
   return { custom, uploadAllowed: !!room && !referenceSceneLocked(room)
     && canEditRoomPage(roomId, page) && (!page.managed || custom) };
+}
+
+function personalSceneStorageLimit(room: RoomRecord): number | undefined {
+  if (room.roomType !== "personal" || room.managed || !referenceTemplateContract(room.templateSnapshot)) return undefined;
+  const limit = Number(process.env.ROOM_PERSONAL_SCENE_STORAGE_BYTES ?? MAX_ROOM_SCENE_LIBRARY_BYTES);
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("invalid_personal_scene_storage_limit");
+  return limit;
 }
 
 function publicVersion(item: StoredRoomSceneVersion, room: RoomRecord, active: PrivateSceneVersion | null): RoomSceneVersion {
@@ -99,7 +107,7 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
       if (!room || !policy.uploadAllowed || page.tenantId !== access.tenantId || policy.custom !== access.custom) return null;
       const outcome = previous
         ? existingSceneUpload(await storage.listRoomSceneVersions(roomId, page.tenantId), item) ?? { kind: "conflict" } as const
-        : await storage.saveRoomSceneVersion(roomId, page.tenantId, { ...item, warnings }, archive, assertCurrent);
+        : await storage.saveRoomSceneVersion(roomId, page.tenantId, { ...item, warnings }, archive, assertCurrent, personalSceneStorageLimit(room));
       const version = "version" in outcome ? publicVersion(outcome.version, room, await publishedPrivateScene(storage, room)) : null;
       await storage.recordPageChange(roomId, "scene-version", outcome.kind === "created" ? "updated"
         : outcome.kind === "conflict" ? "conflict" : outcome.kind === "quota" ? "rejected" : "unchanged");

@@ -82,8 +82,7 @@ async function repairRoomTemplateMetadata(client: PoolClient): Promise<void> {
               'roomType', r.room_type,
               'visibility', r.visibility,
               'guestAllowed', r.guest_allowed,
-              'sceneBundleUrl', case when tv.snapshot ? 'assetLock' and r.original_scene is not null
-                then r.original_scene->>'url' else r.scene_bundle_url end,
+              'sceneBundleUrl', r.scene_bundle_url,
               'features', r.features,
               'theme', r.theme,
               'avatarConfig', r.avatar_config

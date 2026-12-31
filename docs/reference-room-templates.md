@@ -58,9 +58,9 @@ projection only. In independent rooms, the owner or a delegated administrator ca
 choose a validated room-library ZIP in [room settings](room-pages-api.md#библиотека-моделей).
 The template's files and policy stay pinned. Runtime checks their hashes and required
 surfaces when the original scene is used; for a selected ZIP it reads files only
-through the authenticated room archive route. Restore the original scene before
-rolling back to an application version that does not read archive selections for
-reference rooms.
+through the authenticated room archive route. An older reader continues using
+the original scene; the archive selection is retained for a later upgrade to a
+reader that supports it.
 
 ## Self-host assets
 

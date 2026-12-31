@@ -12,7 +12,7 @@ export interface RoomSceneLibraryStorage {
   listRoomSceneVersions(roomId: string, tenantId: string): Promise<StoredRoomSceneVersion[]>;
   roomSceneRevision(roomId: string): Promise<string>;
   saveRoomSceneVersion(roomId: string, tenantId: string, version: StoredRoomSceneVersion, archive: Buffer,
-    assertCurrent: () => void): Promise<SceneUploadResult>;
+    assertCurrent: () => void, personalStorageLimit?: number): Promise<SceneUploadResult>;
 }
 
 export function existingSceneUpload(items: StoredRoomSceneVersion[], input: SceneUploadIdentity): SceneUploadResult | null {
@@ -28,7 +28,7 @@ export function existingSceneUpload(items: StoredRoomSceneVersion[], input: Scen
 }
 
 export function createMemoryRoomSceneLibrary() {
-  const byRoom = new Map<string, { tenantId: string; versions: { metadata: StoredRoomSceneVersion; archive: Buffer }[] }>();
+  const byRoom = new Map<string, { tenantId: string; personalQuota: boolean; versions: { metadata: StoredRoomSceneVersion; archive: Buffer }[] }>();
   const revisions = new Map<string, string>();
   const items = (roomId: string, tenantId: string) => {
     const room = byRoom.get(roomId);
@@ -52,12 +52,21 @@ export function createMemoryRoomSceneLibrary() {
     changeBinding(roomId: string) {
       revisions.set(roomId, crypto.randomUUID());
     },
-    async saveRoomSceneVersion(roomId, tenantId, version, archive, assertCurrent) {
+    async saveRoomSceneVersion(roomId, tenantId, version, archive, assertCurrent, personalStorageLimit) {
       assertCurrent();
       const current = items(roomId, tenantId);
       const existing = existingSceneUpload(current.map(({ metadata }) => metadata), version);
       if (existing) return existing;
-      byRoom.set(roomId, { tenantId, versions: [{ metadata: version, archive }, ...current] });
+      if (personalStorageLimit !== undefined) {
+        let total = version.sizeBytes;
+        for (const room of byRoom.values()) {
+          if (!room.personalQuota) continue;
+          for (const item of room.versions) total += item.metadata.sizeBytes;
+        }
+        if (total > personalStorageLimit) return { kind: "quota" };
+      }
+      byRoom.set(roomId, { tenantId, personalQuota: personalStorageLimit !== undefined,
+        versions: [{ metadata: version, archive }, ...current] });
       return { kind: "created", version };
     },
     deleteRoom(roomId: string) {
@@ -93,10 +102,20 @@ export function postgresRoomSceneLibrary(client: PoolClient): RoomSceneLibrarySt
       const result = await client.query<{ revision: string }>("select scene_binding_revision as revision from rooms where room_id=$1", [roomId]);
       return result.rows[0]!.revision;
     },
-    async saveRoomSceneVersion(roomId, tenantId, version, archive, assertCurrent) {
+    async saveRoomSceneVersion(roomId, tenantId, version, archive, assertCurrent, personalStorageLimit) {
       const existing = existingSceneUpload(await listRoomSceneVersions(roomId, tenantId), version);
       assertCurrent();
       if (existing) return existing;
+      if (personalStorageLimit !== undefined) {
+        // Per-room write fences do not serialize uploads to different personal rooms.
+        await client.query("select pg_advisory_xact_lock(hashtextextended('vrata:personal-reference-scene-storage:' || current_schema(), 0))");
+        const { rows: [total] } = await client.query<{ fits: boolean }>(`
+          select coalesce(sum(v.size_bytes), 0) + $1 <= $2 as fits
+          from room_scene_versions v join rooms r on r.room_id = v.room_id and r.tenant_id = v.tenant_id
+          where r.room_type = 'personal' and r.template_snapshot ? 'assetLock'`, [version.sizeBytes, personalStorageLimit]);
+        assertCurrent();
+        if (!total?.fits) return { kind: "quota" };
+      }
       await client.query(`
         insert into room_scene_versions (room_id, tenant_id, version, archive_sha256, size_bytes, warnings, archive)
         values ($1,$2,$3,$4,$5,$6,$7)`,

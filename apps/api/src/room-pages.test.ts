@@ -911,7 +911,13 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const catalogBound = await bind(beforeCatalog, catalog);
   assert.equal(catalogBound.status, 200, await catalogBound.clone().text());
   assert.deepEqual(await manifestScene(), { url: `${catalogOrigin}/good/scene.json` });
-  assert.equal((await bind(await catalogBound.json(), targetA)).status, 200);
+  const catalogBinding = await catalogBound.json();
+  assert.equal(catalogBinding.canRestoreOriginal, true);
+  const repeatedCatalog = await apiRequest(api, `/api/rooms/${roomId}/bind-scene-bundle`, "POST",
+    { bundleId: catalog.bundleId, version: catalog.version }, undefined, { "x-vrata-admin-token": adminToken });
+  assert.equal(repeatedCatalog.status, 200);
+  assert.deepEqual((await library()).binding, catalogBinding);
+  assert.equal((await bind(catalogBinding, targetA)).status, 200);
   await checkActive(targetA, modelA, archive);
   const monitor = await apiRequest(replica, `${path}/monitor`, "GET", undefined, token);
   assert.equal((await monitor.json() as RoomMonitor).configuration.sceneVersion, "v1");
@@ -923,6 +929,20 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   assert.deepEqual(await manifestScene(), active);
   assert.equal((await sceneRead(modelA)).status, 404);
   assert.deepEqual(await (await bind(defaultBinding, { source: "original" })).json(), defaultBinding);
+
+  // An archive already active before the first page change becomes the original.
+  await storage.setRoomSceneBundleUrl(tenantId, roomId, modelA);
+  const replacement = await bind((await library()).binding, targetB);
+  assert.equal(replacement.status, 200);
+  const replacementBinding = await replacement.json();
+  await pool.query("update room_scene_versions set archive=$3 where room_id=$1 and archive_sha256=$2",
+    [roomId, hash, Buffer.alloc(archive.length)]);
+  await assertUnavailable(await bind(replacementBinding, { source: "original" }), "room_page_unavailable");
+  await checkActive(targetB, modelB, nextArchive);
+  assert.deepEqual((await library()).binding, replacementBinding);
+  await pool.query("update room_scene_versions set archive=$3 where room_id=$1 and archive_sha256=$2", [roomId, hash, archive]);
+  assert.equal((await bind(replacementBinding, { source: "original" })).status, 200);
+  await checkActive(targetA, modelA, archive);
 
   assert.equal(await storage.deleteRoom(roomId), true);
   assert.equal((await pool.query("select 1 from room_scene_versions where room_id=$1", [roomId])).rowCount, 0);
@@ -971,8 +991,9 @@ test("a new independent reference room selects and restores an archive without c
   assert.ok(original.sceneBundle.integrity);
   const archive = roomScenePackage();
   const previous = await apiRequest(api, libraryPath, "GET", undefined, token);
-  const { binding: before, uploadAllowed } = await previous.json() as RoomSceneLibrary;
+  const { binding: before, catalog, uploadAllowed } = await previous.json() as RoomSceneLibrary;
   assert.equal(uploadAllowed, true);
+  assert.deepEqual(catalog, []);
   const upload = await uploadScene(api, libraryPath, token, "v1", archive);
   assert.equal(upload.status, 201, await upload.clone().text());
   const { archiveSha256 } = await upload.json() as RoomSceneVersion;
@@ -983,6 +1004,19 @@ test("a new independent reference room selects and restores an archive without c
   assert.equal((await uploadScene(api, libraryPath, visit, "v2", archive)).status, 404);
   assert.equal((await bind(before, target, visit)).status, 404);
   assert.equal((await bind(before, target, siblingGuest)).status, 404);
+  const physicalManifest = JSON.parse(readRoomSceneFile(archive, "scene.json")!.toString());
+  const archiveWithSurfaces = createStoredZip([
+    { name: "scene.json", content: JSON.stringify({ ...physicalManifest, mediaSurfaces: [
+      { surfaceId: "other-board", transform: { x: 0, y: 1.6, z: 0 }, widthM: 2, heightM: 1 }
+    ] }) },
+    { name: "scene.glb", content: readRoomSceneFile(archive, "scene.glb")! }
+  ]);
+  const withSurfaces = await uploadScene(api, libraryPath, token, "other-board", archiveWithSurfaces);
+  assert.equal(withSurfaces.status, 201, await withSurfaces.clone().text());
+  const rejected = await bind(before, { source: "library", archiveSha256: (await withSurfaces.json()).archiveSha256 });
+  assert.equal(rejected.status, 422, await rejected.clone().text());
+  assert.deepEqual(await manifest(roomId, visit), original);
+
   const set = await bind(before, target);
   assert.equal(set.status, 200, await set.clone().text());
   const chosen = await set.json() as RoomSceneBinding;
@@ -996,8 +1030,11 @@ test("a new independent reference room selects and restores an archive without c
   assert.deepEqual(selected.templateSnapshot, original.templateSnapshot);
   assert.deepEqual(selected.sceneBundle, { url: modelPath, roomArchiveSha256: archiveSha256 });
   assert.deepEqual((await pool.query(
-    `select scene_bundle_url, template_snapshot #>> '{roomConfig,sceneBundleUrl}' as template_url from rooms where room_id=$1`, [roomId]
-  )).rows, [{ scene_bundle_url: modelPath, template_url: original.sceneBundle.url }]);
+    `select scene_bundle_url, reference_scene_archive_url, template_snapshot #>> '{roomConfig,sceneBundleUrl}' as template_url
+     from rooms where room_id=$1`, [roomId]
+  )).rows, [{ scene_bundle_url: original.sceneBundle.url, reference_scene_archive_url: modelPath, template_url: original.sceneBundle.url }]);
+  const monitor = await apiRequest(api, `/api/v1/rooms/${roomId}/monitor`, "GET", undefined, token);
+  assert.equal((await monitor.json() as RoomMonitor).configuration.sceneVersion, "v1");
   const glb = modelPath.replace(/scene\.json$/, "scene.glb");
   const model = await apiRequest(api, glb, "GET", undefined, visit);
   assert.equal(model.status, 200);
@@ -1013,6 +1050,36 @@ test("a new independent reference room selects and restores an archive without c
   assert.equal(administration.status, 200);
   assert.equal((await administration.json()).role, "owner");
   assert.equal(new URL(roomLink).pathname, `/rooms/${roomId}`);
+});
+
+test("personal reference rooms share a scene storage quota across API replicas", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
+}, async t => {
+  const { storage, start } = await postgresFixture(t);
+  const archive = roomScenePackage();
+  const quota = { ROOM_PERSONAL_SCENE_STORAGE_BYTES: String(archive.length) };
+  const api = await start(quota);
+  await storage.transitionReferenceTemplateCatalog("active");
+  await storage.identityProtocol.raise(2);
+  const otherApi = await start(quota);
+  const createPersonal = async (server: ApiProcess, displayName: string) => {
+    const created = await apiRequest(server, "/api/personal-room", "POST", { tenantId, displayName, identityProtocolVersion: 2 });
+    assert.equal(created.status, 201);
+    const { room: { roomId }, identityCredential } = await created.json();
+    const session = await apiRequest(server, `/api/v1/rooms/${roomId}/page-session`, "POST", { identityCredential });
+    assert.equal(session.status, 201);
+    const { token } = await session.json();
+    return { roomId, upload: () => uploadScene(server, `/api/v1/rooms/${roomId}/admin/scene-versions`, token, "v1", archive) };
+  };
+  const first = await createPersonal(api, "Personal A");
+  const second = await createPersonal(otherApi, "Personal B");
+  const results = await Promise.all([first.upload(), second.upload()]);
+  assert.deepEqual(results.map(result => result.status).sort(), [201, 409]);
+  const [winner, loser] = results[0]!.status === 201 ? [first, second] : [second, first];
+  assert.deepEqual(await results.find(result => result.status === 409)!.json(), { error: "room_scene_library_full" });
+  assert.equal((await winner.upload()).status, 200);
+  assert.equal(await storage.deleteRoom(winner.roomId), true);
+  assert.equal((await loser.upload()).status, 201);
 });
 
 test("previous API and candidate API complete a PostgreSQL rollback cycle without reviving room page access", {
@@ -1235,12 +1302,49 @@ test("previous API and candidate API complete a PostgreSQL rollback cycle withou
   ownerRuntime = await admit(candidate, roomId, ownerCredential);
   ownerCredential = ownerRuntime.identityCredential;
   assert.equal((await manifest(candidate, roomId, ownerRuntime.token)).sceneBundle.url, restoredUrl);
+
+  await storage.transitionReferenceTemplateCatalog("active");
+  const referenceCreated = await apiRequest(candidate, "/api/personal-room", "POST", {
+    identityProtocolVersion: 2, tenantId, displayName: "Reference rollback owner"
+  });
+  assert.equal(referenceCreated.status, 201);
+  const { room: { roomId: referenceId }, identityCredential: referenceCredential } = await referenceCreated.json();
+  const referencePath = `/api/v1/rooms/${referenceId}`;
+  const referenceAdmission = await admit(candidate, referenceId, referenceCredential);
+  const referenceOriginal = (await manifest(candidate, referenceId, referenceAdmission.token)).sceneBundle;
+  assert.ok(referenceOriginal.integrity);
+  const referenceSession = await apiRequest(candidate, `${referencePath}/page-session`, "POST", { identityCredential: referenceCredential });
+  assert.equal(referenceSession.status, 201);
+  const { token: referencePageToken } = await referenceSession.json();
+  const referenceLibrary = `${referencePath}/admin/scene-versions`;
+  const referenceUpload = await uploadScene(candidate, referenceLibrary, referencePageToken, "A", archiveA);
+  assert.equal(referenceUpload.status, 201);
+  const { binding: referenceBinding } = await (await apiRequest(candidate, referenceLibrary, "GET", undefined, referencePageToken)).json();
+  const referenceSelection = await apiRequest(candidate, `${referencePath}/admin/scene-binding`, "PATCH", {
+    expectedRevision: referenceBinding.revision, expectedActive: referenceBinding.active,
+    target: { source: "library", archiveSha256: versionA.archiveSha256 }
+  }, referencePageToken);
+  assert.equal(referenceSelection.status, 200);
+  const referenceArchivePath = roomSceneManifestPath(referenceId, versionA.archiveSha256);
+  const assertReferenceArchive = async (server: ApiProcess) => {
+    const admission = await admit(server, referenceId, referenceCredential);
+    assert.deepEqual((await manifest(server, referenceId, admission.token)).sceneBundle,
+      { url: referenceArchivePath, roomArchiveSha256: versionA.archiveSha256 });
+    const sceneGlb = referenceArchivePath.replace(/scene\.json$/, "scene.glb");
+    const response = await apiRequest(server, sceneGlb, "GET", undefined, admission.token);
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), readRoomSceneFile(archiveA, "scene.glb"));
+  };
+  await assertReferenceArchive(candidate);
   // The release rollback procedure revokes new read credentials before the old
   // binary starts. Re-deploying the candidate must not resurrect them.
   assert.equal((await apiRequest(candidate, `${pagePath}/admin/read-keys/${activeKey.id}`, "DELETE", undefined, ownerPageToken)).status, 204);
   await stopCurrent();
 
   const rolledBack = await startPrevious();
+  const referencePrevious = await admit(rolledBack, referenceId, referenceCredential);
+  assert.deepEqual((await manifest(rolledBack, referenceId, referencePrevious.token)).sceneBundle, referenceOriginal);
+  assert.equal((await apiRequest(rolledBack, referenceArchivePath, "GET", undefined, referencePrevious.token)).status, 404);
   const anonymousMetadata = await apiRequest(rolledBack, `/api/rooms/${oldRoomId}`, "GET");
   assert.equal(anonymousMetadata.status, 409);
   assert.deepEqual(await anonymousMetadata.json(), { error: "identity_required", reason: "identity_upgrade_required" });
@@ -1303,6 +1407,7 @@ test("previous API and candidate API complete a PostgreSQL rollback cycle withou
   await stopCurrent();
 
   const resumed = await startCandidate();
+  await assertReferenceArchive(resumed);
   assert.deepEqual(await page(resumed, oldRoomId), legacyPage(oldRoomId));
   oldRuntime = await admit(resumed, oldRoomId, oldCredential);
   assert.equal(oldRuntime.participantId, oldParticipantId);

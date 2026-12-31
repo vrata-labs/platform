@@ -91,6 +91,8 @@ An upgrade never raises the room identity floor. Activating identity v2 (and the
 
 Before returning to a build without room pages, restore scene pointers supported by that build and check which rooms the old anonymous list exposes: it does not apply the newer card visibility setting. Stop the rollback if a room that must stay hidden would be listed. Do not return to `e7a62d1` with a standard-room page owner assigned; that build interprets the ownership slot as VR ownership.
 
+For an independent reference room, the original scene URL stays in the room record. A reader without reference ZIP support serves the original scene, even if a ZIP was active at the time of rollback. Verify a fresh entry after rollback. The ZIP selection returns with a compatible reader; plugins bound to the ZIP cannot run on the original scene.
+
 If smoke fails, leave the current env file intact for the compatibility check. Pass the
 previous accepted image tag to the rollback command. Identity v2 or plugin floor 2 requires
 a full 40-character commit SHA, even if no v2 bindings are enabled. The example uses reader R;

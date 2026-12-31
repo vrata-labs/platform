@@ -48,19 +48,23 @@ export function referenceSceneLocked(room: RoomRecord): boolean {
 
 export function updateRoomScene(room: RoomRecord, selectedUrl: string | null, fromRoomPage: boolean): RoomRecord {
   const reference = referenceTemplateContract(room.templateSnapshot);
-  if (reference && (!fromRoomPage || referenceSceneLocked(room)
-    || (selectedUrl !== null && !roomSceneHashFromManifestPath(room.roomId, selectedUrl)))) {
-    throw new Error("reference_scene_override_not_allowed");
+  if (reference) {
+    if (!fromRoomPage || referenceSceneLocked(room)
+      || (selectedUrl !== null && !roomSceneHashFromManifestPath(room.roomId, selectedUrl))) {
+      throw new Error("reference_scene_override_not_allowed");
+    }
+    return selectedUrl === (room.referenceSceneArchiveUrl ?? null)
+      ? room : { ...room, referenceSceneArchiveUrl: selectedUrl ?? undefined };
   }
   const original = room.originalScene ?? { url: room.sceneBundleUrl ?? null };
   // Null is a return to the saved scene (which may itself be absent).
   const nextUrl = selectedUrl ?? original.url;
+  if (nextUrl === (room.sceneBundleUrl ?? null)) return room;
   const originalScene = fromRoomPage && nextUrl !== original.url ? original : undefined;
-  if (nextUrl === (room.sceneBundleUrl ?? null) && originalScene === room.originalScene) return room;
   const sceneBundleUrl = nextUrl ?? undefined;
   return { ...room, sceneBundleUrl, originalScene, templateSnapshot: {
     ...room.templateSnapshot,
-    roomConfig: { ...room.templateSnapshot.roomConfig, sceneBundleUrl: reference ? original.url : nextUrl }
+    roomConfig: { ...room.templateSnapshot.roomConfig, sceneBundleUrl: nextUrl }
   } };
 }
 

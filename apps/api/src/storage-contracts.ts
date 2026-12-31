@@ -177,6 +177,7 @@ export interface RoomRecord {
   visibility?: RoomVisibility;
   remoteBrowserUrlPolicy?: RemoteBrowserUrlPolicy;
   sceneBundleUrl?: string;
+  referenceSceneArchiveUrl?: string;
   originalScene?: { url: string | null };
   features: RoomFeatures;
   assetIds: string[];

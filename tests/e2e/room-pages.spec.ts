@@ -511,7 +511,8 @@ test("the owner configures a trainer on a selected ZIP and a guest can use it fr
   await approval.check();
   await act(page, entry, "enable", "Behavior enabled");
 
-  const visit = async (bundleUrl: string, plugin: "available" | "incompatible" | "disabled", scene?: typeof archive) => {
+  const visit = async (bundleUrl: string, plugin: "available" | "incompatible" | "disabled", scene?: typeof archive,
+    whileActive?: (visitor: Page) => Promise<void>) => {
     const visitor = await browser.newPage({ viewport: { width: 800, height: 500 }, deviceScaleFactor: .4 });
     try {
       await installFunctionalFrameBudget(visitor);
@@ -537,6 +538,7 @@ test("the owner configures a trainer on a selected ZIP and a guest can use it fr
         await expectTrainerState(visitor, 1, "Select the next part.");
         assertDenied(await privateHttp(origin, pluginPath(roomId, "packages?schemaVersion=2"), "POST", bearer(session.token), trainer.bytes),
           403, "plugin_author_forbidden");
+        await whileActive?.(visitor);
       } else {
         const runtime = await privateHttp(origin, pluginPath(roomId, "runtime?schemaVersion=2&publicInputs=1"), "GET", bearer(session.token));
         expect(runtime.status).toBe(200);
@@ -547,8 +549,12 @@ test("the owner configures a trainer on a selected ZIP and a guest can use it fr
       }
     } finally { await visitor.close(); }
   };
-  await visit(`${scenePath(archive)}/scene.json`, "available", archive);
-  await chooseScene("Room library: v2", "v2");
+  await visit(`${scenePath(archive)}/scene.json`, "available", archive, async visitor => {
+    await chooseScene("Room library: v2", "v2");
+    await expect(visitor.locator("#room-plugin-panels")).toBeEmpty({ timeout: 45_000 });
+    await pickTrainerPart(visitor, "shaft");
+    await expect.poll(() => visitor.evaluate(() => (window as any).partOffsets?.()[1])).toBeCloseTo(1.4);
+  });
   await expect(entry.getByText(`Scene SHA-256: ${sha256(replacement.zip)}`, { exact: true })).toBeVisible();
   // Both scenes expose the same IDs; those names do not attest the replacement objects.
   for (const resource of ["bearing", "moveBearing", "shaft", "moveShaft"]) {

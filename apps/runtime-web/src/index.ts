@@ -591,7 +591,7 @@ export async function refreshRuntimeSceneBinding(apiBaseUrl: string, roomId: str
     bundleUrl: path ? new URL(path, apiBaseUrl).href : manifest.sceneBundle.url,
     integrity: manifest.sceneBundle.integrity,
     roomSceneFiles: Boolean(path),
-    requiredSurfaces: path ? undefined : manifest.templateSnapshot?.defaults?.surfaces
+    requiredSurfaces: manifest.templateSnapshot?.defaults?.surfaces
   };
 }
 

@@ -686,7 +686,7 @@
                 "uploadAllowed": { "type": "boolean" },
                 "items": { "type": "array", "maxItems": 8, "items": { "$ref": "#/components/schemas/RoomSceneVersion" } },
                 "binding": { "$ref": "#/components/schemas/RoomSceneBinding" },
-                "catalog": { "type": "array", "items": { "$ref": "#/components/schemas/CatalogSceneChoice" } }
+                "catalog": { "type": "array", "description": "Empty for independent reference rooms even when library selection is allowed.", "items": { "$ref": "#/components/schemas/CatalogSceneChoice" } }
               }
             } } }
           },
@@ -698,6 +698,7 @@
       "post": {
         "operationId": "uploadRoomSceneVersion",
         "summary": "Validate and store a private immutable version without changing the active scene",
+        "description": "Independent personal reference rooms share a storage quota. Exhausting either the room quota or the shared quota returns 409 room_scene_library_full.",
         "security": [{ "RoomPageToken": [] }],
         "parameters": [
           { "name": "version", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" } }
@@ -731,7 +732,7 @@
       "patch": {
         "operationId": "bindRoomSceneVersion",
         "summary": "Activate an exact library or catalog version, or restore the original room scene",
-        "description": "Custom rooms accept only a room-library version with current operator approval for the room, owner, bundle, version and archive digest. Missing approval returns 403 room_scene_approval_required, including for a rollback.",
+        "description": "Independent reference rooms accept room-library ZIPs or restoration of the original scene. If a ZIP declares media surfaces, their IDs and aspect ratios must match the template. Custom rooms accept only a room-library version with current operator approval for the room, owner, bundle, version and archive digest. Missing approval returns 403 room_scene_approval_required, including for a rollback.",
         "security": [{ "RoomPageToken": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": {
           "type": "object", "additionalProperties": false, "required": ["expectedRevision", "expectedActive", "target"],
