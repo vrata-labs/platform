@@ -3023,7 +3023,7 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
     if (!target) return json(response, 404, { error: "scene_bundle_version_not_found" });
     if (payload.status === "cleanup-ready") {
       const rooms = await storage.listRooms();
-      if (rooms.some((room) => room.sceneBundleUrl === target.publicUrl)) {
+      if (rooms.some(room => room.sceneBundleUrl === target.publicUrl || room.originalScene?.url === target.publicUrl)) {
         return json(response, 409, { error: "scene_bundle_version_still_bound" });
       }
     }

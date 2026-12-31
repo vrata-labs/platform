@@ -31,6 +31,27 @@ export async function installRoomPageSchema(client: PoolClient): Promise<void> {
     create or replace trigger version_reference_scene_binding before update of reference_scene_archive_url on rooms
       for each row when (old.reference_scene_archive_url is distinct from new.reference_scene_archive_url)
       execute function vrata_version_reference_scene_binding();
+    create or replace function vrata_revoke_room_scene_plugin_bindings() returns trigger language plpgsql as $$
+    begin
+      with next_revision as (
+        update room_plugin_state s set revision = s.revision + 1
+        where s.tenant_id = old.tenant_id and s.room_id = old.room_id and exists (
+          select 1 from room_plugin_bindings b where b.tenant_id = s.tenant_id and b.room_id = s.room_id
+            and b.enabled and b.descriptor #>> '{scene,contentHash}' is not null
+        )
+        returning tenant_id, room_id, revision
+      )
+      update room_plugin_bindings b set enabled = false, generation = r.revision, binding_revision = r.revision
+      from next_revision r where b.tenant_id = r.tenant_id and b.room_id = r.room_id
+        and b.enabled and b.descriptor #>> '{scene,contentHash}' is not null;
+      return new;
+    end;
+    $$;
+    create or replace trigger revoke_room_scene_plugin_bindings
+      after update of scene_bundle_url, reference_scene_archive_url on rooms for each row
+      when (coalesce(old.reference_scene_archive_url, old.scene_bundle_url)
+        is distinct from coalesce(new.reference_scene_archive_url, new.scene_bundle_url))
+      execute function vrata_revoke_room_scene_plugin_bindings();
     create table if not exists room_page_settings (
       room_id text primary key references rooms(room_id) on delete cascade,
       visibility text not null check (visibility in ('public', 'authenticated')),

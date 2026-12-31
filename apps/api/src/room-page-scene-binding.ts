@@ -214,7 +214,11 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
       if (!catalog) return denied(422, "room_scene_version_unavailable");
       return { room, catalog, approval, nextUrl: catalog.publicUrl };
     }
-    return { room, catalog: undefined, approval,
+    const originalUrl = target.source === "original" ? room.originalScene?.url : null;
+    const originals = originalUrl ? (await storage.listSceneBundles(true)).filter(item => item.publicUrl === originalUrl) : [];
+    const catalog = originals.find(item => item.status !== "cleanup-ready");
+    if (originals.length && !catalog) return denied(422, "room_scene_version_unavailable");
+    return { room, catalog, approval,
       nextUrl: target.source === "library" ? roomSceneManifestPath(roomId, target.archiveSha256) : null };
   });
   if (!selection) return;
@@ -276,9 +280,11 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
         revision: await storage.roomSceneRevision(roomId) }, actorId, changed: true };
     }
     if (privateScene || prepared) return denied(409, "room_scene_binding_conflict");
-    if (target.source === "catalog") {
-      const selected = selectedCatalog(await storage.listSceneBundleVersions(target.bundleId, target.version), target);
-      if (!selectedCatalog(records, target) || !selected || selected.publicUrl !== nextUrl || selected.checksum !== catalog!.checksum) {
+    if (catalog) {
+      const choice = catalogChoice(catalog);
+      const selected = selectedCatalog(await storage.listSceneBundleVersions(catalog.bundleId, catalog.version), choice);
+      if ((target.source === "catalog" && !selectedCatalog(records, choice)) || !selected
+        || selected.publicUrl !== catalog.publicUrl || selected.checksum !== catalog.checksum) {
         return denied(409, "room_scene_binding_conflict");
       }
     }

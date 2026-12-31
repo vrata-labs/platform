@@ -44,6 +44,7 @@ export type RoomSceneVersion = {
 
 export type RoomSceneLibrary = {
   uploadAllowed: boolean;
+  canDeleteUnused?: boolean;
   items: RoomSceneVersion[];
   binding: RoomSceneBinding;
   catalog: Extract<RoomSceneChoice, { source: "catalog" }>[];

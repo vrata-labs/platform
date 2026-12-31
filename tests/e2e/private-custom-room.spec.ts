@@ -9,6 +9,10 @@ import { enterBrowserRoom, openBrowserAddress, readBrowserRoom, waitForBrowserOb
 import { openMeetingPanel } from "./meeting-tools-acceptance";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
+
+// Several visitors can render concurrently. Assert behavior in the same viewport without paying for full-density WebGL.
+const contextOptions = { deviceScaleFactor: 0.5 };
+
 test("private custom room: same owner can reopen, update and roll back a protected scene", async ({
   browser,
   request
@@ -129,7 +133,7 @@ test("private custom room: same owner can reopen, update and roll back a protect
       guest?: { revision: number; purpose: "invite" | "visit" };
       inRoom?(page: Page): Promise<void>;
     } = {}) => {
-      const client = await browser.newContext();
+      const client = await browser.newContext(contextOptions);
       try {
         const owner = !options.guest;
         const grant = options.guest ? await op(path + "/grants", {
@@ -215,7 +219,7 @@ test("private custom room: same owner can reopen, update and roll back a protect
         return response.json();
       };
       const original = await readRoom();
-      const context = await browser.newContext();
+      const context = await browser.newContext(contextOptions);
       try {
         const disabled = await update({ remoteBrowserUrlPolicy: "public-https" });
         expect(disabled.mediaModes.remoteBrowser).toBe(false);
@@ -356,7 +360,7 @@ test("private custom room: same owner can reopen, update and roll back a protect
     expect((await request.head(current.asset)).status()).toBe(403);
     if (currentAudio) expect((await request.head(currentAudio)).status()).toBe(403);
     if (!archive) await test.step("grip works in the private room with emulated XR", async () => {
-      const client = await browser.newContext();
+      const client = await browser.newContext(contextOptions);
       try {
         const grant = await permit(subject);
         expect(grant.status()).toBe(201);

@@ -7,6 +7,7 @@ import { t, type MessageKey, type RuntimeLocale } from "./i18n/i18n.js";
 
 export interface RoomSceneLibraryClient {
   readScenes(): Promise<RoomSceneLibrary>;
+  deleteScene(archiveSha256: string): Promise<void>;
   bindScene(change: ChangeRoomScene): Promise<RoomSceneBinding>;
   uploadScene(file: File, version: string, progress: (fraction: number) => void, signal: AbortSignal): Promise<RoomSceneVersion>;
 }
@@ -84,6 +85,7 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
     select.disabled = binding || loading || staleBinding;
     bind.disabled = select.disabled || !select.value || active !== null;
     refresh.disabled = loading || binding || active !== null;
+    list.querySelectorAll<HTMLButtonElement>("button").forEach(button => { button.disabled = refresh.disabled || staleBinding; });
     empty.hidden = library?.items.length !== 0;
     fields.disabled = active !== null || binding;
     upload.disabled = loading || !file.files?.length || !ROOM_SCENE_VERSION_PATTERN.test(version.value);
@@ -101,6 +103,14 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
       const state = t(sceneStatusLabels[item.status], {}, locale());
       const warnings = item.warnings.length ? ` (${item.warnings.join(", ")})` : "";
       row.append(`${item.version} — ${state}${warnings}, ${format.format(item.sizeBytes)}`, root.ownerDocument.createElement("br"), checksum);
+      const selected = library?.binding.active;
+      if (library?.canDeleteUnused && !(selected?.source === "library" && selected.archiveSha256 === item.archiveSha256)) {
+        const remove = root.ownerDocument.createElement("button");
+        remove.type = "button";
+        remove.textContent = t("roomScenes.deleteVersion", { version: item.version }, locale());
+        remove.addEventListener("click", () => void removeVersion(item));
+        row.append(" ", remove);
+      }
       return row;
     }));
     const previous = select.value;
@@ -231,6 +241,33 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
         if (error instanceof RoomSceneError && error.code === "room_scene_approval_required") staleBinding = true;
         failed(error, "roomScenes.bindingError");
       }
+    } finally {
+      if (attempt === generation) {
+        binding = false;
+        renderList();
+      }
+    }
+  }
+
+  async function removeVersion(item: RoomSceneVersion): Promise<void> {
+    if (refresh.disabled || staleBinding
+      || !root.ownerDocument.defaultView?.confirm(t("roomScenes.confirmDelete", { version: item.version }, locale()))) return;
+    const attempt = generation;
+    binding = true;
+    notice = null;
+    codes = [];
+    render();
+    try {
+      await client.deleteScene(item.archiveSha256);
+      const latest = await client.readScenes();
+      if (attempt !== generation) return;
+      library = latest;
+      notice = "roomScenes.deleted";
+    } catch (error) {
+      if (attempt !== generation) return;
+      staleBinding = true;
+      if (error instanceof RoomSceneError && error.status === 409) notice = "roomScenes.bindingConflict";
+      else failed(error, "roomScenes.deleteError");
     } finally {
       if (attempt === generation) {
         binding = false;

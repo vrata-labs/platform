@@ -3,7 +3,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname } from "node:path";
 
 import { inspectRoomSceneZip } from "@vrata/asset-pipeline";
-import { MAX_ROOM_SCENE_LIBRARY_BYTES, MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
+import { MAX_ROOM_SCENE_LIBRARY_BYTES, MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_HASH_PATTERN, ROOM_SCENE_VERSION_PATTERN,
+  roomSceneHashFromManifestPath, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
 import { referenceTemplateContract } from "@vrata/templates";
 import sharp from "sharp";
 
@@ -11,11 +12,12 @@ import { json } from "./http-responses.js";
 import { readBoundedUpload } from "./request-body.js";
 import type { PageControlEffect } from "./room-page-controls.js";
 import { privateSceneStatus, publishedPrivateScene, readSceneBinding } from "./room-page-scene-binding.js";
+import { activeRoomSceneHash } from "./room-scene-files.js";
 import { referenceSceneLocked } from "./room-template-policy.js";
 import type { PrivateSceneVersion } from "./private-scene-release.js";
 import type { RoomPageSource, RoomRecord } from "./storage-contracts.js";
 import { canEditRoomPage } from "./storage-room-page-settings.js";
-import { existingSceneUpload, type StoredRoomSceneVersion } from "./storage-room-scene-library.js";
+import { existingSceneUpload, type PersonalSceneStorageLimits, type StoredRoomSceneVersion } from "./storage-room-scene-library.js";
 
 const MAX_PARALLEL_UPLOADS = 2;
 const UPLOAD_TIMEOUT_MS = 90_000;
@@ -40,11 +42,23 @@ function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | 
     && canEditRoomPage(roomId, page) && (!page.managed || custom) };
 }
 
-function personalSceneStorageLimit(room: RoomRecord): number | undefined {
-  if (room.roomType !== "personal" || room.managed || !referenceTemplateContract(room.templateSnapshot)) return undefined;
-  const limit = Number(process.env.ROOM_PERSONAL_SCENE_STORAGE_BYTES ?? MAX_ROOM_SCENE_LIBRARY_BYTES);
+function isPersonalReferenceRoom(room: RoomRecord): boolean {
+  return room.roomType === "personal" && !room.managed && !!referenceTemplateContract(room.templateSnapshot);
+}
+
+function storageLimit(variable: string, defaultBytes: number): number {
+  const limit = Number(process.env[variable] ?? defaultBytes);
   if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("invalid_personal_scene_storage_limit");
   return limit;
+}
+
+function personalSceneStorageLimits(room: RoomRecord): PersonalSceneStorageLimits | undefined {
+  if (!isPersonalReferenceRoom(room)) return undefined;
+  return {
+    installation: storageLimit("ROOM_PERSONAL_SCENE_STORAGE_BYTES", MAX_ROOM_SCENE_LIBRARY_BYTES),
+    tenant: storageLimit("ROOM_PERSONAL_SCENE_TENANT_STORAGE_BYTES", 3 * MAX_ROOM_SCENE_ZIP_BYTES),
+    room: storageLimit("ROOM_PERSONAL_SCENE_ROOM_STORAGE_BYTES", 2 * MAX_ROOM_SCENE_ZIP_BYTES)
+  };
 }
 
 function publicVersion(item: StoredRoomSceneVersion, room: RoomRecord, active: PrivateSceneVersion | null): RoomSceneVersion {
@@ -54,6 +68,32 @@ function publicVersion(item: StoredRoomSceneVersion, room: RoomRecord, active: P
 export async function serveRoomSceneLibrary(request: IncomingMessage, response: ServerResponse, url: URL, roomId: string,
   authorize: SceneLibraryAuthority,
   logEvent: (event: Record<string, unknown>) => void): Promise<void> {
+  if (request.method === "DELETE") {
+    const hash = url.searchParams.get("archiveSha256");
+    if (url.searchParams.size !== 1 || !hash || !ROOM_SCENE_HASH_PATTERN.test(hash)) {
+      return json(response, 400, { error: "invalid_room_scene_version" });
+    }
+    const result = await authorize(true, async (storage, page, actor, assertCurrent) => {
+      const room = await storage.getRoom(roomId);
+      assertCurrent();
+      if (!room || !libraryPolicy(roomId, page, room).uploadAllowed || !isPersonalReferenceRoom(room)) return { status: 403 } as const;
+      if (hash === activeRoomSceneHash(room) || hash === roomSceneHashFromManifestPath(roomId, room.originalScene?.url)) {
+        return { status: 409 } as const;
+      }
+      const removed = await storage.deleteRoomSceneVersion(roomId, page.tenantId, hash);
+      if (removed === null) return { status: 409 } as const;
+      await storage.recordPageChange(roomId, "scene-version", removed ? "updated" : "unchanged");
+      return { status: 204, removed, actorId: "proof" in actor ? actor.proof.identityId : actor.accountSubject } as const;
+    });
+    if (!result) return;
+    if (result.status === 403) return json(response, 403, { error: "room_scene_delete_forbidden" });
+    if (result.status === 409) return json(response, 409, { error: "room_scene_version_in_use" });
+    logEvent({ service: "api", event: "room_scene_version_delete", roomId, actorId: result.actorId, archiveSha256: hash,
+      result: result.removed ? "removed" : "unchanged" });
+    response.writeHead(204, { "cache-control": "no-store" });
+    response.end();
+    return;
+  }
   const access = await authorize(false, async (storage, page, _actor, assertCurrent) => {
     const room = await storage.getRoom(roomId);
     if (!room) return null;
@@ -62,7 +102,9 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
     if (request.method === "GET") {
       const { binding, catalog, privateScene } = await readSceneBinding(storage, page, room, items);
       const result: RoomSceneLibrary = {
-        uploadAllowed: policy.uploadAllowed, items: items.map(item => publicVersion(item, room, privateScene)), binding, catalog
+        uploadAllowed: policy.uploadAllowed,
+        ...(policy.uploadAllowed && isPersonalReferenceRoom(room) ? { canDeleteUnused: true } : {}),
+        items: items.map(item => publicVersion(item, room, privateScene)), binding, catalog
       };
       assertCurrent();
       json(response, 200, result);
@@ -107,7 +149,7 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
       if (!room || !policy.uploadAllowed || page.tenantId !== access.tenantId || policy.custom !== access.custom) return null;
       const outcome = previous
         ? existingSceneUpload(await storage.listRoomSceneVersions(roomId, page.tenantId), item) ?? { kind: "conflict" } as const
-        : await storage.saveRoomSceneVersion(roomId, page.tenantId, { ...item, warnings }, archive, assertCurrent, personalSceneStorageLimit(room));
+        : await storage.saveRoomSceneVersion(roomId, page.tenantId, { ...item, warnings }, archive, assertCurrent, personalSceneStorageLimits(room));
       const version = "version" in outcome ? publicVersion(outcome.version, room, await publishedPrivateScene(storage, room)) : null;
       await storage.recordPageChange(roomId, "scene-version", outcome.kind === "created" ? "updated"
         : outcome.kind === "conflict" ? "conflict" : outcome.kind === "quota" ? "rejected" : "unchanged");

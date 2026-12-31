@@ -511,7 +511,7 @@ test("the owner configures a trainer on a selected ZIP and a guest can use it fr
   await approval.check();
   await act(page, entry, "enable", "Behavior enabled");
 
-  const visit = async (bundleUrl: string, plugin: "available" | "incompatible" | "disabled", scene?: typeof archive,
+  const visit = async (bundleUrl: string, plugin: "available" | "disabled", scene?: typeof archive,
     whileActive?: (visitor: Page) => Promise<void>) => {
     const visitor = await browser.newPage({ viewport: { width: 800, height: 500 }, deviceScaleFactor: .4 });
     try {
@@ -543,8 +543,7 @@ test("the owner configures a trainer on a selected ZIP and a guest can use it fr
         const runtime = await privateHttp(origin, pluginPath(roomId, "runtime?schemaVersion=2&publicInputs=1"), "GET", bearer(session.token));
         expect(runtime.status).toBe(200);
         const { bindings } = runtime.json<{ bindings: unknown[] }>();
-        if (plugin === "disabled") expect(bindings).toEqual([]);
-        else expect(bindings).toMatchObject([{ pluginId: trainer.pluginId, available: false }]);
+        expect(bindings).toEqual([]);
         await expect(visitor.locator("#room-plugin-panels")).toBeEmpty();
       }
     } finally { await visitor.close(); }
@@ -561,8 +560,7 @@ test("the owner configures a trainer on a selected ZIP and a guest can use it fr
     await expect(entry.locator(`[data-resource="${resource}"]`)).toHaveValue("");
   }
   await expect(approval).toBeDisabled();
-  await visit(`${scenePath(replacement)}/scene.json`, "incompatible", replacement);
-  await act(page, entry, "disable", "Behavior disabled");
+  await visit(`${scenePath(replacement)}/scene.json`, "disabled", replacement);
   await chooseScene("Room library: v1", "v1");
   await visit(`${scenePath(archive)}/scene.json`, "disabled");
   await expect(entry.getByText(`Scene SHA-256: ${sha256(archive.zip)}`, { exact: true })).toBeVisible();
@@ -570,8 +568,42 @@ test("the owner configures a trainer on a selected ZIP and a guest can use it fr
   await approval.check();
   await act(page, entry, "enable", "Behavior enabled");
   await visit(`${scenePath(archive)}/scene.json`, "available");
+  await act(page, entry, "disable", "Behavior disabled");
+  await visit(`${scenePath(archive)}/scene.json`, "disabled");
+  await approval.check();
+  await act(page, entry, "enable", "Behavior enabled");
 
   await chooseScene("Original room scene", "existing room scene");
   await expect(library.getByRole("option", { name: "Original room scene" })).toHaveCount(0);
-  await visit(originalUrl, "incompatible");
+  await visit(originalUrl, "disabled");
+});
+
+test("the personal room owner can delete a released scene version from the library", async ({ page, request }) => {
+  const created = await request.post(`${fixture.origin}/api/personal-room`, {
+    data: { displayName: "Personal scene owner", identityProtocolVersion: 2 }
+  });
+  expect(created.status()).toBe(201);
+  const { room: { roomId }, roomLink, aboutUrl, identityCredential } = await created.json() as
+    Omit<RoomLinks, "roomId"> & { room: { roomId: string }; identityCredential: string };
+  await signInManager(page, { roomId, roomLink, aboutUrl }, identityCredential);
+  const library = page.locator(".room-page-scene-library");
+  await library.getByLabel("Scene ZIP file").setInputFiles({
+    name: "v1.zip", mimeType: "application/zip", buffer: roomScenePackage()
+  });
+  await library.getByRole("button", { name: "Upload scene version" }).click();
+  const select = library.getByLabel("Scene version to activate");
+  const activate = library.getByRole("button", { name: "Activate scene version" });
+  const remove = library.getByRole("button", { name: "Delete version v1" });
+  await expect(remove).toBeVisible();
+  await select.selectOption({ label: "Room library: v1" });
+  await activate.click();
+  await expect(library.getByText("Active scene: v1", { exact: true })).toBeVisible();
+  await expect(remove).toBeHidden();
+  await select.selectOption({ label: "Original room scene" });
+  await activate.click();
+  await expect(remove).toBeVisible();
+  page.once("dialog", dialog => dialog.accept());
+  await remove.click();
+  await expect(library.getByText("Scene version deleted.", { exact: true })).toBeVisible();
+  await expect(library.getByRole("option", { name: "Room library: v1" })).toHaveCount(0);
 });

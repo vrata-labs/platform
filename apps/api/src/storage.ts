@@ -300,6 +300,13 @@ export class MemoryStorage implements Storage {
   readRoomSceneArchive = this.roomSceneLibrary.readRoomSceneArchive;
   async roomSceneRevision(roomId: string) { return this.roomSceneLibrary.roomSceneRevision(roomId); }
   saveRoomSceneVersion = this.roomSceneLibrary.saveRoomSceneVersion;
+  async deleteRoomSceneVersion(roomId: string, tenantId: string, hash: string): Promise<boolean | null> {
+    const room = this.rooms.get(roomId);
+    if (!room || room.tenantId !== tenantId) return false;
+    if (hash === roomSceneHashFromManifestPath(roomId, room.referenceSceneArchiveUrl ?? room.sceneBundleUrl)
+      || hash === roomSceneHashFromManifestPath(roomId, room.originalScene?.url)) return null;
+    return this.roomSceneLibrary.deleteRoomSceneVersion(roomId, tenantId, hash);
+  }
   async recordPageChange(roomId: string, operation: RoomMonitorChange["operation"], result: RoomMonitorChange["result"]): Promise<void> {
     this.roomMonitorChanges.set(roomId, { operation, result, at: new Date(this.identityNow()).toISOString() });
   }
@@ -549,14 +556,19 @@ export class MemoryStorage implements Storage {
     return structuredClone(value);
   }
   async setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string | null, guard?: RoomSceneBindingGuard): Promise<RoomRecord | null> {
-    const room = this.rooms.get(roomId);
-    if (!room || room.tenantId !== tenantId) return null;
-    guard?.assertCurrent();
-    if (guard && this.roomSceneLibrary.roomSceneRevision(roomId) !== guard.revision) return null;
-    const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard));
-    if (updated !== room) this.roomSceneLibrary.changeBinding(roomId);
-    this.rooms.set(roomId, updated);
-    return updated;
+    return this.pluginAdapter.withSceneChange({ tenantId, roomId }, revokeBindings => {
+      const room = this.rooms.get(roomId);
+      if (!room || room.tenantId !== tenantId) return null;
+      guard?.assertCurrent();
+      if (guard && this.roomSceneLibrary.roomSceneRevision(roomId) !== guard.revision) return null;
+      const updated = updateRoomScene(room, sceneBundleUrl, Boolean(guard));
+      if (updated !== room) {
+        revokeBindings();
+        this.roomSceneLibrary.changeBinding(roomId);
+        this.rooms.set(roomId, updated);
+      }
+      return updated;
+    });
   }
   private integrationTenants = new Map<string, IntegrationTenantRecord>();
   private integrationOperations = new MemoryIntegrationOperations();
@@ -831,6 +843,15 @@ export class MemoryStorage implements Storage {
     } catch (error) { this.rooms.delete(room.roomId); this.mediaIncarnations.delete(room.roomId); throw error; }
   }
   async updateRoom(roomId: string, input: Partial<RoomRecord>, expectedTemplateBinding?: ExpectedRoomTemplateBinding): Promise<RoomRecord | null> {
+    const room = this.rooms.get(roomId);
+    if (room && input.sceneBundleUrl !== undefined) {
+      return this.pluginAdapter.withSceneChange({ tenantId: room.tenantId, roomId }, revoke =>
+        this.updateMemoryRoom(roomId, input, expectedTemplateBinding, revoke));
+    }
+    return this.updateMemoryRoom(roomId, input, expectedTemplateBinding);
+  }
+  private updateMemoryRoom(roomId: string, input: Partial<RoomRecord>, expectedTemplateBinding?: ExpectedRoomTemplateBinding,
+    revokeBindings?: () => void): RoomRecord | null {
     const existing = this.rooms.get(roomId);
     if (!existing) {
       return null;
@@ -893,6 +914,9 @@ export class MemoryStorage implements Storage {
     );
     if ((this.identityPolicy.current() >= 2 || this.identityAdapter.hasRoomBindings(roomId)) && identityLifecycleChanged(existing, updated)) {
       throw new Error(IDENTITY_LIFECYCLE_REQUIRES_V2);
+    }
+    if ((existing.referenceSceneArchiveUrl ?? existing.sceneBundleUrl) !== (updated.referenceSceneArchiveUrl ?? updated.sceneBundleUrl)) {
+      revokeBindings?.();
     }
     if (existing.remoteBrowserUrlPolicy !== updated.remoteBrowserUrlPolicy || existing.visibility !== updated.visibility
       || existing.status !== updated.status || existing.disabledAt !== updated.disabledAt

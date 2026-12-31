@@ -4,6 +4,9 @@ interface PhysicalSurface {
   surfaceId: string;
   widthM: number;
   heightM: number;
+  widthPx?: number;
+  heightPx?: number;
+  pixelDimensions?: { width?: number; height?: number };
   visible?: boolean;
 }
 
@@ -20,8 +23,15 @@ export function assertTemplateSceneSurfaces(required: RoomTemplateSurface[], phy
     const actual = byId.get(logical.surfaceId);
     if (!actual || actual.visible === false) throw new Error(`missing_template_surface:${logical.surfaceId}`);
     if (logical.aspectRatio) {
-      const expected = logical.aspectRatio.width/logical.aspectRatio.height;
-      if (Math.abs(actual.widthM/actual.heightM/expected-1) > logical.aspectRatio.maxRelativeError) throw new Error(`template_surface_aspect_mismatch:${logical.surfaceId}`);
+      const { width, height, maxRelativeError } = logical.aspectRatio;
+      const expected = width / height;
+      const pixels = actual.pixelDimensions ?? { width: actual.widthPx, height: actual.heightPx };
+      if (Math.abs(actual.widthM / actual.heightM / expected - 1) > maxRelativeError
+        || (pixels.width === undefined) !== (pixels.height === undefined)
+        || (pixels.width !== undefined && pixels.height !== undefined
+          && Math.abs(pixels.width / pixels.height / expected - 1) > maxRelativeError)) {
+        throw new Error(`template_surface_aspect_mismatch:${logical.surfaceId}`);
+      }
     }
   }
   if (byId.size !== seen.size) throw new Error("unexpected_template_surface");
