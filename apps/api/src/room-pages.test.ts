@@ -1088,7 +1088,8 @@ test("personal reference rooms enforce room, tenant and shared scene quotas acro
   const quota = {
     ROOM_PERSONAL_SCENE_ROOM_STORAGE_BYTES: String(archive.length),
     ROOM_PERSONAL_SCENE_TENANT_STORAGE_BYTES: String(2 * archive.length),
-    ROOM_PERSONAL_SCENE_STORAGE_BYTES: String(3 * archive.length)
+    ROOM_PERSONAL_SCENE_STORAGE_BYTES: String(4 * archive.length),
+    ROOM_PUBLIC_PERSONAL_SCENE_STORAGE_BYTES: String(3 * archive.length)
   };
   const api = await start(quota);
   await storage.transitionReferenceTemplateCatalog("active");
@@ -1109,8 +1110,8 @@ test("personal reference rooms enforce room, tenant and shared scene quotas acro
       library: async () => (await apiRequest(server, libraryPath, "GET", undefined, token)).json() as Promise<RoomSceneLibrary>,
       bind: (binding: RoomSceneBinding, target: RoomSceneBindingTarget) => apiRequest(server, `${path}/scene-binding`, "PATCH",
         { expectedRevision: binding.revision, expectedActive: binding.active, target }, token),
-      remove: (archiveSha256: string, credential = token) => apiRequest(server,
-        `${libraryPath}?${new URLSearchParams({ archiveSha256 })}`, "DELETE", undefined, credential)
+      remove: (archiveSha256: string, expectedRevision: string, credential = token) => apiRequest(server,
+        `${libraryPath}?${new URLSearchParams({ archiveSha256, expectedRevision })}`, "DELETE", undefined, credential)
     };
   };
   const first = await createPersonal(api, "Personal A");
@@ -1138,13 +1139,22 @@ test("personal reference rooms enforce room, tenant and shared scene quotas acro
   const target = { source: "library", archiveSha256 } as const;
   const active = await first.bind(before.binding, target);
   assert.equal(active.status, 200);
-  assert.equal((await first.remove(archiveSha256)).status, 409);
-  assert.equal((await first.remove(archiveSha256, second.token)).status, 404);
-  const restored = await first.bind(await active.json(), { source: "original" });
+  const activeBinding = await active.json() as RoomSceneBinding;
+  assert.equal((await first.remove(archiveSha256, activeBinding.revision)).status, 409);
+  assert.equal((await first.remove(archiveSha256, activeBinding.revision, second.token)).status, 404);
+  const restored = await first.bind(activeBinding, { source: "original" });
   assert.equal(restored.status, 200);
-  assert.equal((await first.remove(archiveSha256)).status, 204);
-  assert.equal((await first.remove(archiveSha256)).status, 204);
-  assert.equal((await first.bind(await restored.json(), target)).status, 409);
+  const original = await restored.json() as RoomSceneBinding;
+  assert.equal((await first.remove(archiveSha256, original.revision)).status, 204);
+  assert.equal((await first.remove(archiveSha256, original.revision)).status, 204);
+  assert.equal((await first.bind(original, target)).status, 409);
+  assert.equal((await first.upload()).status, 201);
+  const stale = await first.remove(archiveSha256, original.revision);
+  assert.equal(stale.status, 409);
+  assert.deepEqual(await stale.json(), { error: "room_scene_binding_conflict" });
+  const reuploaded = await first.library();
+  assert.equal(reuploaded.items.length, 1);
+  assert.equal((await first.remove(archiveSha256, reuploaded.binding.revision)).status, 204);
   const empty = await first.library();
   assert.deepEqual(empty.items, []);
   const replacement = await first.upload("v2", otherArchive);

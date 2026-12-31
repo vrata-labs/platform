@@ -4,6 +4,35 @@ import * as THREE from "three";
 
 import { createEmptySceneDiagnostics } from "./scene-debug.js";
 import { startSceneBundleSession } from "./scene-session.js";
+import { sceneDigest } from "./scene-integrity.js";
+
+test("room ZIP inherits only checksum-verified template surfaces and retains its own model", async () => {
+  const manifest = { schemaVersion: 1 as const, sceneId: "archive", label: "ZIP", source: "fixture", glbPath: "scene.glb", spawnPoints: [] };
+  const bytes = JSON.stringify({ ...manifest, glbPath: "original.glb", mediaSurfaces: [
+    { surfaceId: "screen", widthM: 2, heightM: 1, transform: { x: 0, y: 1, z: -2 } }
+  ] });
+  const url = `data:application/json,${encodeURIComponent(bytes)}`;
+  const load = (manifestSha256: string) => startSceneBundleSession({
+    scene: new THREE.Scene(), camera: new THREE.PerspectiveCamera(), bundleUrl: "https://example.com/archive/scene.json",
+    roomFile: async () => new Response(null, { status: 404 }),
+    requiredSurfaces: [{ surfaceId: "screen", label: "Screen", purpose: "presentation", allowedObjectTypes: [] }],
+    templateSurfaceSource: { url, manifestSha256 },
+    requestedCleanSceneMode: false, sceneFitEnabled: false, previousSceneDebug: createEmptySceneDiagnostics(),
+    applySceneMaterialDebugMode() {}, applySceneRenderProfile() {}, applyCleanSceneMode() {},
+    applySceneDebugFit() {}, setFallbackEnvironmentVisible() {},
+    async loadSceneBundleImpl() {
+      return { group: new THREE.Group(), manifest, spawnPointApplied: false, spawnPointId: null, spawnPoint: null,
+        assetUrl: "https://example.com/archive/scene.glb", assetType: "glb", loadMs: 1, missingAssets: [] };
+    }
+  });
+  const loaded = await load(await sceneDigest(new TextEncoder().encode(bytes).buffer));
+  assert.equal(loaded.sceneBundleState, "loaded");
+  assert.equal(loaded.sceneManifest?.glbPath, "scene.glb");
+  assert.equal(loaded.sceneManifest?.mediaSurfaces?.[0]?.surfaceId, "screen");
+  const corrupted = await load("0".repeat(64));
+  assert.equal(corrupted.sceneBundleState, "failed");
+  assert.equal(corrupted.sceneDebug.failureReason, "scene_manifest_checksum_mismatch");
+});
 
 test("room-scoped boot refetches a changed binding once if the selected model was replaced during load", async () => {
   const selected = "https://example.com/old/scene.json";

@@ -298,9 +298,21 @@ export function createRoomPluginAuthorPanel(input: Elements & {
     });
     article.append(versionLabel, versions);
 
+    const sameVersion = binding?.packageId === selected.packageId;
+    const channels = selected.manifest.schemaVersion === 2 ? selected.manifest.channels ?? [] : [];
+    const sceneHash = binding?.descriptor?.sceneContentHash;
+    const restartsRoomApplication = sameVersion && !binding.enabled && !!sceneHash
+      && sceneHash === state?.library?.local?.scene?.contentHash
+      && channels.length > 0 && channels.every(channel => channel.owner === "room");
     const permissions = element("fieldset", undefined, "room-plugin-author-permissions");
     permissions.append(element("legend", "Permissions requested by this exact version"));
     const consent = selected.manifest.schemaVersion === 2 ? localPermissions(permissions, entry, current, selected.manifest) : null;
+    if (restartsRoomApplication) {
+      permissions.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input:not([data-role='approval']), select").forEach(control => {
+        control.disabled = true;
+      });
+      permissions.append(element("p", "Enabling with the saved settings starts a new instance with fresh state."));
+    }
     const requested = selected.manifest.schemaVersion === 1 ? selected.manifest.requestedCapabilities : [];
     if (selected.manifest.schemaVersion === 1 && !requested.length) permissions.append(element("p", "No room permissions requested.", "audio-device-status"));
     for (const capability of requested) {
@@ -316,14 +328,13 @@ export function createRoomPluginAuthorPanel(input: Elements & {
     const schema = Object.entries(selected.manifest.configSchema).slice(0, ROOM_PLUGIN_LIMITS.configFields);
     if (schema.length) {
       const settings = element("fieldset", undefined, "room-plugin-author-settings"); settings.append(element("legend", "Settings"));
+      settings.disabled = restartsRoomApplication;
       for (const [key, value] of schema) settings.append(field(prefix, current, key, value));
       article.append(settings);
     }
 
     const actions = element("div", undefined, "controls compact-controls");
-    const sameVersion = binding?.packageId === selected.packageId;
-    const needsRemoval = !!binding && (!!binding.descriptor?.channels?.length ||
-      (selected.manifest.schemaVersion === 2 && !!selected.manifest.channels?.length));
+    const needsRemoval = !!binding && !restartsRoomApplication && (!!binding.descriptor?.channels?.length || !!channels.length);
     if (needsRemoval) article.append(element("p", "To change this room application, disable and remove it first. Reinstalling starts with fresh state."));
     const enable = () => ({ type: "enable" as const, pluginId: entry.pluginId, packageId: selected.packageId, approved: [...current.approved],
       choice: current.local, confirmed: consent?.checked,

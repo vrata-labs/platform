@@ -732,7 +732,8 @@
         "summary": "Remove an unused version from an independent personal reference room",
         "security": [{ "RoomPageToken": [] }],
         "parameters": [
-          { "name": "archiveSha256", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+          { "name": "archiveSha256", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+          { "name": "expectedRevision", "in": "query", "required": true, "schema": { "type": "string", "format": "uuid" } }
         ],
         "responses": {
           "204": { "description": "Version removed or already absent" },

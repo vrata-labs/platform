@@ -1,15 +1,16 @@
 import * as THREE from "three";
 
 import { inspectSceneObject, type SceneDiagnosticsSnapshot } from "./scene-debug.js";
-import type { SceneBundleManifest, SceneBundleRenderProfile, SceneBundleSpawnPoint } from "./scene-bundle.js";
+import { parseSceneBundleManifest, type SceneBundleManifest, type SceneBundleRenderProfile, type SceneBundleSpawnPoint } from "./scene-bundle.js";
 import { disposeSceneObject } from "./scene-dispose.js";
 import { loadSceneBundle } from "./scene-loader.js";
+import { verifySceneBytes } from "./scene-integrity.js";
 import type { PrivateSceneFileFetch } from "./private-scene-source.js";
-import type { RoomSceneFileFetch } from "./room-scene-source.js";
-import { assertTemplateSceneSurfaces, type RoomTemplateSurface, type SceneBundleIntegrity } from "@vrata/shared-types";
+import { assertTemplateSceneSurfaces, type RoomTemplateSurface } from "@vrata/shared-types";
 
 type SceneBinding = Pick<Parameters<typeof loadSceneBundle>[0], "bundleUrl" | "roomFile" | "integrity"> & {
   requiredSurfaces?: RoomTemplateSurface[];
+  templateSurfaceSource?: { url: string; manifestSha256: string };
 };
 
 export interface SceneSessionResult {
@@ -31,16 +32,12 @@ function getFailureReason(error: unknown): string {
   return String(error);
 }
 
-export async function startSceneBundleSession(input: {
+export async function startSceneBundleSession(input: SceneBinding & {
   scene: THREE.Scene;
   camera: THREE.Camera;
   renderer?: THREE.WebGLRenderer;
-  bundleUrl: string;
   privateFile?: PrivateSceneFileFetch;
-  roomFile?: RoomSceneFileFetch;
   refreshRoomBinding?(): Promise<SceneBinding | null>;
-  integrity?: SceneBundleIntegrity;
-  requiredSurfaces?: RoomTemplateSurface[];
   requestedCleanSceneMode: boolean;
   sceneFitEnabled: boolean;
   previousSceneDebug: SceneDiagnosticsSnapshot;
@@ -82,8 +79,18 @@ export async function startSceneBundleSession(input: {
       return load(current);
     });
     candidateSceneRoot = loadedScene.group;
-    if (binding.requiredSurfaces && (!binding.roomFile || loadedScene.manifest.mediaSurfaces)) {
-      assertTemplateSceneSurfaces(binding.requiredSurfaces, loadedScene.manifest.mediaSurfaces);
+    let sceneManifest = loadedScene.manifest;
+    if (binding.requiredSurfaces) {
+      if (binding.roomFile && !sceneManifest.mediaSurfaces && binding.templateSurfaceSource) {
+        const source = binding.templateSurfaceSource;
+        const response = await fetch(source.url, { signal: AbortSignal.timeout(10_000) });
+        if (!response.ok) throw new Error(`failed_to_load_template_surfaces:${response.status}`);
+        const bytes = await response.arrayBuffer();
+        await verifySceneBytes(bytes, source.manifestSha256, "manifest");
+        const { mediaSurfaces } = parseSceneBundleManifest(JSON.parse(new TextDecoder().decode(bytes)));
+        sceneManifest = { ...sceneManifest, mediaSurfaces };
+      }
+      assertTemplateSceneSurfaces(binding.requiredSurfaces, sceneManifest.mediaSurfaces);
     }
     const effectiveCleanSceneMode = input.requestedCleanSceneMode || loadedScene.manifest.renderMode === "clean";
     input.applySceneMaterialDebugMode(loadedScene.group);
@@ -139,7 +146,7 @@ export async function startSceneBundleSession(input: {
       effects: loadedScene.effects,
       pluginScene: loadedScene.pluginScene,
       activeSceneBundleRoot: loadedScene.group,
-      sceneManifest: loadedScene.manifest,
+      sceneManifest,
       effectiveCleanSceneMode,
       sceneBundleState: "loaded",
       sceneDebug,

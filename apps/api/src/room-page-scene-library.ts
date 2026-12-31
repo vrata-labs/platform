@@ -54,8 +54,12 @@ function storageLimit(variable: string, defaultBytes: number): number {
 
 function personalSceneStorageLimits(room: RoomRecord): PersonalSceneStorageLimits | undefined {
   if (!isPersonalReferenceRoom(room)) return undefined;
+  const installation = storageLimit("ROOM_PERSONAL_SCENE_STORAGE_BYTES", MAX_ROOM_SCENE_LIBRARY_BYTES);
+  const publicRooms = storageLimit("ROOM_PUBLIC_PERSONAL_SCENE_STORAGE_BYTES", Math.floor(installation / 2));
+  if (publicRooms > installation) throw new Error("invalid_personal_scene_storage_limit");
   return {
-    installation: storageLimit("ROOM_PERSONAL_SCENE_STORAGE_BYTES", MAX_ROOM_SCENE_LIBRARY_BYTES),
+    publicRooms,
+    tenantRooms: installation - publicRooms,
     tenant: storageLimit("ROOM_PERSONAL_SCENE_TENANT_STORAGE_BYTES", 3 * MAX_ROOM_SCENE_ZIP_BYTES),
     room: storageLimit("ROOM_PERSONAL_SCENE_ROOM_STORAGE_BYTES", 2 * MAX_ROOM_SCENE_ZIP_BYTES)
   };
@@ -70,7 +74,9 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
   logEvent: (event: Record<string, unknown>) => void): Promise<void> {
   if (request.method === "DELETE") {
     const hash = url.searchParams.get("archiveSha256");
-    if (url.searchParams.size !== 1 || !hash || !ROOM_SCENE_HASH_PATTERN.test(hash)) {
+    const revision = url.searchParams.get("expectedRevision");
+    if (url.searchParams.size !== 2 || !hash || !ROOM_SCENE_HASH_PATTERN.test(hash)
+      || !revision || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(revision)) {
       return json(response, 400, { error: "invalid_room_scene_version" });
     }
     const result = await authorize(true, async (storage, page, actor, assertCurrent) => {
@@ -80,6 +86,11 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
       if (hash === activeRoomSceneHash(room) || hash === roomSceneHashFromManifestPath(roomId, room.originalScene?.url)) {
         return { status: 409 } as const;
       }
+      if (revision !== await storage.roomSceneRevision(roomId)
+        && (await storage.listRoomSceneVersions(roomId, page.tenantId)).some(item => item.archiveSha256 === hash)) {
+        return { status: 409, conflict: true } as const;
+      }
+      assertCurrent();
       const removed = await storage.deleteRoomSceneVersion(roomId, page.tenantId, hash);
       if (removed === null) return { status: 409 } as const;
       await storage.recordPageChange(roomId, "scene-version", removed ? "updated" : "unchanged");
@@ -87,7 +98,9 @@ export async function serveRoomSceneLibrary(request: IncomingMessage, response: 
     });
     if (!result) return;
     if (result.status === 403) return json(response, 403, { error: "room_scene_delete_forbidden" });
-    if (result.status === 409) return json(response, 409, { error: "room_scene_version_in_use" });
+    if (result.status === 409) return json(response, 409, {
+      error: "conflict" in result ? "room_scene_binding_conflict" : "room_scene_version_in_use"
+    });
     logEvent({ service: "api", event: "room_scene_version_delete", roomId, actorId: result.actorId, archiveSha256: hash,
       result: result.removed ? "removed" : "unchanged" });
     response.writeHead(204, { "cache-control": "no-store" });

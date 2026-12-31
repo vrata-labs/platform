@@ -404,6 +404,7 @@ export interface RuntimeBootResult {
   templateLabel?: string;
   templateSettings?: RoomTemplateSettings;
   templateSurfaces?: RoomTemplateSurface[];
+  templateSurfaceSource?: { url: string; manifestSha256: string };
   sceneReleaseId?: string;
   sceneIntegrity?: SceneBundleIntegrity;
   sceneBundleUrl?: string;
@@ -582,6 +583,14 @@ function validateReferenceScene(manifest: RoomManifest, roomArchive: boolean): v
   }
 }
 
+function templateSurfaceSource(manifest: RoomManifest, apiBaseUrl: string) {
+  const snapshot = manifest.templateSnapshot;
+  const original = snapshot?.roomConfig.sceneBundleUrl;
+  const lock = snapshot?.assetLock?.sceneManifest;
+  if (!snapshot?.defaults || !original || !lock) return undefined;
+  return { url: new URL(original, apiBaseUrl).href, manifestSha256: lock.sha256 };
+}
+
 export async function refreshRuntimeSceneBinding(apiBaseUrl: string, roomId: string, sessionToken: string) {
   const manifest = await fetchRoomManifest(apiBaseUrl, roomId, sessionToken);
   if (manifest.privateScene || !manifest.sceneBundle) return null;
@@ -591,7 +600,8 @@ export async function refreshRuntimeSceneBinding(apiBaseUrl: string, roomId: str
     bundleUrl: path ? new URL(path, apiBaseUrl).href : manifest.sceneBundle.url,
     integrity: manifest.sceneBundle.integrity,
     roomSceneFiles: Boolean(path),
-    requiredSurfaces: manifest.templateSnapshot?.defaults?.surfaces
+    requiredSurfaces: manifest.templateSnapshot?.defaults?.surfaces,
+    templateSurfaceSource: path ? templateSurfaceSource(manifest, apiBaseUrl) : undefined
   };
 }
 
@@ -645,7 +655,7 @@ export async function bootRuntime(
     ...(manifest.sceneBundle?.integrity ? { sceneIntegrity: manifest.sceneBundle.integrity } : {}),
     sceneBundleUrl: manifest.privateScene ? new URL(`/api/rooms/${encodeURIComponent(roomId)}/delivery-descriptor`,apiBaseUrl).href
       : roomScenePath ? new URL(roomScenePath, apiBaseUrl).href : manifest.sceneBundle?.url,
-    ...(roomScenePath ? { roomSceneFiles: true } : {}),
+    ...(roomScenePath ? { roomSceneFiles: true, templateSurfaceSource: templateSurfaceSource(manifest, apiBaseUrl) } : {}),
     ...(manifest.privateScene ? {privateScene:{bundleVersionId:manifest.privateScene.bundleVersionId,contentHash:manifest.privateScene.contentHash},
       sceneIntegrity:manifest.privateScene.integrity} : {}),
     roomStateUrl: manifest.realtime.roomStateUrl,

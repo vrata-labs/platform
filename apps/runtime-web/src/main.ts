@@ -8964,12 +8964,14 @@ async function main(): Promise<void> {
           return binding && {
             bundleUrl: binding.bundleUrl, integrity: binding.integrity,
             requiredSurfaces: binding.requiredSurfaces,
+            templateSurfaceSource: binding.templateSurfaceSource,
             roomFile: binding.roomSceneFiles ? roomSceneSource(binding.bundleUrl, () => roomStateAccessToken) : undefined
           };
         }
       } : {}),
       integrity: boot.sceneIntegrity,
       requiredSurfaces: boot.templateSurfaces,
+      templateSurfaceSource: boot.templateSurfaceSource,
       requestedCleanSceneMode,
       sceneFitEnabled,
       previousSceneDebug: debugState.sceneDebug,

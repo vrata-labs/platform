@@ -817,6 +817,7 @@ export class MemoryStorage implements Storage {
     const floor = assertAdministrativeRoomSeed(this.identityPolicy.current(), input);
     if (input.roomId != null && this.rooms.has(input.roomId)) throw new Error("room_slug_conflict");
     const room = this.createRoomSync(input, { allowUnownedPersonal: floor >= 2 });
+    if (room.roomType === "personal") this.roomSceneLibrary.useTenantQuota(room.roomId);
     if (pageVisibility !== undefined) this.roomPageSettings.set(room.roomId, initialRoomPageSettings(room, pageVisibility));
     return room;
   }
@@ -2350,7 +2351,8 @@ export class PostgresStorage implements Storage {
     `, [roomId]);
     return result.rows[0];
   }
-  private async insertRoom(input: Partial<RoomRecord>, executor: Pick<PoolClient, "query">, options?: { allowUnownedPersonal?: boolean }): Promise<RoomRecord> {
+  private async insertRoom(input: Partial<RoomRecord>, executor: Pick<PoolClient, "query">,
+    options?: { allowUnownedPersonal?: boolean; personalSceneTenantQuota?: boolean }): Promise<RoomRecord> {
     const templateId = input.templateId ?? (input.roomType === "personal" ? "personal-workspace-basic" : "meeting-room-basic");
     const versionSnapshot = await this.requireActiveTemplateVersion(templateId, executor);
     input = materializeStoredRoomInput(versionSnapshot, input, options);
@@ -2384,14 +2386,15 @@ export class PostgresStorage implements Storage {
     };
     const room = bindRoomTemplateMetadata(roomWithoutTemplateMetadata, versionSnapshot);
     const result = await executor.query(
-      `insert into rooms (room_id, tenant_id, template_id, name, room_type, owner_participant_id, status, disabled_at, disabled_by, visibility, scene_bundle_url, features, asset_ids, theme, guest_allowed, avatar_config, session_control, personal_state, template_version, template_snapshot)
-       select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16::jsonb,$17::jsonb,$18::jsonb,$19,$20::jsonb
+      `insert into rooms (room_id, tenant_id, template_id, name, room_type, owner_participant_id, status, disabled_at, disabled_by, visibility, scene_bundle_url, features, asset_ids, theme, guest_allowed, avatar_config, session_control, personal_state, template_version, template_snapshot, personal_scene_tenant_quota)
+       select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16::jsonb,$17::jsonb,$18::jsonb,$19,$20::jsonb,$21
        where exists (
          select 1 from templates t
           where t.template_id = $3 and coalesce(t.status, 'active') = 'active' and t.current_version = $19
           for share
        )`,
-      [room.roomId, room.tenantId, room.templateId, room.name, room.roomType, room.ownerParticipantId ?? null, room.status, room.disabledAt ?? null, room.disabledBy ?? null, room.visibility, room.sceneBundleUrl ?? null, JSON.stringify(room.features), JSON.stringify(room.assetIds), JSON.stringify(room.theme), room.guestAllowed, JSON.stringify(room.avatarConfig), JSON.stringify(room.sessionControl), JSON.stringify(room.personalState), room.templateVersion, JSON.stringify(room.templateSnapshot)]
+      [room.roomId, room.tenantId, room.templateId, room.name, room.roomType, room.ownerParticipantId ?? null, room.status, room.disabledAt ?? null, room.disabledBy ?? null, room.visibility, room.sceneBundleUrl ?? null, JSON.stringify(room.features), JSON.stringify(room.assetIds), JSON.stringify(room.theme), room.guestAllowed, JSON.stringify(room.avatarConfig), JSON.stringify(room.sessionControl), JSON.stringify(room.personalState), room.templateVersion, JSON.stringify(room.templateSnapshot),
+        room.roomType === "personal" && options?.personalSceneTenantQuota === true]
     );
     if ((result.rowCount ?? 0) === 0) throw new Error(`template_deprecated:${room.templateId}`);
     return room;
@@ -2405,7 +2408,7 @@ export class PostgresStorage implements Storage {
   private async insertAdministrativeRoom(client: PoolClient, minimumProtocol: number,
     input: Partial<RoomRecord>, pageVisibility?: RoomPageVisibility): Promise<RoomRecord> {
     const floor = assertAdministrativeRoomSeed(minimumProtocol, input);
-    const room = await this.insertRoom(input, client, { allowUnownedPersonal: floor >= 2 });
+    const room = await this.insertRoom(input, client, { allowUnownedPersonal: floor >= 2, personalSceneTenantQuota: true });
     if (pageVisibility) await this.insertRoomPageSettings(client, room, pageVisibility);
     return room;
   }

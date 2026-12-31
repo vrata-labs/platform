@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 
 export type StoredRoomSceneVersion = Omit<RoomSceneVersion, "status">;
 type SceneUploadIdentity = Omit<StoredRoomSceneVersion, "warnings">;
-export type PersonalSceneStorageLimits = { installation: number; tenant: number; room: number };
+export type PersonalSceneStorageLimits = { publicRooms: number; tenantRooms: number; tenant: number; room: number };
 export type SceneUploadResult =
   | { kind: "created" | "unchanged"; version: StoredRoomSceneVersion }
   | { kind: "conflict" }
@@ -31,12 +31,14 @@ export function existingSceneUpload(items: StoredRoomSceneVersion[], input: Scen
 
 export function createMemoryRoomSceneLibrary() {
   const byRoom = new Map<string, { tenantId: string; personalQuota: boolean; versions: { metadata: StoredRoomSceneVersion; archive: Buffer }[] }>();
+  const tenantQuotaRooms = new Set<string>();
   const revisions = new Map<string, string>();
   const items = (roomId: string, tenantId: string) => {
     const room = byRoom.get(roomId);
     return room?.tenantId === tenantId ? room.versions : [];
   };
   return {
+    useTenantQuota(roomId: string) { tenantQuotaRooms.add(roomId); },
     async listRoomSceneVersions(roomId, tenantId) {
       return items(roomId, tenantId).map(({ metadata }) => metadata);
     },
@@ -60,17 +62,19 @@ export function createMemoryRoomSceneLibrary() {
       const existing = existingSceneUpload(current.map(({ metadata }) => metadata), version);
       if (existing) return existing;
       if (limits) {
+        const usesTenantQuota = tenantQuotaRooms.has(roomId);
         let total = version.sizeBytes;
         let tenantTotal = version.sizeBytes;
-        for (const room of byRoom.values()) {
-          if (!room.personalQuota) continue;
+        for (const [id, room] of byRoom) {
+          if (!room.personalQuota || tenantQuotaRooms.has(id) !== usesTenantQuota) continue;
           for (const item of room.versions) {
             total += item.metadata.sizeBytes;
             if (room.tenantId === tenantId) tenantTotal += item.metadata.sizeBytes;
           }
         }
         const roomTotal = current.reduce((sum, item) => sum + item.metadata.sizeBytes, version.sizeBytes);
-        if (total > limits.installation || tenantTotal > limits.tenant || roomTotal > limits.room) return { kind: "quota" };
+        const sharedLimit = usesTenantQuota ? limits.tenantRooms : limits.publicRooms;
+        if (total > sharedLimit || tenantTotal > limits.tenant || roomTotal > limits.room) return { kind: "quota" };
       }
       byRoom.set(roomId, { tenantId, personalQuota: !!limits,
         versions: [{ metadata: version, archive }, ...current] });
@@ -86,6 +90,7 @@ export function createMemoryRoomSceneLibrary() {
     },
     deleteRoom(roomId: string) {
       byRoom.delete(roomId);
+      tenantQuotaRooms.delete(roomId);
       revisions.delete(roomId);
     }
   } satisfies Omit<RoomSceneLibraryStorage, "roomSceneRevision"> & {
@@ -94,6 +99,7 @@ export function createMemoryRoomSceneLibrary() {
     deleteRoom(roomId: string): void;
     changeBinding(roomId: string): void;
     versionOf(roomId: string, tenantId: string, archiveSha256: string): string | null;
+    useTenantQuota(roomId: string): void;
   };
 }
 
@@ -126,12 +132,15 @@ export function postgresRoomSceneLibrary(client: PoolClient): RoomSceneLibrarySt
         if (current.reduce((sum, item) => sum + item.sizeBytes, version.sizeBytes) > limits.room) return { kind: "quota" };
         // Per-room write fences do not serialize uploads to different personal rooms.
         await client.query("select pg_advisory_xact_lock(hashtextextended('vrata:personal-reference-scene-storage:' || current_schema(), 0))");
+        const { rows: [room] } = await client.query<{ personal_scene_tenant_quota: boolean }>(
+          "select personal_scene_tenant_quota from rooms where room_id = $1 and tenant_id = $2", [roomId, tenantId]);
+        const usesTenantQuota = room?.personal_scene_tenant_quota === true;
         const { rows: [total] } = await client.query<{ fits: boolean }>(`
           select coalesce(sum(v.size_bytes), 0) + $1 <= $2
             and coalesce(sum(v.size_bytes) filter (where v.tenant_id = $3), 0) + $1 <= $4 as fits
           from room_scene_versions v join rooms r on r.room_id = v.room_id and r.tenant_id = v.tenant_id
-          where r.room_type = 'personal' and r.template_snapshot ? 'assetLock'`,
-        [version.sizeBytes, limits.installation, tenantId, limits.tenant]);
+          where r.room_type = 'personal' and r.template_snapshot ? 'assetLock' and r.personal_scene_tenant_quota = $5`,
+        [version.sizeBytes, usesTenantQuota ? limits.tenantRooms : limits.publicRooms, tenantId, limits.tenant, usesTenantQuota]);
         assertCurrent();
         if (!total?.fits) return { kind: "quota" };
       }

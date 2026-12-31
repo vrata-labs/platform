@@ -7,7 +7,7 @@ import { t, type MessageKey, type RuntimeLocale } from "./i18n/i18n.js";
 
 export interface RoomSceneLibraryClient {
   readScenes(): Promise<RoomSceneLibrary>;
-  deleteScene(archiveSha256: string): Promise<void>;
+  deleteScene(archiveSha256: string, expectedRevision: string): Promise<void>;
   bindScene(change: ChangeRoomScene): Promise<RoomSceneBinding>;
   uploadScene(file: File, version: string, progress: (fraction: number) => void, signal: AbortSignal): Promise<RoomSceneVersion>;
 }
@@ -250,7 +250,7 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
   }
 
   async function removeVersion(item: RoomSceneVersion): Promise<void> {
-    if (refresh.disabled || staleBinding
+    if (!library || refresh.disabled || staleBinding
       || !root.ownerDocument.defaultView?.confirm(t("roomScenes.confirmDelete", { version: item.version }, locale()))) return;
     const attempt = generation;
     binding = true;
@@ -258,7 +258,7 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
     codes = [];
     render();
     try {
-      await client.deleteScene(item.archiveSha256);
+      await client.deleteScene(item.archiveSha256, library.binding.revision);
       const latest = await client.readScenes();
       if (attempt !== generation) return;
       library = latest;
