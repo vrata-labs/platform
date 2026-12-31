@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,6 +13,30 @@ import { startReferenceTemplateFixture } from "./reference-template-fixture";
 type RoomLinks = { roomId: string; roomLink: string; aboutUrl: string };
 let fixture: Awaited<ReturnType<typeof startReferenceTemplateFixture>>;
 let editableRoom: RoomLinks;
+
+async function enterMember(request: APIRequestContext, roomId: string, displayName: string) {
+  const { origin, adminToken } = fixture;
+  const invite = await request.post(`${origin}/api/rooms/${roomId}/invites`, {
+    headers: { "x-vrata-admin-token": adminToken }, data: { role: "member" }
+  });
+  expect(invite.status()).toBe(201);
+  const inviteToken = new URL((await invite.json()).inviteLink).searchParams.get("invite");
+  const joined = await request.post(`${origin}/api/tokens/state`, {
+    data: { roomId, displayName, inviteToken, identityProtocolVersion: 2 }
+  });
+  expect(joined.status()).toBe(200);
+  return await joined.json() as { participantId: string; identityCredential: string; token: string };
+}
+
+async function signInManager(page: Page, { roomId, roomLink }: RoomLinks, identityCredential: string) {
+  await page.addInitScript(({ roomId, identityCredential }) => {
+    sessionStorage.setItem(`vrata.identity.v2.${encodeURIComponent(roomId)}`, identityCredential);
+  }, { roomId, identityCredential });
+  await page.goto(`${roomLink}/admin?lang=en`);
+  await expect(page.getByText("Management is unavailable or requires verified access.")).toBeVisible();
+  await page.getByRole("button", { name: "Sign in with saved access" }).click();
+  await expect(page.getByLabel("Description")).toBeVisible();
+}
 
 function compressedSceneWithTexture() {
   const directory = mkdtempSync(resolve(tmpdir(), "vrata-room-scene-"));
@@ -70,18 +94,8 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
   const roomApi = `${origin}/api/rooms/${roomId}`;
   const pageApi = `${origin}/api/v1/rooms/${roomId}`;
   const adminUrl = `${roomLink}/admin?lang=en`;
-  const enter = async (displayName: string) => {
-    const invite = await request.post(`${roomApi}/invites`, { headers: operator, data: { role: "member" } });
-    expect(invite.status()).toBe(201);
-    const inviteToken = new URL((await invite.json()).inviteLink).searchParams.get("invite");
-    const joined = await request.post(`${origin}/api/tokens/state`, {
-      data: { roomId, displayName, inviteToken, identityProtocolVersion: 2 }
-    });
-    expect(joined.status()).toBe(200);
-    return await joined.json() as { participantId: string; identityCredential: string; token: string };
-  };
-  const owner = await enter("Page owner");
-  const member = await enter("Page administrator");
+  const owner = await enterMember(request, roomId, "Page owner");
+  const member = await enterMember(request, roomId, "Page administrator");
   const assignedOwner = await request.post(`${roomApi}/owner/assign-first`, {
     headers: operator, data: { participantId: owner.participantId, expectedRevision: 0 }
   });
@@ -96,23 +110,13 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
   const other = await browser.newContext({ deviceScaleFactor: 0.25 });
   try {
     const administrator = await other.newPage();
-    const signIn = async (tab: Page, identityCredential: string) => {
-      await tab.addInitScript(({ roomId, identityCredential }) => {
-        sessionStorage.setItem(`vrata.identity.v2.${encodeURIComponent(roomId)}`, identityCredential);
-      }, { roomId, identityCredential });
-      await tab.goto(adminUrl);
-      await expect(tab.getByText("Management is unavailable or requires verified access.")).toBeVisible();
-      await tab.getByRole("button", { name: "Sign in with saved access" }).click();
-      await expect(tab.getByLabel("Description")).toBeVisible();
-    };
-
     const shell = await request.get(adminUrl);
     expect(shell.status()).toBe(200);
     expect(shell.headers()["x-robots-tag"]).toBe("noindex");
     expect(await shell.text()).toBe(await (await request.get(`${origin}/rooms/missing-page/admin`)).text());
     const entryRequests = observeRoomEntry(page);
-    await signIn(page, owner.identityCredential);
-    await signIn(administrator, member.identityCredential);
+    await signInManager(page, editableRoom, owner.identityCredential);
+    await signInManager(administrator, editableRoom, member.identityCredential);
 
     // A readable card opened in a fresh tab still leads a manager to administration.
     const freshCard = await other.newPage();
@@ -439,4 +443,65 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
   } finally {
     await other.close();
   }
+});
+
+test("a guest entering from the card sees the selected ZIP and then the original reference scene", async ({ page, browser, request }) => {
+  const { origin, adminToken } = fixture;
+  const operator = { "x-vrata-admin-token": adminToken };
+  const tenantId = "demo-tenant";
+  const response = await request.post(`${origin}/api/rooms`, {
+    headers: operator, data: { tenantId, templateId: "meeting-room-basic", name: "New meeting", pageVisibility: "public", visibility: "public" }
+  });
+  expect(response.status(), response.ok() ? undefined : await response.text()).toBe(201);
+  const room = await response.json() as RoomLinks;
+  const { roomId } = room;
+  const owner = await enterMember(request, roomId, "Scene owner");
+  const roomApi = `${origin}/api/rooms/${roomId}`;
+  const assigned = await request.post(`${roomApi}/owner/assign-first`, {
+    headers: operator, data: { participantId: owner.participantId, expectedRevision: 0 }
+  });
+  expect(assigned.status()).toBe(201);
+  const original = await request.get(`${roomApi}/manifest`, { headers: { authorization: `Bearer ${owner.token}` } });
+  expect(original.status()).toBe(200);
+  const { sceneBundle: { url: originalUrl, integrity } } = await original.json();
+  expect(integrity).toBeTruthy();
+
+  await signInManager(page, room, owner.identityCredential);
+  const library = page.locator(".room-page-scene-library");
+  await expect(library.getByText("Active scene: existing room scene")).toBeVisible();
+  const archive = roomScenePackage();
+  const hash = createHash("sha256").update(archive).digest("hex");
+  await library.getByLabel("Scene ZIP file").setInputFiles({ name: "scene.zip", mimeType: "application/zip", buffer: archive });
+  await library.getByRole("button", { name: "Upload scene version" }).click();
+  await expect(library.getByText("Scene version saved. The active scene is unchanged.")).toBeVisible();
+  const select = library.getByLabel("Scene version to activate");
+  const activate = library.getByRole("button", { name: "Activate scene version" });
+  await select.selectOption({ label: "Room library: v1" });
+  await activate.click();
+  await expect(library.getByText("Active scene: v1")).toBeVisible();
+  await page.reload();
+  await expect(library.getByText("Active scene: v1")).toBeVisible();
+
+  const visit = async (bundleUrl: string, checkBytes?: (tab: Page) => Promise<() => Promise<void>>) => {
+    const visitor = await browser.newPage({ deviceScaleFactor: 0.25 });
+    try {
+      const checkModel = await checkBytes?.(visitor);
+      await visitor.goto(`${room.aboutUrl}?lang=en`);
+      await expect(visitor.getByRole("link", { name: "Manage space" })).toBeHidden();
+      await visitor.getByRole("link", { name: "Enter space" }).click();
+      await completeGuestEntry(visitor, "Scene visitor");
+      await checkModel?.();
+      await expect.poll(() => visitor.evaluate(() => {
+        const debug = (window as Window & { __VRATA_DEBUG__?: { sceneBundleState?: string; sceneDebug?: { bundleUrl?: string } } }).__VRATA_DEBUG__;
+        return debug?.sceneBundleState === "loaded" ? debug.sceneDebug?.bundleUrl : null;
+      }), { timeout: 30_000 }).toBe(bundleUrl);
+    } finally { await visitor.close(); }
+  };
+  const archivePath = `${roomApi}/scene-files/${hash}`;
+  await visit(`${archivePath}/scene.json`, tab => observeSceneBytes(tab, `${archivePath}/scene.glb`, roomSceneModel()));
+  await select.selectOption({ label: "Original room scene" });
+  await activate.click();
+  await expect(library.getByText("Active scene: existing room scene")).toBeVisible();
+  await expect(library.getByRole("option", { name: "Original room scene" })).toHaveCount(0);
+  await visit(originalUrl);
 });

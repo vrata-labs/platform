@@ -131,6 +131,10 @@ test("the pinned admin module and standalone panel share reads, writes and uploa
   const directBody = await direct.text();
   expect(direct.status(), directBody).toBe(200);
   expect(JSON.parse(directBody).name).toBe("Embedded owner space");
+  const scenesUrl = `${host.origin}/cabinet/rooms/${roomId}/page-api/admin/scene-versions`;
+  const scenes = await request.get(scenesUrl);
+  expect(scenes.status()).toBe(200);
+  expect(await scenes.json()).toMatchObject({ uploadAllowed: false, binding: { restriction: "reference-template" } });
 
   await page.route(`${appOrigin}/**`, async route => {
     const { pathname, search } = new URL(route.request().url());
@@ -155,6 +159,7 @@ test("the pinned admin module and standalone panel share reads, writes and uploa
     await cabinetRoom(embedded, "owner");
     await expect(embedded.getByLabel("Description")).toBeVisible();
     await expect(embedded.getByRole("heading", { name: "Embedded owner space", exact: true })).toBeVisible();
+    await expect(embedded.getByLabel("Scene ZIP file")).toBeHidden();
 
     await page.getByLabel("Description").fill("Saved from standalone");
     await page.getByRole("button", { name: "Save settings" }).click();

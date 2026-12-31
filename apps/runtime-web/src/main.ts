@@ -8963,12 +8963,13 @@ async function main(): Promise<void> {
           const binding = await refreshRuntimeSceneBinding(apiBaseUrl, boot.roomId, roomStateAccessToken);
           return binding && {
             bundleUrl: binding.bundleUrl, integrity: binding.integrity,
+            requiredSurfaces: binding.requiredSurfaces,
             roomFile: binding.roomSceneFiles ? roomSceneSource(binding.bundleUrl, () => roomStateAccessToken) : undefined
           };
         }
       } : {}),
       integrity: boot.sceneIntegrity,
-      requiredSurfaces: boot.templateSurfaces,
+      requiredSurfaces: boot.roomSceneFiles ? undefined : boot.templateSurfaces,
       requestedCleanSceneMode,
       sceneFitEnabled,
       previousSceneDebug: debugState.sceneDebug,

@@ -43,7 +43,7 @@ export function roomSceneTransferDeadlineMs(bytes: number): number {
 }
 
 export function activeRoomSceneHash(room: RoomRecord): string | null {
-  return room.managed || referenceTemplateContract(room.templateSnapshot) ? null
+  return room.managed || room.sharedDemo || (!room.originalScene && referenceTemplateContract(room.templateSnapshot)) ? null
     : roomSceneHashFromManifestPath(room.roomId, room.sceneBundleUrl);
 }
 

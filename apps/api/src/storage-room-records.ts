@@ -177,7 +177,7 @@ function createRoomTemplateSnapshot(
       roomType: defaultRoomType(room.roomType),
       visibility: defaultRoomVisibility(room.visibility, room.roomType),
       guestAllowed: defaultGuestAllowed(room.guestAllowed, room.roomType),
-      sceneBundleUrl: room.sceneBundleUrl ?? null,
+      sceneBundleUrl: contract && room.originalScene ? room.originalScene.url : room.sceneBundleUrl ?? null,
       features: { ...room.features },
       theme: {
         primaryColor: room.theme?.primaryColor ?? "#5fc8ff",
@@ -218,6 +218,7 @@ export function mapRoomRow(row: {
   visibility?: RoomVisibility;
   remote_browser_url_policy?: unknown;
   scene_bundle_url: string | null;
+  original_scene?: RoomRecord["originalScene"] | null;
   features: RoomFeatures;
   asset_ids: string[];
   theme: { primaryColor: string; accentColor: string };
@@ -243,6 +244,7 @@ export function mapRoomRow(row: {
     visibility: defaultRoomVisibility(row.visibility, roomType),
     ...(row.remote_browser_url_policy === "public-https" ? { remoteBrowserUrlPolicy: row.remote_browser_url_policy } : {}),
     sceneBundleUrl: row.scene_bundle_url ?? undefined,
+    ...(row.original_scene ? { originalScene: row.original_scene } : {}),
     features: row.features,
     assetIds: row.asset_ids,
     theme: row.theme,

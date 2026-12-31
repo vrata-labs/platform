@@ -570,14 +570,28 @@ function roomScenePathFromManifest(manifest: RoomManifest, roomId: string): stri
   return path;
 }
 
+function validateReferenceScene(manifest: RoomManifest, roomArchive: boolean): void {
+  const snapshot = manifest.templateSnapshot;
+  if (!snapshot?.defaults) return;
+  const lock = snapshot.assetLock;
+  const integrity = manifest.sceneBundle?.integrity;
+  if (!lock || !manifest.sceneBundle?.url || snapshot.templateId !== manifest.template || snapshot.version !== manifest.templateVersion ||
+    (roomArchive ? integrity !== undefined
+      : integrity?.manifestSha256 !== lock.sceneManifest.sha256 || integrity?.assetSha256 !== lock.sceneAsset.sha256)) {
+    throw new Error("invalid_reference_room_manifest");
+  }
+}
+
 export async function refreshRuntimeSceneBinding(apiBaseUrl: string, roomId: string, sessionToken: string) {
   const manifest = await fetchRoomManifest(apiBaseUrl, roomId, sessionToken);
   if (manifest.privateScene || !manifest.sceneBundle) return null;
   const path = roomScenePathFromManifest(manifest, roomId);
+  validateReferenceScene(manifest, Boolean(path));
   return {
     bundleUrl: path ? new URL(path, apiBaseUrl).href : manifest.sceneBundle.url,
     integrity: manifest.sceneBundle.integrity,
-    roomSceneFiles: Boolean(path)
+    roomSceneFiles: Boolean(path),
+    requiredSurfaces: path ? undefined : manifest.templateSnapshot?.defaults?.surfaces
   };
 }
 
@@ -599,15 +613,7 @@ export async function bootRuntime(
   const accessDebug = accessResponse?.access ?? createRoomAccessDebugState("guest");
   const manifest = await fetchRoomManifest(apiBaseUrl, roomId, accessResponse?.token);
   const roomScenePath = roomScenePathFromManifest(manifest, roomId);
-  if (manifest.templateSnapshot?.defaults) {
-    const lock = manifest.templateSnapshot.assetLock;
-    const integrity = manifest.sceneBundle?.integrity;
-    if (!lock || !manifest.sceneBundle?.url || !integrity
-      || integrity.manifestSha256 !== lock.sceneManifest.sha256 || integrity.assetSha256 !== lock.sceneAsset.sha256
-      || manifest.templateSnapshot.templateId !== manifest.template || manifest.templateSnapshot.version !== manifest.templateVersion) {
-      throw new Error("invalid_reference_room_manifest");
-    }
-  }
+  validateReferenceScene(manifest, Boolean(roomScenePath));
   const personalState = manifest.roomType === "personal" && accessResponse?.token
     ? await fetchPersonalRoomState(apiBaseUrl, roomId, accessResponse.token).catch(() => ({}))
     : {};
@@ -634,7 +640,7 @@ export async function bootRuntime(
       templateLabel: manifest.templateSnapshot.label,
       templateSettings: manifest.templateSnapshot.defaults.settings,
       templateSurfaces: manifest.templateSnapshot.defaults.surfaces,
-      sceneReleaseId: manifest.templateSnapshot.assetLock?.sceneReleaseId
+      sceneReleaseId: roomScenePath ? undefined : manifest.templateSnapshot.assetLock?.sceneReleaseId
     } : {}),
     ...(manifest.sceneBundle?.integrity ? { sceneIntegrity: manifest.sceneBundle.integrity } : {}),
     sceneBundleUrl: manifest.privateScene ? new URL(`/api/rooms/${encodeURIComponent(roomId)}/delivery-descriptor`,apiBaseUrl).href

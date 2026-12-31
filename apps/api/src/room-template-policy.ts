@@ -1,5 +1,5 @@
 import { materializeReferenceTemplate, referenceTemplateContract, resolveLockedRoomTemplateAssetUrl, type PersonalRoomOwnerOptions } from "@vrata/templates";
-import { parseRoomTemplateSessionContext, type RoomTemplateSessionContext, type RoomTemplateVersionSnapshotV1, type RoomTemplateCatalogRecord } from "@vrata/shared-types";
+import { parseRoomTemplateSessionContext, roomSceneHashFromManifestPath, type RoomTemplateSessionContext, type RoomTemplateVersionSnapshotV1, type RoomTemplateCatalogRecord } from "@vrata/shared-types";
 import type { RoomRecord, Storage } from "./storage-contracts.js";
 import { templateVersionContentHash } from "./storage-room-records.js";
 
@@ -40,6 +40,28 @@ export function assertRoomTemplatePatch(room: RoomRecord, input: Partial<RoomRec
   }
   const allowUnownedPersonal = contract.defaults.roomType === "personal" && room.ownerParticipantId == null;
   materializeReferenceTemplate(contract, { ...input, ownerParticipantId: room.ownerParticipantId, sceneBundleUrl: undefined }, { allowUnownedPersonal });
+}
+
+export function referenceSceneLocked(room: RoomRecord): boolean {
+  return Boolean(referenceTemplateContract(room.templateSnapshot) && (room.managed || room.sharedDemo));
+}
+
+export function updateRoomScene(room: RoomRecord, selectedUrl: string | null, fromRoomPage: boolean): RoomRecord {
+  const reference = referenceTemplateContract(room.templateSnapshot);
+  if (reference && (!fromRoomPage || referenceSceneLocked(room)
+    || (selectedUrl !== null && !roomSceneHashFromManifestPath(room.roomId, selectedUrl)))) {
+    throw new Error("reference_scene_override_not_allowed");
+  }
+  const original = room.originalScene ?? { url: room.sceneBundleUrl ?? null };
+  // Null is a return to the saved scene (which may itself be absent).
+  const nextUrl = selectedUrl ?? original.url;
+  const originalScene = fromRoomPage && nextUrl !== original.url ? original : undefined;
+  if (nextUrl === (room.sceneBundleUrl ?? null) && originalScene === room.originalScene) return room;
+  const sceneBundleUrl = nextUrl ?? undefined;
+  return { ...room, sceneBundleUrl, originalScene, templateSnapshot: {
+    ...room.templateSnapshot,
+    roomConfig: { ...room.templateSnapshot.roomConfig, sceneBundleUrl: reference ? original.url : nextUrl }
+  } };
 }
 
 export async function resolveRoomTemplateCreate(storage: Pick<Storage, "listTemplates" | "getTemplateVersion">, input: Partial<RoomRecord>, options: PersonalRoomOwnerOptions = {}): Promise<{ input: Partial<RoomRecord>; version: RoomTemplateVersionSnapshotV1 }> {

@@ -730,7 +730,7 @@
       "parameters": [{ "$ref": "#/components/parameters/ReadRoomId" }],
       "patch": {
         "operationId": "bindRoomSceneVersion",
-        "summary": "Activate an exact library or catalog version for the next entry or reload",
+        "summary": "Activate an exact library or catalog version, or restore the original room scene",
         "description": "Custom rooms accept only a room-library version with current operator approval for the room, owner, bundle, version and archive digest. Missing approval returns 403 room_scene_approval_required, including for a rollback.",
         "security": [{ "RoomPageToken": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": {
@@ -739,7 +739,8 @@
             "expectedRevision": { "type": "string", "format": "uuid" },
             "expectedActive": { "$ref": "#/components/schemas/ActiveRoomScene" },
             "target": { "oneOf": [
-              { "$ref": "#/components/schemas/LibrarySceneChoice" }, { "$ref": "#/components/schemas/CatalogSceneChoice" }
+              { "$ref": "#/components/schemas/LibrarySceneChoice" }, { "$ref": "#/components/schemas/CatalogSceneChoice" },
+              { "type": "object", "additionalProperties": false, "required": ["source"], "properties": { "source": { "const": "original" } } }
             ] }
           }
         } } } },
@@ -1276,6 +1277,7 @@
         "properties": {
           "active": { "$ref": "#/components/schemas/ActiveRoomScene" },
           "revision": { "type": "string", "format": "uuid" },
+          "canRestoreOriginal": { "type": "boolean", "description": "True when an independent room has an original scene to restore, including no scene." },
           "restriction": { "enum": ["reference-template", "managed", "room-unavailable", null] }
         }
       },

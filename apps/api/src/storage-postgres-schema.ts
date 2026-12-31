@@ -10,9 +10,10 @@ export const DEFAULT_PERSONAL_STATE_JSON = '{}' as const;
 export async function installRoomPageSchema(client: PoolClient): Promise<void> {
   await client.query(`
     alter table rooms add column if not exists scene_binding_revision uuid not null default gen_random_uuid();
+    alter table rooms add column if not exists original_scene jsonb;
     create or replace function vrata_version_room_scene_binding() returns trigger language plpgsql as $$
     begin
-      if old.scene_bundle_url is distinct from new.scene_bundle_url then
+      if old.scene_bundle_url is distinct from new.scene_bundle_url or old.original_scene is distinct from new.original_scene then
         new.scene_binding_revision := gen_random_uuid();
       end if;
       return new;

@@ -16,6 +16,7 @@ import { parseBody } from "./request-body.js";
 import type { PageControlStorage } from "./room-page-controls.js";
 import type { SceneLibraryAuthority } from "./room-page-scene-library.js";
 import { activeRoomSceneHash, readVerifiedSceneArchive } from "./room-scene-files.js";
+import { referenceSceneLocked } from "./room-template-policy.js";
 import { fetchSceneManifest, resolveSceneMediaSurfaceUrl } from "./scene-media-surfaces.js";
 import type { SceneBundleRecord } from "./scene-bundle-storage.js";
 import type { RoomPageSource, RoomRecord, Storage } from "./storage-contracts.js";
@@ -49,26 +50,33 @@ export async function publishedPrivateScene(storage: PageControlStorage, room: R
   return room.managed?.kind === "custom" && id ? storage.getPrivateSceneVersion(room.tenantId, id) : null;
 }
 
+function selectedRoomScene(room: RoomRecord, catalog: SceneBundleRecord[], privateHash?: string): ActiveRoomScene {
+  const hash = privateHash ?? activeRoomSceneHash(room);
+  if (hash) return { source: "library", archiveSha256: hash };
+  const boundCatalog = catalog.find(item => item.publicUrl === room.sceneBundleUrl);
+  if (boundCatalog) return catalogChoice(boundCatalog);
+  return room.sceneBundleUrl || room.managed?.publishedVersionId ? { source: "legacy" } : null;
+}
+
 export async function readSceneBinding(storage: PageControlStorage, page: RoomPageSource, room: RoomRecord,
   items?: StoredRoomSceneVersion[]) {
   const custom = room.managed?.kind === "custom";
   const privateScene = await publishedPrivateScene(storage, room);
   const privateItems = custom ? items ?? await storage.listRoomSceneVersions(room.roomId, room.tenantId) : [];
-  const restriction: RoomSceneBinding["restriction"] = referenceTemplateContract(room.templateSnapshot) ? "reference-template"
+  const restriction: RoomSceneBinding["restriction"] = referenceSceneLocked(room) ? "reference-template"
     : custom && (!privateScene || room.managed?.status !== "active") ? "room-unavailable"
     : page.managed && !custom ? "managed"
     : !canEditRoomPage(room.roomId, page) ? "room-unavailable" : null;
-  const catalog = restriction || custom ? [] : await storage.listSceneBundles(true);
+  const catalog = restriction || custom || referenceTemplateContract(room.templateSnapshot) ? [] : await storage.listSceneBundles(true);
   const urlCounts = new Map<string, number>();
   for (const item of catalog) urlCounts.set(item.publicUrl, (urlCounts.get(item.publicUrl) ?? 0) + 1);
   const identifiable = catalog.filter(item => urlCounts.get(item.publicUrl) === 1);
-  const boundCatalog = identifiable.find(item => item.publicUrl === room.sceneBundleUrl);
-  const hash = privateItems.find(item => isPrivateSceneItem(privateScene, item))?.archiveSha256 ?? activeRoomSceneHash(room);
-  const active: ActiveRoomScene = hash ? { source: "library", archiveSha256: hash }
-    : boundCatalog ? catalogChoice(boundCatalog)
-    : room.sceneBundleUrl || room.managed?.publishedVersionId ? { source: "legacy" } : null;
+  const privateHash = privateItems.find(item => isPrivateSceneItem(privateScene, item))?.archiveSha256;
   return {
-    binding: { revision: await storage.roomSceneRevision(room.roomId), active, restriction },
+    binding: {
+      revision: await storage.roomSceneRevision(room.roomId), active: selectedRoomScene(room, identifiable, privateHash), restriction,
+      ...(!restriction && room.originalScene ? { canRestoreOriginal: true } : {})
+    },
     catalog: identifiable.filter(item => item.status !== "cleanup-ready").map(catalogChoice),
     records: identifiable, privateScene, privateItems
   };
@@ -96,7 +104,9 @@ function change(input: unknown): ChangeRoomScene | null {
   if (!value || Object.keys(value).length !== 3 || typeof value.expectedRevision !== "string"
     || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.expectedRevision)) return null;
   const expected = record(value.expectedActive);
-  const target = choice(value.target);
+  const selection = record(value.target);
+  const target = selection?.source === "original" && Object.keys(selection).length === 1
+    ? { source: "original" } as const : choice(selection);
   const expectedActive = expected?.source === "legacy" && Object.keys(expected).length === 1 ? { source: "legacy" } as const
     : choice(value.expectedActive);
   if (!target || (!expectedActive && value.expectedActive !== null)) return null;
@@ -218,7 +228,7 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
   if (catalogCheck === "unavailable") return reject(denied(503, "room_scene_unavailable"));
   const prepared = approval && archive ? await prepareRoomPrivateScene(approval, archive).catch(() => null) : null;
   if (approval && !prepared) return reject(denied(503, "room_scene_unavailable"));
-  const nextUrl = target.source === "library" ? roomSceneManifestPath(roomId, target.archiveSha256) : catalog!.publicUrl;
+  const nextUrl = target.source === "library" ? roomSceneManifestPath(roomId, target.archiveSha256) : catalog?.publicUrl ?? null;
   const outcome = await authorize(true, async (storage, page, actor, assertCurrent) => {
     const current = await storage.getRoom(roomId);
     if (!current) return null;
@@ -244,7 +254,8 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
         throw new PrivateSceneConflict();
       }
       await storage.recordPageChange(roomId, "scene-binding", "updated");
-      return { binding: { ...binding, active: target, revision: await storage.roomSceneRevision(roomId) }, actorId, changed: true };
+      return { binding: { ...binding, active: selectedRoomScene(current, records, prepared.archiveSha256),
+        revision: await storage.roomSceneRevision(roomId) }, actorId, changed: true };
     }
     if (privateScene || prepared) return denied(409, "room_scene_binding_conflict");
     if (target.source === "catalog") {
@@ -253,11 +264,16 @@ export async function bindRoomScene(request: IncomingMessage, response: ServerRe
         return denied(409, "room_scene_binding_conflict");
       }
     }
-    const changed = current.sceneBundleUrl !== nextUrl;
     const updated = await storage.setRoomSceneBundleUrl(current.tenantId, roomId, nextUrl, { revision: expectedRevision, assertCurrent });
     if (!updated) return denied(409, "room_scene_binding_conflict");
+    const revision = await storage.roomSceneRevision(roomId);
+    const changed = revision !== binding.revision;
     await storage.recordPageChange(roomId, "scene-binding", changed ? "updated" : "unchanged");
-    return { binding: { ...binding, active: target, revision: await storage.roomSceneRevision(roomId) }, actorId, changed };
+    const nextBinding: RoomSceneBinding = {
+      revision, active: selectedRoomScene(updated, records), restriction: null,
+      ...(updated.originalScene ? { canRestoreOriginal: true } : {})
+    };
+    return { binding: nextBinding, actorId, changed };
   }).catch(error => {
     if (error instanceof PrivateSceneConflict || (prepared && error?.code === "23505")) {
       return denied(409, "room_scene_binding_conflict");

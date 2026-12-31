@@ -4,13 +4,13 @@ import { extname } from "node:path";
 
 import { inspectRoomSceneZip } from "@vrata/asset-pipeline";
 import { MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type RoomSceneLibrary, type RoomSceneVersion } from "@vrata/shared-types";
-import { referenceTemplateContract } from "@vrata/templates";
 import sharp from "sharp";
 
 import { json } from "./http-responses.js";
 import { readBoundedUpload } from "./request-body.js";
 import type { PageControlEffect } from "./room-page-controls.js";
 import { privateSceneStatus, publishedPrivateScene, readSceneBinding } from "./room-page-scene-binding.js";
+import { referenceSceneLocked } from "./room-template-policy.js";
 import type { PrivateSceneVersion } from "./private-scene-release.js";
 import type { RoomPageSource, RoomRecord } from "./storage-contracts.js";
 import { canEditRoomPage } from "./storage-room-page-settings.js";
@@ -35,9 +35,7 @@ async function validateSceneImage(path: string, bytes: Buffer): Promise<void> {
 
 function libraryPolicy(roomId: string, page: RoomPageSource, room: RoomRecord | null) {
   const custom = room?.managed?.kind === "custom";
-  // A reference template locks the scene, so its library could never be bound;
-  // refusing uploads there keeps anonymous personal rooms from filling storage.
-  return { custom, uploadAllowed: !!room && !referenceTemplateContract(room.templateSnapshot)
+  return { custom, uploadAllowed: !!room && !referenceSceneLocked(room)
     && canEditRoomPage(roomId, page) && (!page.managed || custom) };
 }
 

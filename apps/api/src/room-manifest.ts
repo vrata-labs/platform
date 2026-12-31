@@ -41,7 +41,7 @@ export function createRoomManifestBuilder(storagePromise: Promise<Pick<Storage, 
         integrity:{manifestSha256:sceneFile.sha256,assetSha256:modelFile.sha256}}} : {}),
       sceneBundle: room.sceneBundleUrl ? { url: room.sceneBundleUrl,
         ...(roomArchiveSha256 ? { roomArchiveSha256 } : {}),
-        ...(contract ? { integrity: { manifestSha256: contract.assetLock.sceneManifest.sha256, assetSha256: contract.assetLock.sceneAsset.sha256 } } : {})
+        ...(contract && !roomArchiveSha256 ? { integrity: { manifestSha256: contract.assetLock.sceneManifest.sha256, assetSha256: contract.assetLock.sceneAsset.sha256 } } : {})
       } : undefined,
       realtime: {
         roomStateUrl: getDefaultRoomStateUrl(request)

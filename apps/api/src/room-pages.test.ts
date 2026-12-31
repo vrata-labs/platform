@@ -16,7 +16,7 @@ import type { IssuedRoomReadKey, RoomMonitor, RoomPageControls, RoomPageControlR
 import { readRoomSceneFile } from "@vrata/asset-pipeline";
 import {
   MAX_ROOM_SCENE_VERSIONS, MAX_ROOM_SCENE_ZIP_BYTES, roomSceneManifestPath,
-  type ActiveRoomScene, type RoomSceneBinding, type RoomSceneChoice, type RoomSceneLibrary, type RoomSceneVersion
+  type ActiveRoomScene, type RoomSceneBinding, type RoomSceneBindingTarget, type RoomSceneChoice, type RoomSceneLibrary, type RoomSceneVersion
 } from "@vrata/shared-types";
 import { createRoomIdentityCodec } from "@vrata/shared-types/identity-credential";
 import { createRoomSessionV2Codec } from "@vrata/shared-types/room-session-v2";
@@ -694,7 +694,7 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   const modelB = roomSceneManifestPath(roomId, hashB);
   const stateTokens = createRoomSessionV2Codec(secret);
   const runtimeToken = stateTokens.sign(owner);
-  const bind = (before: RoomSceneBinding, target: RoomSceneChoice, server = api, pageToken = token) =>
+  const bind = (before: RoomSceneBinding, target: RoomSceneBindingTarget, server = api, pageToken = token) =>
     apiRequest(server, `${path}/admin/scene-binding`, "PATCH", {
       expectedRevision: before.revision, expectedActive: before.active, target
     }, pageToken);
@@ -915,9 +915,104 @@ test("scene uploads validate ZIPs and commit private immutable versions under th
   await checkActive(targetA, modelA, archive);
   const monitor = await apiRequest(replica, `${path}/monitor`, "GET", undefined, token);
   assert.equal((await monitor.json() as RoomMonitor).configuration.sceneVersion, "v1");
+  const restored = await bind((await library()).binding, { source: "original" });
+  assert.equal(restored.status, 200);
+  const defaultBinding = await restored.json();
+  assert.deepEqual(defaultBinding.active, empty.binding.active);
+  assert.equal(defaultBinding.canRestoreOriginal, undefined);
+  assert.deepEqual(await manifestScene(), active);
+  assert.equal((await sceneRead(modelA)).status, 404);
+  assert.deepEqual(await (await bind(defaultBinding, { source: "original" })).json(), defaultBinding);
 
   assert.equal(await storage.deleteRoom(roomId), true);
   assert.equal((await pool.query("select 1 from room_scene_versions where room_id=$1", [roomId])).rowCount, 0);
+});
+
+test("a new independent reference room selects and restores an archive without changing its template or sibling", {
+  skip: !postgresUrl && "VRATA_TEST_POSTGRES_URL is not set", timeout: 120_000
+}, async t => {
+  const { storage, pool, start } = await postgresFixture(t);
+  const api = await start();
+  await storage.transitionReferenceTemplateCatalog("active");
+  await storage.identityProtocol.raise(2);
+  const roomId = "reference-scene-room";
+  const siblingId = "reference-scene-sibling";
+  const { roomLink } = await create(api, roomId, { pageVisibility: "public", visibility: "public" });
+  await create(api, siblingId, { pageVisibility: "public", visibility: "public" });
+  const scope = { tenantId, roomId };
+  const owner = await storage.roomIdentities.create({
+    ...scope, displayName: "Scene owner", baseRole: "member", provenance: { kind: "invite", inviteId: randomUUID(), role: "member" }
+  });
+  await storage.roomIdentities.assignFirstOwner(scope, operator, owner.participantId, 0);
+  const admin = `/api/v1/rooms/${roomId}/admin`;
+  const libraryPath = `${admin}/scene-versions`;
+  const bindingPath = `${admin}/scene-binding`;
+  const login = await apiRequest(api, `/api/v1/rooms/${roomId}/page-session`, "POST", {
+    identityCredential: createRoomIdentityCodec(secret).sign(owner)
+  });
+  assert.equal(login.status, 201);
+  const { token } = await login.json();
+  const guest = async (target: string) => {
+    const response = await apiRequest(api, "/api/tokens/state", "POST", {
+      roomId: target, displayName: "Guest", identityProtocolVersion: 2
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    return (await response.json()).token as string;
+  };
+  const manifest = async (target: string, credential: string) => {
+    const response = await apiRequest(api, `/api/rooms/${target}/manifest`, "GET", undefined, credential);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const original = await manifest(roomId, await guest(roomId));
+  const siblingGuest = await guest(siblingId);
+  const sibling = await manifest(siblingId, siblingGuest);
+  assert.deepEqual(original.sceneBundle, sibling.sceneBundle);
+  assert.ok(original.sceneBundle.integrity);
+  const archive = roomScenePackage();
+  const previous = await apiRequest(api, libraryPath, "GET", undefined, token);
+  const { binding: before, uploadAllowed } = await previous.json() as RoomSceneLibrary;
+  assert.equal(uploadAllowed, true);
+  const upload = await uploadScene(api, libraryPath, token, "v1", archive);
+  assert.equal(upload.status, 201, await upload.clone().text());
+  const { archiveSha256 } = await upload.json() as RoomSceneVersion;
+  const target = { source: "library", archiveSha256 } as const;
+  const bind = (binding: RoomSceneBinding, next: RoomSceneBindingTarget, credential = token) =>
+    apiRequest(api, bindingPath, "PATCH", { expectedRevision: binding.revision, expectedActive: binding.active, target: next }, credential);
+  const visit = await guest(roomId);
+  assert.equal((await uploadScene(api, libraryPath, visit, "v2", archive)).status, 404);
+  assert.equal((await bind(before, target, visit)).status, 404);
+  assert.equal((await bind(before, target, siblingGuest)).status, 404);
+  const set = await bind(before, target);
+  assert.equal(set.status, 200, await set.clone().text());
+  const chosen = await set.json() as RoomSceneBinding;
+  assert.equal(chosen.canRestoreOriginal, true);
+  assert.equal((await bind(before, { source: "original" })).status, 409);
+
+  // Repeat startup repair and inspect both the persisted baseline and the guest-facing selection.
+  await storage.init();
+  const modelPath = roomSceneManifestPath(roomId, archiveSha256);
+  const selected = await manifest(roomId, await guest(roomId));
+  assert.deepEqual(selected.templateSnapshot, original.templateSnapshot);
+  assert.deepEqual(selected.sceneBundle, { url: modelPath, roomArchiveSha256: archiveSha256 });
+  assert.deepEqual((await pool.query(
+    `select scene_bundle_url, template_snapshot #>> '{roomConfig,sceneBundleUrl}' as template_url from rooms where room_id=$1`, [roomId]
+  )).rows, [{ scene_bundle_url: modelPath, template_url: original.sceneBundle.url }]);
+  const glb = modelPath.replace(/scene\.json$/, "scene.glb");
+  const model = await apiRequest(api, glb, "GET", undefined, visit);
+  assert.equal(model.status, 200);
+  assert.deepEqual(Buffer.from(await model.arrayBuffer()), readRoomSceneFile(archive, "scene.glb"));
+  assert.equal((await apiRequest(api, glb, "GET", undefined, siblingGuest)).status, 404);
+  assert.deepEqual(await manifest(siblingId, siblingGuest), sibling);
+  const receipt = await bind(chosen, { source: "original" });
+  assert.equal(receipt.status, 200);
+  assert.deepEqual((await receipt.json()).active, before.active);
+  assert.deepEqual(await manifest(roomId, await guest(roomId)), original);
+  assert.equal((await apiRequest(api, glb, "GET", undefined, visit)).status, 404);
+  const administration = await apiRequest(api, admin, "GET", undefined, token);
+  assert.equal(administration.status, 200);
+  assert.equal((await administration.json()).role, "owner");
+  assert.equal(new URL(roomLink).pathname, `/rooms/${roomId}`);
 });
 
 test("previous API and candidate API complete a PostgreSQL rollback cycle without reviving room page access", {

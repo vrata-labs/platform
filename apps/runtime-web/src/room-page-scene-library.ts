@@ -1,6 +1,6 @@
 import {
   MAX_ROOM_SCENE_ZIP_BYTES, ROOM_SCENE_VERSION_PATTERN, type ChangeRoomScene,
-  type RoomSceneBinding, type RoomSceneChoice, type RoomSceneLibrary, type RoomSceneVersion
+  type RoomSceneBinding, type RoomSceneBindingTarget, type RoomSceneLibrary, type RoomSceneVersion
 } from "@vrata/shared-types";
 
 import { t, type MessageKey, type RuntimeLocale } from "./i18n/i18n.js";
@@ -110,11 +110,12 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
       return element;
     };
     const activeVersion = JSON.stringify(library?.binding.active);
-    const candidate = (label: string, value: RoomSceneChoice) => option(label, JSON.stringify(value));
+    const candidate = (label: string, value: RoomSceneBindingTarget) => option(label, JSON.stringify(value));
     select.replaceChildren(option(t("roomScenes.selectPrompt", {}, locale()), ""),
       ...(library?.items.filter(item => item.status === "validated" || item.status === "approved").map(item =>
         candidate(t("roomScenes.roomVersion", { version: item.version }, locale()), { source: "library", archiveSha256: item.archiveSha256 })) ?? []),
-      ...(library?.catalog.map(item => candidate(`${item.bundleId} / ${item.version}`, item)) ?? []));
+      ...(library?.catalog.map(item => candidate(`${item.bundleId} / ${item.version}`, item)) ?? []),
+      ...(library?.binding.canRestoreOriginal ? [candidate(t("roomScenes.original", {}, locale()), { source: "original" })] : []));
     const options = Array.from(select.options);
     for (const entry of options) if (entry.value === activeVersion) entry.disabled = true;
     const keep = options.some(entry => entry.value === previous && !entry.disabled);
@@ -207,7 +208,7 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
     try {
       const updated = await client.bindScene({
         expectedRevision: library.binding.revision, expectedActive: library.binding.active,
-        target: JSON.parse(select.value) as RoomSceneChoice
+        target: JSON.parse(select.value) as RoomSceneBindingTarget
       });
       if (attempt !== generation) return;
       library.binding = updated;

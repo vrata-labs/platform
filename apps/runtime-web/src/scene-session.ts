@@ -9,7 +9,9 @@ import type { RoomSceneFileFetch } from "./room-scene-source.js";
 import type { RoomTemplateSurface, SceneBundleIntegrity } from "@vrata/shared-types";
 import { assertTemplateSceneSurfaces } from "./template-layout.js";
 
-type SceneBinding = Pick<Parameters<typeof loadSceneBundle>[0], "bundleUrl" | "roomFile" | "integrity">;
+type SceneBinding = Pick<Parameters<typeof loadSceneBundle>[0], "bundleUrl" | "roomFile" | "integrity"> & {
+  requiredSurfaces?: RoomTemplateSurface[];
+};
 
 export interface SceneSessionResult {
   effects?: import("./scene-effects.js").SceneEffects;
@@ -81,7 +83,7 @@ export async function startSceneBundleSession(input: {
       return load(current);
     });
     candidateSceneRoot = loadedScene.group;
-    if (input.requiredSurfaces) assertTemplateSceneSurfaces(input.requiredSurfaces, loadedScene.manifest.mediaSurfaces);
+    if (binding.requiredSurfaces) assertTemplateSceneSurfaces(binding.requiredSurfaces, loadedScene.manifest.mediaSurfaces);
     const effectiveCleanSceneMode = input.requestedCleanSceneMode || loadedScene.manifest.renderMode === "clean";
     input.applySceneMaterialDebugMode(loadedScene.group);
     const renderProfileStartedAt = performance.now();

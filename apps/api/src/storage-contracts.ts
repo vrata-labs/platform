@@ -177,6 +177,7 @@ export interface RoomRecord {
   visibility?: RoomVisibility;
   remoteBrowserUrlPolicy?: RemoteBrowserUrlPolicy;
   sceneBundleUrl?: string;
+  originalScene?: { url: string | null };
   features: RoomFeatures;
   assetIds: string[];
   theme?: {
@@ -601,7 +602,7 @@ export interface Storage extends IntegrationStore {
   /** Absent in every tenant, floor 1, unbound; grants nothing on a persisted room. */
   withLegacyVirtualRoomEffect<T>(roomId: string, options: VirtualRoomEffectOptions,
     effect: (scoped: VirtualRoomEffectStorage) => Promise<T>): Promise<T>;
-  setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string, guard?: RoomSceneBindingGuard): Promise<RoomRecord | null>;
+  setRoomSceneBundleUrl(tenantId: string, roomId: string, sceneBundleUrl: string | null, guard?: RoomSceneBindingGuard): Promise<RoomRecord | null>;
   readRoomSceneArchive(roomId: string, tenantId: string, archiveSha256: string): Promise<Buffer | null>;
   getPersonalRoomState(tenantId: string, roomId: string): Promise<RoomPersonalState | null>;
   updatePersonalRoomState(tenantId: string, roomId: string, state: RoomPersonalState): Promise<RoomPersonalState | null>;

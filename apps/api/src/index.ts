@@ -1469,7 +1469,7 @@ function roomResponseRecord(request: IncomingMessage, room: RoomRecord): RoomRec
   const actor = resolveControlPlaneActor(request);
   const record = { ...room };
   Reflect.deleteProperty(record, "currentOwnerParticipantId");
-  const { personalState, remoteBrowserUrlPolicy, ...metadata } = record;
+  const { personalState, remoteBrowserUrlPolicy, originalScene: _originalScene, ...metadata } = record;
   if (actor.ok && actor.actor.actorType === "admin-token") {
     return { ...metadata, personalState, ...(room.managed ? {} : { remoteBrowserUrlPolicy: remoteBrowserUrlPolicy ?? "allowlist" }) };
   }
@@ -3763,7 +3763,8 @@ async function handleApiRequest(request: IncomingMessage, response: ServerRespon
       metrics.roomsDisabledTotal += 1;
       clearRoomPresence(roomId);
     }
-    json(response, 200, { ...updated, ...roomLinks(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
+    const { originalScene: _originalScene, ...metadata } = updated;
+    json(response, 200, { ...metadata, ...roomLinks(updated.roomId, request), manifest: await buildManifest(updated.roomId, request, updated) });
     return;
   }
 
