@@ -6,8 +6,14 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 import { roomSceneModel, roomScenePackage } from "../../apps/api/src/testing/room-scene-package";
+import { installFunctionalFrameBudget } from "./functional-frame-budget";
 import { completeGuestEntry } from "./guest-entry";
+import { assignTrainerParts, expectTrainerState, observeTrainerParts, pickTrainerPart } from "./plugin-apps-local";
+import { assemblyArchive } from "./plugin-apps-scene";
+import { assertDenied, bearer, buildClientExample, pluginPath, privateHttp, sha256 } from "./plugin-author-scenarios";
+import { act, uploadThroughUi } from "./plugin-author-ui";
 import { observeRoomEntry, observeSceneBytes } from "./room-pages-observation";
+import { enableLocalPlugins } from "./room-plugin-fixture";
 import { startReferenceTemplateFixture } from "./reference-template-fixture";
 
 type RoomLinks = { roomId: string; roomLink: string; aboutUrl: string };
@@ -70,7 +76,7 @@ test.beforeAll(async () => {
     identityProtocol: 2,
     extraEnv: origin => ({ RUNTIME_BASE_URL: origin, FEATURE_AVATARS: "false", PRESENCE_TTL_MS: "6000" }),
     async beforeCatalogActivation(origin, adminToken) {
-      // Retained rooms can select their own scenes; new reference rooms lock their model.
+      // Exercise the retained scene contract alongside rooms from the active catalog.
       const created = await fetch(`${origin}/api/rooms`, {
         method: "POST",
         headers: { "x-vrata-admin-token": adminToken, "content-type": "application/json" },
@@ -445,8 +451,11 @@ test("room managers edit the card and gallery without VR, and stale or revoked t
   }
 });
 
-test("a guest entering from the card sees the selected ZIP and then the original reference scene", async ({ page, browser, request }) => {
+test("the owner configures a trainer on a selected ZIP and a guest can use it from the room card", async ({ page, browser, request }) => {
+  test.setTimeout(240_000);
   const { origin, adminToken } = fixture;
+  await enableLocalPlugins(fixture.schema);
+  const trainer = await buildClientExample(origin, "local-trainer");
   const operator = { "x-vrata-admin-token": adminToken };
   const tenantId = "demo-tenant";
   const response = await request.post(`${origin}/api/rooms`, {
@@ -469,39 +478,94 @@ test("a guest entering from the card sees the selected ZIP and then the original
   await signInManager(page, room, owner.identityCredential);
   const library = page.locator(".room-page-scene-library");
   await expect(library.getByText("Active scene: existing room scene")).toBeVisible();
-  const archive = roomScenePackage();
-  const hash = createHash("sha256").update(archive).digest("hex");
-  await library.getByLabel("Scene ZIP file").setInputFiles({ name: "scene.zip", mimeType: "application/zip", buffer: archive });
-  await library.getByRole("button", { name: "Upload scene version" }).click();
-  await expect(library.getByText("Scene version saved. The active scene is unchanged.")).toBeVisible();
+  await uploadThroughUi(page, trainer);
+  const entry = page.locator(`.room-plugin-author-entry[data-plugin-id="${trainer.pluginId}"]`);
+  const approval = entry.locator('[data-role="approval"]');
+  await entry.locator('[data-read-role="guest"]').check();
+  await expect(entry.getByText("Cannot enable: check resources", { exact: false })).toBeVisible();
+  await expect(approval).toBeDisabled();
+
+  const archive = await assemblyArchive("assembly");
+  const replacement = await assemblyArchive("assembly", -1.7);
+  const scenePath = (scene: typeof archive) => `${roomApi}/scene-files/${sha256(scene.zip)}`;
+  const upload = async (version: string, buffer: Buffer) => {
+    await library.getByLabel("Version number").fill(version);
+    await library.getByLabel("Scene ZIP file").setInputFiles({ name: `${version}.zip`, mimeType: "application/zip", buffer });
+    await library.getByRole("button", { name: "Upload scene version" }).click();
+    await expect(library.getByText("Scene version saved. The active scene is unchanged.")).toBeVisible();
+  };
+  await upload("v1", archive.zip);
+  await upload("v2", replacement.zip);
   const select = library.getByLabel("Scene version to activate");
   const activate = library.getByRole("button", { name: "Activate scene version" });
-  await select.selectOption({ label: "Room library: v1" });
-  await activate.click();
-  await expect(library.getByText("Active scene: v1")).toBeVisible();
+  const chooseScene = async (option: string, label: string) => {
+    await select.selectOption({ label: option });
+    await activate.click();
+    await expect(library.getByText(`Active scene: ${label}`, { exact: true })).toBeVisible();
+  };
+  await chooseScene("Room library: v1", "v1");
   await page.reload();
   await expect(library.getByText("Active scene: v1")).toBeVisible();
+  await entry.locator('[data-read-role="guest"]').check();
+  await assignTrainerParts(entry);
+  await approval.check();
+  await act(page, entry, "enable", "Behavior enabled");
 
-  const visit = async (bundleUrl: string, checkBytes?: (tab: Page) => Promise<() => Promise<void>>) => {
-    const visitor = await browser.newPage({ deviceScaleFactor: 0.25 });
+  const visit = async (bundleUrl: string, plugin: "available" | "incompatible" | "disabled", scene?: typeof archive) => {
+    const visitor = await browser.newPage({ viewport: { width: 800, height: 500 }, deviceScaleFactor: .4 });
     try {
-      const checkModel = await checkBytes?.(visitor);
+      await installFunctionalFrameBudget(visitor);
+      await observeTrainerParts(visitor);
+      const checkModel = scene && await observeSceneBytes(visitor, `${scenePath(scene)}/scene.glb`, scene.model);
       await visitor.goto(`${room.aboutUrl}?lang=en`);
       await expect(visitor.getByRole("link", { name: "Manage space" })).toBeHidden();
       await visitor.getByRole("link", { name: "Enter space" }).click();
+      const admission = visitor.waitForResponse(response => new URL(response.url()).pathname === "/api/tokens/state" && response.ok());
+      void admission.catch(() => undefined);
       await completeGuestEntry(visitor, "Scene visitor");
+      const session = await (await admission).json();
+      expect(session.role).toBe("guest");
+      await expect(visitor.locator("#room-plugin-author")).toBeHidden();
       await checkModel?.();
       await expect.poll(() => visitor.evaluate(() => {
         const debug = (window as Window & { __VRATA_DEBUG__?: { sceneBundleState?: string; sceneDebug?: { bundleUrl?: string } } }).__VRATA_DEBUG__;
         return debug?.sceneBundleState === "loaded" ? debug.sceneDebug?.bundleUrl : null;
       }), { timeout: 30_000 }).toBe(bundleUrl);
+      if (plugin === "available") {
+        await expectTrainerState(visitor, 0, "Select a part to install.");
+        await pickTrainerPart(visitor, "bearing");
+        await expectTrainerState(visitor, 1, "Select the next part.");
+        assertDenied(await privateHttp(origin, pluginPath(roomId, "packages?schemaVersion=2"), "POST", bearer(session.token), trainer.bytes),
+          403, "plugin_author_forbidden");
+      } else {
+        const runtime = await privateHttp(origin, pluginPath(roomId, "runtime?schemaVersion=2&publicInputs=1"), "GET", bearer(session.token));
+        expect(runtime.status).toBe(200);
+        const { bindings } = runtime.json<{ bindings: unknown[] }>();
+        if (plugin === "disabled") expect(bindings).toEqual([]);
+        else expect(bindings).toMatchObject([{ pluginId: trainer.pluginId, available: false }]);
+        await expect(visitor.locator("#room-plugin-panels")).toBeEmpty();
+      }
     } finally { await visitor.close(); }
   };
-  const archivePath = `${roomApi}/scene-files/${hash}`;
-  await visit(`${archivePath}/scene.json`, tab => observeSceneBytes(tab, `${archivePath}/scene.glb`, roomSceneModel()));
-  await select.selectOption({ label: "Original room scene" });
-  await activate.click();
-  await expect(library.getByText("Active scene: existing room scene")).toBeVisible();
+  await visit(`${scenePath(archive)}/scene.json`, "available", archive);
+  await chooseScene("Room library: v2", "v2");
+  await expect(entry.getByText(`Scene SHA-256: ${sha256(replacement.zip)}`, { exact: true })).toBeVisible();
+  // Both scenes expose the same IDs; those names do not attest the replacement objects.
+  for (const resource of ["bearing", "moveBearing", "shaft", "moveShaft"]) {
+    await expect(entry.locator(`[data-resource="${resource}"]`)).toHaveValue("");
+  }
+  await expect(approval).toBeDisabled();
+  await visit(`${scenePath(replacement)}/scene.json`, "incompatible", replacement);
+  await act(page, entry, "disable", "Behavior disabled");
+  await chooseScene("Room library: v1", "v1");
+  await visit(`${scenePath(archive)}/scene.json`, "disabled");
+  await expect(entry.getByText(`Scene SHA-256: ${sha256(archive.zip)}`, { exact: true })).toBeVisible();
+  await expect(approval).not.toBeChecked();
+  await approval.check();
+  await act(page, entry, "enable", "Behavior enabled");
+  await visit(`${scenePath(archive)}/scene.json`, "available");
+
+  await chooseScene("Original room scene", "existing room scene");
   await expect(library.getByRole("option", { name: "Original room scene" })).toHaveCount(0);
-  await visit(originalUrl);
+  await visit(originalUrl, "incompatible");
 });

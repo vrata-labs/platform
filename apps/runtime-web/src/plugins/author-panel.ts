@@ -140,10 +140,13 @@ export function createRoomPluginAuthorPanel(input: Elements & {
     }
     if (!current.local) {
       const assignments: Record<string, number> = {};
-      for (const ref of previous?.resources ?? []) {
-        const index = policy.targets.findIndex(target => target.capability === ref.capability
-          && target.hostResource === ref.hostResource && target.property === ref.property);
-        if (index >= 0) assignments[ref.logicalName] = index;
+      // Resource names can be reused by an unrelated archive.
+      if (previous?.sceneContentHash && previous.sceneContentHash === policy.scene?.contentHash) {
+        for (const ref of previous.resources) {
+          const index = policy.targets.findIndex(target => target.capability === ref.capability
+            && target.hostResource === ref.hostResource && target.property === ref.property);
+          if (index >= 0) assignments[ref.logicalName] = index;
+        }
       }
       for (const ref of previous?.catalogRefs ?? []) {
         const index = [...policy.publicTargets ?? [], ...policy.serverTargets ?? []].findIndex(target =>

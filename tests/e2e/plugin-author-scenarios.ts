@@ -357,7 +357,7 @@ type CliSummary = { ok: boolean; command: string; artifactSha256?: string; entry
 export type ExternalArtifact = { bytes: Buffer; artifactSha256: string; entrySha256: string; pluginId: string; version: string; capabilities: string[] };
 
 type ExampleName = "local-trainer" | "public-chart" | "chess" | "machine" | "vodohod";
-export async function buildClientExample(request: APIRequestContext, name: ExampleName) {
+export async function buildClientExample(request: APIRequestContext | string, name: ExampleName) {
   const { bytes, version } = await downloadRelease(request);
   const author = await createExternalAuthorProject(bytes, version);
   try { return await author.buildExample(name); }

@@ -15,7 +15,8 @@ export class RoomSceneError extends Error {
   constructor(readonly status: number, readonly code?: string, readonly issues: string[] = []) { super(code); }
 }
 
-export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibraryClient, locale: () => RuntimeLocale, onDenied: () => void) {
+export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibraryClient, locale: () => RuntimeLocale,
+  onDenied: () => void, onSceneChanged: () => void) {
   root.innerHTML = `
     <h2 tabindex="-1" data-label="roomScenes.title"></h2>
     <p data-label="roomScenes.policy" hidden></p>
@@ -220,6 +221,7 @@ export function mountRoomSceneLibrary(root: HTMLElement, client: RoomSceneLibrar
         }
       }
       notice = "roomScenes.applied";
+      onSceneChanged();
     } catch (error) {
       if (attempt !== generation) return;
       if (error instanceof RoomSceneError && error.status === 409) {
