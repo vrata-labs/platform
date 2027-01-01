@@ -104,7 +104,6 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
   const controlsRoot = find<HTMLElement>(".room-page-controls");
   const sceneRoot = find<HTMLElement>(".room-page-scene-library");
   const pluginRoot = find<HTMLElement>(".room-page-plugins");
-  const scenes = mountRoomSceneLibrary(sceneRoot, client, () => locale, protectedAccessDenied);
   const controls = mountRoomPageControls(controlsRoot, client, () => locale, () => load(true, true),
     error => error instanceof RoomPageAdminError ? error.status : null);
   const monitor = mountRoomPageMonitor(monitorRoot, client, () => locale, error => {
@@ -116,6 +115,7 @@ export function mountRoomPageAdmin(container: HTMLElement, client: RoomPageAdmin
     onAccessDenied: protectedAccessDenied,
     changed: () => { void monitor.load(); }
   });
+  const scenes = mountRoomSceneLibrary(sceneRoot, client, () => locale, protectedAccessDenied, plugins.refresh);
 
   function editablePage(admin: RoomAdmin | null) {
     return admin?.capabilities.includes("page:write") ? admin.page : null;

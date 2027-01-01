@@ -222,4 +222,15 @@ export async function runMachine(browser: Browser, fixture: RoomPluginOrigin,
     expect(viewer.commands).toHaveLength(0);
     previous = current;
   }
+  await openMeetingPanel(a, "room");
+  const entry = a.locator(`.room-plugin-author-entry[data-plugin-id="${artifact.pluginId}"]`);
+  await act(a, entry, "disable", "Behavior disabled");
+  await expect(entry.getByText(/new instance with fresh state/)).toBeVisible();
+  await expect(entry.locator('[data-resource="shaft"]')).toBeDisabled();
+  const approval = entry.locator('[data-role="approval"]');
+  await expect(approval).not.toBeChecked();
+  await approval.check();
+  await act(a, entry, "enable", "Behavior enabled");
+  await shows(a, 0);
+  await shows(b, 0);
 }

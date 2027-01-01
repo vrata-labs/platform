@@ -19,16 +19,20 @@ export type RoomSceneChoice =
 
 export type ActiveRoomScene = RoomSceneChoice | { source: "legacy" } | null;
 
+export type RoomSceneBindingTarget = RoomSceneChoice | { source: "original" };
+
 export type RoomSceneBinding = {
   revision: string;
   active: ActiveRoomScene;
   restriction: "reference-template" | "managed" | "room-unavailable" | null;
+  canRestoreOriginal?: boolean;
+  originalArchiveSha256?: string;
 };
 
 export type ChangeRoomScene = {
   expectedRevision: string;
   expectedActive: ActiveRoomScene;
-  target: RoomSceneChoice;
+  target: RoomSceneBindingTarget;
 };
 
 export type RoomSceneVersion = {
@@ -41,6 +45,7 @@ export type RoomSceneVersion = {
 
 export type RoomSceneLibrary = {
   uploadAllowed: boolean;
+  canDeleteUnused?: boolean;
   items: RoomSceneVersion[];
   binding: RoomSceneBinding;
   catalog: Extract<RoomSceneChoice, { source: "catalog" }>[];

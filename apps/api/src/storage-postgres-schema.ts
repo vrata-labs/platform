@@ -10,16 +10,97 @@ export const DEFAULT_PERSONAL_STATE_JSON = '{}' as const;
 export async function installRoomPageSchema(client: PoolClient): Promise<void> {
   await client.query(`
     alter table rooms add column if not exists scene_binding_revision uuid not null default gen_random_uuid();
+    alter table rooms add column if not exists original_scene jsonb;
+    alter table rooms add column if not exists reference_scene_archive_url text;
+    alter table rooms add column if not exists reference_scene_surfaces jsonb;
+    alter table rooms add column if not exists personal_scene_tenant_quota boolean not null default false;
+    create or replace function vrata_guard_room_catalog_scene() returns trigger language plpgsql as $$
+    declare
+      candidate_url text;
+      has_catalog_match boolean;
+      has_available_match boolean;
+    begin
+      for candidate_url in
+        select distinct url from unnest(array[new.scene_bundle_url, new.original_scene->>'url']) as candidate(url)
+          where url is not null and (tg_op = 'INSERT' or
+            (url is distinct from old.scene_bundle_url and url is distinct from old.original_scene->>'url'))
+          order by url
+      loop
+        -- Status changes take the conflicting row lock before checking room references.
+        -- pg_dump can restore data with an empty search_path.
+        execute format($query$
+          select count(*) > 0, coalesce(bool_or(status is distinct from 'cleanup-ready'), false)
+          from (select status from %I.scene_bundles where public_url = $1 order by bundle_id, version for share) versions
+        $query$, tg_table_schema) into has_catalog_match, has_available_match using candidate_url;
+        if has_catalog_match and not has_available_match then
+          raise exception 'scene_bundle_version_unavailable' using errcode = '23514';
+        end if;
+      end loop;
+      return new;
+    end;
+    $$;
+    create or replace trigger guard_room_catalog_scene before insert or update of scene_bundle_url, original_scene on rooms
+      for each row execute function vrata_guard_room_catalog_scene();
+    create or replace function vrata_guard_catalog_cleanup() returns trigger language plpgsql as $$
+    declare
+      still_bound boolean;
+    begin
+      -- Also protect references when the previous API writes status during a rollback.
+      execute format($query$
+        select exists(select 1 from %I.rooms where scene_bundle_url = $1 or original_scene->>'url' = $1)
+      $query$, tg_table_schema) into still_bound using old.public_url;
+      if still_bound then
+        raise exception 'scene_bundle_version_still_bound' using errcode = '23514';
+      end if;
+      return new;
+    end;
+    $$;
+    create or replace trigger guard_catalog_cleanup before update of status on scene_bundles
+      for each row when (new.status = 'cleanup-ready' and old.status is distinct from new.status)
+      execute function vrata_guard_catalog_cleanup();
     create or replace function vrata_version_room_scene_binding() returns trigger language plpgsql as $$
     begin
-      if old.scene_bundle_url is distinct from new.scene_bundle_url then
+      if old.scene_bundle_url is distinct from new.scene_bundle_url or old.original_scene is distinct from new.original_scene then
         new.scene_binding_revision := gen_random_uuid();
       end if;
       return new;
     end;
     $$;
-    create or replace trigger version_room_scene_binding before update of scene_bundle_url on rooms
+    create or replace trigger version_room_scene_binding before update of scene_bundle_url, original_scene on rooms
       for each row execute function vrata_version_room_scene_binding();
+    create or replace function vrata_version_reference_scene_binding() returns trigger language plpgsql as $$
+    begin
+      new.scene_binding_revision := gen_random_uuid();
+      return new;
+    end;
+    $$;
+    create or replace trigger version_reference_scene_binding before update of reference_scene_archive_url, reference_scene_surfaces on rooms
+      for each row when (old.reference_scene_archive_url is distinct from new.reference_scene_archive_url
+          or old.reference_scene_surfaces is distinct from new.reference_scene_surfaces)
+      execute function vrata_version_reference_scene_binding();
+    create or replace function vrata_revoke_room_scene_plugin_bindings() returns trigger language plpgsql as $$
+    begin
+      execute format($query$
+        with next_revision as (
+          update %1$I.room_plugin_state s set revision = s.revision + 1
+          where s.tenant_id = $1 and s.room_id = $2 and exists (
+            select 1 from %1$I.room_plugin_bindings b where b.tenant_id = s.tenant_id and b.room_id = s.room_id
+              and b.enabled and b.descriptor #>> '{scene,contentHash}' is not null
+          )
+          returning tenant_id, room_id, revision
+        )
+        update %1$I.room_plugin_bindings b set enabled = false, generation = r.revision, binding_revision = r.revision
+        from next_revision r where b.tenant_id = r.tenant_id and b.room_id = r.room_id
+          and b.enabled and b.descriptor #>> '{scene,contentHash}' is not null
+      $query$, tg_table_schema) using old.tenant_id, old.room_id;
+      return new;
+    end;
+    $$;
+    create or replace trigger revoke_room_scene_plugin_bindings
+      after update of scene_bundle_url, reference_scene_archive_url on rooms for each row
+      when (coalesce(old.reference_scene_archive_url, old.scene_bundle_url)
+        is distinct from coalesce(new.reference_scene_archive_url, new.scene_bundle_url))
+      execute function vrata_revoke_room_scene_plugin_bindings();
     create table if not exists room_page_settings (
       room_id text primary key references rooms(room_id) on delete cascade,
       visibility text not null check (visibility in ('public', 'authenticated')),
@@ -375,8 +456,8 @@ export async function ensurePostgresStorageSchema(client: PoolClient, installRoo
     create or replace trigger version_room_browser_policy before update of remote_browser_url_policy, visibility, status, disabled_at, session_control on rooms
       for each row execute function vrata_version_room_browser_policy();
   `);
-  await installRoomExtensions(client);
   await client.query(`alter table scene_bundles add column if not exists status text not null default 'active'`);
+  await installRoomExtensions(client);
   await client.query(`alter table scene_bundles add column if not exists is_current boolean not null default true`);
   await client.query(`alter table scene_bundles add column if not exists schema_version integer`);
   await client.query(`alter table scene_bundles add column if not exists entry_scene text`);

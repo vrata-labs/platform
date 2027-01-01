@@ -79,7 +79,8 @@ export function createPostgresRoomPluginAdapter(pool: Pool, now = Date.now,
     },
     transaction: (scope, operation, options) => roomFenceTransaction(pool, { lockTimeoutMs: options?.lockTimeoutMs }, async (client, checkAlive) => {
       // Admission, quotas, CAS, room deletion and authority transitions share the authoritative parent lock.
-      const parent = await client.query(`select room_type,status,disabled_at,session_control,scene_bundle_url,media_incarnation,
+      const parent = await client.query(`select room_type,status,disabled_at,session_control,
+        coalesce(reference_scene_archive_url,scene_bundle_url) as scene_bundle_url,media_incarnation,
         exists(select 1 from integration_rooms m where m.room_id=r.room_id and m.kind='demo-instance') as demo
         from rooms r where tenant_id=$1 and room_id=$2 ${options?.readOnly ? "for share" : "for update"}`, [scope.tenantId, scope.roomId]);
       if (!parent.rowCount) throw new RoomPluginStorageError("room_not_found");

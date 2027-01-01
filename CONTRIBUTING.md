@@ -17,7 +17,7 @@ Vrata is preparing for a public `0.1` beta. Contributions should keep the projec
 - Run `pnpm typecheck`.
 - Run `pnpm build`.
 - Run `pnpm test`.
-- Run `pnpm test:e2e` when runtime or user-facing behavior changes.
+- Run the affected browser specs with `pnpm test:e2e --workers=1 <specs>` for runtime or user-facing changes. Run the full local suite before a release, when the impact cannot be bounded, or when requested. Required CI and staging checks still apply.
 - Run `pnpm test:e2e:gpu tests/e2e/seat-marker-visual.spec.ts` on a host with a GPU before publishing changes to seating, avatars, seat markers or scene rendering (see Hardware Rendering below).
 - Run `docker compose --env-file infra/docker/.env.selfhost.example -f infra/docker/compose.selfhost.yml config` when self-host compose or env files change.
 

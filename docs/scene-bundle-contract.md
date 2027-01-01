@@ -11,6 +11,8 @@ For product-quality scene authoring and validator thresholds, see `docs/scene-te
 - Meaning: absolute or relative URL to `scene.json`
 - Compatibility: optional; rooms without `sceneBundle` continue using the built-in fallback scene
 
+An original reference scene includes `sceneBundle.integrity` with the pinned manifest and model hashes. A ZIP selected from a room library uses `sceneBundle.roomArchiveSha256` and a protected room URL instead. A reference ZIP may omit media surfaces for an object-only scene. When it declares surfaces, it must match the template's IDs and aspect ratios; the template still controls which media object types each surface accepts.
+
 ## Bundle layout
 
 ```text
@@ -190,9 +192,11 @@ Each entry describes one runtime-visible surface:
 - `frontFace`: exactly `"local-positive-z"`; `THREE.PlaneGeometry` local +Z is the interactive/rendered front face.
 - `input`: `{ enabled, maxDistanceM }`, where `enabled` is boolean and `maxDistanceM` is a positive finite near-contact distance used by XR pencil/plane-point input. It does not limit controller or pointer ray reach.
 
-All numeric values must be finite. Physical and pixel dimensions must be positive. A new F3 `mediaSurfaces` array must be non-empty and contain exactly one surface with `surfaceId: "debug-main"` for current runtime compatibility. Duplicate ids are invalid in every format.
+All numeric values must be finite. Physical and pixel dimensions must be positive. A new F3 `mediaSurfaces` array must be non-empty and contain exactly one `debug-main` surface in rooms without a reference layout. A room ZIP selected for a reference template instead uses the template's exact surface IDs and aspect ratios. Surfaces with a required aspect ratio must declare both pixel dimensions. Duplicate IDs are invalid in every format.
 
 If `mediaSurfaces` is omitted, scene loading fails, or scene bundles are disabled, the runtime keeps the built-in fallback layout with the main wall screen, whiteboard wall, and laptop screen. If `mediaSurfaces` is present, only those scene-declared physical meshes are selectable, visible in media-surface diagnostics, and eligible for surface input. A logical room-state surface without corresponding scene geometry does not alias to `debug-main`.
+
+A reference room ZIP that omits `mediaSurfaces` inherits physical planes from the pinned template manifest. At selection, the API verifies the source manifest hash and saves the inherited planes with the room binding. The runtime can then use the selected ZIP and those planes without fetching the original manifest again.
 
 #### Deprecated legacy v1 form
 

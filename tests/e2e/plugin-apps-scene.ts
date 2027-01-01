@@ -11,7 +11,7 @@ import type { RoomPluginOrigin } from "./room-plugin-fixture";
 
 type FixtureModel = "assembly" | "machine" | "motion";
 
-async function assemblyArchive(mode: FixtureModel) {
+export async function assemblyArchive(mode: FixtureModel, bearingX = -1.4) {
   const machine = mode === "machine", moving = mode === "motion";
   const { Document, NodeIO } = createRequire(resolve("packages/asset-pipeline/package.json"))("@gltf-transform/core");
   const { TorusGeometry, CylinderGeometry, BoxGeometry } = createRequire(resolve("apps/runtime-web/package.json"))("three");
@@ -22,7 +22,7 @@ async function assemblyArchive(mode: FixtureModel) {
   const parts = moving ? [
     { id: "model", node: "Model", x: -1, geometry: new BoxGeometry(1.2, .24, .45), color: [.1, .5, .9, 1] }
   ] : [
-    { id: "bearing", node: "Bearing", x: -1.4, geometry: new TorusGeometry(.4, .14, 16, 48), color: [.25, .6, .95, 1] },
+    { id: "bearing", node: "Bearing", x: bearingX, geometry: new TorusGeometry(.4, .14, 16, 48), color: [.25, .6, .95, 1] },
     { id: "shaft", node: "Shaft", x: 1.4, geometry: new CylinderGeometry(.25, .25, 1, 32).rotateX(Math.PI / 2), color: [.95, .6, .2, 1] }
   ];
   for (const { node, x, geometry, color } of parts) {
@@ -69,14 +69,15 @@ async function assemblyArchive(mode: FixtureModel) {
       ? { id, node, actions: [], properties: { clip: "s" }, clip: `${node}Turn` }
       : { id, node, actions: ["pick"], properties: { position: "m" } })
   };
-  return createStoredZip([{ name: "scene.json", content: JSON.stringify(manifest) },
-    { name: "scene.glb", content: Buffer.from(await new NodeIO().writeBinary(doc)) }]);
+  const model = Buffer.from(await new NodeIO().writeBinary(doc));
+  const zip = createStoredZip([{ name: "scene.json", content: JSON.stringify(manifest) }, { name: "scene.glb", content: model }]);
+  return { zip, model };
 }
 
 type Scenario = FixtureModel | "profile-plain" | "profile-anchor" | "profile-external";
 
-// The reference catalog permits no new rooms with an editable scene. Use
-// only our disabled Wave 2 fixtures, seeded before catalog activation.
+// Shared staging scenarios reuse their own disabled Wave 2 fixtures, seeded
+// before catalog activation, rather than modifying reference rooms.
 export async function prepareAssemblyRoom({ origin, adminToken }: RoomPluginOrigin, scenario: Scenario,
   cleanup: Array<() => Promise<unknown>>) {
   const roomId = `qa-legacy-plugin-${scenario}-${test.info().retry}`;
@@ -89,7 +90,7 @@ export async function prepareAssemblyRoom({ origin, adminToken }: RoomPluginOrig
     templateId: "meeting-room-basic", templateVersion: "0.1.0", roomType: "standard", status: "disabled" });
   const mode = scenario === "profile-external" ? "motion" :
     scenario === "profile-anchor" || scenario === "profile-plain" ? "machine" : scenario;
-  const archive = await assemblyArchive(mode);
+  const { zip: archive } = await assemblyArchive(mode);
   if (metadata.currentOwnerParticipantId) {
     expect(metadata.sceneBundleUrl).toBe(roomSceneManifestPath(roomId, sha256(archive)));
   }

@@ -53,10 +53,14 @@ Errors:
 | Personal owner replacement | 409 / `personal_room_owner_immutable` |
 
 Existing legacy rooms remain editable with their pinned version and scene URL.
-Reference PATCH changes permitted room settings and the snapshot's `roomConfig`
-projection only. It cannot replace the version-owned policy or scene. Runtime
-verifies scene manifest and self-contained GLB bytes before parsing/rendering;
-checksum or required-surface failures show an explicit fallback diagnostic.
+Generic room PATCH changes permitted room settings and the snapshot's `roomConfig`
+projection only. In independent rooms, the owner or a delegated administrator can
+choose a validated room-library ZIP in [room settings](room-pages-api.md#библиотека-моделей).
+The template's files and policy stay pinned. Runtime checks their hashes and required
+surfaces when the original scene is used; for a selected ZIP it reads files only
+through the authenticated room archive route. An older reader continues using
+the original scene; the archive selection is retained for a later upgrade to a
+reader that supports it.
 
 ## Self-host assets
 

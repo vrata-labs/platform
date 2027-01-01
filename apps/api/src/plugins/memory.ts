@@ -8,6 +8,7 @@ import { createRoomPluginAccess } from "./access.js";
 import { assertPluginIdentityFloor, pluginSessionRoles } from "./access-policy.js";
 import type { RoomEffectActor } from "../identity/effect-write-guard.js";
 import { assertManagedAccessWindow } from "../identity/authority.js";
+import type { RoomRecord } from "../storage-contracts.js";
 import type { RoomPluginAuthorActor } from "./access-contracts.js";
 import type { RoomMonitorChange } from "@vrata/shared-types";
 
@@ -17,7 +18,7 @@ interface MemoryRoomPlugins extends RoomPluginRoomState {
 }
 interface MemoryRoomLock { tail: Promise<void>; readers: Set<Promise<void>>; writers: number }
 
-export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId: string; sceneBundleUrl?: string } | undefined,
+export function createMemoryRoomPlugins(getRoom: (roomId: string) => Pick<RoomRecord, "tenantId" | "sceneBundleUrl" | "referenceSceneArchiveUrl"> | undefined,
   access?: { minimum(): number; pluginSchemaVersion?(): RoomPluginSchemaVersion;
     check(actor: RoomPluginAuthorActor, author: boolean, server: boolean): string | void | RoomEffectActor; now(): number;
     roomInstance?(roomId: string): string | undefined;
@@ -26,21 +27,29 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
   const rooms = new Map<string, MemoryRoomPlugins>();
   const locks = new Map<string, MemoryRoomLock>();
   const key = (scope: RoomPluginScope) => JSON.stringify([scope.tenantId, scope.roomId]);
+  async function withLock<T>(id: string, readOnly: boolean | undefined, operation: () => T | Promise<T>): Promise<T> {
+    const lock = locks.get(id) ?? { tail: Promise.resolve(), readers: new Set<Promise<void>>(), writers: 0 };
+    locks.set(id, lock);
+    // Readers share the preceding writer fence; writers wait for all already-admitted readers.
+    const previous = readOnly ? lock.tail : Promise.all([lock.tail, ...lock.readers]).then(() => undefined);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    if (readOnly) lock.readers.add(held);
+    else { lock.writers++; lock.tail = previous.then(() => held); }
+    await previous;
+    try { return await operation(); }
+    finally {
+      release();
+      if (readOnly) lock.readers.delete(held);
+      else lock.writers--;
+      if (!lock.readers.size && !lock.writers) locks.delete(id);
+    }
+  }
   const repository: RoomPluginRepository = {
     async readRevision(scope) { return rooms.get(key(scope))?.revision ?? 0; },
     async transaction(scope, operation, options) {
       const id = key(scope);
-      const lock = locks.get(id) ?? { tail: Promise.resolve(), readers: new Set<Promise<void>>(), writers: 0 };
-      locks.set(id, lock);
-      // Reads share the preceding writer fence. A later writer waits for all already-admitted reads,
-      // and reads admitted behind that writer wait for it, preserving queue order without starvation.
-      const previous = options?.readOnly ? lock.tail : Promise.all([lock.tail, ...lock.readers]).then(() => undefined);
-      let release!: () => void;
-      const held = new Promise<void>(resolve => { release = resolve; });
-      if (options?.readOnly) lock.readers.add(held);
-      else { lock.writers++; lock.tail = previous.then(() => held); }
-      await previous;
-      try {
+      return withLock(id, options?.readOnly, async () => {
         let pluginSchemaVersion: RoomPluginSchemaVersion | undefined;
         let sessionRoles: RoomPluginTransaction["sessionRoles"];
         const roomInstance = access?.roomInstance?.(scope.roomId);
@@ -80,7 +89,10 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
           supportsRoomExecution: async generation => generation === null,
           roomInstance,
           get managedCutoffMs() { return access?.managedWindow?.(scope.roomId)?.cutoffMs; },
-          get sceneBundleUrl() { return getRoom(scope.roomId)?.sceneBundleUrl; },
+          get sceneBundleUrl() {
+            const room = getRoom(scope.roomId);
+            return room?.referenceSceneArchiveUrl ?? room?.sceneBundleUrl;
+          },
           state,
           ...(pluginSchemaVersion !== undefined ? { pluginSchemaVersion } : {}),
           actorId: actorId ?? undefined,
@@ -161,18 +173,29 @@ export function createMemoryRoomPlugins(getRoom: (roomId: string) => { tenantId:
         if (!options?.readOnly) rooms.set(id, structuredClone(data));
         if (pageChange) access?.recordPageChange?.(scope.roomId, pageChange);
         return structuredClone(result);
-      } finally {
-        release();
-        if (options?.readOnly) lock.readers.delete(held);
-        else lock.writers--;
-        if (!lock.readers.size && !lock.writers) locks.delete(id);
-      }
+      });
     }
   };
   return {
     storage: createRoomPluginStorage(repository),
     access: createRoomPluginAccess(repository, access?.now),
     repository,
+    withSceneChange<T>(scope: RoomPluginScope, write: (revokeBindings: () => void) => T): Promise<T> {
+      const id = key(scope);
+      return withLock(id, false, () => write(() => {
+        const data = rooms.get(id);
+        const boundToScene = [...(data?.bindings.values() ?? [])]
+          .filter(binding => binding.enabled && binding.descriptor?.scene?.contentHash);
+        if (!data || !boundToScene.length) return;
+        if (data.revision >= Number.MAX_SAFE_INTEGER) throw new RoomPluginStorageError("plugin_revision_exhausted");
+        const revision = ++data.revision;
+        for (const binding of boundToScene) {
+          binding.enabled = false;
+          binding.generation = revision;
+          binding.bindingRevision = revision;
+        }
+      }));
+    },
     countEnabled(scope: RoomPluginScope): number {
       const data = rooms.get(key(scope));
       if (!data) return 0;

@@ -61,6 +61,79 @@ test("scene resource GLBs: runtime resolves the same active nodes and tracks as 
   }
 });
 
+test("redirected glTF supports both resource locations and reports missing textures for the selected scene", async t => {
+  const { model } = sceneResourceCases().find(item => item.name === "mesh generates target name")!;
+  const bytes = Buffer.from(model);
+  const binaryOffset = 20 + bytes.readUInt32LE(12);
+  const gltf = JSON.parse(bytes.toString("utf8", 20, binaryOffset));
+  gltf.buffers[0].uri = "scene.bin";
+  const manifestUrl = "https://example.com/room/scene.json";
+  const requestedModel = new URL("scene.gltf", manifestUrl).href;
+  const redirectedModel = "https://example.com/assets/scene.gltf";
+  const resolvedTexture = new URL("paint.png", redirectedModel).href;
+  const requestedTexture = new URL("paint.png", requestedModel).href;
+  const textured = structuredClone(gltf);
+  textured.images = [{ uri: "paint.png" }];
+  textured.textures = [{ source: 0 }];
+  textured.materials = [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }];
+  textured.meshes[0].primitives[0].material = 0;
+  for (const { name, bufferModels, texture, missing, requests } of [
+    { name: "complete redirected scene", bufferModels: [redirectedModel], texture: "none", missing: [], requests: 3 },
+    { name: "late error from the abandoned attempt", bufferModels: [requestedModel], texture: "late", missing: [], requests: 6 },
+    { name: "working redirected scene with a missing texture", bufferModels: [redirectedModel], texture: "missing", missing: [resolvedTexture], requests: 6 },
+    { name: "old base supplies the missing texture", bufferModels: [redirectedModel, requestedModel], texture: "legacy", missing: [], requests: 6 }
+  ]) {
+    await t.test(name, { timeout: 5000 }, async t => {
+      let startFallback!: () => void;
+      const fallbackStarted = new Promise<void>(resolve => { startFallback = resolve; });
+      if (texture !== "none") {
+        Object.assign(globalThis, {
+          self: globalThis,
+          async createImageBitmap(blob: Blob) {
+            if (!blob.size) throw new Error("Missing texture bytes");
+            return { width: 1, height: 1 };
+          }
+        });
+        t.after(() => {
+          Reflect.deleteProperty(globalThis, "self");
+          Reflect.deleteProperty(globalThis, "createImageBitmap");
+        });
+      }
+      const fetch = t.mock.method(globalThis, "fetch", async (input: string | Request) => {
+        const url = input instanceof Request ? input.url : input;
+        if (url === manifestUrl) {
+          const manifest = Response.json({
+            schemaVersion: 1, sceneId: "redirect", label: "Redirect", source: "fixture", glbPath: "scene.gltf", spawnPoints: []
+          });
+          Object.defineProperty(manifest, "url", { value: manifestUrl });
+          return manifest;
+        }
+        if (url === requestedModel) {
+          const asset = Response.json(texture === "none" ? gltf : textured);
+          Object.defineProperty(asset, "url", { value: redirectedModel });
+          return asset;
+        }
+        if (url === resolvedTexture && texture === "late") await fallbackStarted;
+        if (url === requestedTexture && texture !== "missing") {
+          startFallback();
+          // Let the first attempt record its delayed 404 before the fallback finishes.
+          await new Promise<void>(resolve => setImmediate(resolve));
+          return new Response("paint");
+        }
+        if (!bufferModels.some(base => url === new URL("scene.bin", base).href)) return new Response(null, { status: 404 });
+        const buffer = new Response(new Uint8Array(bytes.subarray(binaryOffset + 8)));
+        // Three.js implements browser ProgressEvent handling when a body stream is present.
+        Object.defineProperty(buffer, "body", { value: undefined });
+        return buffer;
+      });
+      const loaded = await loadSceneBundle({ bundleUrl: manifestUrl });
+      assert.equal(loaded.group.getObjectsByProperty("name", "Part_1").length, 2);
+      assert.deepEqual(loaded.missingAssets, missing);
+      assert.equal(fetch.mock.callCount(), requests);
+    });
+  }
+});
+
 test("GLB progress arrives before the response body finishes and read failures still reject", { timeout: 5000 }, async () => {
   const originalFetch = globalThis.fetch;
   let stream!: ReadableStreamDefaultController<Uint8Array>;

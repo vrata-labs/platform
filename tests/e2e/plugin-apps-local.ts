@@ -1,4 +1,4 @@
-import { expect, type Browser, type BrowserContext, type Page } from "playwright/test";
+import { expect, type Browser, type BrowserContext, type Locator, type Page } from "playwright/test";
 import { completeGuestEntry } from "./guest-entry";
 import { openMeetingPanel } from "./meeting-tools-acceptance";
 import { type buildClientExample, pluginPath } from "./plugin-author-scenarios";
@@ -6,6 +6,17 @@ import { act, uploadThroughUi } from "./plugin-author-ui";
 import { prepareAssemblyRoom } from "./plugin-apps-scene";
 import { type RoomPluginOrigin, enterPluginRoom } from "./room-plugin-fixture";
 
+export async function observeTrainerParts(page: Page) {
+  await page.addInitScript(() => {
+    const tools = new EventTarget();
+    (window as any).__THREE_DEVTOOLS__ = tools;
+    tools.addEventListener("observe", e => {
+      const scene = (e as CustomEvent).detail;
+      if (scene.isScene) (window as any).partOffsets = () =>
+        ["Bearing", "Shaft"].map(name => scene.getObjectByName(name)?.position.x);
+    });
+  });
+}
 
 function observe(roomId: string) {
   let active = false, requests = 0, messages = 0, sockets = 0;
@@ -19,15 +30,7 @@ function observe(roomId: string) {
   });
   return {
     async prepare(context: BrowserContext, page: Page) {
-      await context.addInitScript(() => {
-        const tools = new EventTarget();
-        (window as any).__THREE_DEVTOOLS__ = tools;
-        tools.addEventListener("observe", e => {
-          const scene = (e as CustomEvent).detail;
-          if (scene.isScene) (window as any).partOffsets = () =>
-            ["Bearing", "Shaft"].map(name => scene.getObjectByName(name)?.position.x);
-        });
-      });
+      await observeTrainerParts(page);
       page.on("websocket", socket => {
         if (active) requests++;
         if (new URL(socket.url()).searchParams.get("roomId") !== roomId) return;
@@ -80,14 +83,14 @@ function observe(roomId: string) {
   };
 }
 
-async function state(page: Page, count: number, feedback: string) {
+export async function expectTrainerState(page: Page, count: number, feedback: string) {
   const panel = page.locator("#room-plugin-panels");
   await expect(panel).toContainText(`Installed: ${count}/2`, { timeout: 30_000 });
   await expect(panel).toContainText(feedback);
   await expect.poll(() => page.evaluate(() => (window as any).partOffsets?.())).toEqual([count >= 1 ? 0 : -1.4, count === 2 ? 0 : 1.4]);
 }
 
-async function pick(page: Page, part: "bearing" | "shaft") {
+export async function pickTrainerPart(page: Page, part: "bearing" | "shaft") {
   const close = page.locator("#meeting-panel-close");
   if (await close.isVisible()) await close.click();
   const canvas = page.locator("#scene > canvas").first();
@@ -102,6 +105,14 @@ async function button(page: Page, name: string) {
   await page.locator("#room-plugin-panels").getByRole("button", { name }).click();
 }
 
+export async function assignTrainerParts(entry: Locator) {
+  for (const part of ["bearing", "shaft"]) {
+    await entry.locator(`[data-resource="${part}"]`).selectOption({ label: `node:${part} · pick` });
+    const move = `move${part[0].toUpperCase()}${part.slice(1)}`;
+    await entry.locator(`[data-resource="${move}"]`).selectOption({ label: `node:${part} · position` });
+  }
+}
+
 export async function runLocal(browser: Browser, fixture: RoomPluginOrigin,
   artifact: Awaited<ReturnType<typeof buildClientExample>>, cleanup: Array<() => Promise<unknown>>) {
   const roomId = await prepareAssemblyRoom(fixture, "assembly", cleanup);
@@ -112,11 +123,7 @@ export async function runLocal(browser: Browser, fixture: RoomPluginOrigin,
   await uploadThroughUi(a, artifact);
   const entry = a.locator(`.room-plugin-author-entry[data-plugin-id="${artifact.pluginId}"]`);
   for (const role of ["host", "member"]) await entry.locator(`[data-read-role="${role}"]`).check();
-  for (const part of ["bearing", "shaft"]) {
-    await entry.locator(`[data-resource="${part}"]`).selectOption({ label: `node:${part} · pick` });
-    const move = `move${part[0].toUpperCase()}${part.slice(1)}`;
-    await entry.locator(`[data-resource="${move}"]`).selectOption({ label: `node:${part} · position` });
-  }
+  await assignTrainerParts(entry);
   await entry.locator('[data-role="approval"]').check();
   await act(a, entry, "enable", "Behavior enabled");
   const learnerBrowser = await browser.browserType().launch();
@@ -125,39 +132,39 @@ export async function runLocal(browser: Browser, fixture: RoomPluginOrigin,
   cleanup.unshift(() => member.context.close());
   const b = member.page;
   const initial = "Select a part to install.", next = "Select the next part.";
-  await state(a, 0, initial);
-  await state(b, 0, initial);
+  await expectTrainerState(a, 0, initial);
+  await expectTrainerState(b, 0, initial);
   first.start(host.session.participantId);
   second.start(member.session.participantId);
-  await pick(a, "bearing");
-  await state(a, 1, next);
-  await pick(b, "shaft");
-  await state(b, 0, "Wrong order");
+  await pickTrainerPart(a, "bearing");
+  await expectTrainerState(a, 1, next);
+  await pickTrainerPart(b, "shaft");
+  await expectTrainerState(b, 0, "Wrong order");
   await button(b, "Hint");
-  await state(b, 0, "Fit the bearing");
-  await state(a, 1, next);
-  await pick(b, "bearing");
-  await state(b, 1, next);
-  await pick(b, "shaft");
-  await state(b, 2, "Assembly complete.");
-  await state(a, 1, next);
+  await expectTrainerState(b, 0, "Fit the bearing");
+  await expectTrainerState(a, 1, next);
+  await pickTrainerPart(b, "bearing");
+  await expectTrainerState(b, 1, next);
+  await pickTrainerPart(b, "shaft");
+  await expectTrainerState(b, 2, "Assembly complete.");
+  await expectTrainerState(a, 1, next);
   // Keep the completed assembly across a real lease refresh before resetting.
   // The full exercise and next attempt use more than ten SDK calls per burst.
   const completedAt = performance.now();
   await second.checkRenewal(b);
   await expect.poll(() => performance.now() - completedAt).toBeGreaterThanOrEqual(1000);
-  await state(b, 2, "Assembly complete.");
+  await expectTrainerState(b, 2, "Assembly complete.");
   await button(b, "Reset assembly");
-  await state(b, 0, initial);
-  await state(a, 1, next);
-  await pick(b, "bearing");
-  await state(b, 1, next);
+  await expectTrainerState(b, 0, initial);
+  await expectTrainerState(a, 1, next);
+  await pickTrainerPart(b, "bearing");
+  await expectTrainerState(b, 1, next);
   await second.checkRenewal(b);
   second.stop();
   try { await b.reload(); } catch { throw new Error("trainer_reload_failed"); }
   await completeGuestEntry(b, "Learner");
-  await state(b, 0, initial);
-  await state(a, 1, next);
+  await expectTrainerState(b, 0, initial);
+  await expectTrainerState(a, 1, next);
   await first.checkRenewal(a);
   first.stop();
 }

@@ -217,10 +217,15 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
             throw new RoomPluginStorageError("plugin_capability_approval_required");
           }
         }
-        // The installer cannot attest a state transfer. Require explicit removal
-        // before starting another generation of the same in-memory application.
+        // A disabled, scene-bound room application can restart with the exact
+        // approved settings. Start a new instance; there is no state transfer.
+        const restartsRoomApplication = previous && !previous.enabled && previous.packageId === value.packageId
+          && descriptor?.scene && previous.descriptor?.scene && descriptor.channels.length > 0
+          && descriptor.channels.every(channel => channel.owner === "room")
+          && bindingDescriptorSha256(previous.descriptor) === bindingDescriptorSha256(descriptor)
+          && isDeepStrictEqual(previous.config, config);
         if (!options.bindingPolicy && input.enabled && previous &&
-            (previous.descriptor?.channels.length || descriptor?.channels.length)) {
+            (previous.descriptor?.channels.length || descriptor?.channels.length) && !restartsRoomApplication) {
           throw new RoomPluginStorageError("plugin_invalid_binding");
         }
         if (input.enabled && descriptor?.resources.some(ref => ref.access === "write" && bindings.some(other =>
@@ -233,7 +238,8 @@ export function createRoomPluginStorage(repository: RoomPluginRepository, option
         }
         const nextRevision = advance(tx);
         await tx.saveBinding({ ...owned, packageId: value.packageId, pluginId, version: value.version, artifactSha256: value.artifactSha256,
-          bindingId: previous?.bindingId ?? randomUUID(), generation: nextRevision, bindingRevision: nextRevision,
+          bindingId: input.enabled && restartsRoomApplication ? randomUUID() : previous?.bindingId ?? randomUUID(),
+          generation: nextRevision, bindingRevision: nextRevision,
           enabled: input.enabled, approvedCapabilities: capabilities, config, ...(descriptor ? { descriptor } : {}) });
         await tx.saveState();
         return snapshot(tx);

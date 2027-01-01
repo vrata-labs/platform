@@ -547,7 +547,8 @@ test("Memory validates room grants and delivers both modules for raw negative-ze
 for (const backend of ["Memory", "PostgreSQL"]) {
   test(`${backend} fences plugin commands, subscriptions and private outcomes against the original session`,
     { skip: backend === "PostgreSQL" && skipPostgres }, async t => {
-      const pool = backend === "PostgreSQL" ? (await createIsolatedPostgres(fn => t.after(fn))).pool : undefined;
+      const fixtureDatabase = backend === "PostgreSQL" ? await createIsolatedPostgres(fn => t.after(fn)) : undefined;
+      const pool = fixtureDatabase?.pool;
       const storage = pool ? new PostgresStorage(pool) : new MemoryStorage();
       if (storage instanceof PostgresStorage) await storage.init();
       await storage.identityProtocol.raise(2);
@@ -560,6 +561,17 @@ for (const backend of ["Memory", "PostgreSQL"]) {
       });
       const { tenantId, roomId } = personal.room;
       const scope = { tenantId, roomId };
+      const selectScene = async (hash: string) => {
+        const revision = storage instanceof MemoryStorage ? await storage.roomSceneRevision(roomId)
+          : (await pool!.query<{ scene_binding_revision: string }>(
+            "select scene_binding_revision from rooms where room_id = $1", [roomId]
+          )).rows[0]!.scene_binding_revision;
+        const selected = await storage.setRoomSceneBundleUrl(tenantId, roomId, roomSceneManifestPath(roomId, hash), {
+          revision, assertCurrent() {}
+        });
+        assert.ok(selected);
+      };
+      await selectScene(RW_FIXTURE_SCENE_HASH);
       const owner = { actorType: "room-session" as const, proof: personal.identity, expiresAtSeconds: Math.floor(Date.now() / 1000) + 60 };
       const member = await storage.roomIdentities.create({ ...scope, displayName: "Player", baseRole: "member",
         provenance: { kind: "invite", inviteId: randomUUID(), role: "member" } });
@@ -633,22 +645,30 @@ for (const backend of ["Memory", "PostgreSQL"]) {
       policy = { ...policy, currentScene: null };
       await request(initial, command, 403);
       policy = trustedPolicy(descriptor);
-      // Pause after the session check, before acquiring the room lock, so the first assignment wins.
-      let entered!: () => void;
-      const waiting = new Promise<void>(resolve => { entered = resolve; });
-      let resume!: () => void;
-      const gate = new Promise<void>(resolve => { resume = resolve; });
-      const delayed = isolatedBindingWriter({ ...repository, async transaction(...args) {
-        entered();
-        await gate;
-        return repository.transaction(...args);
-      } }, () => policy);
-      const pause = t.mock.method(storage.roomPluginAccess, "server", delayed.server);
-      const queued = request(initial, command, 403);
-      await waiting;
-      const assigned = await storage.roomAdministrators.execute(owner, { type: "assign", participantId, expectedRevision: 0 })
-        .finally(() => { pause.mock.restore(); resume(); });
-      await queued;
+      // Pause after session validation, before authorization under the room lock.
+      async function changeWhileCommandIsQueued<T>(session: typeof initial, change: () => Promise<T>): Promise<T> {
+        let entered!: () => void;
+        const waiting = new Promise<void>(resolve => { entered = resolve; });
+        let resume!: () => void;
+        const gate = new Promise<void>(resolve => { resume = resolve; });
+        const delayed = isolatedBindingWriter({ ...repository, async transaction(...args) {
+          entered();
+          await gate;
+          return repository.transaction(...args);
+        } }, () => policy);
+        const pause = t.mock.method(storage.roomPluginAccess, "server", delayed.server);
+        const queued = request(session, command, 403);
+        try {
+          await Promise.race([waiting, queued.then(() => assert.fail("command did not reach the room lock"))]);
+          return await change();
+        } finally {
+          pause.mock.restore();
+          resume();
+          await queued;
+        }
+      }
+      const assigned = await changeWhileCommandIsQueued(initial, () =>
+        storage.roomAdministrators.execute(owner, { type: "assign", participantId, expectedRevision: 0 }));
       assert.ok(assigned.type === "assign");
       const delegated = await verify();
       assert.equal(delegated.authority.revision, initial.authority.revision);
@@ -680,6 +700,38 @@ for (const backend of ["Memory", "PostgreSQL"]) {
       assert.equal(restored.role, renewed.role);
       await request(renewed, command, 403);
       await request(restored, command, 200);
+      await changeWhileCommandIsQueued(restored, async () => {
+        const nextHash = "e".repeat(64);
+        if (!fixtureDatabase) return selectScene(nextHash);
+        const { pool, schema } = fixtureDatabase;
+        const client = await pool.connect();
+        try {
+          await client.query("begin");
+          await client.query("select set_config('search_path', '', true)");
+          const rooms = `"${schema}".rooms`;
+          const revision = async () => (await client.query<{ scene_binding_revision: string }>(
+            `select scene_binding_revision from ${rooms} where room_id = $1`, [roomId]
+          )).rows[0]!.scene_binding_revision;
+          const before = await revision();
+          const setOriginal = () => client.query(`update ${rooms} set original_scene = $2::jsonb where room_id = $1`,
+            [roomId, JSON.stringify({ url: roomSceneManifestPath(roomId, RW_FIXTURE_SCENE_HASH) })]);
+          await setOriginal();
+          const after = await revision();
+          assert.notEqual(after, before);
+          await setOriginal();
+          assert.equal(await revision(), after);
+          await client.query(`update ${rooms} set scene_bundle_url = $2 where room_id = $1`,
+            [roomId, roomSceneManifestPath(roomId, nextHash)]);
+          await client.query("commit");
+        } finally {
+          await client.query("rollback").finally(() => client.release());
+        }
+      });
+      const afterSceneChange = await storage.roomPlugins.readBindings(scope);
+      const revokedBinding = afterSceneChange.bindings.find(item => item.bindingId === target.bindingId)!;
+      assert.equal(revokedBinding.enabled, false);
+      assert.ok(revokedBinding.generation > target.generation);
+      await request(restored, command, 403);
       await storage.roomIdentities.revoke(scope, identityId, member.authEpoch);
       await request(restored, reset, 403);
       await request(restored, subscribe, 403);

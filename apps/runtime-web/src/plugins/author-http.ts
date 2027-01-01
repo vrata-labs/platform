@@ -22,6 +22,7 @@ export interface RoomPluginAuthorBinding {
   descriptor?: {
     channels?: LocalPluginChoice["channels"];
     readRoles: string[];
+    sceneContentHash?: string;
     resources: Array<LocalPluginTarget & { logicalName: string }>;
     catalogRefs?: Array<ReturnType<typeof publicTarget> & { logicalName: string }>;
   };
@@ -99,6 +100,7 @@ function policy(raw: unknown): LocalPluginPolicy {
 function assignment(raw: unknown) {
   const value = record(raw);
   if (!Array.isArray(value.resources)) invalid();
+  const contentHash = value.scene == null ? undefined : record(value.scene).contentHash;
   const catalogRefs = Array.isArray(value.catalogRefs) ? value.catalogRefs.filter(ref => ref.kind === "public-data" || ref.kind === "external-api")
     .map(ref => ({ ...publicTarget(ref, ref.kind === "external-api"), logicalName: validateRoomPluginLogicalName(ref.logicalName) })) : [];
   const channels = Array.isArray(value.channels) ? value.channels.map(item => {
@@ -107,11 +109,13 @@ function assignment(raw: unknown) {
       operationRoles: Object.fromEntries(Object.entries(record(permissions.operationRoles)).map(([key, list]) =>
         [validateRoomPluginLogicalName(key), roles(list)])) };
   }) : [];
-  return { ...(channels.length ? { channels } : {}), ...(catalogRefs.length ? { catalogRefs } : {}), readRoles: roles(value.readRoles), resources: value.resources.flatMap(item => {
-    const ref = record(item);
-    if (ref.capability !== "input.scene" && ref.capability !== "view.scene" && ref.capability !== "motion.bind") return [];
-    return [{ ...target(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName) }];
-  }) };
+  return { ...(channels.length ? { channels } : {}), ...(catalogRefs.length ? { catalogRefs } : {}),
+    ...(contentHash !== undefined ? { sceneContentHash: validateRoomPluginSha256(contentHash) } : {}), readRoles: roles(value.readRoles),
+    resources: value.resources.flatMap(item => {
+      const ref = record(item);
+      if (ref.capability !== "input.scene" && ref.capability !== "view.scene" && ref.capability !== "motion.bind") return [];
+      return [{ ...target(ref), logicalName: validateRoomPluginLogicalName(ref.logicalName) }];
+    }) };
 }
 
 export function parseRoomPluginAuthorLibrary(bytes: Uint8Array | string): RoomPluginAuthorLibrary {

@@ -1,7 +1,7 @@
 /// <reference path="./gltf-validator.d.ts" />
 import { constants as fsConstants } from "node:fs";
 import { createHash } from "node:crypto";
-import { checkSceneGlb, isSceneResources, parseGlbJson, isFloorPoint, isSceneFloorAreas, isSceneFloorLinks, isWalkablePoint } from "@vrata/shared-types";
+import { checkSceneGlb, isSceneResources, parseGlbJson, parseSceneBundleManifest, isFloorPoint, isSceneFloorAreas, isSceneFloorLinks, isWalkablePoint } from "@vrata/shared-types";
 import { isSceneAudioWav, isSceneEffects, SCENE_AUDIO_MAX_BYTES, type SceneAudioPath } from "@vrata/shared-types";
 import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -478,7 +478,7 @@ function validatePosition(issues: SceneBundleValidationIssue[], value: unknown, 
   return invalidAxes.length === 0;
 }
 
-function validateManifestShape(input: unknown, issues: SceneBundleValidationIssue[]): { glbPath: string | null; preview: string | null; materialMapPaths: string[] } {
+function validateManifestShape(input: unknown, issues: SceneBundleValidationIssue[], templateSurfaces = false): { glbPath: string | null; preview: string | null; materialMapPaths: string[] } {
   if (!isRecord(input)) {
     issues.push(issue("error", "scene.json", "invalid_scene_bundle_manifest", "scene.json must contain a JSON object."));
     return { glbPath: null, preview: null, materialMapPaths: [] };
@@ -788,7 +788,7 @@ function validateManifestShape(input: unknown, issues: SceneBundleValidationIssu
       });
       if (f3SurfaceCount > 0 && legacySurfaceCount > 0) {
         issues.push(issue("error", "scene.json#/mediaSurfaces", "invalid_scene_bundle_media_surfaces_mixed_formats", "mediaSurfaces must use either the F3 form or the deprecated legacy v1 form, not both."));
-      } else if (f3SurfaceCount > 0 && debugMainCount !== 1) {
+      } else if (f3SurfaceCount > 0 && !templateSurfaces && debugMainCount !== 1) {
         issues.push(issue("error", "scene.json#/mediaSurfaces", "invalid_scene_bundle_media_surfaces_debug_main_count", `mediaSurfaces must contain exactly one surfaceId=debug-main; received ${debugMainCount}.`));
       }
     }
@@ -847,7 +847,12 @@ export async function isCatalogSceneModel(path: string, bytes: Buffer,
     }
     const format = extension === ".glb" ? "glb" : "gltf";
     if (format === "glb") checkSceneGlb(manifest ?? {}, bytes);
-    const result = await validateBytes(bytes, { format, externalResourceFunction: readResource });
+    const result = await validateBytes(bytes, { format, externalResourceFunction: async uri => {
+      const resource = await readResource(uri);
+      // The validator reads the entire backing buffer for external resources.
+      return resource.byteOffset === 0 && resource.byteLength === resource.buffer.byteLength
+        ? resource : Uint8Array.from(resource);
+    } });
     return result.issues.numErrors === 0;
   } catch {
     return false;
@@ -856,15 +861,16 @@ export async function isCatalogSceneModel(path: string, bytes: Buffer,
 
 /** Untrusted room uploads reuse the scene manifest and baked GLB checks without extracting to disk. */
 export async function inspectRoomSceneZip(zip: Buffer, custom: boolean,
-  validateImage: (path: string, bytes: Buffer) => Promise<void>): Promise<SceneBundleValidationIssue[]> {
+  validateImage: (path: string, bytes: Buffer) => Promise<void>, templateSurfaces = false): Promise<SceneBundleValidationIssue[]> {
   const issues: SceneBundleValidationIssue[] = [];
   try {
     const files = readRoomSceneZip(zip, custom);
     const manifestBytes = files.get("scene.json");
     if (!manifestBytes) throw new Error("missing_scene_json");
     const manifest: unknown = JSON.parse(manifestBytes.toString("utf8"));
-    const { glbPath, preview, materialMapPaths } = validateManifestShape(manifest, issues);
+    const { glbPath, preview, materialMapPaths } = validateManifestShape(manifest, issues, templateSurfaces);
     if (issues.some(entry => entry.severity === "error") || !isRecord(manifest)) return issues;
+    parseSceneBundleManifest(manifest, templateSurfaces);
     if (!glbPath || extname(glbPath) !== ".glb") throw new Error("room_scene_requires_glb");
     if (custom && (glbPath !== "scene.glb" || preview || materialMapPaths.length > 0)) {
       throw new Error("private_scene_must_be_self_contained");
@@ -893,8 +899,8 @@ export async function inspectRoomSceneZip(zip: Buffer, custom: boolean,
       issues.push(...await checkBakedPbrAsset(glbPath, gltf));
     }
   } catch (error) {
-    const code = error instanceof Error && /^(?:[a-z][a-z0-9_]{2,80})$/.test(error.message)
-      ? error.message : "invalid_scene_bundle_zip";
+    const message = error instanceof Error ? error.message.split(":", 1)[0]! : "";
+    const code = /^[a-z][a-z0-9_]{2,80}$/.test(message) ? message : "invalid_scene_bundle_zip";
     issues.push(issue("error", "scene.json", code, "Invalid room scene package."));
   }
   return issues;

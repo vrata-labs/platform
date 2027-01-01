@@ -43,8 +43,9 @@ export function roomSceneTransferDeadlineMs(bytes: number): number {
 }
 
 export function activeRoomSceneHash(room: RoomRecord): string | null {
-  return room.managed || referenceTemplateContract(room.templateSnapshot) ? null
-    : roomSceneHashFromManifestPath(room.roomId, room.sceneBundleUrl);
+  if (room.managed || room.sharedDemo) return null;
+  return roomSceneHashFromManifestPath(room.roomId, referenceTemplateContract(room.templateSnapshot)
+    ? room.referenceSceneArchiveUrl : room.sceneBundleUrl);
 }
 
 export async function readVerifiedSceneArchive(storage: Pick<Storage, "readRoomSceneArchive">, room: RoomRecord, hash: string): Promise<Buffer | null> {

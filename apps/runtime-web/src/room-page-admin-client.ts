@@ -56,6 +56,13 @@ export function createRoomPageAdminClient(transport: RoomPageAdminTransport, opt
       if (!response.ok) throw new RoomSceneError(response.status);
       return response.json();
     },
+    async deleteScene(archiveSha256, expectedRevision) {
+      const response = await call(`/admin/scene-versions?${new URLSearchParams({ archiveSha256, expectedRevision })}`, "DELETE");
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { error?: string } | null;
+        throw new RoomSceneError(response.status, body?.error);
+      }
+    },
     async bindScene(change) {
       const response = await call(`/admin/scene-binding`, "PATCH", change);
       if (!response.ok) {

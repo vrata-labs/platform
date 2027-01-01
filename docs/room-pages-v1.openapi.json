@@ -684,9 +684,10 @@
               "type": "object", "additionalProperties": false, "required": ["uploadAllowed", "items", "binding", "catalog"],
               "properties": {
                 "uploadAllowed": { "type": "boolean" },
+                "canDeleteUnused": { "type": "boolean", "description": "May delete unused versions from this editable independent room." },
                 "items": { "type": "array", "maxItems": 8, "items": { "$ref": "#/components/schemas/RoomSceneVersion" } },
                 "binding": { "$ref": "#/components/schemas/RoomSceneBinding" },
-                "catalog": { "type": "array", "items": { "$ref": "#/components/schemas/CatalogSceneChoice" } }
+                "catalog": { "type": "array", "description": "Empty for independent reference rooms even when library selection is allowed.", "items": { "$ref": "#/components/schemas/CatalogSceneChoice" } }
               }
             } } }
           },
@@ -698,6 +699,7 @@
       "post": {
         "operationId": "uploadRoomSceneVersion",
         "summary": "Validate and store a private immutable version without changing the active scene",
+        "description": "Independent personal reference rooms have room, tenant and installation storage quotas. Exceeding any limit returns 409 room_scene_library_full.",
         "security": [{ "RoomPageToken": [] }],
         "parameters": [
           { "name": "version", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" } }
@@ -724,14 +726,35 @@
           "422": { "$ref": "#/components/responses/RoomSceneError" },
           "503": { "$ref": "#/components/responses/RoomSceneError" }
         }
+      },
+      "delete": {
+        "operationId": "deleteUnusedRoomSceneVersion",
+        "summary": "Remove an unused version from an editable independent room",
+        "security": [{ "RoomPageToken": [] }],
+        "parameters": [
+          { "name": "archiveSha256", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+          { "name": "expectedRevision", "in": "query", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "204": { "description": "Version removed or already absent" },
+          "400": { "$ref": "#/components/responses/RoomSceneError" },
+          "401": { "$ref": "#/components/responses/RoomSceneError" },
+          "403": { "$ref": "#/components/responses/RoomSceneError" },
+          "404": { "$ref": "#/components/responses/PageAccessDenied" },
+          "409": {
+            "$ref": "#/components/responses/RoomSceneError",
+            "description": "room_scene_version_in_use if the archive is active or saved for restoration; room_scene_binding_conflict if the archive exists but the expected revision is stale."
+          },
+          "503": { "$ref": "#/components/responses/RoomSceneError" }
+        }
       }
     },
     "/api/v1/rooms/{roomId}/admin/scene-binding": {
       "parameters": [{ "$ref": "#/components/parameters/ReadRoomId" }],
       "patch": {
         "operationId": "bindRoomSceneVersion",
-        "summary": "Activate an exact library or catalog version for the next entry or reload",
-        "description": "Custom rooms accept only a room-library version with current operator approval for the room, owner, bundle, version and archive digest. Missing approval returns 403 room_scene_approval_required, including for a rollback.",
+        "summary": "Activate an exact library or catalog version, or restore the original room scene",
+        "description": "Independent reference rooms accept room-library ZIPs or restoration of the original scene. Declared media surfaces must match the template IDs and aspect ratios of their physical planes and pixel canvases. Changing the scene revokes scene-bound plugin approvals until explicitly enabled again. Custom rooms accept only a room-library version with current operator approval for the room, owner, bundle, version and archive digest. Missing approval returns 403 room_scene_approval_required, including for a rollback.",
         "security": [{ "RoomPageToken": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": {
           "type": "object", "additionalProperties": false, "required": ["expectedRevision", "expectedActive", "target"],
@@ -739,7 +762,8 @@
             "expectedRevision": { "type": "string", "format": "uuid" },
             "expectedActive": { "$ref": "#/components/schemas/ActiveRoomScene" },
             "target": { "oneOf": [
-              { "$ref": "#/components/schemas/LibrarySceneChoice" }, { "$ref": "#/components/schemas/CatalogSceneChoice" }
+              { "$ref": "#/components/schemas/LibrarySceneChoice" }, { "$ref": "#/components/schemas/CatalogSceneChoice" },
+              { "type": "object", "additionalProperties": false, "required": ["source"], "properties": { "source": { "const": "original" } } }
             ] }
           }
         } } } },
@@ -1042,7 +1066,7 @@
         } } }
       },
       "RoomSceneBindingUnavailable": {
-        "description": "room_scene_unavailable: the selected version could not be read and the rejection is recorded in the monitor. room_scene_check_busy: another request holds this API process's catalog model check; nothing is recorded. room_page_unavailable: the operation could not be confirmed because of a storage or processing failure. Retry-After is sent only for room_scene_check_busy.",
+        "description": "room_scene_unavailable: the selected version could not be read and the rejection is recorded in the monitor. room_scene_check_busy: this API process is already checking a ZIP or external model; nothing is recorded. room_page_unavailable: the operation could not be confirmed because of a storage or processing failure. Retry-After is sent only for room_scene_check_busy.",
         "headers": { "Cache-Control": { "$ref": "#/components/headers/NoStore" }, "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
         "content": { "application/json": { "schema": {
           "type": "object", "additionalProperties": false, "required": ["error"],
@@ -1276,6 +1300,8 @@
         "properties": {
           "active": { "$ref": "#/components/schemas/ActiveRoomScene" },
           "revision": { "type": "string", "format": "uuid" },
+          "canRestoreOriginal": { "type": "boolean", "description": "True when an independent room has an original scene to restore, including no scene." },
+          "originalArchiveSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "The original scene when it is a library archive retained for restoration." },
           "restriction": { "enum": ["reference-template", "managed", "room-unavailable", null] }
         }
       },

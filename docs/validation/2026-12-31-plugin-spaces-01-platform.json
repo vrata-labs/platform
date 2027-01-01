@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "task": "Платформа: выбор сцены и плагина в настройках пространства",
+  "domain": "general",
+  "scope": [
+    "."
+  ],
+  "criteria": [
+    {
+      "id": "core",
+      "kind": "command",
+      "required": true,
+      "description": "Сборка, типы, линтер, шаблон и архив комнаты, целостность модели, обновление разрешений и формы плагина.",
+      "argv": [
+        "bash",
+        "-eo",
+        "pipefail",
+        "-c",
+        "test -n \"$VRATA_TEST_POSTGRES_URL\" && test -f \"${VRATA_ROOM_PAGES_ROLLBACK_API_ENTRY:-}\" && pnpm build && pnpm typecheck && pnpm lint && node --test --test-concurrency=1 apps/api/dist/room-template-policy.test.js apps/api/dist/storage-room-records.test.js && node --test --test-name-pattern=\"scene uploads|independent reference room|personal reference rooms|PostgreSQL rollback cycle|presence summary projects only published fields\" apps/api/dist/room-pages.test.js && node --test --test-name-pattern=\"fences plugin commands, subscriptions and private outcomes|PostgreSQL bootstrap requires its original installation\" apps/api/dist/plugins/rw-storage.postgres.test.js && node --test apps/runtime-web/dist/scene-session.test.js apps/runtime-web/dist/scene-integrity.test.js apps/runtime-web/dist/plugins/author-{http,model,session}.test.js"
+      ],
+      "timeout_seconds": 21600
+    },
+    {
+      "id": "browser",
+      "kind": "command",
+      "required": true,
+      "description": "Девять сценариев ветки: библиотека, удаление неиспользуемого ZIP, роли, совместимость и возврат сцены.",
+      "argv": [
+        "bash",
+        "-eo",
+        "pipefail",
+        "-c",
+        "test -n \"$VRATA_TEST_POSTGRES_URL\" && pnpm test:e2e --workers=1 tests/e2e/room-pages.spec.ts tests/e2e/plugin-apps-local.spec.ts tests/e2e/plugin-apps-machine.spec.ts tests/e2e/plugin-author.spec.ts:189 tests/e2e/room-pages-embed.spec.ts tests/e2e/private-custom-room.spec.ts tests/e2e/reference-templates.spec.ts"
+      ],
+      "timeout_seconds": 21600
+    }
+  ]
+}

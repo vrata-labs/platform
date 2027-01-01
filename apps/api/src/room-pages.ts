@@ -251,7 +251,8 @@ export async function serveRoomPageRoute(request: IncomingMessage, response: Ser
   const write = sessionOperation || entryOperation || settingsOperation || uploadOperation || controlOperation
     || sceneBinding || ((keysOperation || sceneLibrary) && request.method !== "GET");
   const allowedMethods = sessionOperation ? ["POST", "DELETE"] : entryOperation || uploadOperation || controlOperation ? ["POST"]
-    : settingsOperation || sceneBinding ? ["PATCH"] : keysOperation || sceneLibrary ? (keyId ? ["DELETE"] : ["GET", "POST"]) : ["GET", "HEAD"];
+    : settingsOperation || sceneBinding ? ["PATCH"] : sceneLibrary ? ["GET", "POST", "DELETE"]
+    : keysOperation ? (keyId ? ["DELETE"] : ["GET", "POST"]) : ["GET", "HEAD"];
   if (!allowedMethods.includes(request.method ?? "")) return false;
   const roomId = decodeRoomId(encodedRoomId!);
   response.setHeader("x-robots-tag", "noindex");
